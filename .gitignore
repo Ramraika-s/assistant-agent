@@ -1,0 +1,35 @@
+# Self-contained local runtime & build directories at repo root
+/llama.cpp/
+/models/
+/bin/
+/runtime/
+
+# Model weights & binary blobs anywhere
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.onnx
+
+# Databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+*.jsonl
+
+# Python / Node / build caches
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+.next/
+build/
+
+# Secrets & local profiles
+.env
+.env.*
+browser-profile/
