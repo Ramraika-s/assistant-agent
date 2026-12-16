@@ -166,6 +166,7 @@ class DaemonConfig(BaseModel):
     token_path: Path = Path("runtime/daemon.token")
     uploads_dir: Path = Path("runtime/uploads")
     skills_dir: Path = Path("skills")
+    data_dir: Path = Path("data")
     default_profile: str = "primary"
     model_profiles: dict[str, ModelProfile] = Field(default_factory=default_model_profiles)
 

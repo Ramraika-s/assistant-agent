@@ -232,6 +232,38 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content,
     tags
 );
+
+CREATE TABLE IF NOT EXISTS data_files (
+    rel_path TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    file_type TEXT NOT NULL,
+    is_image INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    parse_error TEXT,
+    indexed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS data_chunks (
+    id TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL REFERENCES data_files(rel_path) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    embedding_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_data_chunks_rel_path
+    ON data_chunks (rel_path, chunk_index);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS data_chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    rel_path,
+    content
+);
 """
 
 

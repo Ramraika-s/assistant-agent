@@ -34,3 +34,13 @@ build/
 .env
 .env.*
 browser-profile/
+
+# Local personal knowledge vault (keep only README and .gitkeep tracked)
+/data/*
+!/data/.gitkeep
+!/data/README.md
+
+# Local personal knowledge vault (keep only README and .gitkeep tracked)
+/data/*
+!/data/.gitkeep
+!/data/README.md

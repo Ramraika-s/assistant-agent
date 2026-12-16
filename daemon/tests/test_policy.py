@@ -796,3 +796,14 @@ def test_skills_tools_are_tier_0_auto_allow(tool_name: str) -> None:
     assert ev.decision is PolicyDecision.AUTO_ALLOW
     assert ev.requires_dry_run is False
     assert ev.requires_pkexec is False
+
+
+@pytest.mark.parametrize("tool_name", ["data.list", "data.search", "data.read"])
+def test_data_vault_tools_are_tier_0_auto_allow(tool_name: str) -> None:
+    engine = PolicyEngine()
+    assert tool_name in engine.registered_tool_names()
+    ev = engine.evaluate(tool_name, {"query": "budget", "rel_path": "docs/notes.md"})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False

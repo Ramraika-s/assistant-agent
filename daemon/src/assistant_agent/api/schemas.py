@@ -620,3 +620,60 @@ class ToggleSkillRequest(BaseModel):
 class DeleteSkillResponse(BaseModel):
     deleted: bool
     slug: str
+
+
+class DataFileItemResponse(BaseModel):
+    rel_path: str
+    category: str
+    file_type: str
+    is_image: bool
+    size_bytes: int
+    mtime_ns: int
+    sha256: str
+    chunk_count: int
+    char_count: int
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    parse_error: str | None = None
+    indexed_at: str
+
+
+class DataFilesListResponse(BaseModel):
+    data_dir: str
+    total: int
+    total_bytes: int
+    counts_by_category: dict[str, int] = Field(default_factory=dict)
+    files: list[DataFileItemResponse] = Field(default_factory=list)
+
+
+class DataSearchHitResponse(BaseModel):
+    rel_path: str
+    category: str
+    file_type: str
+    is_image: bool
+    chunk_index: int
+    snippet: str
+    score: float
+    retrieval_mode: str
+
+
+class DataSearchResponse(BaseModel):
+    query: str
+    retrieval_mode: str
+    hits: list[DataSearchHitResponse] = Field(default_factory=list)
+
+
+class DataReindexResponse(BaseModel):
+    data_dir: str
+    indexed: int
+    skipped: int
+    removed: int
+    errors: int
+    total: int
+    total_bytes: int
+    counts_by_category: dict[str, int] = Field(default_factory=dict)
+    files: list[DataFileItemResponse] = Field(default_factory=list)
+
+
+class DataDeleteResponse(BaseModel):
+    deleted: bool
+    rel_path: str

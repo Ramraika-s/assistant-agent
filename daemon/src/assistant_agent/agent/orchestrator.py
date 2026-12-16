@@ -13,6 +13,11 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
+from assistant_agent.data_vault import (
+    DataVault,
+    DataVaultNotFoundError,
+    DataVaultValidationError,
+)
 from assistant_agent.llm import (
     LLMResponse,
     LLMToolCall,
@@ -219,6 +224,85 @@ SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+DATA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "data__list",
+            "description": "List indexed files in the local data/ personal knowledge vault.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional subfolder category (pdfs, docs, files, images).",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional substring filter on filename or path.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum files to return (1..200, default 50).",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "data__search",
+            "description": (
+                "Search personal PDFs, DOCX, Excel, CSV, Markdown, and images in the data/ vault "
+                "using hybrid FTS5 and local vector similarity."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query text."},
+                    "category": {
+                        "type": "string",
+                        "description": "Optional subfolder category filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum hits to return (1..20, default 6).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "data__read",
+            "description": (
+                "Read bounded extracted Markdown text (or image metadata) for a file in data/."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rel_path": {
+                        "type": "string",
+                        "description": "Relative path inside data/ (e.g. 'pdfs/manual.pdf').",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Character offset to start reading from (default 0).",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters to return (default 12000).",
+                    },
+                },
+                "required": ["rel_path"],
+            },
+        },
+    },
+)
+
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
@@ -313,6 +397,7 @@ class AgentOrchestrator:
         vision_inspector: VisionInspector | None = None,
         memory_manager: MemoryManager | None = None,
         skill_registry: SkillRegistry | None = None,
+        data_vault: DataVault | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -340,6 +425,16 @@ class AgentOrchestrator:
             skill_registry
             if skill_registry is not None
             else SkillRegistry(config.skills_dir, repo_root=policy._repo_root)
+        )
+        self.data_vault = (
+            data_vault
+            if data_vault is not None
+            else DataVault(
+                db=db,
+                llm_client=llm_client,
+                data_dir=config.data_dir,
+                repo_root=policy._repo_root,
+            )
         )
         self.enable_auto_summarize = enable_auto_summarize
         self._summarizing_sessions: set[str] = set()
@@ -634,7 +729,7 @@ class AgentOrchestrator:
             if "vision__inspect_image" not in existing_names:
                 filtered.append(VISION_INSPECT_TOOL_SCHEMA)
         existing_names = {(item.get("function") or {}).get("name") for item in filtered}
-        for schema in (*MEMORY_TOOL_SCHEMAS, *SKILL_TOOL_SCHEMAS):
+        for schema in (*MEMORY_TOOL_SCHEMAS, *SKILL_TOOL_SCHEMAS, *DATA_TOOL_SCHEMAS):
             wire = (schema.get("function") or {}).get("name")
             if isinstance(wire, str) and wire not in existing_names:
                 try:
@@ -778,6 +873,99 @@ class AgentOrchestrator:
             try:
                 res = self.skill_registry.read_reference(slug, rel_path)
             except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps(res)
+        if canonical_name == "data.list":
+            category = arguments.get("category")
+            query = arguments.get("query")
+            raw_limit = arguments.get("limit", 50)
+            limit = (
+                int(raw_limit)
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                else 50
+            )
+            files, counts, total, total_bytes = await self.data_vault.list_files(
+                category=str(category) if isinstance(category, str) else None,
+                query=str(query) if isinstance(query, str) else None,
+                limit=max(1, min(200, limit)),
+            )
+            return json.dumps(
+                {
+                    "ok": True,
+                    "data_dir": self.data_vault.display_data_dir(),
+                    "total": total,
+                    "total_bytes": total_bytes,
+                    "counts_by_category": counts,
+                    "files": [
+                        {
+                            "rel_path": f.rel_path,
+                            "category": f.category,
+                            "file_type": f.file_type,
+                            "is_image": f.is_image,
+                            "size_bytes": f.size_bytes,
+                            "chunk_count": f.chunk_count,
+                            "parse_error": f.parse_error,
+                        }
+                        for f in files
+                    ],
+                }
+            )
+        if canonical_name == "data.search":
+            query = str(arguments.get("query", "")).strip()
+            category = arguments.get("category")
+            raw_limit = arguments.get("limit", 6)
+            limit = (
+                int(raw_limit)
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                else 6
+            )
+            hits, mode = await self.data_vault.search(
+                query,
+                category=str(category) if isinstance(category, str) else None,
+                limit=max(1, min(20, limit)),
+            )
+            return json.dumps(
+                {
+                    "ok": True,
+                    "query": query,
+                    "retrieval_mode": mode,
+                    "count": len(hits),
+                    "hits": [
+                        {
+                            "rel_path": h.rel_path,
+                            "category": h.category,
+                            "file_type": h.file_type,
+                            "is_image": h.is_image,
+                            "chunk_index": h.chunk_index,
+                            "snippet": h.snippet,
+                            "score": h.score,
+                            "retrieval_mode": h.retrieval_mode,
+                        }
+                        for h in hits
+                    ],
+                }
+            )
+        if canonical_name == "data.read":
+            rel_path = str(arguments.get("rel_path", "")).strip()
+            raw_offset = arguments.get("offset", 0)
+            offset = (
+                int(raw_offset)
+                if isinstance(raw_offset, int) and not isinstance(raw_offset, bool)
+                else 0
+            )
+            raw_max = arguments.get("max_chars", 12000)
+            max_chars = (
+                int(raw_max)
+                if isinstance(raw_max, int) and not isinstance(raw_max, bool)
+                else 12000
+            )
+            try:
+                res = await self.data_vault.read_file(
+                    rel_path,
+                    offset=offset,
+                    max_chars=max_chars,
+                )
+            except (DataVaultValidationError, DataVaultNotFoundError) as exc:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps(res)
         return await self.mcp_hub.call_tool(canonical_name, arguments)

@@ -472,6 +472,25 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Read a reference file inside an enabled skill's references/ directory.",
         requires_dry_run=False,
     ),
+    # Phase 8: data (Tier 0 — Read-Only Personal Knowledge Vault)
+    ToolPolicyRule(
+        tool_name="data.list",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List indexed files in the local data/ personal knowledge vault.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="data.search",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Hybrid FTS5 and vector search across indexed files in the local data/ vault.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="data.read",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read extracted Markdown text or image metadata for a file in the data/ vault.",
+        requires_dry_run=False,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

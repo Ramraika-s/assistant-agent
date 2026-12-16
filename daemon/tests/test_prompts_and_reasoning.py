@@ -490,9 +490,16 @@ def test_prompt_profile_system_tools_and_trace_endpoints(tmp_path: Path) -> None
         tools_resp = client.get("/system/tools")
         assert tools_resp.status_code == 200
         tdata = tools_resp.json()
-        assert tdata["total_tools"] == 10  # 2 fedora + 2 browser + 1 vision + 3 memory + 2 skills
+        assert tdata["total_tools"] == 13  # +2 skills +3 data
         servers = {s["server"]: s for s in tdata["servers"]}
-        assert set(servers.keys()) == {"fedora_sys", "browser", "vision", "memory", "skills"}
+        assert set(servers.keys()) == {
+            "fedora_sys",
+            "browser",
+            "vision",
+            "memory",
+            "skills",
+            "data",
+        }
         browser_by_name = {t["canonical_name"]: t for t in servers["browser"]["tools"]}
         assert (
             browser_by_name["browser.browser_click"]["category"] == "Local Write / Sensitive Read"

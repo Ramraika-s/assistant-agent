@@ -14,15 +14,18 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     Depends,
     FastAPI,
+    File,
+    Form,
     HTTPException,
     Query,
     Request,
     Response,
+    UploadFile,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -33,12 +36,19 @@ from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
+    DATA_TOOL_SCHEMAS,
     MEMORY_TOOL_SCHEMAS,
     SKILL_TOOL_SCHEMAS,
     VISION_INSPECT_TOOL_SCHEMA,
 )
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.config import DaemonConfig
+from assistant_agent.data_vault import (
+    DataFileRecord,
+    DataVault,
+    DataVaultNotFoundError,
+    DataVaultValidationError,
+)
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
 from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root, wire_to_canonical_name
 from assistant_agent.memory import (
@@ -94,6 +104,12 @@ from .schemas import (
     CreateMemoryRequest,
     CreateSessionRequest,
     CreateSkillRequest,
+    DataDeleteResponse,
+    DataFileItemResponse,
+    DataFilesListResponse,
+    DataReindexResponse,
+    DataSearchHitResponse,
+    DataSearchResponse,
     DeleteBackupResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
@@ -149,9 +165,27 @@ class AppState:
     vision_inspector: VisionInspector
     memory_manager: MemoryManager
     skill_registry: SkillRegistry
+    data_vault: DataVault
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+
+
+def _to_data_file_response(rec: DataFileRecord) -> DataFileItemResponse:
+    return DataFileItemResponse(
+        rel_path=rec.rel_path,
+        category=rec.category,
+        file_type=rec.file_type,
+        is_image=rec.is_image,
+        size_bytes=rec.size_bytes,
+        mtime_ns=rec.mtime_ns,
+        sha256=rec.sha256,
+        chunk_count=rec.chunk_count,
+        char_count=rec.char_count,
+        metadata=dict(rec.metadata),
+        parse_error=rec.parse_error,
+        indexed_at=rec.indexed_at,
+    )
 
 
 def _to_skill_summary(summary: SkillSummary) -> SkillSummaryResponse:
@@ -420,6 +454,12 @@ def create_app(
             api_token=resolved_token,
             config=cfg,
         )
+        data_vault = DataVault(
+            db=db,
+            llm_client=resolved_llm,
+            data_dir=cfg.data_dir,
+            repo_root=resolved_root,
+        )
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -429,6 +469,7 @@ def create_app(
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
+            data_vault=data_vault,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -439,6 +480,7 @@ def create_app(
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
+            data_vault=data_vault,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
@@ -1054,6 +1096,7 @@ def create_app(
         raw_tools.append(VISION_INSPECT_TOOL_SCHEMA)
         raw_tools.extend(MEMORY_TOOL_SCHEMAS)
         raw_tools.extend(SKILL_TOOL_SCHEMAS)
+        raw_tools.extend(DATA_TOOL_SCHEMAS)
 
         tier_counts: dict[str, int] = {}
         for entry in raw_tools:
@@ -1426,6 +1469,142 @@ def create_app(
             duration_ms=elapsed_ms,
         )
         return DeleteSkillResponse(deleted=True, slug=slug)
+
+    @app.get(
+        "/data/files",
+        response_model=DataFilesListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_data_files(
+        category: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=300),
+    ) -> DataFilesListResponse:
+        st = _state()
+        files, counts, total, total_bytes = await st.data_vault.list_files(
+            category=category,
+            query=q,
+        )
+        return DataFilesListResponse(
+            data_dir=st.data_vault.display_data_dir(),
+            total=total,
+            total_bytes=total_bytes,
+            counts_by_category=counts,
+            files=[_to_data_file_response(f) for f in files],
+        )
+
+    @app.get(
+        "/data/search",
+        response_model=DataSearchResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def search_data_files(
+        q: str = Query(min_length=1, max_length=500),
+        category: str | None = Query(default=None),
+        limit: int = Query(default=6, ge=1, le=30),
+    ) -> DataSearchResponse:
+        st = _state()
+        hits, mode = await st.data_vault.search(q, category=category, limit=limit)
+        return DataSearchResponse(
+            query=q,
+            retrieval_mode=mode,
+            hits=[DataSearchHitResponse(**asdict(h)) for h in hits],
+        )
+
+    @app.post(
+        "/data/reindex",
+        response_model=DataReindexResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reindex_data_files() -> DataReindexResponse:
+        st = _state()
+        t0 = time.monotonic()
+        summary = await st.data_vault.sync(force=True)
+        files, counts, total, total_bytes = await st.data_vault.list_files()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="data.reindex",
+            arguments={"force": True},
+            policy_tier="tier_0_read_only",
+            decision="auto_allow",
+            approval_status="auto_allowed",
+            result_summary=json.dumps(asdict(summary)),
+            duration_ms=elapsed_ms,
+        )
+        return DataReindexResponse(
+            data_dir=st.data_vault.display_data_dir(),
+            indexed=summary.indexed,
+            skipped=summary.skipped,
+            removed=summary.removed,
+            errors=summary.errors,
+            total=total,
+            total_bytes=total_bytes,
+            counts_by_category=counts,
+            files=[_to_data_file_response(f) for f in files],
+        )
+
+    @app.post(
+        "/data/upload",
+        response_model=DataFileItemResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def upload_data_file(
+        file: Annotated[UploadFile, File(...)],
+        folder: Annotated[str, Form()] = "files",
+    ) -> DataFileItemResponse:
+        st = _state()
+        t0 = time.monotonic()
+        content = await file.read()
+        try:
+            rec = await st.data_vault.save_upload(
+                file.filename or "upload.txt",
+                content,
+                folder=folder,
+            )
+        except DataVaultValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="data.upload",
+            arguments={"rel_path": rec.rel_path, "size_bytes": rec.size_bytes},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"rel_path": rec.rel_path, "chunks": rec.chunk_count}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_data_file_response(rec)
+
+    @app.delete(
+        "/data/files/{rel_path:path}",
+        response_model=DataDeleteResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_data_file(rel_path: str) -> DataDeleteResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            await st.data_vault.delete_file(rel_path)
+        except DataVaultValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except DataVaultNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="data.delete",
+            arguments={"rel_path": rel_path},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "rel_path": rel_path}),
+            duration_ms=elapsed_ms,
+        )
+        return DataDeleteResponse(deleted=True, rel_path=rel_path)
 
     @app.get(
         "/ops/status",
