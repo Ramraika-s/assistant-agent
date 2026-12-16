@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
+from assistant_agent.mcp.custom_registry import CustomMcpDefaultTier
 
 
 class HealthResponse(BaseModel):
@@ -891,3 +892,73 @@ class DeleteActivityBulkResponse(BaseModel):
     to_date: str | None = None
     older_than_days: int | None = None
     cutoff_iso: str | None = None
+
+
+class BuiltinExternalMcpStatusResponse(BaseModel):
+    id: str
+    label: str
+    configured: bool
+    connected: bool
+    tool_count: int
+    credentials_path: str
+    setup_command: str
+
+
+class CustomMcpServerResponse(BaseModel):
+    id: str
+    label: str
+    description: str
+    command: str
+    args: list[str]
+    cwd: str | None = None
+    env_keys: list[str] = Field(default_factory=list)
+    default_tier: CustomMcpDefaultTier
+    untrusted_output: bool
+    enabled: bool
+    connected: bool
+    tool_count: int
+    tools: list[str] = Field(default_factory=list)
+    last_error: str | None = None
+    updated_at: str
+
+
+class CustomMcpListResponse(BaseModel):
+    servers: list[CustomMcpServerResponse] = Field(default_factory=list)
+    builtin_external: list[BuiltinExternalMcpStatusResponse] = Field(default_factory=list)
+
+
+class CreateCustomMcpRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=2, max_length=32)
+    label: str | None = Field(default=None, max_length=80)
+    description: str = Field(default="", max_length=500)
+    command: str = Field(min_length=1, max_length=512)
+    args: list[str] = Field(default_factory=list, max_length=32)
+    cwd: str | None = Field(default=None, max_length=1024)
+    env: dict[str, str] = Field(default_factory=dict)
+    default_tier: CustomMcpDefaultTier = "tier_1_workspace_write"
+    untrusted_output: bool = True
+    enabled: bool = True
+
+
+class UpdateCustomMcpRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    command: str | None = Field(default=None, min_length=1, max_length=512)
+    args: list[str] | None = Field(default=None, max_length=32)
+    cwd: str | None = Field(default=None, max_length=1024)
+    clear_cwd: bool = False
+    env: dict[str, str] | None = None
+    replace_env: bool = False
+    clear_env_keys: list[str] = Field(default_factory=list, max_length=64)
+    default_tier: CustomMcpDefaultTier | None = None
+    untrusted_output: bool | None = None
+    enabled: bool | None = None
+
+
+class DeleteCustomMcpResponse(BaseModel):
+    deleted: bool
+    id: str

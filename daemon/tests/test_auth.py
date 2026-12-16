@@ -221,6 +221,17 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         )
         assert client.post("/security/send-pin", json={"new_pin": "secret123"}).status_code == 401
         assert client.post("/security/send-pin/reset-polkit", json={}).status_code == 401
+        assert client.get("/mcps/custom").status_code == 401
+        assert (
+            client.post(
+                "/mcps/custom",
+                json={"id": "my_mcp", "command": "/bin/true"},
+            ).status_code
+            == 401
+        )
+        assert client.put("/mcps/custom/my_mcp", json={"enabled": False}).status_code == 401
+        assert client.post("/mcps/custom/my_mcp/reload").status_code == 401
+        assert client.delete("/mcps/custom/my_mcp").status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

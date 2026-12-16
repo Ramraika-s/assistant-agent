@@ -169,6 +169,7 @@ class DaemonConfig(BaseModel):
     google_mcp_enabled: bool = False
     github_credentials_dir: Path = Path("runtime/credentials")
     github_mcp_enabled: bool = False
+    custom_mcps_path: Path = Path("runtime/custom_mcps.json")
     skills_dir: Path = Path("skills")
     data_dir: Path = Path("data")
     default_profile: str = "primary"

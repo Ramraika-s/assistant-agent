@@ -27,6 +27,7 @@ from assistant_agent.llm import (
 )
 from assistant_agent.llm.client import build_multimodal_user_content
 from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
+from assistant_agent.mcp.custom_registry import RESERVED_SERVER_IDS, CustomMcpRegistry
 from assistant_agent.memory import (
     MemoryManager,
     MemorySecretRejectedError,
@@ -44,6 +45,7 @@ from assistant_agent.security import (
     build_payload_preview,
     compute_payload_sha256,
     verify_send_pin,
+    wrap_untrusted_external_content,
 )
 from assistant_agent.skills import (
     SkillDisabledError,
@@ -415,6 +417,7 @@ class AgentOrchestrator:
         skill_registry: SkillRegistry | None = None,
         data_vault: DataVault | None = None,
         connector_registry: ConnectorRegistry | None = None,
+        custom_mcp_registry: CustomMcpRegistry | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -466,6 +469,11 @@ class AgentOrchestrator:
                 repo_root=policy._repo_root,
                 extra_secrets_provider=self.memory_manager._extra_secrets,
             )
+        )
+        self.custom_mcp_registry = (
+            custom_mcp_registry
+            if custom_mcp_registry is not None
+            else CustomMcpRegistry(config.custom_mcps_path, repo_root=policy._repo_root)
         )
         self.enable_auto_summarize = enable_auto_summarize
         self._summarizing_sessions: set[str] = set()
@@ -884,6 +892,23 @@ class AgentOrchestrator:
                     existing_names.add(wire)
         return filtered
 
+    def _should_wrap_untrusted_mcp_output(self, canonical_name: str) -> bool:
+        if "." not in canonical_name:
+            return False
+        server_id, _ = canonical_name.split(".", 1)
+        if server_id in RESERVED_SERVER_IDS:
+            return False
+        try:
+            rec = self.custom_mcp_registry.get_server(server_id)
+        except Exception:
+            rec = None
+        if rec is not None:
+            return bool(rec.untrusted_output)
+        is_untrusted = getattr(self.mcp_hub, "is_untrusted_server", None)
+        if callable(is_untrusted):
+            return bool(is_untrusted(server_id))
+        return False
+
     async def _execute_tool(
         self,
         canonical_name: str,
@@ -1111,7 +1136,15 @@ class AgentOrchestrator:
             except (DataVaultValidationError, DataVaultNotFoundError) as exc:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps(res)
-        return await self.mcp_hub.call_tool(canonical_name, arguments)
+        output = await self.mcp_hub.call_tool(canonical_name, arguments)
+        if self._should_wrap_untrusted_mcp_output(canonical_name):
+            server_id, tool_name = canonical_name.split(".", 1)
+            output = wrap_untrusted_external_content(
+                source=f"custom_mcp:{server_id}",
+                content=output,
+                item_ref=tool_name,
+            )
+        return output
 
     def _schedule_episodic_summary(self, session_id: str, user_profile: dict[str, Any]) -> None:
         if not self.enable_auto_summarize:

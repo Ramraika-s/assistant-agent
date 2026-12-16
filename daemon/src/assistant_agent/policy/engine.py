@@ -934,6 +934,15 @@ def _classify_files_rag_path(
             f"Hard-denied project runtime database: {resolved.name}",
             resolved,
         )
+    custom_mcps_file = runtime_dir / "custom_mcps.json"
+    if resolved == custom_mcps_file or (
+        resolved.parent == runtime_dir and resolved.name.startswith("custom_mcps.json")
+    ):
+        return (
+            _PathSensitivity.HARD_DENY,
+            "Hard-denied project runtime custom MCP config (may contain env credentials).",
+            resolved,
+        )
 
     for rel_parts in _SENSITIVE_HOME_REL_DIRS:
         sens_dir = home_dir.joinpath(*rel_parts)
@@ -1109,6 +1118,48 @@ def _check_browser_url_ssrf(url: str) -> str | None:
     return None
 
 
+_RESERVED_BUILTIN_SERVERS = frozenset(
+    {
+        "fedora_sys",
+        "dev_ops",
+        "web_search",
+        "files_rag",
+        "browser",
+        "kde_wayland",
+        "google",
+        "github",
+        "data",
+        "memory",
+        "web",
+        "file",
+        "git",
+        "screen",
+        "vision",
+        "skills",
+    }
+)
+
+_ALLOWED_CUSTOM_POLICY_TIERS = frozenset(
+    {
+        PolicyTier.TIER_0_READ_ONLY,
+        PolicyTier.TIER_1_LOCAL_WRITE,
+        PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+    }
+)
+
+
+def _coerce_custom_policy_tier(default_tier: PolicyTier | str) -> PolicyTier:
+    if isinstance(default_tier, str) and default_tier == "tier_1_workspace_write":
+        return PolicyTier.TIER_1_LOCAL_WRITE
+    tier = _coerce_policy_tier(default_tier)
+    if tier not in _ALLOWED_CUSTOM_POLICY_TIERS:
+        raise ValueError(
+            f"Custom MCP default_tier {default_tier!r} is not permitted; "
+            "allowed: tier_0_read_only, tier_1_workspace_write, tier_3_external_send."
+        )
+    return tier
+
+
 class PolicyEngine:
     """Pure, deterministic policy gatekeeper that evaluates tool calls before execution."""
 
@@ -1121,10 +1172,80 @@ class PolicyEngine:
         external_send_state_provider: Callable[[], tuple[bool, bool]] | None = None,
     ) -> None:
         self._rules: dict[str, ToolPolicyRule] = {rule.tool_name: rule for rule in rules}
+        self._custom_server_tools: dict[str, set[str]] = {}
         self._home_dir = (home_dir or Path.home()).resolve(strict=False)
         self._repo_root = (repo_root or Path(__file__).resolve().parents[4]).resolve(strict=False)
         self._external_send_state_provider = external_send_state_provider
         self._has_custom_external_send_provider = external_send_state_provider is not None
+
+    def register_custom_server_tools(
+        self,
+        server_id: str,
+        tool_names: Sequence[str],
+        default_tier: PolicyTier | str = PolicyTier.TIER_1_LOCAL_WRITE,
+    ) -> list[ToolPolicyRule]:
+        """Register or replace dynamic policy rules for a connected custom MCP server."""
+        clean_id = server_id.strip()
+        if not clean_id or "." in clean_id or "__" in clean_id:
+            raise ValueError(f"Invalid custom MCP server_id: {server_id!r}")
+        if clean_id in _RESERVED_BUILTIN_SERVERS:
+            raise ValueError(f"Cannot register custom tools under reserved server_id {clean_id!r}.")
+        tier = _coerce_custom_policy_tier(default_tier)
+        self.unregister_custom_server_tools(clean_id)
+
+        registered: list[ToolPolicyRule] = []
+        canonical_set: set[str] = set()
+        for raw_tool in tool_names:
+            tool = raw_tool.strip()
+            if not tool or "." in tool:
+                raise ValueError(f"Invalid custom MCP tool name {raw_tool!r} for {clean_id!r}")
+            canonical = f"{clean_id}.{tool}"
+            if canonical in self._rules:
+                raise ValueError(f"Cannot overwrite existing policy rule {canonical!r}")
+            if tier is PolicyTier.TIER_0_READ_ONLY:
+                rule = ToolPolicyRule(
+                    tool_name=canonical,
+                    tier=PolicyTier.TIER_0_READ_ONLY,
+                    description=f"Custom MCP ({clean_id}) tool {tool} (Tier 0 read-only).",
+                    requires_dry_run=False,
+                    tool_supports_dry_run=False,
+                )
+            elif tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE:
+                rule = ToolPolicyRule(
+                    tool_name=canonical,
+                    tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+                    description=(
+                        f"Custom MCP ({clean_id}) tool {tool} (Tier 3 external send/write)."
+                    ),
+                    requires_dry_run=True,
+                    tool_supports_dry_run=False,
+                )
+            else:
+                rule = ToolPolicyRule(
+                    tool_name=canonical,
+                    tier=PolicyTier.TIER_1_LOCAL_WRITE,
+                    description=f"Custom MCP ({clean_id}) tool {tool} (Tier 1 approval required).",
+                    requires_dry_run=True,
+                    tool_supports_dry_run=False,
+                )
+            self._rules[canonical] = rule
+            canonical_set.add(canonical)
+            registered.append(rule)
+
+        self._custom_server_tools[clean_id] = canonical_set
+        return registered
+
+    def unregister_custom_server_tools(self, server_id: str) -> int:
+        """Remove all dynamic policy rules belonging to a custom MCP server."""
+        clean_id = server_id.strip()
+        tracked = self._custom_server_tools.pop(clean_id, None)
+        if not tracked:
+            return 0
+        removed = 0
+        for canonical in tracked:
+            if self._rules.pop(canonical, None) is not None:
+                removed += 1
+        return removed
 
     def set_external_send_state_provider(self, provider: Callable[[], tuple[bool, bool]]) -> None:
         """Attach a live (external_send_enabled, pin_configured) state provider."""

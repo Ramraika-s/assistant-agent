@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from collections.abc import Sequence
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+
+from .custom_registry import CustomMcpRegistry, CustomMcpServerRecord
+
+logger = logging.getLogger(__name__)
 
 WIRE_SEPARATOR = "__"
 
@@ -45,6 +51,61 @@ class MCPServerSpec:
     cwd: Path | None = None
     inherit_env: bool = True
     extra_env: tuple[tuple[str, str], ...] = ()
+    untrusted_output: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ServerRuntimeStatus:
+    """Live connection and tool discovery status for a managed MCP server."""
+
+    name: str
+    connected: bool
+    tool_count: int
+    tools: tuple[str, ...]
+    last_error: str | None = None
+    untrusted_output: bool = False
+
+
+@dataclass(slots=True)
+class _ManagedServerHandle:
+    spec: MCPServerSpec
+    task: asyncio.Task[None]
+    stop_event: asyncio.Event
+
+
+def custom_server_record_to_spec(rec: CustomMcpServerRecord) -> MCPServerSpec:
+    """Convert a persisted CustomMcpServerRecord into a runtime MCPServerSpec."""
+    return MCPServerSpec(
+        name=rec.id,
+        command=rec.command,
+        args=tuple(rec.args),
+        cwd=Path(rec.cwd) if rec.cwd else None,
+        inherit_env=True,
+        extra_env=tuple(sorted(rec.env.items())),
+        untrusted_output=rec.untrusted_output,
+    )
+
+
+def _format_mcp_error(exc: BaseException, *, secret_values: Sequence[str] = ()) -> str:
+    """Extract a concise non-secret error message (unwrapping TaskGroup ExceptionGroups)."""
+    leaves: list[str] = []
+
+    def _walk(err: BaseException) -> None:
+        if isinstance(err, BaseExceptionGroup):
+            for sub in err.exceptions:
+                _walk(sub)
+        else:
+            msg = str(err).strip() or type(err).__name__
+            leaves.append(msg)
+
+    _walk(exc)
+    rendered = "; ".join(dict.fromkeys(leaves)) or type(exc).__name__
+    for secret in secret_values:
+        if len(secret) >= 4 and secret in rendered:
+            rendered = rendered.replace(secret, "[REDACTED]")
+    if len(rendered) > 500:
+        rendered = rendered[:497] + "..."
+    return rendered
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,17 +226,244 @@ def default_server_specs(
 class MCPHub:
     """Manages lifecycle and tool dispatch across local stdio MCP servers."""
 
-    def __init__(self, server_specs: Sequence[MCPServerSpec] | None = None) -> None:
+    def __init__(
+        self,
+        server_specs: Sequence[MCPServerSpec] | None = None,
+        *,
+        custom_registry: CustomMcpRegistry | None = None,
+    ) -> None:
         self._specs: tuple[MCPServerSpec, ...] = (
             tuple(server_specs) if server_specs is not None else default_server_specs()
         )
+        self._builtin_names: frozenset[str] = frozenset(spec.name for spec in self._specs)
+        self._custom_registry = custom_registry
         self._exit_stack: AsyncExitStack | None = None
         self._sessions: dict[str, ClientSession] = {}
         self._server_tool_counts: dict[str, int] = {}
+        self._server_tools: dict[str, tuple[str, ...]] = {}
+        self._server_statuses: dict[str, ServerRuntimeStatus] = {}
+        self._untrusted_servers: set[str] = set()
         self._tools_by_canonical: dict[str, RegisteredTool] = {}
+        self._managed_handles: dict[str, _ManagedServerHandle] = {}
+        self._lock = asyncio.Lock()
+
+    def _register_discovered_tools(
+        self,
+        spec: MCPServerSpec,
+        session: ClientSession,
+        raw_tools: Sequence[Any],
+    ) -> list[str]:
+        """Validate and register discovered tools for a connected server."""
+        staged: list[RegisteredTool] = []
+        tool_names: list[str] = []
+        for tool in raw_tools:
+            canonical = f"{spec.name}.{tool.name}"
+            wire = canonical_to_wire_name(canonical)
+            staged.append(
+                RegisteredTool(
+                    server_name=spec.name,
+                    tool_name=tool.name,
+                    canonical_name=canonical,
+                    wire_name=wire,
+                    description=tool.description or "",
+                    input_schema=(
+                        dict(tool.inputSchema)
+                        if isinstance(tool.inputSchema, dict)
+                        else {"type": "object", "properties": {}}
+                    ),
+                )
+            )
+            tool_names.append(tool.name)
+
+        self._sessions[spec.name] = session
+        self._server_tool_counts[spec.name] = len(staged)
+        self._server_tools[spec.name] = tuple(tool_names)
+        if spec.untrusted_output:
+            self._untrusted_servers.add(spec.name)
+        else:
+            self._untrusted_servers.discard(spec.name)
+        for entry in staged:
+            self._tools_by_canonical[entry.canonical_name] = entry
+        self._server_statuses[spec.name] = ServerRuntimeStatus(
+            name=spec.name,
+            connected=True,
+            tool_count=len(staged),
+            tools=tuple(tool_names),
+            last_error=None,
+            untrusted_output=spec.untrusted_output,
+        )
+        return tool_names
+
+    def _clear_server_tools(self, server_name: str) -> None:
+        self._sessions.pop(server_name, None)
+        self._server_tool_counts.pop(server_name, None)
+        self._server_tools.pop(server_name, None)
+        self._untrusted_servers.discard(server_name)
+        stale_keys = [
+            canonical
+            for canonical, entry in self._tools_by_canonical.items()
+            if entry.server_name == server_name
+        ]
+        for key in stale_keys:
+            self._tools_by_canonical.pop(key, None)
+
+    async def _run_managed_server(
+        self,
+        spec: MCPServerSpec,
+        params: StdioServerParameters,
+        ready: asyncio.Future[tuple[ClientSession, list[Any]]],
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Own stdio_client/ClientSession enter & exit inside one dedicated task."""
+        try:
+            async with AsyncExitStack() as stack:
+                read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
+                session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+                await session.initialize()
+                tools_resp = await session.list_tools()
+                if not ready.done():
+                    ready.set_result((session, list(tools_resp.tools)))
+                await stop_event.wait()
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+
+    async def _disconnect_unlocked(self, server_name: str, *, clear_status: bool = False) -> None:
+        self._clear_server_tools(server_name)
+        handle = self._managed_handles.pop(server_name, None)
+        if handle is not None:
+            handle.stop_event.set()
+            try:
+                await asyncio.wait_for(asyncio.shield(handle.task), timeout=5.0)
+            except (TimeoutError, asyncio.CancelledError):
+                handle.task.cancel()
+                await asyncio.gather(handle.task, return_exceptions=True)
+            except Exception:
+                pass
+        if clear_status:
+            self._server_statuses.pop(server_name, None)
+        else:
+            prev = self._server_statuses.get(server_name)
+            self._server_statuses[server_name] = ServerRuntimeStatus(
+                name=server_name,
+                connected=False,
+                tool_count=0,
+                tools=(),
+                last_error=None,
+                untrusted_output=prev.untrusted_output if prev is not None else False,
+            )
+
+    async def _connect_unlocked(
+        self,
+        spec: MCPServerSpec,
+        *,
+        timeout_seconds: float = 15.0,
+    ) -> ServerRuntimeStatus:
+        if spec.name in self._builtin_names:
+            err = f"Cannot connect custom MCP {spec.name!r}: collides with built-in server."
+            status = ServerRuntimeStatus(
+                name=spec.name,
+                connected=False,
+                tool_count=0,
+                tools=(),
+                last_error=err,
+                untrusted_output=spec.untrusted_output,
+            )
+            self._server_statuses[spec.name] = status
+            return status
+
+        if spec.name in self._managed_handles:
+            await self._disconnect_unlocked(spec.name, clear_status=False)
+
+        env = dict(os.environ) if spec.inherit_env else None
+        if spec.extra_env:
+            env = dict(env or {})
+            env.update(spec.extra_env)
+        params = StdioServerParameters(
+            command=spec.command,
+            args=list(spec.args),
+            cwd=str(spec.cwd) if spec.cwd is not None else None,
+            env=env,
+        )
+        secret_values = [val for _, val in spec.extra_env]
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[tuple[ClientSession, list[Any]]] = loop.create_future()
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(self._run_managed_server(spec, params, ready, stop_event))
+
+        try:
+            session, raw_tools = await asyncio.wait_for(
+                asyncio.shield(ready), timeout=timeout_seconds
+            )
+            self._register_discovered_tools(spec, session, raw_tools)
+            self._managed_handles[spec.name] = _ManagedServerHandle(
+                spec=spec,
+                task=task,
+                stop_event=stop_event,
+            )
+            return self._server_statuses[spec.name]
+        except Exception as exc:
+            stop_event.set()
+            if not task.done():
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._clear_server_tools(spec.name)
+            err_msg = (
+                f"Timed out connecting to custom MCP {spec.name!r} after {timeout_seconds:.0f}s."
+                if isinstance(exc, TimeoutError)
+                else _format_mcp_error(exc, secret_values=secret_values)
+            )
+            logger.warning("Custom MCP %r failed to connect: %s", spec.name, err_msg)
+            status = ServerRuntimeStatus(
+                name=spec.name,
+                connected=False,
+                tool_count=0,
+                tools=(),
+                last_error=err_msg,
+                untrusted_output=spec.untrusted_output,
+            )
+            self._server_statuses[spec.name] = status
+            return status
+
+    async def connect_spec(
+        self,
+        spec: MCPServerSpec,
+        *,
+        timeout_seconds: float = 15.0,
+    ) -> ServerRuntimeStatus:
+        """Connect a single custom stdio MCP server with fault isolation."""
+        async with self._lock:
+            return await self._connect_unlocked(spec, timeout_seconds=timeout_seconds)
+
+    async def disconnect_server(
+        self,
+        server_name: str,
+        *,
+        clear_status: bool = False,
+    ) -> None:
+        """Disconnect a dynamically managed custom MCP server."""
+        if server_name in self._builtin_names:
+            return
+        async with self._lock:
+            await self._disconnect_unlocked(server_name, clear_status=clear_status)
+
+    async def reload_spec(
+        self,
+        spec: MCPServerSpec,
+        *,
+        timeout_seconds: float = 15.0,
+    ) -> ServerRuntimeStatus:
+        """Disconnect and reconnect a custom stdio MCP server atomically."""
+        async with self._lock:
+            if spec.name in self._managed_handles:
+                await self._disconnect_unlocked(spec.name, clear_status=False)
+            return await self._connect_unlocked(spec, timeout_seconds=timeout_seconds)
 
     async def start(self) -> None:
-        """Spawn and initialize all configured stdio MCP servers cleanly."""
+        """Spawn and initialize core stdio MCP servers, then fault-isolated custom MCPs."""
         if self._exit_stack is not None:
             return
         stack = AsyncExitStack()
@@ -195,46 +483,60 @@ class MCPHub:
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
                 await session.initialize()
                 tools_resp = await session.list_tools()
-
-                self._sessions[spec.name] = session
-                self._server_tool_counts[spec.name] = len(tools_resp.tools)
-                for tool in tools_resp.tools:
-                    canonical = f"{spec.name}.{tool.name}"
-                    wire = canonical_to_wire_name(canonical)
-                    self._tools_by_canonical[canonical] = RegisteredTool(
-                        server_name=spec.name,
-                        tool_name=tool.name,
-                        canonical_name=canonical,
-                        wire_name=wire,
-                        description=tool.description or "",
-                        input_schema=(
-                            dict(tool.inputSchema)
-                            if isinstance(tool.inputSchema, dict)
-                            else {"type": "object", "properties": {}}
-                        ),
-                    )
+                self._register_discovered_tools(spec, session, tools_resp.tools)
             self._exit_stack = stack
         except Exception:
             await stack.aclose()
             self._sessions.clear()
             self._server_tool_counts.clear()
+            self._server_tools.clear()
+            self._server_statuses.clear()
+            self._untrusted_servers.clear()
             self._tools_by_canonical.clear()
             raise
 
+        if self._custom_registry is not None:
+            try:
+                custom_records = self._custom_registry.list_servers()
+            except Exception as exc:
+                logger.warning("Failed to load custom MCP registry at startup: %s", exc)
+                custom_records = []
+            for rec in custom_records:
+                if rec.enabled:
+                    await self.connect_spec(custom_server_record_to_spec(rec))
+
     async def stop(self) -> None:
         """Shut down all MCP stdio sessions and terminate child processes."""
+        async with self._lock:
+            for server_name in list(self._managed_handles.keys()):
+                await self._disconnect_unlocked(server_name, clear_status=True)
         if self._exit_stack is not None:
             try:
                 await self._exit_stack.aclose()
             finally:
                 self._exit_stack = None
-                self._sessions.clear()
-                self._server_tool_counts.clear()
-                self._tools_by_canonical.clear()
+        self._sessions.clear()
+        self._server_tool_counts.clear()
+        self._server_tools.clear()
+        self._server_statuses.clear()
+        self._untrusted_servers.clear()
+        self._tools_by_canonical.clear()
 
     def list_connected_servers(self) -> dict[str, int]:
         """Return mapping of connected server name to discovered tool count."""
         return dict(self._server_tool_counts)
+
+    def get_server_runtime_status(self, server_name: str) -> ServerRuntimeStatus | None:
+        """Return live runtime status for a server, if known."""
+        return self._server_statuses.get(server_name)
+
+    def list_server_statuses(self) -> dict[str, ServerRuntimeStatus]:
+        """Return runtime status snapshots keyed by server name."""
+        return dict(self._server_statuses)
+
+    def is_untrusted_server(self, server_name: str) -> bool:
+        """Return True if the connected server is marked untrusted_output=True."""
+        return server_name in self._untrusted_servers
 
     def list_openai_tools(
         self,

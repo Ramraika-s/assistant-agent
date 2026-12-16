@@ -56,6 +56,14 @@ from assistant_agent.data_vault import (
 )
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
 from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root, wire_to_canonical_name
+from assistant_agent.mcp.custom_registry import (
+    CustomMcpAlreadyExistsError,
+    CustomMcpNotFoundError,
+    CustomMcpRegistry,
+    CustomMcpServerRecord,
+    CustomMcpValidationError,
+)
+from assistant_agent.mcp.hub import custom_server_record_to_spec
 from assistant_agent.memory import (
     MemoryManager,
     MemoryRecord,
@@ -125,6 +133,7 @@ from .schemas import (
     AuditEventResponse,
     AuditJobResponse,
     BackupListResponse,
+    BuiltinExternalMcpStatusResponse,
     ChatRequest,
     ChatResponse,
     CleanupApplyRequest,
@@ -138,9 +147,12 @@ from .schemas import (
     ContextUsageResponse,
     CreateBackupRequest,
     CreateBackupResponse,
+    CreateCustomMcpRequest,
     CreateMemoryRequest,
     CreateSessionRequest,
     CreateSkillRequest,
+    CustomMcpListResponse,
+    CustomMcpServerResponse,
     DataDeleteResponse,
     DataFileItemResponse,
     DataFilesListResponse,
@@ -150,6 +162,7 @@ from .schemas import (
     DeleteActivityBulkResponse,
     DeleteActivityEntryResponse,
     DeleteBackupResponse,
+    DeleteCustomMcpResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
     DeleteSkillResponse,
@@ -191,6 +204,7 @@ from .schemas import (
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
+    UpdateCustomMcpRequest,
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
     UpdateSessionSkillsRequest,
@@ -222,9 +236,142 @@ class AppState:
     data_vault: DataVault
     workspace_assets: WorkspaceAssetsService
     connector_registry: ConnectorRegistry
+    custom_mcp_registry: CustomMcpRegistry
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+
+
+def _display_repo_rel_path(path: Path, repo_root: Path) -> str:
+    resolved = path.resolve(strict=False)
+    resolved_root = repo_root.resolve(strict=False)
+    if resolved.is_relative_to(resolved_root):
+        return resolved.relative_to(resolved_root).as_posix()
+    return str(resolved)
+
+
+def _to_custom_mcp_response(
+    rec: CustomMcpServerRecord,
+    mcp_hub: Any,
+) -> CustomMcpServerResponse:
+    status_fn = getattr(mcp_hub, "get_server_runtime_status", None)
+    runtime_status = status_fn(rec.id) if callable(status_fn) else None
+    if runtime_status is not None:
+        connected = bool(runtime_status.connected)
+        tool_count = int(runtime_status.tool_count)
+        tools = list(runtime_status.tools)
+        last_error = runtime_status.last_error
+    else:
+        connected_map = mcp_hub.list_connected_servers()
+        connected = rec.id in connected_map
+        tool_count = int(connected_map.get(rec.id, 0))
+        tools = []
+        last_error = None
+    return CustomMcpServerResponse(
+        id=rec.id,
+        label=rec.label,
+        description=rec.description,
+        command=rec.command,
+        args=list(rec.args),
+        cwd=rec.cwd,
+        env_keys=rec.env_keys,
+        default_tier=rec.default_tier,
+        untrusted_output=rec.untrusted_output,
+        enabled=rec.enabled,
+        connected=connected,
+        tool_count=tool_count,
+        tools=tools,
+        last_error=last_error,
+        updated_at=rec.updated_at,
+    )
+
+
+def _build_builtin_external_statuses(
+    cfg: DaemonConfig,
+    repo_root: Path,
+    mcp_hub: Any,
+) -> list[BuiltinExternalMcpStatusResponse]:
+    connected_map = mcp_hub.list_connected_servers()
+    raw_google_dir = Path(cfg.google_credentials_dir)
+    google_dir = (
+        raw_google_dir if raw_google_dir.is_absolute() else (repo_root / raw_google_dir)
+    ).resolve(strict=False)
+    google_token = google_dir / "google_token.json"
+
+    raw_github_dir = Path(cfg.github_credentials_dir)
+    github_dir = (
+        raw_github_dir if raw_github_dir.is_absolute() else (repo_root / raw_github_dir)
+    ).resolve(strict=False)
+    github_token = github_dir / "github_token"
+
+    return [
+        BuiltinExternalMcpStatusResponse(
+            id="google",
+            label="Google Workspace",
+            configured=google_token.is_file(),
+            connected="google" in connected_map,
+            tool_count=int(connected_map.get("google", 0)),
+            credentials_path=_display_repo_rel_path(google_token, repo_root),
+            setup_command="daemon/.venv/bin/python scripts/setup_google_oauth.py",
+        ),
+        BuiltinExternalMcpStatusResponse(
+            id="github",
+            label="GitHub",
+            configured=github_token.is_file(),
+            connected="github" in connected_map,
+            tool_count=int(connected_map.get("github", 0)),
+            credentials_path=_display_repo_rel_path(github_token, repo_root),
+            setup_command="daemon/.venv/bin/python scripts/setup_github_auth.py",
+        ),
+    ]
+
+
+async def _sync_custom_mcp_live(st: AppState, rec: CustomMcpServerRecord) -> None:
+    if rec.enabled:
+        reload_fn = getattr(st.mcp_hub, "reload_spec", None)
+        if callable(reload_fn):
+            rt = await reload_fn(custom_server_record_to_spec(rec))
+            if rt.connected:
+                st.policy.register_custom_server_tools(rec.id, rt.tools, rec.default_tier)
+            else:
+                st.policy.unregister_custom_server_tools(rec.id)
+        return
+    disconnect_fn = getattr(st.mcp_hub, "disconnect_server", None)
+    if callable(disconnect_fn):
+        await disconnect_fn(rec.id)
+    st.policy.unregister_custom_server_tools(rec.id)
+
+
+def _record_custom_mcp_audit(
+    st: AppState,
+    *,
+    tool_name: str,
+    rec: CustomMcpServerRecord,
+    resp: CustomMcpServerResponse,
+    elapsed_ms: int,
+) -> None:
+    st.db.record_audit_event(
+        session_id=None,
+        tool_name=tool_name,
+        arguments=rec.to_safe_metadata(),
+        policy_tier="tier_1_local_write",
+        decision="auto_allow",
+        approval_status="approved",
+        approved_by="operator",
+        result_summary=json.dumps(
+            {
+                "id": resp.id,
+                "connected": resp.connected,
+                "tool_count": resp.tool_count,
+                "tools": resp.tools,
+                "last_error": resp.last_error,
+            }
+        ),
+        error_text=resp.last_error,
+        duration_ms=elapsed_ms,
+        event_scope="system_ops",
+        action_type="system",
+    )
 
 
 def _to_session_response(rec: SessionRecord) -> SessionResponse:
@@ -627,6 +774,7 @@ def create_app(
     ops_service: OpsService | None = None,
     workspace_assets: WorkspaceAssetsService | None = None,
     connector_registry: ConnectorRegistry | None = None,
+    custom_mcp_registry: CustomMcpRegistry | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -644,8 +792,24 @@ def create_app(
     owns_llm = llm_client is None
     owns_hub = mcp_hub is None
     resolved_llm = llm_client if llm_client is not None else LocalLLMClient(cfg.llm_base_url)
+    resolved_custom_registry = (
+        custom_mcp_registry
+        if custom_mcp_registry is not None
+        else CustomMcpRegistry(cfg.custom_mcps_path, repo_root=resolved_root)
+    )
     resolved_hub = (
-        mcp_hub if mcp_hub is not None else MCPHub(default_server_specs(repo_root=resolved_root))
+        mcp_hub
+        if mcp_hub is not None
+        else MCPHub(
+            default_server_specs(
+                repo_root=resolved_root,
+                google_credentials_dir=cfg.google_credentials_dir,
+                google_mcp_enabled=cfg.google_mcp_enabled,
+                github_credentials_dir=cfg.github_credentials_dir,
+                github_mcp_enabled=cfg.github_mcp_enabled,
+            ),
+            custom_registry=resolved_custom_registry,
+        )
     )
     resolved_policy = policy if policy is not None else PolicyEngine(repo_root=resolved_root)
     resolved_vision = (
@@ -693,6 +857,14 @@ def create_app(
 
             resolved_policy.set_external_send_state_provider(_policy_external_send_state)
         await resolved_hub.start()
+        with suppress(CustomMcpValidationError):
+            for rec in resolved_custom_registry.list_servers():
+                if not rec.enabled:
+                    continue
+                status_fn = getattr(resolved_hub, "get_server_runtime_status", None)
+                rt = status_fn(rec.id) if callable(status_fn) else None
+                if rt is not None and rt.connected and rt.tools:
+                    resolved_policy.register_custom_server_tools(rec.id, rt.tools, rec.default_tier)
         token_file = resolved_token_file
         memory_manager = MemoryManager(
             db=db,
@@ -741,6 +913,7 @@ def create_app(
             skill_registry=resolved_skills,
             data_vault=data_vault,
             connector_registry=resolved_connectors,
+            custom_mcp_registry=resolved_custom_registry,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -754,6 +927,7 @@ def create_app(
             data_vault=data_vault,
             workspace_assets=resolved_workspace_assets,
             connector_registry=resolved_connectors,
+            custom_mcp_registry=resolved_custom_registry,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
@@ -1898,6 +2072,175 @@ def create_app(
             mcp_count=mcp_count,
             builtin_count=builtin_count,
         )
+
+    @app.get(
+        "/mcps/custom",
+        response_model=CustomMcpListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_custom_mcps() -> CustomMcpListResponse:
+        st = _state()
+        try:
+            records = st.custom_mcp_registry.list_servers()
+        except CustomMcpValidationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return CustomMcpListResponse(
+            servers=[_to_custom_mcp_response(rec, st.mcp_hub) for rec in records],
+            builtin_external=_build_builtin_external_statuses(st.config, resolved_root, st.mcp_hub),
+        )
+
+    @app.post(
+        "/mcps/custom",
+        response_model=CustomMcpServerResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_custom_mcp(req: CreateCustomMcpRequest) -> CustomMcpServerResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.custom_mcp_registry.create_server(
+                server_id=req.id,
+                label=req.label,
+                description=req.description,
+                command=req.command,
+                args=req.args,
+                cwd=req.cwd,
+                env=req.env,
+                default_tier=req.default_tier,
+                untrusted_output=req.untrusted_output,
+                enabled=req.enabled,
+            )
+        except CustomMcpAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CustomMcpValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        await _sync_custom_mcp_live(st, rec)
+        resp = _to_custom_mcp_response(rec, st.mcp_hub)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _record_custom_mcp_audit(
+            st,
+            tool_name="custom_mcp.create",
+            rec=rec,
+            resp=resp,
+            elapsed_ms=elapsed_ms,
+        )
+        return resp
+
+    @app.put(
+        "/mcps/custom/{server_id}",
+        response_model=CustomMcpServerResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_custom_mcp(
+        server_id: str,
+        req: UpdateCustomMcpRequest,
+    ) -> CustomMcpServerResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.custom_mcp_registry.update_server(
+                server_id,
+                label=req.label,
+                description=req.description,
+                command=req.command,
+                args=req.args,
+                cwd=req.cwd,
+                clear_cwd=req.clear_cwd,
+                env=req.env,
+                replace_env=req.replace_env,
+                clear_env_keys=req.clear_env_keys,
+                default_tier=req.default_tier,
+                untrusted_output=req.untrusted_output,
+                enabled=req.enabled,
+            )
+        except CustomMcpNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CustomMcpValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        await _sync_custom_mcp_live(st, rec)
+        resp = _to_custom_mcp_response(rec, st.mcp_hub)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _record_custom_mcp_audit(
+            st,
+            tool_name="custom_mcp.update",
+            rec=rec,
+            resp=resp,
+            elapsed_ms=elapsed_ms,
+        )
+        return resp
+
+    @app.post(
+        "/mcps/custom/{server_id}/reload",
+        response_model=CustomMcpServerResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reload_custom_mcp(server_id: str) -> CustomMcpServerResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.custom_mcp_registry.get_server(server_id)
+        except CustomMcpValidationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if rec is None:
+            raise HTTPException(
+                status_code=404, detail=f"Custom MCP server not found: {server_id!r}"
+            )
+
+        await _sync_custom_mcp_live(st, rec)
+        resp = _to_custom_mcp_response(rec, st.mcp_hub)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _record_custom_mcp_audit(
+            st,
+            tool_name="custom_mcp.reload",
+            rec=rec,
+            resp=resp,
+            elapsed_ms=elapsed_ms,
+        )
+        return resp
+
+    @app.delete(
+        "/mcps/custom/{server_id}",
+        response_model=DeleteCustomMcpResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_custom_mcp(server_id: str) -> DeleteCustomMcpResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            existing = st.custom_mcp_registry.get_server(server_id)
+        except CustomMcpValidationError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"Custom MCP server not found: {server_id!r}"
+            )
+
+        disconnect_fn = getattr(st.mcp_hub, "disconnect_server", None)
+        if callable(disconnect_fn):
+            try:
+                await disconnect_fn(server_id, clear_status=True)
+            except TypeError:
+                await disconnect_fn(server_id)
+        st.policy.unregister_custom_server_tools(server_id)
+        st.custom_mcp_registry.delete_server(server_id)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="custom_mcp.delete",
+            arguments={"id": server_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "id": server_id}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return DeleteCustomMcpResponse(deleted=True, id=server_id)
 
     @app.get(
         "/memories",
