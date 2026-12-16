@@ -139,8 +139,8 @@ describe("Operator Console App", () => {
 
     expect(await screen.findByText(/Daemon 127\.0\.0\.1:8787/i)).toBeInTheDocument();
     expect(screen.getByText(/LLM Router 127\.0\.0\.1:8080/i)).toBeInTheDocument();
-    expect(screen.getByText(/fedora_sys \(8\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/dev_ops \(8\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/fedora_sys \(8\)/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/dev_ops \(8\)/i)).not.toBeInTheDocument();
 
     const select = screen.getByLabelText("Model Profile") as HTMLSelectElement;
     // primary_deep is hidden_in_selector=true, so only 3 models appear

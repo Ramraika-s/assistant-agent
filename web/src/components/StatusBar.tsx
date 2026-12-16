@@ -27,7 +27,6 @@ export function StatusBar({
 }: StatusBarProps) {
   const daemonOnline = health !== null && daemonError === null;
   const llmOnline = health?.llm_reachable === true;
-  const mcpEntries = Object.entries(health?.mcp_servers ?? {});
 
   return (
     <header className="status-bar">
@@ -43,11 +42,6 @@ export function StatusBar({
         <span className={`pill ${llmOnline ? "pill-ok" : "pill-warn"}`}>
           LLM Router {llmOnline ? "127.0.0.1:8080" : "unreachable"}
         </span>
-        {mcpEntries.map(([name, count]) => (
-          <span key={name} className="pill pill-mcp">
-            {name} ({count})
-          </span>
-        ))}
       </div>
 
       <div className="status-actions">

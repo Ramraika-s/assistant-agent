@@ -161,6 +161,7 @@ body,
   padding: 14px;
   background: var(--bg-stone);
   border-right: 1px solid var(--border-warm);
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -168,11 +169,17 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .sidebar-sessions {
-  flex: 1;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 120px;
+  overflow: hidden;
+}
+
+.sidebar-sessions > .field-label {
+  flex-shrink: 0;
 }
 
 .field-label {
@@ -186,13 +193,17 @@ body,
 .session-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 4px 0 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
 .session-row {
+  flex-shrink: 0;
   border-radius: 6px;
   border: 1px solid transparent;
   padding: 4px 6px;
@@ -768,6 +779,11 @@ body,
     border-right: none;
     border-bottom: 1px solid var(--border-warm);
   }
+  .sidebar-sessions {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: 220px;
+  }
   .vision-form {
     grid-template-columns: 1fr;
   }
@@ -1040,6 +1056,7 @@ body,
 
 /* Task 6.4: Sidebar Navigation & Dedicated Profile / System / Settings Pages */
 .sidebar-nav {
+  flex-shrink: 0;
   margin-top: auto;
   padding-top: 10px;
   border-top: 1px solid var(--border-warm);
@@ -1486,7 +1503,7 @@ body,
 /* Task 7.2: Operations & Maintenance Dashboard */
 .ops-storage-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
   gap: 10px;
 }
 
@@ -1498,13 +1515,26 @@ body,
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .ops-metric-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+}
+
+.ops-metric-top code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ops-metric-top .pill {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ops-metric-value {
