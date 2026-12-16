@@ -126,3 +126,79 @@ def test_allowlist_blocks_traversal_and_symlink_escape(tmp_path: Path) -> None:
         allowlisted_roots=[],
     )
     assert ev_empty.decision is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected_tier", "expected_decision", "expected_dry_run", "expected_pkexec"),
+    [
+        (
+            "fedora_sys.systemd_status",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "fedora_sys.journalctl_query",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "fedora_sys.dnf_check_update",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "fedora_sys.disk_usage",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "fedora_sys.system_health",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "fedora_sys.systemd_user_action",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+        ),
+        (
+            "fedora_sys.systemd_system_action",
+            PolicyTier.TIER_2_PRIVILEGED,
+            PolicyDecision.REQUIRE_APPROVAL_AND_PKEXEC,
+            True,
+            True,
+        ),
+        (
+            "fedora_sys.dnf_install_upgrade",
+            PolicyTier.TIER_2_PRIVILEGED,
+            PolicyDecision.REQUIRE_APPROVAL_AND_PKEXEC,
+            True,
+            True,
+        ),
+    ],
+)
+def test_aligned_fedora_sys_rules(
+    tool_name: str,
+    expected_tier: PolicyTier,
+    expected_decision: PolicyDecision,
+    expected_dry_run: bool,
+    expected_pkexec: bool,
+) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, {})
+    assert ev.tier is expected_tier
+    assert ev.decision is expected_decision
+    assert ev.requires_dry_run is expected_dry_run
+    assert ev.requires_pkexec is expected_pkexec

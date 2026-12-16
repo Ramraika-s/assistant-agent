@@ -59,9 +59,9 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="fedora_sys.journalctl_read",
+        tool_name="fedora_sys.journalctl_query",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Read bounded systemd journal logs.",
+        description="Query bounded systemd journal logs.",
         requires_dry_run=False,
     ),
     ToolPolicyRule(
@@ -77,15 +77,9 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="fedora_sys.network_status",
+        tool_name="fedora_sys.system_health",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Inspect local network interface and connection state.",
-        requires_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="fedora_sys.battery_power",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Inspect battery and power profile state.",
+        description="Inspect host RAM, load, power, and network health.",
         requires_dry_run=False,
     ),
     # Phase 2: dev_ops (Tier 0 — Read-Only)
@@ -121,9 +115,9 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
     ),
     # Phase 2: fedora_sys & dev_ops (Tier 1 — Local Write / State Change)
     ToolPolicyRule(
-        tool_name="fedora_sys.systemd_restart_user",
+        tool_name="fedora_sys.systemd_user_action",
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Restart a systemd --user service.",
+        description="Start, stop, or restart a systemd --user service.",
         requires_dry_run=True,
     ),
     ToolPolicyRule(
@@ -152,21 +146,15 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
     ),
     # Phase 2: fedora_sys (Tier 2 — Privileged / Destructive)
     ToolPolicyRule(
-        tool_name="fedora_sys.systemd_restart_system",
+        tool_name="fedora_sys.systemd_system_action",
         tier=PolicyTier.TIER_2_PRIVILEGED,
-        description="Restart a system-level systemd service via pkexec.",
+        description="Start, stop, or restart a system-level systemd service via pkexec.",
         requires_dry_run=True,
     ),
     ToolPolicyRule(
         tool_name="fedora_sys.dnf_install_upgrade",
         tier=PolicyTier.TIER_2_PRIVILEGED,
         description="Install or upgrade system packages via dnf5 and pkexec.",
-        requires_dry_run=True,
-    ),
-    ToolPolicyRule(
-        tool_name="fedora_sys.dnf_remove",
-        tier=PolicyTier.TIER_2_PRIVILEGED,
-        description="Remove system packages via dnf5 and pkexec.",
         requires_dry_run=True,
     ),
 )
