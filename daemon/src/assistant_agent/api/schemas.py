@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
+
 
 class HealthResponse(BaseModel):
     status: str
@@ -28,6 +30,15 @@ class ModelProfileSummary(BaseModel):
     presence_penalty: float
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     enable_thinking: bool | None = None
+    display_name: str = ""
+    parameter_size: str = ""
+    short_label: str = ""
+    supports_reasoning_effort: bool = False
+    reasoning_efforts: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
+    default_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    supports_vision: bool = False
+    supports_tools: bool = True
+    hidden_in_selector: bool = False
 
 
 class CreateSessionRequest(BaseModel):
@@ -64,6 +75,17 @@ class SessionResponse(BaseModel):
     updated_at: str
 
 
+class ToolTraceItem(BaseModel):
+    call_id: str
+    tool_name: str
+    arguments: Any = None
+    output: str | None = None
+    tier: str
+    decision: str
+    duration_ms: int | None = None
+    status: str
+
+
 class MessageResponse(BaseModel):
     id: str
     session_id: str
@@ -71,6 +93,7 @@ class MessageResponse(BaseModel):
     content: str
     reasoning_content: str | None = None
     tool_calls_json: str | None = None
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     created_at: str
 
 
@@ -79,6 +102,7 @@ class ChatRequest(BaseModel):
 
     content: str = Field(min_length=1)
     model_profile: str | None = None
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
 
 
 class ToolEventResponse(BaseModel):
@@ -111,6 +135,7 @@ class ChatResponse(BaseModel):
     assistant_message: MessageResponse | None = None
     tool_events: list[ToolEventResponse]
     pending_approvals: list[ApprovalResponse]
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
 
 
 class ResolveApprovalRequest(BaseModel):
@@ -164,3 +189,102 @@ class VisionInspectResponse(BaseModel):
     analysis: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     message: str | None = None
+
+
+class PromptSectionResponse(BaseModel):
+    key: str
+    title: str
+    description: str
+    content: str
+    default_content: str
+    warn_on_edit: bool
+    is_customized: bool
+
+
+class PromptSettingsResponse(BaseModel):
+    sections: list[PromptSectionResponse]
+    composed_preview: str
+
+
+class UpdatePromptSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sections: dict[str, str]
+
+    @field_validator("sections")
+    @classmethod
+    def _validate_sections(cls, value: dict[str, str]) -> dict[str, str]:
+        if not value:
+            raise ValueError("sections must contain at least one section key")
+        for key, content in value.items():
+            if key not in PROMPT_SECTION_SPECS:
+                raise ValueError(f"Unknown prompt section key: {key!r}")
+            max_len = PROMPT_SECTION_SPECS[key].max_length
+            if len(content) > max_len:
+                raise ValueError(
+                    f"Prompt section {key!r} exceeds max length ({len(content)} > {max_len})"
+                )
+        return value
+
+
+class ResetPromptSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    section: str | None = None
+
+    @field_validator("section")
+    @classmethod
+    def _validate_section(cls, value: str | None) -> str | None:
+        if value is not None and value not in PROMPT_SECTION_SPECS:
+            raise ValueError(f"Unknown prompt section key: {value!r}")
+        return value
+
+
+class UserProfileResponse(BaseModel):
+    display_name: str
+    preferred_model: str
+    default_reasoning_effort: Literal["low", "medium", "high"]
+    auto_episodic_summary: bool
+
+
+class UpdateUserProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = None
+    preferred_model: str | None = None
+    default_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    auto_episodic_summary: bool | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if len(cleaned) > 80:
+            raise ValueError("display_name must be at most 80 characters")
+        return cleaned
+
+
+class SystemToolItem(BaseModel):
+    canonical_name: str
+    short_name: str
+    server: str
+    description: str
+    tier: str
+    decision: str
+    requires_dry_run: bool
+    category: str
+    parameters_summary: str
+
+
+class SystemToolServerGroup(BaseModel):
+    server: str
+    tool_count: int
+    tools: list[SystemToolItem]
+
+
+class SystemToolsResponse(BaseModel):
+    servers: list[SystemToolServerGroup]
+    total_tools: int
+    tier_counts: dict[str, int]

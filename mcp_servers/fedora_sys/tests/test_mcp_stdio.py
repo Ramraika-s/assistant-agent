@@ -10,6 +10,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 EXPECTED_TOOLS = {
+    "get_current_time",
     "systemd_status",
     "journalctl_query",
     "dnf_check_update",
@@ -45,6 +46,13 @@ async def _exercise_stdio_server() -> None:
         assert payload["ok"] is True
         assert payload["path"] == "/"
         assert payload["total_gib"] > 0
+
+        time_resp = await session.call_tool("get_current_time", {})
+        assert time_resp.isError is False
+        assert time_resp.content
+        time_payload = json.loads(time_resp.content[0].text)
+        assert time_payload["ok"] is True
+        assert "date" in time_payload
 
 
 def test_mcp_stdio_list_tools_and_disk_usage() -> None:

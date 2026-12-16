@@ -2,14 +2,42 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from assistant_agent.config import ModelProfile, default_model_profiles
 
 VISION_TIMEOUT_SECONDS = 180.0
+_ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+
+
+def extract_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Extract clean assistant content and reasoning text from an OpenAI-style message."""
+    raw_content_val = message.get("content")
+    raw_content = raw_content_val if isinstance(raw_content_val, str) else ""
+
+    raw_reasoning = message.get("reasoning_content")
+    if not isinstance(raw_reasoning, str) or not raw_reasoning.strip():
+        alt_reasoning = message.get("reasoning")
+        raw_reasoning = alt_reasoning if isinstance(alt_reasoning, str) else ""
+
+    think_blocks = [
+        match.group(1).strip()
+        for match in _THINK_BLOCK_RE.finditer(raw_content)
+        if match.group(1).strip()
+    ]
+    cleaned_content = _THINK_BLOCK_RE.sub("", raw_content).strip() if think_blocks else raw_content
+
+    resolved_reasoning = raw_reasoning.strip()
+    if not resolved_reasoning and think_blocks:
+        resolved_reasoning = "\n\n".join(think_blocks)
+
+    return cleaned_content, (resolved_reasoning or None)
 
 
 class LocalLLMUnavailableError(RuntimeError):
@@ -67,6 +95,7 @@ class LocalLLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 2048,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
     ) -> dict[str, Any]:
         """Build the exact Phase 1 verified OpenAI-compatible payload for llama-swap."""
         payload: dict[str, Any] = {
@@ -82,10 +111,28 @@ class LocalLLMClient:
         }
         if tools:
             payload["tools"] = tools
-        if profile.reasoning_effort is not None:
-            payload["reasoning_effort"] = profile.reasoning_effort
+
+        template_kwargs: dict[str, Any] = {}
         if profile.enable_thinking is not None:
-            payload["chat_template_kwargs"] = {"enable_thinking": profile.enable_thinking}
+            template_kwargs["enable_thinking"] = profile.enable_thinking
+
+        if profile.supports_reasoning_effort:
+            resolved_effort = (
+                reasoning_effort or profile.default_reasoning_effort or profile.reasoning_effort
+            )
+            if resolved_effort is not None:
+                if resolved_effort not in _ALLOWED_REASONING_EFFORTS:
+                    raise ValueError(
+                        f"Invalid reasoning_effort {resolved_effort!r}; "
+                        f"expected one of {sorted(_ALLOWED_REASONING_EFFORTS)}"
+                    )
+                payload["reasoning_effort"] = resolved_effort
+                template_kwargs["reasoning_effort"] = resolved_effort
+        elif profile.reasoning_effort is not None:
+            payload["reasoning_effort"] = profile.reasoning_effort
+
+        if template_kwargs:
+            payload["chat_template_kwargs"] = template_kwargs
         return payload
 
     async def health_check(self) -> bool:
@@ -103,6 +150,7 @@ class LocalLLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 2048,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
     ) -> LLMResponse:
         """Execute a chat completion against local inference with zero cloud fallback."""
         payload = self.build_payload(
@@ -110,6 +158,7 @@ class LocalLLMClient:
             messages,
             tools=tools,
             max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
         )
         try:
             resp = await self._client.post("/chat/completions", json=payload)
@@ -152,9 +201,10 @@ class LocalLLMClient:
                 LLMToolCall(id=str(call_id), name=str(name), arguments_raw=raw_args)
             )
 
+        content, reasoning_content = extract_reasoning_and_content(msg)
         return LLMResponse(
-            content=msg.get("content") or "",
-            reasoning_content=msg.get("reasoning_content"),
+            content=content,
+            reasoning_content=reasoning_content,
             tool_calls=tuple(parsed_calls),
             model=data.get("model"),
             usage=data.get("usage") or {},

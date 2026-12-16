@@ -29,6 +29,7 @@ class _DummyLLM:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 2048,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         return LLMResponse(
             content="ok",
@@ -114,6 +115,14 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         )
         assert client.get("/sessions/s1/messages").status_code == 401
         assert client.post("/sessions/s1/chat", json={"content": "hi"}).status_code == 401
+        assert client.get("/settings/prompts").status_code == 401
+        assert (
+            client.put("/settings/prompts", json={"sections": {"persona": "x"}}).status_code == 401
+        )
+        assert client.post("/settings/prompts/reset", json={"section": None}).status_code == 401
+        assert client.get("/profile").status_code == 401
+        assert client.put("/profile", json={"display_name": "Alice"}).status_code == 401
+        assert client.get("/system/tools").status_code == 401
         assert (
             client.post(
                 "/approvals/ap1/resolve",

@@ -9,23 +9,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from assistant_agent.config import DaemonConfig
+from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMClient
 from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
 from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
-SYSTEM_PROMPT = (
-    "You are assistant-agent, a local-first AI assistant running on Fedora Linux 45 "
-    "and KDE Plasma (Wayland). You have 6 local MCP tool suites (fedora_sys, dev_ops, "
-    "web_search, files_rag, browser, kde_wayland) plus vision__inspect_image for analyzing "
-    "local screenshots and images with the local vision model. Prefer read-only inspection "
-    "tools first before proposing any local writes, browser interactions, clipboard/screenshot "
-    "actions, or privileged actions. Never send personal files, local paths, or secrets over "
-    "web_search or browser. Never fabricate command outputs; report tool results and errors "
-    "honestly and concisely."
-)
+from .prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
+
+SYSTEM_PROMPT = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
 
 VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -78,6 +71,7 @@ class TurnResult:
     assistant_message: MessageRecord | None
     tool_events: tuple[ToolEvent, ...]
     pending_approvals: tuple[ApprovalRecord, ...]
+    tool_trace: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,8 +161,16 @@ class AgentOrchestrator:
             raise KeyError(f"Session not found: {session_id!r}")
         return sessions[session_id]
 
+    def _compose_system_prompt(self) -> str:
+        sections = self.db.get_prompt_sections()
+        user_profile = self.db.get_user_profile()
+        display_name = str(user_profile.get("display_name") or "")
+        return compose_system_prompt(sections, user_display_name=display_name)
+
     def _build_openai_messages(self, session_id: str) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._compose_system_prompt()}
+        ]
         for msg in self.db.get_messages(session_id):
             if msg.role == "assistant":
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
@@ -249,44 +251,100 @@ class AgentOrchestrator:
             return json.dumps(result)
         return await self.mcp_hub.call_tool(canonical_name, arguments)
 
+    async def _call_chat_completion(
+        self,
+        profile: ModelProfile,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        reasoning_effort: Literal["low", "medium", "high"] | None,
+    ) -> LLMResponse:
+        sig = inspect.signature(self.llm_client.chat_completion)
+        if "reasoning_effort" in sig.parameters:
+            return await self.llm_client.chat_completion(
+                profile,
+                messages,
+                tools=tools,
+                reasoning_effort=reasoning_effort,
+            )
+        return await self.llm_client.chat_completion(
+            profile,
+            messages,
+            tools=tools,
+        )
+
     async def run_turn(
         self,
         session_id: str,
         user_content: str,
         *,
         model_profile: str | None = None,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
         session = self._get_session(session_id)
         profile_name = model_profile or session.model_profile
-        profile = self.config.get_profile(profile_name)
+        user_profile = self.db.get_user_profile()
+        user_default_effort = user_profile.get("default_reasoning_effort")
+        profile, resolved_effort = self.config.resolve_profile_and_effort(
+            profile_name,
+            reasoning_effort,
+            user_default_reasoning_effort=user_default_effort,
+        )
 
         self.db.add_message(session_id, "user", user_content)
         await _emit(
             on_event,
             "turn_started",
-            {"session_id": session_id, "model_profile": profile_name},
+            {
+                "session_id": session_id,
+                "model_profile": profile_name,
+                "reasoning_effort": resolved_effort,
+            },
         )
 
         tools_schema = self._list_policy_filtered_tools()
         tool_events: list[ToolEvent] = []
+        tool_trace: list[dict[str, Any]] = []
         pending_approvals: list[ApprovalRecord] = []
+        accumulated_reasoning: list[str] = []
 
         for _step in range(self.max_steps):
             messages = self._build_openai_messages(session_id)
-            response: LLMResponse = await self.llm_client.chat_completion(
+            response: LLMResponse = await self._call_chat_completion(
                 profile,
                 messages,
                 tools=tools_schema or None,
+                reasoning_effort=resolved_effort,
             )
 
+            if response.reasoning_content and response.reasoning_content.strip():
+                chunk_text = response.reasoning_content.strip()
+                accumulated_reasoning.append(chunk_text)
+                await _emit(
+                    on_event,
+                    "reasoning_chunk",
+                    {"session_id": session_id, "step": _step, "text": chunk_text},
+                )
+                await _emit(
+                    on_event,
+                    "reasoning_done",
+                    {
+                        "session_id": session_id,
+                        "step": _step,
+                        "reasoning_content": "\n\n".join(accumulated_reasoning),
+                    },
+                )
+
             if not response.tool_calls:
+                combined_reasoning = "\n\n".join(accumulated_reasoning) or None
                 assistant_msg = self.db.add_message(
                     session_id,
                     "assistant",
                     response.content,
-                    reasoning_content=response.reasoning_content,
+                    reasoning_content=combined_reasoning,
+                    tool_trace=tool_trace or None,
                 )
                 await _emit(
                     on_event,
@@ -296,6 +354,7 @@ class AgentOrchestrator:
                         "message_id": assistant_msg.id,
                         "content": assistant_msg.content,
                         "reasoning_content": assistant_msg.reasoning_content,
+                        "tool_trace": tool_trace,
                     },
                 )
                 return TurnResult(
@@ -304,6 +363,7 @@ class AgentOrchestrator:
                     assistant_message=assistant_msg,
                     tool_events=tuple(tool_events),
                     pending_approvals=tuple(pending_approvals),
+                    tool_trace=tuple(tool_trace),
                 )
 
             self.db.add_message(
@@ -321,6 +381,18 @@ class AgentOrchestrator:
                     canonical_name = tc.name
 
                 args, parse_error = _parse_tool_arguments(tc.arguments_raw)
+                trace_args: Any = args if args is not None else {"raw": tc.arguments_raw}
+                await _emit(
+                    on_event,
+                    "tool_call_started",
+                    {
+                        "session_id": session_id,
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": trace_args,
+                    },
+                )
+
                 if parse_error is not None or args is None:
                     audit = self.db.record_audit_event(
                         session_id=session_id,
@@ -346,6 +418,22 @@ class AgentOrchestrator:
                         error_text=parse_error,
                     )
                     tool_events.append(event)
+                    trace_entry = {
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": trace_args,
+                        "output": parse_error,
+                        "tier": "unknown",
+                        "decision": PolicyDecision.DENY.value,
+                        "duration_ms": None,
+                        "status": "denied",
+                    }
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
@@ -385,6 +473,22 @@ class AgentOrchestrator:
                         error_text=evaluation.reason,
                     )
                     tool_events.append(event)
+                    trace_entry = {
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": args,
+                        "output": evaluation.reason,
+                        "tier": tier_label,
+                        "decision": evaluation.decision.value,
+                        "duration_ms": None,
+                        "status": "denied",
+                    }
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
@@ -422,6 +526,16 @@ class AgentOrchestrator:
                             result_summary=summary,
                             duration_ms=elapsed_ms,
                         )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": args,
+                            "output": summary,
+                            "tier": tier_label,
+                            "decision": evaluation.decision.value,
+                            "duration_ms": elapsed_ms,
+                            "status": "completed",
+                        }
                     except Exception as exc:
                         elapsed_ms = int((time.monotonic() - t0) * 1000)
                         err_text = str(exc)
@@ -445,7 +559,23 @@ class AgentOrchestrator:
                             error_text=err_text,
                             duration_ms=elapsed_ms,
                         )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": args,
+                            "output": _truncate_summary(err_text),
+                            "tier": tier_label,
+                            "decision": evaluation.decision.value,
+                            "duration_ms": elapsed_ms,
+                            "status": "error",
+                        }
                     tool_events.append(event)
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
@@ -504,15 +634,32 @@ class AgentOrchestrator:
                     ),
                 )
                 pending_approvals.append(approval)
+                preview_summary = _truncate_summary(dry_run_preview)
                 event = ToolEvent(
                     audit_id=audit.id,
                     tool_name=canonical_name,
                     policy_tier=tier_label,
                     decision=evaluation.decision.value,
                     approval_status=ApprovalStatus.PENDING.value,
-                    result_summary=_truncate_summary(dry_run_preview),
+                    result_summary=preview_summary,
                 )
                 tool_events.append(event)
+                trace_entry = {
+                    "call_id": tc.id,
+                    "tool_name": canonical_name,
+                    "arguments": args,
+                    "output": preview_summary,
+                    "tier": tier_label,
+                    "decision": evaluation.decision.value,
+                    "duration_ms": None,
+                    "status": "awaiting_approval",
+                }
+                tool_trace.append(trace_entry)
+                await _emit(
+                    on_event,
+                    "tool_call_finished",
+                    {"session_id": session_id, **trace_entry},
+                )
                 await _emit(on_event, "tool_event", asdict(event))
                 await _emit(
                     on_event,
@@ -534,12 +681,16 @@ class AgentOrchestrator:
                     assistant_message=None,
                     tool_events=tuple(tool_events),
                     pending_approvals=tuple(pending_approvals),
+                    tool_trace=tuple(tool_trace),
                 )
 
+        combined_reasoning = "\n\n".join(accumulated_reasoning) or None
         final_msg = self.db.add_message(
             session_id,
             "assistant",
             "Stopped after reaching the maximum tool-calling step limit.",
+            reasoning_content=combined_reasoning,
+            tool_trace=tool_trace or None,
         )
         await _emit(
             on_event,
@@ -548,7 +699,8 @@ class AgentOrchestrator:
                 "session_id": session_id,
                 "message_id": final_msg.id,
                 "content": final_msg.content,
-                "reasoning_content": None,
+                "reasoning_content": combined_reasoning,
+                "tool_trace": tool_trace,
             },
         )
         return TurnResult(
@@ -557,6 +709,7 @@ class AgentOrchestrator:
             assistant_message=final_msg,
             tool_events=tuple(tool_events),
             pending_approvals=(),
+            tool_trace=tuple(tool_trace),
         )
 
     def _get_approval_record(self, approval_id: str) -> ApprovalRecord:
@@ -660,7 +813,11 @@ class AgentOrchestrator:
                 content=tool_output,
             )
             session = self._get_session(resolved.session_id)
-            profile = self.config.get_profile(session.model_profile)
+            user_profile = self.db.get_user_profile()
+            profile, resolved_effort = self.config.resolve_profile_and_effort(
+                session.model_profile,
+                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+            )
             messages = self._build_openai_messages(resolved.session_id)
             messages.append(
                 {
@@ -671,7 +828,24 @@ class AgentOrchestrator:
                     ),
                 }
             )
-            llm_resp = await self.llm_client.chat_completion(profile, messages, tools=None)
+            llm_resp = await self._call_chat_completion(
+                profile,
+                messages,
+                tools=None,
+                reasoning_effort=resolved_effort,
+            )
+            if llm_resp.reasoning_content and llm_resp.reasoning_content.strip():
+                r_text = llm_resp.reasoning_content.strip()
+                await _emit(
+                    on_event,
+                    "reasoning_chunk",
+                    {"session_id": resolved.session_id, "step": 0, "text": r_text},
+                )
+                await _emit(
+                    on_event,
+                    "reasoning_done",
+                    {"session_id": resolved.session_id, "step": 0, "reasoning_content": r_text},
+                )
             assistant_msg = self.db.add_message(
                 resolved.session_id,
                 "assistant",

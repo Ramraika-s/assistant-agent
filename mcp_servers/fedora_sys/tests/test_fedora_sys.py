@@ -208,3 +208,30 @@ def test_live_smoke_systemd_user_status() -> None:
     assert res["scope"] == "user"
     assert res["ok"] is True
     assert res["state"] in {"active", "inactive"}
+
+
+def test_get_current_time_uses_stdlib_only_and_returns_expected_fields() -> None:
+    with patch("mcp_fedora_sys.tools.subprocess.run") as mock_run:
+        res = tools.get_current_time()
+        mock_run.assert_not_called()
+
+    expected_keys = {
+        "ok",
+        "local_iso",
+        "local_human",
+        "date",
+        "weekday",
+        "time",
+        "timezone",
+        "utc_offset",
+        "utc_iso",
+        "unix_epoch",
+    }
+    assert set(res.keys()) == expected_keys
+    assert res["ok"] is True
+    assert len(res["date"]) == 10 and res["date"][4] == "-" and res["date"][7] == "-"
+    assert len(res["time"]) == 8 and res["time"][2] == ":" and res["time"][5] == ":"
+    assert res["utc_iso"].endswith("Z")
+    assert isinstance(res["unix_epoch"], int) and res["unix_epoch"] > 0
+    assert isinstance(res["weekday"], str) and len(res["weekday"]) > 0
+    assert isinstance(res["timezone"], str) and len(res["timezone"]) > 0

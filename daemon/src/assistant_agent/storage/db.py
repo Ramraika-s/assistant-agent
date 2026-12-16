@@ -12,6 +12,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
+
 
 class ApprovalStatus(StrEnum):
     """Lifecycle states for a Tier 1 or Tier 2 tool approval request."""
@@ -49,6 +51,7 @@ class MessageRecord:
     reasoning_content: str | None
     tool_calls_json: str | None
     created_at: str
+    tool_trace_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,11 +115,18 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     reasoning_content TEXT,
     tool_calls_json TEXT,
+    tool_trace_json TEXT,
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_created
     ON messages (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
@@ -173,6 +183,13 @@ class Database:
 
     def _migrate(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
+        cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(messages);").fetchall()
+        }
+        if "reasoning_content" not in cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT;")
+        if "tool_trace_json" not in cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN tool_trace_json TEXT;")
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -209,6 +226,7 @@ class Database:
             reasoning_content=row["reasoning_content"],
             tool_calls_json=row["tool_calls_json"],
             created_at=row["created_at"],
+            tool_trace_json=row["tool_trace_json"],
         )
 
     @staticmethod
@@ -332,15 +350,24 @@ class Database:
         reasoning_content: str | None = None,
         tool_calls: list[dict[str, Any]] | None = None,
         tool_calls_json: str | None = None,
+        tool_trace: list[dict[str, Any]] | None = None,
+        tool_trace_json: str | None = None,
         message_id: str | None = None,
     ) -> MessageRecord:
         """Append a message to a session and bump the session's updated_at timestamp."""
         if tool_calls is not None and tool_calls_json is not None:
             raise ValueError("Specify either tool_calls or tool_calls_json, not both")
+        if tool_trace is not None and tool_trace_json is not None:
+            raise ValueError("Specify either tool_trace or tool_trace_json, not both")
         serialized_tool_calls = (
             json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
             if tool_calls is not None
             else tool_calls_json
+        )
+        serialized_tool_trace = (
+            json.dumps(tool_trace, sort_keys=True, separators=(",", ":"))
+            if tool_trace is not None
+            else tool_trace_json
         )
         mid = message_id or str(uuid.uuid4())
         now = _utc_now_iso()
@@ -348,11 +375,21 @@ class Database:
             self._conn.execute(
                 """
                 INSERT INTO messages (
-                    id, session_id, role, content, reasoning_content, tool_calls_json, created_at
+                    id, session_id, role, content, reasoning_content,
+                    tool_calls_json, tool_trace_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (mid, session_id, role, content, reasoning_content, serialized_tool_calls, now),
+                (
+                    mid,
+                    session_id,
+                    role,
+                    content,
+                    reasoning_content,
+                    serialized_tool_calls,
+                    serialized_tool_trace,
+                    now,
+                ),
             )
             self._conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -366,13 +403,15 @@ class Database:
             reasoning_content=reasoning_content,
             tool_calls_json=serialized_tool_calls,
             created_at=now,
+            tool_trace_json=serialized_tool_trace,
         )
 
     def get_messages(self, session_id: str) -> list[MessageRecord]:
         """Return all messages for a session in chronological order."""
         rows = self._conn.execute(
             """
-            SELECT id, session_id, role, content, reasoning_content, tool_calls_json, created_at
+            SELECT id, session_id, role, content, reasoning_content,
+                   tool_calls_json, tool_trace_json, created_at
             FROM messages
             WHERE session_id = ?
             ORDER BY created_at ASC, rowid ASC
@@ -662,3 +701,130 @@ class Database:
                 (ApprovalStatus.PENDING.value,),
             ).fetchall()
         return [self._row_to_approval(row) for row in rows]
+
+    DEFAULT_USER_PROFILE: dict[str, Any] = {
+        "display_name": "",
+        "preferred_model": "primary",
+        "default_reasoning_effort": "medium",
+        "auto_episodic_summary": True,
+    }
+    _ALLOWED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
+
+    def _get_setting_json(self, key: str) -> dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return {}
+        try:
+            parsed = json.loads(row["value_json"])
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _set_setting_json(self, key: str, value: Mapping[str, Any]) -> None:
+        now = _utc_now_iso()
+        payload = json.dumps(dict(value), sort_keys=True, separators=(",", ":"))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, payload, now),
+            )
+
+    def get_prompt_sections(self) -> dict[str, str]:
+        """Return effective prompt sections (stored overrides merged over defaults)."""
+        stored = self._get_setting_json("prompt_sections")
+        result = dict(DEFAULT_PROMPT_SECTIONS)
+        for key, spec in PROMPT_SECTION_SPECS.items():
+            val = stored.get(key)
+            if isinstance(val, str):
+                result[key] = val[: spec.max_length]
+        return result
+
+    def update_prompt_sections(self, updates: Mapping[str, str]) -> dict[str, str]:
+        """Validate and persist prompt section overrides."""
+        if not updates:
+            raise ValueError("At least one prompt section update is required")
+        stored = self._get_setting_json("prompt_sections")
+        for key, value in updates.items():
+            if key not in PROMPT_SECTION_SPECS:
+                raise ValueError(f"Unknown prompt section: {key!r}")
+            if not isinstance(value, str):
+                raise ValueError(f"Prompt section {key!r} content must be a string")
+            spec = PROMPT_SECTION_SPECS[key]
+            if len(value) > spec.max_length:
+                raise ValueError(
+                    f"Prompt section {key!r} exceeds max length ({len(value)} > {spec.max_length})"
+                )
+            if value == spec.default_content:
+                stored.pop(key, None)
+            else:
+                stored[key] = value
+        self._set_setting_json("prompt_sections", stored)
+        return self.get_prompt_sections()
+
+    def reset_prompt_sections(self, section_key: str | None = None) -> dict[str, str]:
+        """Reset a single prompt section or all sections back to defaults."""
+        if section_key is None:
+            self._set_setting_json("prompt_sections", {})
+            return self.get_prompt_sections()
+        if section_key not in PROMPT_SECTION_SPECS:
+            raise ValueError(f"Unknown prompt section: {section_key!r}")
+        stored = self._get_setting_json("prompt_sections")
+        stored.pop(section_key, None)
+        self._set_setting_json("prompt_sections", stored)
+        return self.get_prompt_sections()
+
+    def get_user_profile(self) -> dict[str, Any]:
+        """Return persisted user profile settings merged with defaults."""
+        stored = self._get_setting_json("user_profile")
+        profile = dict(self.DEFAULT_USER_PROFILE)
+        if isinstance(stored.get("display_name"), str):
+            profile["display_name"] = stored["display_name"][:80]
+        if isinstance(stored.get("preferred_model"), str) and stored["preferred_model"].strip():
+            profile["preferred_model"] = stored["preferred_model"].strip()
+        if stored.get("default_reasoning_effort") in self._ALLOWED_EFFORTS:
+            profile["default_reasoning_effort"] = stored["default_reasoning_effort"]
+        if isinstance(stored.get("auto_episodic_summary"), bool):
+            profile["auto_episodic_summary"] = stored["auto_episodic_summary"]
+        return profile
+
+    def update_user_profile(
+        self,
+        *,
+        display_name: str | None = None,
+        preferred_model: str | None = None,
+        default_reasoning_effort: str | None = None,
+        auto_episodic_summary: bool | None = None,
+    ) -> dict[str, Any]:
+        """Validate and persist user profile fields."""
+        current = self.get_user_profile()
+        if display_name is not None:
+            cleaned = display_name.strip()
+            if len(cleaned) > 80:
+                raise ValueError("display_name must be 0..80 characters")
+            current["display_name"] = cleaned
+        if preferred_model is not None:
+            cleaned_model = preferred_model.strip()
+            if not cleaned_model:
+                raise ValueError("preferred_model must be non-empty")
+            current["preferred_model"] = cleaned_model
+        if default_reasoning_effort is not None:
+            if default_reasoning_effort not in self._ALLOWED_EFFORTS:
+                raise ValueError(
+                    f"default_reasoning_effort must be one of {sorted(self._ALLOWED_EFFORTS)}"
+                )
+            current["default_reasoning_effort"] = default_reasoning_effort
+        if auto_episodic_summary is not None:
+            if not isinstance(auto_episodic_summary, bool):
+                raise ValueError("auto_episodic_summary must be a boolean")
+            current["auto_episodic_summary"] = auto_episodic_summary
+        self._set_setting_json("user_profile", current)
+        return current

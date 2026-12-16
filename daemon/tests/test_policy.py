@@ -132,6 +132,13 @@ def test_allowlist_blocks_traversal_and_symlink_escape(tmp_path: Path) -> None:
     ("tool_name", "expected_tier", "expected_decision", "expected_dry_run", "expected_pkexec"),
     [
         (
+            "fedora_sys.get_current_time",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
             "fedora_sys.systemd_status",
             PolicyTier.TIER_0_READ_ONLY,
             PolicyDecision.AUTO_ALLOW,

@@ -34,8 +34,16 @@ class FakeLLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 2048,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
-        self.calls.append({"profile": profile.model, "messages": messages, "tools": tools})
+        self.calls.append(
+            {
+                "profile": profile.model,
+                "messages": messages,
+                "tools": tools,
+                "reasoning_effort": reasoning_effort,
+            }
+        )
         if not self._responses:
             raise AssertionError("FakeLLMClient ran out of scripted responses")
         return self._responses.pop(0)

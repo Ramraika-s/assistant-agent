@@ -26,10 +26,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
+from assistant_agent.agent.orchestrator import VISION_INSPECT_TOOL_SCHEMA
+from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
-from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root
-from assistant_agent.policy import PolicyDecision, PolicyEngine
+from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root, wire_to_canonical_name
+from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
@@ -53,11 +55,21 @@ from .schemas import (
     HealthResponse,
     MessageResponse,
     ModelProfileSummary,
+    PromptSectionResponse,
+    PromptSettingsResponse,
     RenameSessionRequest,
+    ResetPromptSettingsRequest,
     ResolveApprovalRequest,
     ResolveApprovalResponse,
     SessionResponse,
+    SystemToolItem,
+    SystemToolServerGroup,
+    SystemToolsResponse,
     ToolEventResponse,
+    ToolTraceItem,
+    UpdatePromptSettingsRequest,
+    UpdateUserProfileRequest,
+    UserProfileResponse,
     VisionInspectRequest,
     VisionInspectResponse,
 )
@@ -75,6 +87,22 @@ class AppState:
     api_token: str
 
 
+def _parse_tool_trace(raw: str | None) -> list[ToolTraceItem]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    items: list[ToolTraceItem] = []
+    for entry in parsed:
+        if isinstance(entry, dict):
+            items.append(ToolTraceItem(**entry))
+    return items
+
+
 def _to_message_response(msg: MessageRecord) -> MessageResponse:
     return MessageResponse(
         id=msg.id,
@@ -83,7 +111,70 @@ def _to_message_response(msg: MessageRecord) -> MessageResponse:
         content=msg.content,
         reasoning_content=msg.reasoning_content,
         tool_calls_json=msg.tool_calls_json,
+        tool_trace=_parse_tool_trace(msg.tool_trace_json),
         created_at=msg.created_at,
+    )
+
+
+def _summarize_tool_parameters(schema: dict[str, Any]) -> str:
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return "none"
+    required = set(schema.get("required") or [])
+    parts: list[str] = []
+    for key, meta in props.items():
+        ptype = meta.get("type", "any") if isinstance(meta, dict) else "any"
+        suffix = "*" if key in required else ""
+        parts.append(f"{key}{suffix}: {ptype}")
+    return ", ".join(parts)
+
+
+def _categorize_rule(rule: Any) -> tuple[str, str, bool, str]:
+    if rule is None:
+        return ("unregistered", PolicyDecision.DENY.value, False, "Denied")
+    if rule.tier is PolicyTier.TIER_0_READ_ONLY:
+        return (
+            rule.tier.value,
+            PolicyDecision.AUTO_ALLOW.value,
+            rule.requires_dry_run,
+            "Read-Only",
+        )
+    if rule.tier is PolicyTier.TIER_1_LOCAL_WRITE:
+        return (
+            rule.tier.value,
+            PolicyDecision.REQUIRE_APPROVAL.value,
+            True,
+            "Local Write / Sensitive Read",
+        )
+    return (
+        rule.tier.value,
+        PolicyDecision.REQUIRE_APPROVAL_AND_PKEXEC.value,
+        rule.requires_dry_run,
+        "Privileged (pkexec)",
+    )
+
+
+def _build_prompt_settings_response(db: Database) -> PromptSettingsResponse:
+    sections_map = db.get_prompt_sections()
+    user_profile = db.get_user_profile()
+    display_name = str(user_profile.get("display_name") or "")
+    items = [
+        PromptSectionResponse(
+            key=spec.key,
+            title=spec.title,
+            description=spec.description,
+            content=sections_map.get(spec.key, spec.default_content),
+            default_content=spec.default_content,
+            warn_on_edit=spec.warn_on_edit,
+            is_customized=(
+                sections_map.get(spec.key, spec.default_content) != spec.default_content
+            ),
+        )
+        for spec in PROMPT_SECTIONS
+    ]
+    return PromptSettingsResponse(
+        sections=items,
+        composed_preview=compose_system_prompt(sections_map, user_display_name=display_name),
     )
 
 
@@ -251,6 +342,15 @@ def create_app(
                 presence_penalty=profile.presence_penalty,
                 reasoning_effort=profile.reasoning_effort,
                 enable_thinking=profile.enable_thinking,
+                display_name=profile.display_name or name,
+                parameter_size=profile.parameter_size,
+                short_label=profile.short_label or (profile.display_name or name),
+                supports_reasoning_effort=profile.supports_reasoning_effort,
+                reasoning_efforts=list(profile.reasoning_efforts),
+                default_reasoning_effort=profile.default_reasoning_effort,
+                supports_vision=profile.supports_vision,
+                supports_tools=profile.supports_tools,
+                hidden_in_selector=profile.hidden_in_selector,
             )
             for name, profile in st.config.model_profiles.items()
         ]
@@ -349,6 +449,7 @@ def create_app(
                 session_id,
                 req.content,
                 model_profile=req.model_profile,
+                reasoning_effort=req.reasoning_effort,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -365,6 +466,7 @@ def create_app(
             ),
             tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
             pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
+            tool_trace=[ToolTraceItem(**entry) for entry in turn.tool_trace],
         )
 
     @app.get(
@@ -571,6 +673,134 @@ def create_app(
             message=result.get("message"),
         )
 
+    @app.get(
+        "/settings/prompts",
+        response_model=PromptSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_prompt_settings() -> PromptSettingsResponse:
+        return _build_prompt_settings_response(_state().db)
+
+    @app.put(
+        "/settings/prompts",
+        response_model=PromptSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_prompt_settings(req: UpdatePromptSettingsRequest) -> PromptSettingsResponse:
+        st = _state()
+        try:
+            st.db.update_prompt_sections(req.sections)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _build_prompt_settings_response(st.db)
+
+    @app.post(
+        "/settings/prompts/reset",
+        response_model=PromptSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_prompt_settings(req: ResetPromptSettingsRequest) -> PromptSettingsResponse:
+        st = _state()
+        try:
+            st.db.reset_prompt_sections(req.section)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _build_prompt_settings_response(st.db)
+
+    @app.get(
+        "/profile",
+        response_model=UserProfileResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_profile() -> UserProfileResponse:
+        return UserProfileResponse(**_state().db.get_user_profile())
+
+    @app.put(
+        "/profile",
+        response_model=UserProfileResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_profile(req: UpdateUserProfileRequest) -> UserProfileResponse:
+        st = _state()
+        if req.preferred_model is not None and req.preferred_model not in st.config.model_profiles:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown preferred_model: {req.preferred_model!r}",
+            )
+        try:
+            updated = st.db.update_user_profile(
+                display_name=req.display_name,
+                preferred_model=req.preferred_model,
+                default_reasoning_effort=req.default_reasoning_effort,
+                auto_episodic_summary=req.auto_episodic_summary,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return UserProfileResponse(**updated)
+
+    @app.get(
+        "/system/tools",
+        response_model=SystemToolsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_system_tools() -> SystemToolsResponse:
+        st = _state()
+        grouped: dict[str, list[SystemToolItem]] = {
+            server: [] for server in st.mcp_hub.list_connected_servers()
+        }
+
+        raw_tools = list(st.mcp_hub.list_openai_tools())
+        raw_tools.append(VISION_INSPECT_TOOL_SCHEMA)
+
+        tier_counts: dict[str, int] = {}
+        for entry in raw_tools:
+            fn = entry.get("function") if isinstance(entry, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            wire_name = fn.get("name")
+            if not isinstance(wire_name, str) or not wire_name:
+                continue
+            try:
+                canonical = wire_to_canonical_name(wire_name)
+                server_name, short_name = canonical.split(".", 1)
+            except ValueError:
+                canonical = wire_name
+                server_name = "unknown"
+                short_name = wire_name
+
+            rule = st.policy.get_rule(canonical)
+            tier, decision, requires_dry_run, category = _categorize_rule(rule)
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
+            params_schema = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+
+            item = SystemToolItem(
+                canonical_name=canonical,
+                short_name=short_name,
+                server=server_name,
+                description=str(fn.get("description") or (rule.description if rule else "")),
+                tier=tier,
+                decision=decision,
+                requires_dry_run=requires_dry_run,
+                category=category,
+                parameters_summary=_summarize_tool_parameters(params_schema),
+            )
+            grouped.setdefault(server_name, []).append(item)
+
+        server_groups = [
+            SystemToolServerGroup(
+                server=server_name,
+                tool_count=len(tools_list),
+                tools=tools_list,
+            )
+            for server_name, tools_list in grouped.items()
+        ]
+        total_tools = sum(group.tool_count for group in server_groups)
+        return SystemToolsResponse(
+            servers=server_groups,
+            total_tools=total_tools,
+            tier_counts=tier_counts,
+        )
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         if not is_allowed_host(
@@ -606,11 +836,23 @@ def create_app(
                         await _send_event("error", {"detail": "content must be non-empty"})
                         continue
                     model_profile = data.get("model_profile")
+                    reasoning_effort = data.get("reasoning_effort")
+                    if reasoning_effort is not None and reasoning_effort not in {
+                        "low",
+                        "medium",
+                        "high",
+                    }:
+                        await _send_event(
+                            "error",
+                            {"detail": "reasoning_effort must be 'low', 'medium', or 'high'"},
+                        )
+                        continue
                     try:
                         await st.orchestrator.run_turn(
                             session_id,
                             content,
                             model_profile=model_profile,
+                            reasoning_effort=reasoning_effort,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:

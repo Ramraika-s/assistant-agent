@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -96,6 +97,26 @@ def _run_command(argv: list[str], *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> 
         stderr=err,
         truncated=out_trunc or err_trunc,
     )
+
+
+def get_current_time() -> dict[str, Any]:
+    """Return the current local system date, time, weekday, and timezone."""
+    now_local = datetime.now().astimezone()
+    now_utc = now_local.astimezone(UTC)
+    raw_offset = now_local.strftime("%z")
+    utc_offset = f"{raw_offset[:3]}:{raw_offset[3:]}" if len(raw_offset) == 5 else raw_offset
+    return {
+        "ok": True,
+        "local_iso": now_local.isoformat(timespec="seconds"),
+        "local_human": now_local.strftime("%A, %B %d, %Y %H:%M:%S %Z"),
+        "date": now_local.strftime("%Y-%m-%d"),
+        "weekday": now_local.strftime("%A"),
+        "time": now_local.strftime("%H:%M:%S"),
+        "timezone": now_local.tzname() or utc_offset,
+        "utc_offset": utc_offset,
+        "utc_iso": now_utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "unix_epoch": int(now_local.timestamp()),
+    }
 
 
 def _extract_active_line(output: str) -> str | None:

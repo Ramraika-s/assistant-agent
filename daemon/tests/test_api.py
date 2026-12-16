@@ -37,6 +37,7 @@ class ScriptedLLM:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 2048,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         if not self._responses:
             raise AssertionError("ScriptedLLM has no remaining responses")
@@ -266,6 +267,12 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
             ws.send_json({"type": "chat", "content": "Commit via WS"})
             ev1 = ws.receive_json()
             assert ev1["type"] == "turn_started"
+            ev_started = ws.receive_json()
+            assert ev_started["type"] == "tool_call_started"
+            assert ev_started["tool_name"] == "dev_ops.git_commit"
+            ev_finished = ws.receive_json()
+            assert ev_finished["type"] == "tool_call_finished"
+            assert ev_finished["status"] == "awaiting_approval"
             ev2 = ws.receive_json()
             assert ev2["type"] == "tool_event"
             ev3 = ws.receive_json()

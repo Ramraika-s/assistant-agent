@@ -12,6 +12,12 @@ mcp = FastMCP("fedora_sys")
 
 
 @mcp.tool()
+def get_current_time() -> dict[str, Any]:
+    """Return the current local system date, time, weekday, and timezone."""
+    return tools.get_current_time()
+
+
+@mcp.tool()
 def systemd_status(
     unit: str,
     scope: Literal["system", "user"] = "system",

@@ -58,7 +58,13 @@ class PolicyEvaluation:
 
 
 DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
-    # Phase 2: fedora_sys (Tier 0 — Read-Only)
+    # Phase 2 / 6: fedora_sys (Tier 0 — Read-Only)
+    ToolPolicyRule(
+        tool_name="fedora_sys.get_current_time",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Return the current local system date, time, weekday, and timezone.",
+        requires_dry_run=False,
+    ),
     ToolPolicyRule(
         tool_name="fedora_sys.systemd_status",
         tier=PolicyTier.TIER_0_READ_ONLY,

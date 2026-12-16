@@ -31,7 +31,7 @@ EXPECTED_SERVICES = (
 )
 EXPECTED_PORTS = ("8080", "8787", "8888")
 EXPECTED_MCP_COUNTS = {
-    "fedora_sys": 8,
+    "fedora_sys": 9,
     "dev_ops": 8,
     "web_search": 2,
     "files_rag": 8,

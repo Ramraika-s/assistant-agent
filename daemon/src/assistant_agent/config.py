@@ -26,6 +26,15 @@ class ModelProfile(BaseModel):
     presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
     enable_thinking: bool | None = None
+    display_name: str = ""
+    parameter_size: str = ""
+    short_label: str = ""
+    supports_reasoning_effort: bool = False
+    reasoning_efforts: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
+    default_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    supports_vision: bool = False
+    supports_tools: bool = True
+    hidden_in_selector: bool = False
 
 
 def default_model_profiles() -> dict[str, ModelProfile]:
@@ -40,6 +49,15 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             repeat_penalty=1.0,
             presence_penalty=0.0,
             reasoning_effort="low",
+            display_name="GPT-OSS",
+            parameter_size="20B",
+            short_label="GPT-OSS (20B)",
+            supports_reasoning_effort=True,
+            reasoning_efforts=["low", "medium", "high"],
+            default_reasoning_effort="medium",
+            supports_vision=False,
+            supports_tools=True,
+            hidden_in_selector=False,
         ),
         "primary_deep": ModelProfile(
             model="primary",
@@ -50,6 +68,15 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             repeat_penalty=1.0,
             presence_penalty=0.0,
             reasoning_effort="medium",
+            display_name="GPT-OSS",
+            parameter_size="20B",
+            short_label="GPT-OSS (20B)",
+            supports_reasoning_effort=True,
+            reasoning_efforts=["low", "medium", "high"],
+            default_reasoning_effort="high",
+            supports_vision=False,
+            supports_tools=True,
+            hidden_in_selector=True,
         ),
         "fast": ModelProfile(
             model="fast",
@@ -60,6 +87,15 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             repeat_penalty=1.0,
             presence_penalty=0.0,
             enable_thinking=False,
+            display_name="Ling 3.0 Tiny",
+            parameter_size="7.9B",
+            short_label="Ling 3.0 Tiny (7.9B)",
+            supports_reasoning_effort=False,
+            reasoning_efforts=[],
+            default_reasoning_effort=None,
+            supports_vision=False,
+            supports_tools=True,
+            hidden_in_selector=False,
         ),
         "vision": ModelProfile(
             model="vision",
@@ -70,6 +106,15 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             repeat_penalty=1.0,
             presence_penalty=1.5,
             enable_thinking=False,
+            display_name="Qwen 3.5 Vision",
+            parameter_size="9B",
+            short_label="Qwen 3.5 Vision (9B)",
+            supports_reasoning_effort=False,
+            reasoning_efforts=[],
+            default_reasoning_effort=None,
+            supports_vision=True,
+            supports_tools=False,
+            hidden_in_selector=False,
         ),
     }
 
@@ -138,3 +183,27 @@ class DaemonConfig(BaseModel):
         if key not in self.model_profiles:
             raise KeyError(f"Unknown model profile: {key!r}")
         return self.model_profiles[key]
+
+    def resolve_profile_and_effort(
+        self,
+        profile_name: str | None = None,
+        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        *,
+        user_default_reasoning_effort: Literal["low", "medium", "high"] | None = None,
+    ) -> tuple[ModelProfile, Literal["low", "medium", "high"] | None]:
+        """Resolve profile (including legacy primary_deep alias) and effective reasoning_effort."""
+        key = self.default_profile if profile_name is None else profile_name
+        if key == "primary_deep" and "primary" in self.model_profiles:
+            return (self.model_profiles["primary"], reasoning_effort or "high")
+
+        profile = self.get_profile(key)
+        if not profile.supports_reasoning_effort:
+            return (profile, None)
+
+        resolved_effort = (
+            reasoning_effort
+            or user_default_reasoning_effort
+            or profile.default_reasoning_effort
+            or profile.reasoning_effort
+        )
+        return (profile, resolved_effort)
