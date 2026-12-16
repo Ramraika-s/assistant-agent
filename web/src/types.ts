@@ -823,3 +823,87 @@ export interface SessionSkillsResponse {
   session_id: string;
   pinned_skills: string[];
 }
+
+export type ActivityScope = "all" | "agent_chat" | "system_ops";
+export type ActivityActionType =
+  | "read"
+  | "local_write"
+  | "external_send"
+  | "privileged"
+  | "system";
+export type ActivitySortBy =
+  | "created_at"
+  | "action_type"
+  | "tool_name"
+  | "session_title"
+  | "status"
+  | "duration_ms";
+export type ActivitySortDir = "asc" | "desc";
+
+export interface ActivitySessionOption {
+  id: string;
+  title: string;
+}
+
+export interface ActivityEntry {
+  id: string;
+  session_id: string | null;
+  session_title: string | null;
+  event_scope: ActivityScope | string;
+  action_type: ActivityActionType | string;
+  tool_name: string;
+  target_resource: string;
+  arguments_json: string;
+  policy_tier: string;
+  decision: string;
+  status: string;
+  dry_run_preview: string | null;
+  approval_status: string | null;
+  approved_by: string | null;
+  result_summary: string | null;
+  error_text: string | null;
+  duration_ms: number | null;
+  model_profile: string;
+  created_at: string;
+}
+
+export interface ActivityListResponse {
+  items: ActivityEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+  scope: ActivityScope;
+  counts_by_action: Record<string, number>;
+  counts_by_scope: Record<string, number>;
+  sessions: ActivitySessionOption[];
+}
+
+export interface ActivityDeleteResponse {
+  deleted: boolean;
+  id: string;
+}
+
+export interface ActivityBulkDeleteResponse {
+  deleted_count: number;
+  mode: "range" | "older_than_days";
+  scope: ActivityScope;
+  from_date: string | null;
+  to_date: string | null;
+  older_than_days: number | null;
+  cutoff_iso: string | null;
+}
+
+export interface ActivityQueryParams {
+  scope?: ActivityScope;
+  action_type?: string;
+  session_id?: string;
+  tool_name?: string;
+  status?: string;
+  q?: string;
+  from_date?: string;
+  to_date?: string;
+  sort_by?: ActivitySortBy;
+  sort_dir?: ActivitySortDir;
+  limit?: number;
+  offset?: number;
+}

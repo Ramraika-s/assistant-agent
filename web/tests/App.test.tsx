@@ -5,8 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { DaemonApiClient } from "../src/lib/api";
 import type {
+  ActivityListResponse,
   ApprovalResponse,
-  AuditEventResponse,
   ChatResponse,
   HealthResponse,
   MessageResponse,
@@ -358,37 +358,49 @@ describe("Operator Console App", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/HTTP 503/i);
   });
 
-  it("filters Audit Log rows by search text and policy tier", async () => {
+  it("navigates to Activity sidebar page without top-bar Audit Log tab and filters entries", async () => {
     const user = userEvent.setup();
-    const auditRows: AuditEventResponse[] = [
+    const activityEntries = [
       {
         id: "a1",
         session_id: "s1",
+        session_title: "Disk Check",
+        event_scope: "agent_chat",
+        action_type: "read",
         tool_name: "fedora_sys.disk_usage",
+        target_resource: "/",
         arguments_json: '{"path":"/"}',
         policy_tier: "tier_0_read_only",
         decision: "auto_allow",
+        status: "completed",
         dry_run_preview: null,
         approval_status: "auto_allowed",
         approved_by: null,
         result_summary: "ok",
         error_text: null,
         duration_ms: 10,
+        model_profile: "fast",
         created_at: "2026-12-16T04:00:00Z",
       },
       {
         id: "a2",
         session_id: "s1",
+        session_title: "Disk Check",
+        event_scope: "agent_chat",
+        action_type: "local_write",
         tool_name: "dev_ops.git_commit",
+        target_resource: "/tmp/repo",
         arguments_json: '{"message":"feat: ui"}',
         policy_tier: "tier_1_local_write",
         decision: "require_approval",
+        status: "completed",
         dry_run_preview: "git commit -m 'feat: ui'",
         approval_status: "approved",
         approved_by: "web-ui",
         result_summary: "committed",
         error_text: null,
         duration_ms: 35,
+        model_profile: "primary",
         created_at: "2026-12-16T04:01:00Z",
       },
     ];
@@ -399,25 +411,58 @@ describe("Operator Console App", () => {
       if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
       if (url.includes("/sessions")) return jsonResponse([]);
       if (url.includes("/approvals")) return jsonResponse([]);
-      if (url.includes("/audit")) return jsonResponse(auditRows);
+      if (url.includes("/activity")) {
+        const parsed = new URL(url);
+        const actionFilter = parsed.searchParams.get("action_type");
+        const q = (parsed.searchParams.get("q") ?? "").toLowerCase();
+        const filtered = activityEntries.filter((ev) => {
+          if (actionFilter && ev.action_type !== actionFilter) return false;
+          if (q && !ev.tool_name.toLowerCase().includes(q)) return false;
+          return true;
+        });
+        const resp: ActivityListResponse = {
+          items: filtered,
+          total: filtered.length,
+          limit: 50,
+          offset: 0,
+          scope: "agent_chat",
+          counts_by_action: {
+            read: 1,
+            local_write: 1,
+            external_send: 0,
+            privileged: 0,
+            system: 0,
+          },
+          counts_by_scope: { agent_chat: 2, system_ops: 0 },
+          sessions: [{ id: "s1", title: "Disk Check" }],
+        };
+        return jsonResponse(resp);
+      }
       return jsonResponse({}, 404);
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     render(<App client={client} />);
 
-    await user.click(await screen.findByRole("tab", { name: "Audit Log" }));
+    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
+    expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Activity/i }));
     expect(await screen.findByText("fedora_sys.disk_usage")).toBeInTheDocument();
     expect(screen.getByText("dev_ops.git_commit")).toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText("Filter by policy tier"), "tier_1_local_write");
-    expect(screen.queryByText("fedora_sys.disk_usage")).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Action Type"), "local_write");
+    await waitFor(() => {
+      expect(screen.queryByText("fedora_sys.disk_usage")).not.toBeInTheDocument();
+    });
     expect(screen.getByText("dev_ops.git_commit")).toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText("Filter by policy tier"), "all");
-    await user.type(screen.getByLabelText("Search audit log"), "disk_usage");
+    await user.selectOptions(screen.getByLabelText("Action Type"), "");
+    await user.type(screen.getByLabelText("Search"), "disk_usage");
+    await waitFor(() => {
+      expect(screen.queryByText("dev_ops.git_commit")).not.toBeInTheDocument();
+    });
     expect(screen.getByText("fedora_sys.disk_usage")).toBeInTheDocument();
-    expect(screen.queryByText("dev_ops.git_commit")).not.toBeInTheDocument();
   });
 
   it("supports inline session rename, 2-step delete, Vision panel, and unique form id/name attributes", async () => {
@@ -456,7 +501,18 @@ describe("Operator Console App", () => {
       if (url.includes("/messages")) return jsonResponse([]);
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
-      if (url.includes("/audit")) return jsonResponse([]);
+      if (url.includes("/activity")) {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          scope: "agent_chat",
+          counts_by_action: {},
+          counts_by_scope: { agent_chat: 0, system_ops: 0 },
+          sessions: [],
+        });
+      }
       if (url.endsWith("/vision/inspect") && method === "POST") {
         const body = JSON.parse(String(init?.body)) as { path: string };
         if (body.path === "/etc/shadow") {
@@ -552,15 +608,16 @@ describe("Operator Console App", () => {
       "Take an active window screenshot and inspect it with the local vision model.",
     );
 
-    // Audit Log form controls also have unique id & name
-    await user.click(screen.getByRole("tab", { name: "Audit Log" }));
-    const auditControls = Array.from(container.querySelectorAll("input, select, textarea"));
-    const auditIds = auditControls.map((el) => el.getAttribute("id"));
-    for (const el of auditControls) {
+    // Activity Ledger form controls also have unique id & name
+    await user.click(screen.getByRole("button", { name: /Activity/i }));
+    await screen.findByRole("heading", { name: /Activity Ledger/i });
+    const activityControls = Array.from(container.querySelectorAll("input, select, textarea"));
+    const activityIds = activityControls.map((el) => el.getAttribute("id"));
+    for (const el of activityControls) {
       expect(el.getAttribute("id")).toBeTruthy();
       expect(el.getAttribute("name")).toBeTruthy();
     }
-    expect(new Set(auditIds).size).toBe(auditIds.length);
+    expect(new Set(activityIds).size).toBe(activityIds.length);
   });
 
   it("renders closed-by-default Thinking & nested Tool Calls dropdowns, dynamic Thinking selector, and Vision composer", async () => {

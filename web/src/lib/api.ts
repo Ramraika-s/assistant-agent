@@ -1,4 +1,9 @@
 import type {
+  ActivityBulkDeleteResponse,
+  ActivityDeleteResponse,
+  ActivityListResponse,
+  ActivityQueryParams,
+  ActivityScope,
   ApprovalResponse,
   AuditEventResponse,
   AuditJobResponse,
@@ -352,6 +357,119 @@ export class DaemonApiClient {
     }
     const qs = search.toString();
     return this.requestJson<AuditEventResponse[]>(`/audit${qs ? `?${qs}` : ""}`);
+  }
+
+  private buildActivitySearchParams(params?: ActivityQueryParams): URLSearchParams {
+    const search = new URLSearchParams();
+    if (params?.scope) {
+      search.set("scope", params.scope);
+    }
+    if (params?.action_type) {
+      search.set("action_type", params.action_type);
+    }
+    if (params?.session_id) {
+      search.set("session_id", params.session_id);
+    }
+    if (params?.tool_name) {
+      search.set("tool_name", params.tool_name);
+    }
+    if (params?.status) {
+      search.set("status", params.status);
+    }
+    if (params?.q && params.q.trim()) {
+      search.set("q", params.q.trim());
+    }
+    if (params?.from_date) {
+      search.set("from_date", params.from_date);
+    }
+    if (params?.to_date) {
+      search.set("to_date", params.to_date);
+    }
+    if (params?.sort_by) {
+      search.set("sort_by", params.sort_by);
+    }
+    if (params?.sort_dir) {
+      search.set("sort_dir", params.sort_dir);
+    }
+    if (params?.limit !== undefined) {
+      search.set("limit", String(params.limit));
+    }
+    if (params?.offset !== undefined) {
+      search.set("offset", String(params.offset));
+    }
+    return search;
+  }
+
+  getActivity(params?: ActivityQueryParams): Promise<ActivityListResponse> {
+    const qs = this.buildActivitySearchParams(params).toString();
+    return this.requestJson<ActivityListResponse>(`/activity${qs ? `?${qs}` : ""}`);
+  }
+
+  async exportActivity(
+    format: "json" | "csv",
+    params?: Omit<ActivityQueryParams, "offset">,
+  ): Promise<{ blob: Blob; filename: string }> {
+    const search = this.buildActivitySearchParams(params);
+    search.set("format", format);
+    const fetchFn = this.fetchImpl;
+    const response = await fetchFn(`${this.baseUrl}/activity/export?${search.toString()}`, {
+      method: "GET",
+      headers: {
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+    });
+    if (!response.ok) {
+      throw await this.parseErrorResponse(response);
+    }
+    const cd = response.headers.get("Content-Disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const filename = match?.[1]?.trim() || `assistant-activity.${format}`;
+    const blob = await response.blob();
+    return { blob, filename };
+  }
+
+  deleteActivityEntry(entryId: string): Promise<ActivityDeleteResponse> {
+    return this.requestJson<ActivityDeleteResponse>(
+      `/activity/${encodeURIComponent(entryId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  deleteActivityRange(params: {
+    from_date?: string;
+    to_date?: string;
+    scope?: ActivityScope;
+  }): Promise<ActivityBulkDeleteResponse> {
+    const search = new URLSearchParams();
+    if (params.from_date) {
+      search.set("from_date", params.from_date);
+    }
+    if (params.to_date) {
+      search.set("to_date", params.to_date);
+    }
+    if (params.scope) {
+      search.set("scope", params.scope);
+    }
+    const qs = search.toString();
+    return this.requestJson<ActivityBulkDeleteResponse>(`/activity${qs ? `?${qs}` : ""}`, {
+      method: "DELETE",
+    });
+  }
+
+  deleteActivityOlderThan(params: {
+    older_than_days: number;
+    scope?: ActivityScope;
+  }): Promise<ActivityBulkDeleteResponse> {
+    const search = new URLSearchParams();
+    search.set("older_than_days", String(params.older_than_days));
+    if (params.scope) {
+      search.set("scope", params.scope);
+    }
+    return this.requestJson<ActivityBulkDeleteResponse>(`/activity?${search.toString()}`, {
+      method: "DELETE",
+    });
   }
 
   getProfile(): Promise<UserProfileResponse> {

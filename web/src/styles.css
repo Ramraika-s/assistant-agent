@@ -2232,3 +2232,213 @@ body,
   color: #5c400a;
   font-size: 12px;
 }
+
+/* Task 8.6B: Unified Activity Ledger & Safe Deletion UI */
+.status-actions > .toggle-btn {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+}
+
+.activity-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.activity-feedback-banner {
+  border: 1px solid #bdd6c3;
+  border-radius: 6px;
+}
+
+.activity-scope-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.activity-action-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.activity-action-pill {
+  cursor: pointer;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+
+.activity-action-pill.is-selected {
+  box-shadow: 0 0 0 2px var(--ink-primary);
+}
+
+.activity-pill-read {
+  background: #eef4fb;
+  color: #1c4e80;
+  border-color: #c2d6ec;
+}
+
+.activity-pill-write {
+  background: var(--tier1-bg);
+  color: var(--tier1-ink);
+  border-color: #e2c58d;
+}
+
+.activity-pill-send {
+  background: #f5ecfa;
+  color: #6b21a8;
+  border-color: #d8b4fe;
+}
+
+.activity-pill-privileged {
+  background: var(--tier2-bg);
+  color: var(--tier2-ink);
+  border-color: #deb1ae;
+}
+
+.activity-pill-system {
+  background: var(--bg-stone);
+  color: var(--ink-muted);
+  border-color: var(--border-warm);
+}
+
+.activity-filter-card {
+  padding: 12px 14px;
+}
+
+.activity-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.activity-filter-search {
+  grid-column: span 2;
+}
+
+.activity-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.activity-filter-field .text-input {
+  min-width: 0;
+  width: 100%;
+}
+
+.activity-filter-reset {
+  display: flex;
+  align-items: flex-end;
+}
+
+.table-sort-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.table-sort-btn:hover {
+  color: var(--ink-primary);
+}
+
+.activity-session-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: #1c4e80;
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+}
+
+.activity-session-link:hover {
+  color: var(--ink-primary);
+}
+
+.activity-target-cell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.activity-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.activity-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.activity-pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.activity-pagination-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.activity-bulk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+.activity-bulk-box {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.activity-bulk-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.activity-bulk-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.activity-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 820px) {
+  .activity-filter-search {
+    grid-column: span 1;
+  }
+}

@@ -624,4 +624,109 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       connectors: ["git", "file:README.md"],
     });
   });
+
+  it("supports getActivity, exportActivity (JSON & CSV), deleteActivityEntry, deleteActivityRange, and deleteActivityOlderThan", async () => {
+    const calls: Array<{ url: string; method: string; auth: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+      });
+      if (url.includes("/activity/export") && url.includes("format=csv")) {
+        return Promise.resolve(
+          new Response("id,tool_name\na1,fedora_sys.disk_usage\n", {
+            status: 200,
+            headers: {
+              "Content-Type": "text/csv; charset=utf-8",
+              "Content-Disposition": 'attachment; filename="assistant-activity.csv"',
+            },
+          }),
+        );
+      }
+      if (url.includes("/activity/export") && url.includes("format=json")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: 1, items: [] }), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Disposition": 'attachment; filename="assistant-activity.json"',
+            },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            items: [],
+            total: 0,
+            limit: 50,
+            offset: 0,
+            scope: "agent_chat",
+            counts_by_action: {},
+            counts_by_scope: { agent_chat: 0, system_ops: 0 },
+            sessions: [],
+            deleted: true,
+            id: "a1",
+            deleted_count: 2,
+            mode: "range",
+            from_date: "2026-12-01",
+            to_date: "2026-12-16",
+            older_than_days: null,
+            cutoff_iso: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "act-tok");
+    await client.getActivity({
+      scope: "agent_chat",
+      action_type: "read",
+      session_id: "s-1",
+      q: "disk",
+      from_date: "2026-12-01",
+      to_date: "2026-12-16",
+      sort_by: "duration_ms",
+      sort_dir: "desc",
+      limit: 50,
+      offset: 0,
+    });
+    const expJson = await client.exportActivity("json", { scope: "all", q: "disk" });
+    expect(expJson.filename).toBe("assistant-activity.json");
+    expect(expJson.blob.size).toBeGreaterThan(0);
+    expect(expJson.blob.type).toContain("application/json");
+
+    const expCsv = await client.exportActivity("csv", { scope: "agent_chat" });
+    expect(expCsv.filename).toBe("assistant-activity.csv");
+    expect(expCsv.blob.size).toBeGreaterThan(0);
+    expect(expCsv.blob.type).toContain("text/csv");
+
+    const delSingle = await client.deleteActivityEntry("a1");
+    expect(delSingle.deleted).toBe(true);
+
+    const delRange = await client.deleteActivityRange({
+      from_date: "2026-12-01",
+      to_date: "2026-12-16",
+      scope: "system_ops",
+    });
+    expect(delRange.deleted_count).toBe(2);
+
+    await client.deleteActivityOlderThan({ older_than_days: 30, scope: "all" });
+
+    expect(calls.every((c) => c.auth === "Bearer act-tok")).toBe(true);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`),
+    ).toEqual([
+      "GET /activity?scope=agent_chat&action_type=read&session_id=s-1&q=disk&from_date=2026-12-01&to_date=2026-12-16&sort_by=duration_ms&sort_dir=desc&limit=50&offset=0",
+      "GET /activity/export?scope=all&q=disk&format=json",
+      "GET /activity/export?scope=agent_chat&format=csv",
+      "DELETE /activity/a1",
+      "DELETE /activity?from_date=2026-12-01&to_date=2026-12-16&scope=system_ops",
+      "DELETE /activity?older_than_days=30&scope=all",
+    ]);
+  });
 });

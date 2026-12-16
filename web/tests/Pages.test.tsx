@@ -253,6 +253,18 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
       if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
       if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/activity")) {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          scope: "agent_chat",
+          counts_by_action: {},
+          counts_by_scope: { agent_chat: 0, system_ops: 0 },
+          sessions: [],
+        });
+      }
       if (url.includes("/audit") && !url.includes("/ops/")) return jsonResponse([]);
       if (url.includes("/messages")) return jsonResponse([]);
       if (url.includes("/sessions")) {
@@ -452,17 +464,19 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
 
-    // Verify sidebar navigation includes Profile, Skills, System, Operations, Settings in order
+    // Verify sidebar navigation includes Profile, Skills, Activity, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
     const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
     );
-    expect(navButtons).toHaveLength(5);
+    expect(navButtons).toHaveLength(6);
     expect(navButtons[0]).toContain("Profile");
     expect(navButtons[1]).toContain("Skills");
-    expect(navButtons[2]).toContain("System");
-    expect(navButtons[3]).toContain("Operations");
-    expect(navButtons[4]).toContain("Settings");
+    expect(navButtons[2]).toContain("Activity");
+    expect(navButtons[3]).toContain("System");
+    expect(navButtons[4]).toContain("Operations");
+    expect(navButtons[5]).toContain("Settings");
+    expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
     // 1. Navigate to Profile page
     await user.click(await screen.findByRole("button", { name: /Profile/i }));
@@ -528,7 +542,12 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
     expect(await screen.findByText("System prompt sections saved.")).toBeInTheDocument();
 
-    // 4. Navigate to Operations page
+    // 4. Navigate to Activity page
+    await user.click(screen.getByRole("button", { name: /Activity/i }));
+    expect(await screen.findByRole("heading", { name: /Activity Ledger/i })).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    // 5. Navigate to Operations page
     await user.click(screen.getByRole("button", { name: /Operations/i }));
     expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);

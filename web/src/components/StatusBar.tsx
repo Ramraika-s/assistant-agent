@@ -2,12 +2,21 @@ import type { HealthResponse } from "../types";
 
 export type ActiveView =
   | "console"
-  | "audit"
   | "profile"
   | "skills"
+  | "activity"
   | "system"
   | "operations"
   | "settings";
+
+const PAGE_LABELS: Partial<Record<ActiveView, string>> = {
+  profile: "Profile",
+  skills: "Skills",
+  activity: "Activity",
+  system: "System",
+  operations: "Operations",
+  settings: "Settings",
+};
 
 interface StatusBarProps {
   health: HealthResponse | null;
@@ -28,6 +37,7 @@ export function StatusBar({
 }: StatusBarProps) {
   const daemonOnline = health !== null && daemonError === null;
   const llmOnline = health?.llm_reachable === true;
+  const activePageLabel = PAGE_LABELS[activeView];
 
   return (
     <header className="status-bar">
@@ -46,14 +56,9 @@ export function StatusBar({
       </div>
 
       <div className="status-actions">
-        {activeView === "skills" && (
+        {activePageLabel && (
           <span className="pill pill-mcp" aria-label="Active workspace page">
-            Skills
-          </span>
-        )}
-        {activeView === "operations" && (
-          <span className="pill pill-mcp" aria-label="Active workspace page">
-            Operations
+            {activePageLabel}
           </span>
         )}
         <span
@@ -63,26 +68,14 @@ export function StatusBar({
           Approvals: {pendingCount}
         </span>
 
-        <div className="view-toggle" role="tablist" aria-label="Primary view">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "console"}
-            className={activeView === "console" ? "toggle-btn active" : "toggle-btn"}
-            onClick={() => onChangeView("console")}
-          >
-            Console
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === "audit"}
-            className={activeView === "audit" ? "toggle-btn active" : "toggle-btn"}
-            onClick={() => onChangeView("audit")}
-          >
-            Audit Log
-          </button>
-        </div>
+        <button
+          type="button"
+          className={activeView === "console" ? "toggle-btn active" : "toggle-btn"}
+          aria-current={activeView === "console" ? "page" : undefined}
+          onClick={() => onChangeView("console")}
+        >
+          Console
+        </button>
 
         <button type="button" className="btn-ghost" onClick={onRefresh} title="Refresh status">
           Refresh

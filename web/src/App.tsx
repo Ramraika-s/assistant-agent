@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AuditLogView } from "./components/AuditLogView";
+import { ActivityView } from "./components/ActivityView";
 import { ConsoleView } from "./components/ConsoleView";
 import { OperationsView } from "./components/OperationsView";
 import { ProfileView } from "./components/ProfileView";
@@ -12,7 +12,6 @@ import { SystemView } from "./components/SystemView";
 import { DaemonApiClient, DaemonApiError } from "./lib/api";
 import type {
   ApprovalResponse,
-  AuditEventResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
   ConnectorItem,
@@ -110,7 +109,6 @@ export function App({ client: injectedClient }: AppProps) {
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
-  const [auditEvents, setAuditEvents] = useState<AuditEventResponse[]>([]);
   const [activeView, setActiveView] = useState<ActiveView>("console");
   const [creatingSession, setCreatingSession] = useState(false);
   const [sending, setSending] = useState(false);
@@ -132,12 +130,11 @@ export function App({ client: injectedClient }: AppProps) {
 
   const refreshGlobals = useCallback(async () => {
     try {
-      const [h, m, s, approvals, audits, prof] = await Promise.all([
+      const [h, m, s, approvals, prof] = await Promise.all([
         client.getHealth(),
         client.getModels(),
         client.listSessions(),
         client.listApprovals("pending"),
-        client.listAudit({ limit: 100 }),
         client.getProfile().catch(() => null),
       ]);
       setHealth(h);
@@ -145,7 +142,6 @@ export function App({ client: injectedClient }: AppProps) {
       setModels(m);
       setSessions(s);
       setPendingApprovals(approvals);
-      setAuditEvents(audits);
       if (prof) {
         setUserProfile(prof);
         if (!profileInitializedRef.current) {
@@ -749,10 +745,14 @@ export function App({ client: injectedClient }: AppProps) {
             onDismissConnectorWarnings={() => setConnectorWarnings([])}
           />
         )}
-        {activeView === "audit" && (
-          <AuditLogView
-            events={auditEvents}
-            onRefresh={() => void refreshGlobals()}
+        {activeView === "activity" && (
+          <ActivityView
+            client={client}
+            onOpenSession={(sid) => {
+              setActiveSessionId(sid);
+              setActiveView("console");
+              setToolEvents([]);
+            }}
           />
         )}
         {activeView === "profile" && (
