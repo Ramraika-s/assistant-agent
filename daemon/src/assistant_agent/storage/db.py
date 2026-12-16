@@ -1,0 +1,624 @@
+"""SQLite WAL storage layer for sessions, messages, audit logs, and approvals."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+
+class ApprovalStatus(StrEnum):
+    """Lifecycle states for a Tier 1 or Tier 2 tool approval request."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+_TERMINAL_APPROVAL_STATUSES = frozenset(
+    {ApprovalStatus.APPROVED, ApprovalStatus.DENIED, ApprovalStatus.EXPIRED}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRecord:
+    """Persisted conversation session metadata."""
+
+    id: str
+    title: str
+    model_profile: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class MessageRecord:
+    """Persisted conversation message."""
+
+    id: str
+    session_id: str
+    role: str
+    content: str
+    reasoning_content: str | None
+    tool_calls_json: str | None
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class AuditRecord:
+    """Persisted tool policy evaluation and execution audit entry."""
+
+    id: str
+    session_id: str | None
+    tool_name: str
+    arguments_json: str
+    policy_tier: str
+    decision: str
+    dry_run_preview: str | None
+    approval_status: str | None
+    approved_by: str | None
+    result_summary: str | None
+    error_text: str | None
+    duration_ms: int | None
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRecord:
+    """Persisted approval gate record linked to an audit_log entry."""
+
+    id: str
+    audit_id: str
+    session_id: str | None
+    tool_name: str
+    arguments_json: str
+    policy_tier: str
+    dry_run_preview: str | None
+    status: ApprovalStatus
+    created_at: str
+    resolved_at: str | None
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _serialize_json_arg(value: Mapping[str, Any] | str) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(dict(value), sort_keys=True, separators=(",", ":"))
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    model_profile TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    reasoning_content TEXT,
+    tool_calls_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session_created
+    ON messages (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id TEXT PRIMARY KEY,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    policy_tier TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    dry_run_preview TEXT,
+    approval_status TEXT,
+    approved_by TEXT,
+    result_summary TEXT,
+    error_text TEXT,
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_session_created
+    ON audit_log (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    audit_id TEXT NOT NULL REFERENCES audit_log(id) ON DELETE CASCADE,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    policy_tier TEXT NOT NULL,
+    dry_run_preview TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_status_created
+    ON approvals (status, created_at);
+"""
+
+
+class Database:
+    """SQLite WAL database wrapper for assistant-agent daemon state and audit logs."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._configure_connection()
+        self._migrate()
+
+    def _configure_connection(self) -> None:
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+
+    def _migrate(self) -> None:
+        self._conn.executescript(_SCHEMA_SQL)
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Return the underlying sqlite3 connection."""
+        return self._conn
+
+    def close(self) -> None:
+        """Close the database connection."""
+        self._conn.close()
+
+    def __enter__(self) -> Database:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        return SessionRecord(
+            id=row["id"],
+            title=row["title"],
+            model_profile=row["model_profile"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> MessageRecord:
+        return MessageRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            role=row["role"],
+            content=row["content"],
+            reasoning_content=row["reasoning_content"],
+            tool_calls_json=row["tool_calls_json"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_audit(row: sqlite3.Row) -> AuditRecord:
+        return AuditRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            tool_name=row["tool_name"],
+            arguments_json=row["arguments_json"],
+            policy_tier=row["policy_tier"],
+            decision=row["decision"],
+            dry_run_preview=row["dry_run_preview"],
+            approval_status=row["approval_status"],
+            approved_by=row["approved_by"],
+            result_summary=row["result_summary"],
+            error_text=row["error_text"],
+            duration_ms=row["duration_ms"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_approval(row: sqlite3.Row) -> ApprovalRecord:
+        return ApprovalRecord(
+            id=row["id"],
+            audit_id=row["audit_id"],
+            session_id=row["session_id"],
+            tool_name=row["tool_name"],
+            arguments_json=row["arguments_json"],
+            policy_tier=row["policy_tier"],
+            dry_run_preview=row["dry_run_preview"],
+            status=ApprovalStatus(row["status"]),
+            created_at=row["created_at"],
+            resolved_at=row["resolved_at"],
+        )
+
+    def create_session(
+        self,
+        title: str,
+        model_profile: str = "primary",
+        *,
+        session_id: str | None = None,
+    ) -> SessionRecord:
+        """Create and persist a new conversation session."""
+        sid = session_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO sessions (id, title, model_profile, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, title, model_profile, now, now),
+            )
+        return SessionRecord(
+            id=sid,
+            title=title,
+            model_profile=model_profile,
+            created_at=now,
+            updated_at=now,
+        )
+
+    def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
+        """List sessions ordered by most recently updated first."""
+        rows = self._conn.execute(
+            """
+            SELECT id, title, model_profile, created_at, updated_at
+            FROM sessions
+            ORDER BY updated_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_session(row) for row in rows]
+
+    def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        reasoning_content: str | None = None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        tool_calls_json: str | None = None,
+        message_id: str | None = None,
+    ) -> MessageRecord:
+        """Append a message to a session and bump the session's updated_at timestamp."""
+        if tool_calls is not None and tool_calls_json is not None:
+            raise ValueError("Specify either tool_calls or tool_calls_json, not both")
+        serialized_tool_calls = (
+            json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
+            if tool_calls is not None
+            else tool_calls_json
+        )
+        mid = message_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO messages (
+                    id, session_id, role, content, reasoning_content, tool_calls_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mid, session_id, role, content, reasoning_content, serialized_tool_calls, now),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return MessageRecord(
+            id=mid,
+            session_id=session_id,
+            role=role,
+            content=content,
+            reasoning_content=reasoning_content,
+            tool_calls_json=serialized_tool_calls,
+            created_at=now,
+        )
+
+    def get_messages(self, session_id: str) -> list[MessageRecord]:
+        """Return all messages for a session in chronological order."""
+        rows = self._conn.execute(
+            """
+            SELECT id, session_id, role, content, reasoning_content, tool_calls_json, created_at
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_message(row) for row in rows]
+
+    def record_audit_event(
+        self,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any] | str,
+        policy_tier: str,
+        decision: str,
+        session_id: str | None = None,
+        dry_run_preview: str | None = None,
+        approval_status: str | None = None,
+        approved_by: str | None = None,
+        result_summary: str | None = None,
+        error_text: str | None = None,
+        duration_ms: int | None = None,
+        audit_id: str | None = None,
+    ) -> AuditRecord:
+        """Insert a tool policy evaluation and execution record into audit_log."""
+        aid = audit_id or str(uuid.uuid4())
+        args_json = _serialize_json_arg(arguments)
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log (
+                    id, session_id, tool_name, arguments_json, policy_tier, decision,
+                    dry_run_preview, approval_status, approved_by, result_summary,
+                    error_text, duration_ms, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    aid,
+                    session_id,
+                    tool_name,
+                    args_json,
+                    policy_tier,
+                    decision,
+                    dry_run_preview,
+                    approval_status,
+                    approved_by,
+                    result_summary,
+                    error_text,
+                    duration_ms,
+                    now,
+                ),
+            )
+        return AuditRecord(
+            id=aid,
+            session_id=session_id,
+            tool_name=tool_name,
+            arguments_json=args_json,
+            policy_tier=policy_tier,
+            decision=decision,
+            dry_run_preview=dry_run_preview,
+            approval_status=approval_status,
+            approved_by=approved_by,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=duration_ms,
+            created_at=now,
+        )
+
+    def update_audit_result(
+        self,
+        audit_id: str,
+        *,
+        approval_status: str | None = None,
+        approved_by: str | None = None,
+        result_summary: str | None = None,
+        error_text: str | None = None,
+        duration_ms: int | None = None,
+    ) -> AuditRecord:
+        """Update execution or approval outcome fields on an existing audit_log entry."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if approval_status is not None:
+            updates.append("approval_status = ?")
+            params.append(approval_status)
+        if approved_by is not None:
+            updates.append("approved_by = ?")
+            params.append(approved_by)
+        if result_summary is not None:
+            updates.append("result_summary = ?")
+            params.append(result_summary)
+        if error_text is not None:
+            updates.append("error_text = ?")
+            params.append(error_text)
+        if duration_ms is not None:
+            updates.append("duration_ms = ?")
+            params.append(duration_ms)
+
+        with self._conn:
+            if updates:
+                params.append(audit_id)
+                cur = self._conn.execute(
+                    f"UPDATE audit_log SET {', '.join(updates)} WHERE id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(f"Audit entry not found: {audit_id!r}")
+            row = self._conn.execute(
+                """
+                SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
+                       dry_run_preview, approval_status, approved_by, result_summary,
+                       error_text, duration_ms, created_at
+                FROM audit_log
+                WHERE id = ?
+                """,
+                (audit_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Audit entry not found: {audit_id!r}")
+        return self._row_to_audit(row)
+
+    def list_audit_events(
+        self,
+        *,
+        session_id: str | None = None,
+        limit: int = 100,
+    ) -> list[AuditRecord]:
+        """List audit_log entries, optionally filtered by session_id, newest first."""
+        if session_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
+                       dry_run_preview, approval_status, approved_by, result_summary,
+                       error_text, duration_ms, created_at
+                FROM audit_log
+                WHERE session_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
+                       dry_run_preview, approval_status, approved_by, result_summary,
+                       error_text, duration_ms, created_at
+                FROM audit_log
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_audit(row) for row in rows]
+
+    def create_approval(
+        self,
+        *,
+        audit_id: str,
+        tool_name: str,
+        arguments: Mapping[str, Any] | str,
+        policy_tier: str,
+        session_id: str | None = None,
+        dry_run_preview: str | None = None,
+        approval_id: str | None = None,
+    ) -> ApprovalRecord:
+        """Create a pending approval record and mark the linked audit entry pending."""
+        apid = approval_id or str(uuid.uuid4())
+        args_json = _serialize_json_arg(arguments)
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO approvals (
+                    id, audit_id, session_id, tool_name, arguments_json,
+                    policy_tier, dry_run_preview, status, created_at, resolved_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    apid,
+                    audit_id,
+                    session_id,
+                    tool_name,
+                    args_json,
+                    policy_tier,
+                    dry_run_preview,
+                    ApprovalStatus.PENDING.value,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE audit_log SET approval_status = ? WHERE id = ?",
+                (ApprovalStatus.PENDING.value, audit_id),
+            )
+        return ApprovalRecord(
+            id=apid,
+            audit_id=audit_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            arguments_json=args_json,
+            policy_tier=policy_tier,
+            dry_run_preview=dry_run_preview,
+            status=ApprovalStatus.PENDING,
+            created_at=now,
+            resolved_at=None,
+        )
+
+    def resolve_approval(
+        self,
+        approval_id: str,
+        status: ApprovalStatus | str,
+        *,
+        resolved_by: str | None = None,
+    ) -> ApprovalRecord:
+        """Transition a pending approval to approved, denied, or expired and sync audit_log."""
+        target_status = ApprovalStatus(status)
+        if target_status not in _TERMINAL_APPROVAL_STATUSES:
+            raise ValueError(
+                f"Cannot resolve approval to {target_status!r}; "
+                "must be 'approved', 'denied', or 'expired'"
+            )
+        now = _utc_now_iso()
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT id, audit_id, status FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Approval not found: {approval_id!r}")
+            if existing["status"] != ApprovalStatus.PENDING.value:
+                raise ValueError(
+                    f"Approval {approval_id!r} is already {existing['status']!r}; "
+                    "cannot be resolved"
+                )
+            self._conn.execute(
+                "UPDATE approvals SET status = ?, resolved_at = ? WHERE id = ?",
+                (target_status.value, now, approval_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE audit_log
+                SET approval_status = ?, approved_by = COALESCE(?, approved_by)
+                WHERE id = ?
+                """,
+                (target_status.value, resolved_by, existing["audit_id"]),
+            )
+            row = self._conn.execute(
+                """
+                SELECT id, audit_id, session_id, tool_name, arguments_json,
+                       policy_tier, dry_run_preview, status, created_at, resolved_at
+                FROM approvals
+                WHERE id = ?
+                """,
+                (approval_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_approval(row)
+
+    def list_pending_approvals(
+        self,
+        *,
+        session_id: str | None = None,
+    ) -> list[ApprovalRecord]:
+        """List all pending approvals in chronological order."""
+        if session_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT id, audit_id, session_id, tool_name, arguments_json,
+                       policy_tier, dry_run_preview, status, created_at, resolved_at
+                FROM approvals
+                WHERE status = ? AND session_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (ApprovalStatus.PENDING.value, session_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, audit_id, session_id, tool_name, arguments_json,
+                       policy_tier, dry_run_preview, status, created_at, resolved_at
+                FROM approvals
+                WHERE status = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (ApprovalStatus.PENDING.value,),
+            ).fetchall()
+        return [self._row_to_approval(row) for row in rows]

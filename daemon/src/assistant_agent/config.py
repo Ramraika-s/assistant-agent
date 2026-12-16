@@ -1,0 +1,139 @@
+"""Configuration models and localhost-only invariants for assistant-agent."""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ALLOWED_DAEMON_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+class ModelProfile(BaseModel):
+    """Sampling and reasoning configuration for a local llama-swap model profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str
+    temperature: float = Field(default=1.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    top_k: int = Field(default=0, ge=0)
+    min_p: float = Field(default=0.0, ge=0.0, le=1.0)
+    repeat_penalty: float = Field(default=1.0, ge=0.0)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    enable_thinking: bool | None = None
+
+
+def default_model_profiles() -> dict[str, ModelProfile]:
+    """Return the built-in sampling presets verified in Phase 1."""
+    return {
+        "primary": ModelProfile(
+            model="primary",
+            temperature=1.0,
+            top_p=1.0,
+            top_k=0,
+            min_p=0.0,
+            repeat_penalty=1.0,
+            presence_penalty=0.0,
+            reasoning_effort="low",
+        ),
+        "primary_deep": ModelProfile(
+            model="primary",
+            temperature=1.0,
+            top_p=1.0,
+            top_k=0,
+            min_p=0.0,
+            repeat_penalty=1.0,
+            presence_penalty=0.0,
+            reasoning_effort="medium",
+        ),
+        "fast": ModelProfile(
+            model="fast",
+            temperature=1.0,
+            top_p=0.95,
+            top_k=20,
+            min_p=0.0,
+            repeat_penalty=1.0,
+            presence_penalty=0.0,
+            enable_thinking=False,
+        ),
+        "vision": ModelProfile(
+            model="vision",
+            temperature=0.7,
+            top_p=0.8,
+            top_k=20,
+            min_p=0.0,
+            repeat_penalty=1.0,
+            presence_penalty=1.5,
+            enable_thinking=False,
+        ),
+    }
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    """Return True if hostname is localhost or a loopback IP literal."""
+    normalized = hostname.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+class DaemonConfig(BaseModel):
+    """Top-level configuration for the local-first assistant-agent daemon."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daemon_host: str = "127.0.0.1"
+    daemon_port: int = Field(default=8787, ge=1, le=65535)
+    llm_base_url: str = "http://127.0.0.1:8080/v1"
+    db_path: Path = Path("runtime/assistant_agent.db")
+    default_profile: str = "primary"
+    model_profiles: dict[str, ModelProfile] = Field(default_factory=default_model_profiles)
+
+    @field_validator("daemon_host")
+    @classmethod
+    def _validate_daemon_host(cls, value: str) -> str:
+        host = value.strip()
+        if host not in ALLOWED_DAEMON_HOSTS:
+            raise ValueError(
+                f"daemon_host must be '127.0.0.1' or '::1' (got {value!r}); "
+                "binding to 0.0.0.0 or external interfaces is forbidden"
+            )
+        return host
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _validate_llm_base_url(cls, value: str) -> str:
+        parsed = urlparse(value.strip())
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError(f"llm_base_url must use http or https scheme (got {value!r})")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("llm_base_url must not contain embedded credentials")
+        if not parsed.hostname or not _is_loopback_hostname(parsed.hostname):
+            raise ValueError(
+                f"llm_base_url must target a loopback address (got {value!r}); "
+                "external or cloud LLM endpoints are forbidden"
+            )
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _validate_default_profile(self) -> DaemonConfig:
+        if self.default_profile not in self.model_profiles:
+            raise ValueError(
+                f"default_profile {self.default_profile!r} is not defined in model_profiles"
+            )
+        return self
+
+    def get_profile(self, name: str | None = None) -> ModelProfile:
+        """Return the named model profile, or the configured default profile."""
+        key = self.default_profile if name is None else name
+        if key not in self.model_profiles:
+            raise KeyError(f"Unknown model profile: {key!r}")
+        return self.model_profiles[key]

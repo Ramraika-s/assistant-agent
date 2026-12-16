@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
-| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Pending | — |
+| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | In Progress | Task 2.1 complete: daemon config, SQLite WAL storage, deterministic policy gatekeeper |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
@@ -98,3 +98,15 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
   - Check 3 (`vision` / `Qwen3.5-9B + mmproj`): PASS (`21.32s`)
   - Check 4 (`embed` / `nomic-embed-text-v1.5`): PASS (`1.29s`)
 - **Lifecycle Verification:** `systemctl --user restart` -> `active`; `systemctl --user stop` -> `no llama-server running` (`pgrep -a llama-server` empty); `systemctl --user enable --now assistant-agent-llm.service` -> `enabled` and `active (running)`.
+
+---
+
+## Phase 2 — Core Daemon, Policy Engine & MCP Tooling
+
+### Core Daemon Foundation (Task 2.1)
+
+- **Package & Environment (`daemon/pyproject.toml`, `daemon/uv.lock`):** Python 3.13+ package (`assistant-agent`, `hatchling` build backend) with minimal Task 2.1 dependencies (`pydantic>=2.10` runtime; `pytest`, `ruff` dev).
+- **Config (`daemon/src/assistant_agent/config.py`):** `ModelProfile` and `DaemonConfig` enforcing strict loopback-only `daemon_host` (`127.0.0.1` / `::1`) and `llm_base_url` (rejects `0.0.0.0`, external hosts, embedded credentials, and cloud endpoints), with Phase 1 sampling presets (`primary`, `primary_deep`, `fast`, `vision`).
+- **SQLite WAL Storage (`daemon/src/assistant_agent/storage/db.py`):** Stdlib `sqlite3` with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=5000`, idempotent schema migrations (`sessions`, `messages`, `audit_log`, `approvals`), and typed CRUD/audit/approval helpers.
+- **Deterministic Policy Gatekeeper (`daemon/src/assistant_agent/policy/engine.py`):** Fail-closed `PolicyEngine` with Tier 0 (`AUTO_ALLOW`), Tier 1 (`REQUIRE_APPROVAL` + dry-run), Tier 2 (`REQUIRE_APPROVAL_AND_PKEXEC`), hard-deny argument guards (`sudo`, `setenforce`, `rm -rf /`, `mkfs`, `dd of=/dev/`, X11 tools, `0.0.0.0`, null bytes), and `Path.resolve()` allowlist enforcement.
+- **Verification:** `uv run ruff check . && uv run ruff format --check .` and `uv run pytest -v` passed on `daemon/`.
