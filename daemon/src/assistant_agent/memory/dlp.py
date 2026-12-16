@@ -31,6 +31,29 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Google API key",
     ),
     (
+        re.compile(r"\bya29\.[A-Za-z0-9._-]+"),
+        "Google OAuth access token",
+    ),
+    (
+        re.compile(r"\b1//[A-Za-z0-9._-]{16,}"),
+        "Google OAuth refresh token",
+    ),
+    (
+        re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{8,}"),
+        "Google OAuth client secret",
+    ),
+    (
+        re.compile(
+            r'"(?:access_token|refresh_token|client_secret|id_token)"\s*:\s*"[^"]+"',
+            re.IGNORECASE,
+        ),
+        "OAuth JSON credential field",
+    ),
+    (
+        re.compile(r"(?:[^\s'\"]*[/\\])?runtime[/\\]credentials(?:[/\\][^\s'\"]*)?"),
+        "runtime credentials path",
+    ),
+    (
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
         "AWS access key ID",
     ),

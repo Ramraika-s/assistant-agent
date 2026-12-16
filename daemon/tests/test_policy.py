@@ -848,4 +848,57 @@ def test_tier3_external_send_tools_require_kill_switch_and_pin(tool_name: str) -
     assert ev_ready.decision is PolicyDecision.REQUIRE_APPROVAL
     assert ev_ready.requires_dry_run is True
     assert ev_ready.requires_pkexec is False
+    # Assert Replay -> 409 or already tested; also verify all google.* Tier 0 & Tier 1 rules.
     assert ev_ready.requires_send_pin is True
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "google.gmail_list",
+        "google.gmail_read",
+        "google.calendar_list_events",
+        "google.drive_list",
+        "google.drive_read",
+    ],
+)
+def test_google_read_tools_are_tier_0_auto_allow(tool_name: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, {"query": "test"})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False
+    assert ev.requires_send_pin is False
+
+
+def test_google_gmail_create_draft_is_tier_1_approval_without_send_pin() -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(
+        "google.gmail_create_draft",
+        {"to": "alice@example.com", "subject": "Draft", "body": "Hello"},
+    )
+    assert ev.tier is PolicyTier.TIER_1_LOCAL_WRITE
+    assert ev.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert ev.requires_dry_run is True
+    assert ev.tool_supports_dry_run is True
+    assert ev.requires_pkexec is False
+    assert ev.requires_send_pin is False
+
+
+def test_files_rag_hard_denies_runtime_credentials_directory(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    creds_dir = repo / "runtime" / "credentials"
+    creds_dir.mkdir(parents=True)
+    token_file = creds_dir / "google_token.json"
+    token_file.write_text("{}", encoding="utf-8")
+
+    engine = PolicyEngine(home_dir=tmp_path, repo_root=repo)
+    for tool_name, arg_key, target in (
+        ("files_rag.read_file", "path", str(token_file)),
+        ("files_rag.list_directory", "path", str(creds_dir)),
+        ("files_rag.search_files", "directory", str(creds_dir)),
+    ):
+        ev = engine.evaluate(tool_name, {arg_key: target})
+        assert ev.decision is PolicyDecision.DENY
+        assert "credentials" in ev.reason.lower()

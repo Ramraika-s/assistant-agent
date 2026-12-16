@@ -516,6 +516,44 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Read extracted Markdown text or image metadata for a file in the data/ vault.",
         requires_dry_run=False,
     ),
+    # Phase 9: Google Workspace (Opt-in — Tier 0 Read-Only, Tier 1 Draft, Tier 3 External)
+    ToolPolicyRule(
+        tool_name="google.gmail_list",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List Gmail messages with untrusted content wrapped.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.gmail_read",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read a Gmail message (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.calendar_list_events",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List Google Calendar events (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.drive_list",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List Google Drive files (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.drive_read",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read or export a Google Drive document/text file (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.gmail_create_draft",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Create a Gmail draft without sending (requires dry-run preview and approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
     # Phase 9: External Send / Write (Tier 3 — Kill-Switch + Approval + SHA-256 + Send PIN)
     ToolPolicyRule(
         tool_name="google.gmail_send",
@@ -838,6 +876,13 @@ def _classify_files_rag_path(
         return (
             _PathSensitivity.HARD_DENY,
             "Hard-denied project runtime SearXNG secrets directory.",
+            resolved,
+        )
+    credentials_dir = runtime_dir / "credentials"
+    if resolved == credentials_dir or resolved.is_relative_to(credentials_dir):
+        return (
+            _PathSensitivity.HARD_DENY,
+            "Hard-denied project runtime credentials directory.",
             resolved,
         )
     if resolved.parent == runtime_dir and resolved.name.startswith("assistant_agent.db"):

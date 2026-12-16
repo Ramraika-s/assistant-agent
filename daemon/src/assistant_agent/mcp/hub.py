@@ -44,6 +44,7 @@ class MCPServerSpec:
     args: tuple[str, ...]
     cwd: Path | None = None
     inherit_env: bool = True
+    extra_env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,10 +70,15 @@ def find_repo_root() -> Path:
     return candidate
 
 
-def default_server_specs(repo_root: Path | None = None) -> tuple[MCPServerSpec, ...]:
-    """Return the default Phase 3 local stdio MCP server specs."""
+def default_server_specs(
+    repo_root: Path | None = None,
+    *,
+    google_credentials_dir: Path | str | None = None,
+    google_mcp_enabled: bool = False,
+) -> tuple[MCPServerSpec, ...]:
+    """Return the default local stdio MCP server specs plus opt-in connectors."""
     root = repo_root if repo_root is not None else find_repo_root()
-    return (
+    specs: list[MCPServerSpec] = [
         MCPServerSpec(
             name="fedora_sys",
             command=str(root / "mcp_servers" / "fedora_sys" / ".venv" / "bin" / "python"),
@@ -111,7 +117,27 @@ def default_server_specs(repo_root: Path | None = None) -> tuple[MCPServerSpec, 
             cwd=root / "mcp_servers" / "kde_wayland",
             inherit_env=True,
         ),
+    ]
+
+    raw_creds = (
+        Path(google_credentials_dir)
+        if google_credentials_dir is not None
+        else Path("runtime/credentials")
     )
+    creds_dir = (raw_creds if raw_creds.is_absolute() else (root / raw_creds)).resolve(strict=False)
+    if google_mcp_enabled or (creds_dir / "google_token.json").is_file():
+        specs.append(
+            MCPServerSpec(
+                name="google",
+                command=str(root / "daemon" / ".venv" / "bin" / "python"),
+                args=("-m", "mcp_servers.google_workspace.server"),
+                cwd=root,
+                inherit_env=True,
+                extra_env=(("GOOGLE_CREDENTIALS_DIR", str(creds_dir)),),
+            )
+        )
+
+    return tuple(specs)
 
 
 class MCPHub:
@@ -133,11 +159,15 @@ class MCPHub:
         stack = AsyncExitStack()
         try:
             for spec in self._specs:
+                env = dict(os.environ) if spec.inherit_env else None
+                if spec.extra_env:
+                    env = dict(env or {})
+                    env.update(spec.extra_env)
                 params = StdioServerParameters(
                     command=spec.command,
                     args=list(spec.args),
                     cwd=str(spec.cwd) if spec.cwd is not None else None,
-                    env=dict(os.environ) if spec.inherit_env else None,
+                    env=env,
                 )
                 read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))

@@ -165,6 +165,8 @@ class DaemonConfig(BaseModel):
     db_path: Path = Path("runtime/assistant_agent.db")
     token_path: Path = Path("runtime/daemon.token")
     uploads_dir: Path = Path("runtime/uploads")
+    google_credentials_dir: Path = Path("runtime/credentials")
+    google_mcp_enabled: bool = False
     skills_dir: Path = Path("skills")
     data_dir: Path = Path("data")
     default_profile: str = "primary"
