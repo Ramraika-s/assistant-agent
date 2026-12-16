@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -8,8 +8,11 @@ import type {
   AuditJobResponse,
   BackupItemResponse,
   CleanupResponse,
+  DataFileItemResponse,
   OpsDoctorResponse,
   OpsStatusResponse,
+  WorkspaceAttachmentResponse,
+  WorkspaceRepoResponse,
 } from "../src/types";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -387,5 +390,250 @@ describe("OperationsView (Task 7.2)", () => {
     await user.selectOptions(screen.getByLabelText("Service"), "llm");
     expect(await screen.findByText(/host llm\[1\]: healthy/)).toBeInTheDocument();
     expect(requestedLogUrls.some((u) => u.includes("/ops/logs/llm?lines=50"))).toBe(true);
+  });
+
+  it("manages personal data/ vault (upload, filter, reindex, 2-step delete) and workspace attachments/clones (unshallow, tree, 2-step delete)", async () => {
+    const user = userEvent.setup();
+
+    let vaultFiles: DataFileItemResponse[] = [
+      {
+        rel_path: "pdfs/guide.pdf",
+        category: "pdfs",
+        file_type: "pdf",
+        is_image: false,
+        size_bytes: 2048,
+        mtime_ns: 1000,
+        sha256: "abc123",
+        chunk_count: 3,
+        char_count: 1500,
+        metadata: { page_count: 2 },
+        parse_error: null,
+        indexed_at: "2026-12-16T12:00:00Z",
+      },
+    ];
+    let wsAttachments: WorkspaceAttachmentResponse[] = [
+      {
+        id: "att-ops-1",
+        session_id: "sess-1",
+        session_title: "Debug Session",
+        filename: "trace.log",
+        rel_path: "sess-1/trace.log",
+        abs_path: "/tmp/runtime/workspace/attachments/sess-1/trace.log",
+        file_type: "log",
+        is_image: false,
+        size_bytes: 512,
+        char_count: 512,
+        extracted_preview: "log",
+        parse_error: null,
+        created_at: "2026-12-16T12:01:00Z",
+      },
+    ];
+    let wsRepos: WorkspaceRepoResponse[] = [
+      {
+        id: "repo-ops-1",
+        owner: "octocat",
+        repo: "hello-world",
+        slug: "octocat__hello-world",
+        repo_url: "https://github.com/octocat/hello-world.git",
+        local_path: "/tmp/runtime/workspace/repos/octocat__hello-world",
+        branch: "main",
+        is_full_clone: false,
+        used_private_auth: false,
+        file_count: 2,
+        dir_count: 1,
+        size_bytes: 4096,
+        tree_text: "src/\n  app.py\nREADME.md",
+        tree_truncated: false,
+        linked_session_ids: ["sess-1"],
+        created_at: "2026-12-16T12:02:00Z",
+        updated_at: "2026-12-16T12:02:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith("/ops/status") && method === "GET") {
+        return jsonResponse({
+          ok: true,
+          runtime_dir: "/tmp/runtime",
+          databases: {},
+          directories: {},
+          backups_summary: { count: 0, latest_backup: null, latest_backup_utc: null },
+          backups: [],
+          daemon_token: { exists: true, mode: "0600" },
+          audit_running: false,
+        } satisfies OpsStatusResponse);
+      }
+      if (url.endsWith("/ops/backups") && method === "GET") {
+        return jsonResponse({ ok: true, count: 0, backups: [] });
+      }
+      if (url.includes("/ops/cleanup/preview") && method === "GET") {
+        return jsonResponse({
+          ok: true,
+          dry_run: true,
+          days: 7,
+          count: 0,
+          reclaimed_bytes: 0,
+          items: [],
+          summary_by_category: {},
+          protected_paths: [],
+          skipped_referenced_uploads: 0,
+          db_stats: {},
+        });
+      }
+      if (url.endsWith("/ops/audit/status") && method === "GET") {
+        return jsonResponse({
+          status: "idle",
+          job_id: null,
+          started_at: null,
+          finished_at: null,
+          duration_ms: null,
+          exit_code: null,
+          output_lines: [],
+        });
+      }
+      if (url.includes("/ops/logs/") && method === "GET") {
+        return jsonResponse({
+          service: "daemon",
+          unit: "assistant-agent-daemon.service",
+          lines: 50,
+          log_text: "ok",
+        });
+      }
+      if (url.endsWith("/data/files") && method === "GET") {
+        return jsonResponse({
+          data_dir: "data",
+          total: vaultFiles.length,
+          total_bytes: vaultFiles.reduce((a, b) => a + b.size_bytes, 0),
+          counts_by_category: { pdfs: vaultFiles.length },
+          files: vaultFiles,
+        });
+      }
+      if (url.endsWith("/data/reindex") && method === "POST") {
+        return jsonResponse({
+          data_dir: "data",
+          indexed: 1,
+          skipped: 0,
+          removed: 0,
+          errors: 0,
+          total: vaultFiles.length,
+          total_bytes: vaultFiles.reduce((a, b) => a + b.size_bytes, 0),
+          counts_by_category: { pdfs: vaultFiles.length },
+          files: vaultFiles,
+        });
+      }
+      if (url.endsWith("/data/upload") && method === "POST") {
+        const added: DataFileItemResponse = {
+          rel_path: "docs/notes.md",
+          category: "docs",
+          file_type: "md",
+          is_image: false,
+          size_bytes: 128,
+          mtime_ns: 2000,
+          sha256: "def456",
+          chunk_count: 1,
+          char_count: 80,
+          metadata: {},
+          parse_error: null,
+          indexed_at: "2026-12-16T12:03:00Z",
+        };
+        vaultFiles = [...vaultFiles, added];
+        return jsonResponse(added, 201);
+      }
+      if (url.includes("/data/files/") && method === "DELETE") {
+        const rel = decodeURIComponent(url.split("/data/files/")[1] ?? "");
+        vaultFiles = vaultFiles.filter((f) => f.rel_path !== rel);
+        return jsonResponse({ deleted: true, rel_path: rel });
+      }
+      if (url.endsWith("/workspace/attachments") && method === "GET") {
+        return jsonResponse({
+          attachments: wsAttachments,
+          total: wsAttachments.length,
+          total_bytes: wsAttachments.reduce((a, b) => a + b.size_bytes, 0),
+        });
+      }
+      if (url.includes("/workspace/attachments/") && method === "DELETE") {
+        const id = url.split("/").pop() ?? "";
+        const found = wsAttachments.find((a) => a.id === id);
+        wsAttachments = wsAttachments.filter((a) => a.id !== id);
+        return jsonResponse({
+          deleted: true,
+          attachment_id: id,
+          session_id: found?.session_id ?? "sess-1",
+          filename: found?.filename ?? "trace.log",
+        });
+      }
+      if (url.endsWith("/workspace/repos") && method === "GET") {
+        return jsonResponse({
+          repos: wsRepos,
+          total: wsRepos.length,
+          total_bytes: wsRepos.reduce((a, b) => a + b.size_bytes, 0),
+        });
+      }
+      if (url.endsWith("/workspace/repos/repo-ops-1/unshallow") && method === "POST") {
+        wsRepos = wsRepos.map((r) => ({ ...r, is_full_clone: true }));
+        return jsonResponse(wsRepos[0]);
+      }
+      if (url.endsWith("/workspace/repos/repo-ops-1") && method === "DELETE") {
+        wsRepos = [];
+        return jsonResponse({
+          deleted: true,
+          repo_id: "repo-ops-1",
+          slug: "octocat__hello-world",
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ops-vault-tok");
+    const { container } = render(<OperationsView client={client} />);
+
+    expect(await screen.findByText("pdfs/guide.pdf")).toBeInTheDocument();
+    expect(await screen.findByText("trace.log")).toBeInTheDocument();
+    expect(await screen.findByText("octocat/hello-world")).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    // Vault upload, reindex, search filter, and 2-step delete
+    const vaultSection = screen.getByRole("region", { name: "Personal Data Knowledge Vault" });
+    await user.selectOptions(within(vaultSection).getByLabelText("Folder"), "docs");
+    const uploadInput = document.getElementById("ops-data-upload-input") as HTMLInputElement;
+    await user.upload(uploadInput, new File(["# Notes"], "notes.md", { type: "text/markdown" }));
+    await user.click(within(vaultSection).getByRole("button", { name: "Upload to Vault" }));
+    expect(await within(vaultSection).findByText("docs/notes.md")).toBeInTheDocument();
+
+    await user.click(within(vaultSection).getByRole("button", { name: "Reindex Vault" }));
+    expect(await within(vaultSection).findByText(/Reindexed vault:/i)).toBeInTheDocument();
+
+    await user.type(within(vaultSection).getByLabelText("Filter vault"), "notes");
+    expect(within(vaultSection).queryByText("pdfs/guide.pdf")).not.toBeInTheDocument();
+    expect(within(vaultSection).getByText("docs/notes.md")).toBeInTheDocument();
+
+    await user.click(within(vaultSection).getByRole("button", { name: "Delete" }));
+    await user.click(within(vaultSection).getByRole("button", { name: "Confirm" }));
+    expect(await within(vaultSection).findByText(/Deleted docs\/notes\.md/i)).toBeInTheDocument();
+
+    // Workspace attachments 2-step delete + Cloned repos tree, unshallow, 2-step delete
+    const wsSection = screen.getByRole("region", {
+      name: "Workspace Attachments and Cloned Repositories",
+    });
+    await user.click(within(wsSection).getByRole("button", { name: "File Tree" }));
+    expect(await within(wsSection).findByText(/app\.py/)).toBeInTheDocument();
+
+    await user.click(within(wsSection).getByRole("button", { name: "Upgrade to Full Clone" }));
+    expect(await within(wsSection).findByText("full")).toBeInTheDocument();
+
+    await user.click(within(wsSection).getByRole("button", { name: "Delete" }));
+    await user.click(within(wsSection).getByRole("button", { name: "Confirm" }));
+    expect(
+      await within(wsSection).findByText(/Deleted workspace attachment trace\.log/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(wsSection).getByRole("button", { name: "Delete Clone" }));
+    await user.click(within(wsSection).getByRole("button", { name: "Confirm" }));
+    expect(
+      await within(wsSection).findByText(/Deleted cloned repository octocat__hello-world/i),
+    ).toBeInTheDocument();
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { DaemonApiClient, DaemonApiError } from "../lib/api";
 import type {
@@ -6,12 +6,15 @@ import type {
   BackupItemResponse,
   CleanupResponse,
   CreateBackupResponse,
+  DataFilesListResponse,
   OpsDoctorResponse,
   OpsServiceName,
   OpsStatusResponse,
   ServiceLogsResponse,
   SqliteCheckpointResponse,
   VerifyBackupResponse,
+  WorkspaceAttachmentResponse,
+  WorkspaceRepoResponse,
 } from "../types";
 
 interface OperationsViewProps {
@@ -171,6 +174,34 @@ export function OperationsView({ client }: OperationsViewProps) {
   const [logsError, setLogsError] = useState<string | null>(null);
   const [logsCopied, setLogsCopied] = useState(false);
 
+  // 7. Personal data/ Vault state
+  const [dataVault, setDataVault] = useState<DataFilesListResponse | null>(null);
+  const [dataLoading, setDataLoading] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [dataBanner, setDataBanner] = useState<string | null>(null);
+  const [dataSearch, setDataSearch] = useState("");
+  const [dataUploadFolder, setDataUploadFolder] = useState("files");
+  const [dataUploading, setDataUploading] = useState(false);
+  const [dataReindexing, setDataReindexing] = useState(false);
+  const [confirmDeleteDataPath, setConfirmDeleteDataPath] = useState<string | null>(null);
+  const [deletingDataPath, setDeletingDataPath] = useState<string | null>(null);
+  const dataUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 8. Workspace Attachments & Cloned Repositories state
+  const [wsAttachments, setWsAttachments] = useState<WorkspaceAttachmentResponse[]>([]);
+  const [wsAttachmentsBytes, setWsAttachmentsBytes] = useState(0);
+  const [wsRepos, setWsRepos] = useState<WorkspaceRepoResponse[]>([]);
+  const [wsReposBytes, setWsReposBytes] = useState(0);
+  const [wsLoading, setWsLoading] = useState(false);
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [wsBanner, setWsBanner] = useState<string | null>(null);
+  const [confirmDeleteWsAttId, setConfirmDeleteWsAttId] = useState<string | null>(null);
+  const [deletingWsAttId, setDeletingWsAttId] = useState<string | null>(null);
+  const [expandedOpsRepoId, setExpandedOpsRepoId] = useState<string | null>(null);
+  const [unshallowingRepoId, setUnshallowingRepoId] = useState<string | null>(null);
+  const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
+  const [deletingRepoId, setDeletingRepoId] = useState<string | null>(null);
+
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
     setStatusError(null);
@@ -241,12 +272,62 @@ export function OperationsView({ client }: OperationsViewProps) {
     [client],
   );
 
+  const loadDataVault = useCallback(async () => {
+    setDataLoading(true);
+    setDataError(null);
+    try {
+      const res = await client.listDataFiles();
+      setDataVault(res);
+    } catch (err) {
+      if (err instanceof DaemonApiError && err.status === 404) {
+        setDataVault(null);
+      } else {
+        setDataError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setDataLoading(false);
+    }
+  }, [client]);
+
+  const loadWorkspaceAssets = useCallback(async () => {
+    setWsLoading(true);
+    setWsError(null);
+    try {
+      const [attsRes, reposRes] = await Promise.all([
+        client.listWorkspaceAttachments(),
+        client.listWorkspaceRepos(),
+      ]);
+      setWsAttachments(attsRes.attachments);
+      setWsAttachmentsBytes(attsRes.total_bytes);
+      setWsRepos(reposRes.repos);
+      setWsReposBytes(reposRes.total_bytes);
+    } catch (err) {
+      if (err instanceof DaemonApiError && err.status === 404) {
+        setWsAttachments([]);
+        setWsRepos([]);
+      } else {
+        setWsError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setWsLoading(false);
+    }
+  }, [client]);
+
   useEffect(() => {
     void loadStatus();
     void loadBackups();
     void loadCleanupPreview(7);
     void loadAuditStatus();
-  }, [loadAuditStatus, loadBackups, loadCleanupPreview, loadStatus]);
+    void loadDataVault();
+    void loadWorkspaceAssets();
+  }, [
+    loadAuditStatus,
+    loadBackups,
+    loadCleanupPreview,
+    loadDataVault,
+    loadStatus,
+    loadWorkspaceAssets,
+  ]);
 
   useEffect(() => {
     void loadLogs(logService, logLines);
@@ -405,6 +486,127 @@ export function OperationsView({ client }: OperationsViewProps) {
     }
   };
 
+  const handleReindexVault = async () => {
+    setDataReindexing(true);
+    setDataError(null);
+    setDataBanner(null);
+    try {
+      const res = await client.reindexDataVault();
+      setDataVault({
+        data_dir: res.data_dir,
+        total: res.total,
+        total_bytes: res.total_bytes,
+        counts_by_category: res.counts_by_category,
+        files: res.files,
+      });
+      setDataBanner(
+        `Reindexed vault: ${res.indexed} indexed, ${res.removed} pruned, ${res.errors} error(s).`,
+      );
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDataReindexing(false);
+    }
+  };
+
+  const handleUploadVaultFile = async () => {
+    const file = dataUploadInputRef.current?.files?.[0];
+    if (!file) {
+      setDataError("Select a file to upload to the data/ vault.");
+      return;
+    }
+    setDataUploading(true);
+    setDataError(null);
+    setDataBanner(null);
+    try {
+      const uploaded = await client.uploadDataFile(file, dataUploadFolder);
+      if (dataUploadInputRef.current) {
+        dataUploadInputRef.current.value = "";
+      }
+      setDataBanner(`Uploaded ${uploaded.rel_path} (${uploaded.chunk_count} chunk(s)).`);
+      await loadDataVault();
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDataUploading(false);
+    }
+  };
+
+  const handleDeleteVaultFile = async (relPath: string) => {
+    setDeletingDataPath(relPath);
+    setDataError(null);
+    setDataBanner(null);
+    try {
+      await client.deleteDataFile(relPath);
+      setConfirmDeleteDataPath(null);
+      setDataBanner(`Deleted ${relPath} from data/ vault.`);
+      await loadDataVault();
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingDataPath(null);
+    }
+  };
+
+  const handleDeleteWsAttachment = async (attachmentId: string) => {
+    setDeletingWsAttId(attachmentId);
+    setWsError(null);
+    setWsBanner(null);
+    try {
+      const res = await client.deleteWorkspaceAttachment(attachmentId);
+      setConfirmDeleteWsAttId(null);
+      setWsBanner(`Deleted workspace attachment ${res.filename}.`);
+      await Promise.all([loadWorkspaceAssets(), loadStatus()]);
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingWsAttId(null);
+    }
+  };
+
+  const handleUnshallowOpsRepo = async (repoId: string) => {
+    setUnshallowingRepoId(repoId);
+    setWsError(null);
+    setWsBanner(null);
+    try {
+      const res = await client.unshallowWorkspaceRepo(repoId);
+      setWsBanner(`Upgraded ${res.owner}/${res.repo} to full clone.`);
+      await Promise.all([loadWorkspaceAssets(), loadStatus()]);
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnshallowingRepoId(null);
+    }
+  };
+
+  const handleDeleteOpsRepo = async (repoId: string) => {
+    setDeletingRepoId(repoId);
+    setWsError(null);
+    setWsBanner(null);
+    try {
+      const res = await client.deleteWorkspaceRepo(repoId);
+      setConfirmDeleteRepoId(null);
+      setWsBanner(`Deleted cloned repository ${res.slug}.`);
+      await Promise.all([loadWorkspaceAssets(), loadStatus()]);
+    } catch (err) {
+      setWsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingRepoId(null);
+    }
+  };
+
+  const vaultFiles = dataVault?.files ?? [];
+  const filteredVaultFiles = dataSearch.trim()
+    ? vaultFiles.filter((f) => {
+        const q = dataSearch.trim().toLowerCase();
+        return (
+          f.rel_path.toLowerCase().includes(q) ||
+          f.category.toLowerCase().includes(q) ||
+          f.file_type.toLowerCase().includes(q)
+        );
+      })
+    : vaultFiles;
+
   const cleanupItems = cleanupPreview?.items ?? [];
   const cleanupCategories = Object.entries(cleanupPreview?.summary_by_category ?? {});
 
@@ -426,6 +628,8 @@ export function OperationsView({ client }: OperationsViewProps) {
               void loadStatus();
               void loadBackups();
               void loadCleanupPreview(cleanupDays);
+              void loadDataVault();
+              void loadWorkspaceAssets();
             }}
           >
             Refresh All
@@ -1068,6 +1272,376 @@ export function OperationsView({ client }: OperationsViewProps) {
               ? "Loading journalctl logs..."
               : "(No log lines returned for this unit.)"}
         </pre>
+      </section>
+
+      {/* 7. Personal data/ Knowledge Vault */}
+      <section className="panel-card" aria-label="Personal Data Knowledge Vault">
+        <div className="panel-header-row">
+          <div>
+            <h2 className="panel-title">Personal data/ Knowledge Vault</h2>
+            <p className="muted-note">
+              Hot-indexed files in <code>{dataVault?.data_dir ?? "data"}</code> searchable via{" "}
+              <code>data.*</code> tools (hybrid FTS5 + local embeddings).
+            </p>
+          </div>
+          <div className="form-actions">
+            {dataVault && (
+              <>
+                <span className="pill pill-neutral">{dataVault.total} files</span>
+                <span className="pill pill-neutral">{formatBytes(dataVault.total_bytes)}</span>
+                {Object.entries(dataVault.counts_by_category).map(([cat, count]) => (
+                  <span key={cat} className="pill pill-ok">
+                    {cat}: {count}
+                  </span>
+                ))}
+              </>
+            )}
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => void handleReindexVault()}
+              disabled={dataReindexing || dataLoading}
+            >
+              {dataReindexing ? "Reindexing..." : "Reindex Vault"}
+            </button>
+          </div>
+        </div>
+
+        {dataError && (
+          <div className="status-banner status-err" role="alert">
+            {dataError}
+          </div>
+        )}
+        {dataBanner && (
+          <div className="status-banner status-ok" role="status">
+            {dataBanner}
+          </div>
+        )}
+
+        <div className="ops-vault-upload-bar">
+          <div className="form-field">
+            <label className="field-label" htmlFor="ops-data-folder">
+              Folder
+            </label>
+            <select
+              id="ops-data-folder"
+              name="ops_data_folder"
+              className="select-input"
+              value={dataUploadFolder}
+              onChange={(e) => setDataUploadFolder(e.target.value)}
+              disabled={dataUploading}
+            >
+              <option value="files">files</option>
+              <option value="docs">docs</option>
+              <option value="pdfs">pdfs</option>
+              <option value="images">images</option>
+            </select>
+          </div>
+
+          <div className="form-field ops-vault-file-field">
+            <label className="field-label" htmlFor="ops-data-upload-input">
+              Upload file
+            </label>
+            <input
+              ref={dataUploadInputRef}
+              id="ops-data-upload-input"
+              name="ops_data_upload"
+              type="file"
+              className="text-input"
+              disabled={dataUploading}
+            />
+          </div>
+
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void handleUploadVaultFile()}
+            disabled={dataUploading}
+          >
+            {dataUploading ? "Uploading..." : "Upload to Vault"}
+          </button>
+
+          <div className="form-field ops-vault-search-field">
+            <label className="field-label" htmlFor="ops-data-search">
+              Filter vault
+            </label>
+            <input
+              id="ops-data-search"
+              name="ops_data_search"
+              type="search"
+              className="text-input"
+              placeholder="Filter by path, category, or type..."
+              value={dataSearch}
+              onChange={(e) => setDataSearch(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {dataLoading && !dataVault ? (
+          <p className="muted-note">Loading data/ vault...</p>
+        ) : filteredVaultFiles.length === 0 ? (
+          <p className="muted-note">
+            {vaultFiles.length === 0
+              ? "No user files indexed in data/ yet. Drop files into data/ or upload above."
+              : "No vault files match your filter."}
+          </p>
+        ) : (
+          <div className="ops-asset-list">
+            {filteredVaultFiles.map((f) => {
+              const isConfirming = confirmDeleteDataPath === f.rel_path;
+              const isDeleting = deletingDataPath === f.rel_path;
+              return (
+                <article key={f.rel_path} className="ops-asset-row">
+                  <div className="ops-asset-info">
+                    <code className="tool-name">{f.rel_path}</code>
+                    <div className="ops-metric-meta">
+                      <span className="pill pill-neutral">{f.category}</span>{" "}
+                      <span className="pill pill-neutral">{f.file_type}</span>{" "}
+                      {formatBytes(f.size_bytes)} &middot; {f.chunk_count} chunk(s)
+                      {f.parse_error && (
+                        <>
+                          {" "}
+                          <span className="pill pill-err" title={f.parse_error}>
+                            Parse Error
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="form-actions">
+                    {isConfirming ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-deny btn-xs"
+                          disabled={isDeleting}
+                          onClick={() => void handleDeleteVaultFile(f.rel_path)}
+                        >
+                          {isDeleting ? "Deleting..." : "Confirm"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={isDeleting}
+                          onClick={() => setConfirmDeleteDataPath(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => setConfirmDeleteDataPath(f.rel_path)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 8. Workspace Attachments & Cloned Repositories */}
+      <section
+        className="panel-card"
+        aria-label="Workspace Attachments and Cloned Repositories"
+      >
+        <div className="panel-header-row">
+          <div>
+            <h2 className="panel-title">Workspace Attachments &amp; Cloned Repositories</h2>
+            <p className="muted-note">
+              Inspect and clean up per-session uploaded files and cloned GitHub repositories in{" "}
+              <code>runtime/workspace/</code>.
+            </p>
+          </div>
+          <div className="form-actions">
+            <span className="pill pill-neutral">
+              {wsAttachments.length} attachments ({formatBytes(wsAttachmentsBytes)})
+            </span>
+            <span className="pill pill-neutral">
+              {wsRepos.length} clones ({formatBytes(wsReposBytes)})
+            </span>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void loadWorkspaceAssets()}
+              disabled={wsLoading}
+            >
+              {wsLoading ? "Refreshing..." : "Refresh Workspace"}
+            </button>
+          </div>
+        </div>
+
+        {wsError && (
+          <div className="status-banner status-err" role="alert">
+            {wsError}
+          </div>
+        )}
+        {wsBanner && (
+          <div className="status-banner status-ok" role="status">
+            {wsBanner}
+          </div>
+        )}
+
+        <div className="ops-subblock">
+          <h3 className="ops-subheading">Session Attachments</h3>
+          {wsAttachments.length === 0 ? (
+            <p className="muted-note">No per-session workspace attachments stored.</p>
+          ) : (
+            <div className="ops-asset-list">
+              {wsAttachments.map((att) => {
+                const isConfirming = confirmDeleteWsAttId === att.id;
+                const isDeleting = deletingWsAttId === att.id;
+                return (
+                  <article key={att.id} className="ops-asset-row">
+                    <div className="ops-asset-info">
+                      <strong>{att.filename}</strong>{" "}
+                      <span className="pill pill-neutral">{att.file_type}</span>
+                      {att.parse_error && (
+                        <>
+                          {" "}
+                          <span className="pill pill-err" title={att.parse_error}>
+                            Parse Error
+                          </span>
+                        </>
+                      )}
+                      <div className="ops-metric-meta">
+                        Session: {att.session_title || att.session_id} &middot;{" "}
+                        {formatBytes(att.size_bytes)}
+                      </div>
+                    </div>
+                    <div className="form-actions">
+                      {isConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-deny btn-xs"
+                            disabled={isDeleting}
+                            onClick={() => void handleDeleteWsAttachment(att.id)}
+                          >
+                            {isDeleting ? "Deleting..." : "Confirm"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteWsAttId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => setConfirmDeleteWsAttId(att.id)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="ops-subblock">
+          <h3 className="ops-subheading">Cloned GitHub Repositories</h3>
+          {wsRepos.length === 0 ? (
+            <p className="muted-note">No GitHub repositories cloned into runtime/workspace/repos/.</p>
+          ) : (
+            <div className="ops-asset-list">
+              {wsRepos.map((repo) => {
+                const isTreeOpen = expandedOpsRepoId === repo.id;
+                const isConfirming = confirmDeleteRepoId === repo.id;
+                const isDeleting = deletingRepoId === repo.id;
+                const isUnshallowing = unshallowingRepoId === repo.id;
+                return (
+                  <article key={repo.id} className="ops-repo-card">
+                    <div className="ops-asset-row">
+                      <div className="ops-asset-info">
+                        <code className="tool-name">
+                          {repo.owner}/{repo.repo}
+                        </code>{" "}
+                        <span className={`pill ${repo.is_full_clone ? "pill-ok" : "pill-amber"}`}>
+                          {repo.is_full_clone ? "full" : "shallow"}
+                        </span>{" "}
+                        {repo.branch && <span className="pill pill-neutral">{repo.branch}</span>}
+                        <div className="ops-metric-meta">
+                          {repo.file_count} files &middot; {formatBytes(repo.size_bytes)} &middot;{" "}
+                          {repo.linked_session_ids.length} session(s)
+                        </div>
+                      </div>
+                      <div className="form-actions">
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          aria-expanded={isTreeOpen}
+                          onClick={() =>
+                            setExpandedOpsRepoId((prev) => (prev === repo.id ? null : repo.id))
+                          }
+                        >
+                          {isTreeOpen ? "Hide Tree" : "File Tree"}
+                        </button>
+                        {!repo.is_full_clone && (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={isUnshallowing || isDeleting}
+                            onClick={() => void handleUnshallowOpsRepo(repo.id)}
+                          >
+                            {isUnshallowing ? "Upgrading..." : "Upgrade to Full Clone"}
+                          </button>
+                        )}
+                        {isConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-deny btn-xs"
+                              disabled={isDeleting}
+                              onClick={() => void handleDeleteOpsRepo(repo.id)}
+                            >
+                              {isDeleting ? "Deleting..." : "Confirm"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              disabled={isDeleting}
+                              onClick={() => setConfirmDeleteRepoId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => setConfirmDeleteRepoId(repo.id)}
+                          >
+                            Delete Clone
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {isTreeOpen && (
+                      <div className="workspace-tree-drawer">
+                        <pre className="mono-preview workspace-tree-pre">
+                          {repo.tree_text || "(empty repository)"}
+                        </pre>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
     </main>
   );

@@ -10,6 +10,7 @@ import {
 
 import type {
   ApprovalResponse,
+  CloneWorkspaceRepoRequest,
   CompactionRecord,
   ContextUsage,
   MessageResponse,
@@ -20,8 +21,11 @@ import type {
   UploadImageRequest,
   UploadImageResponse,
   VisionInspectResponse,
+  WorkspaceAttachmentResponse,
+  WorkspaceRepoResponse,
 } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import { GitHubCloneModal } from "./GitHubCloneModal";
 import { PolicyBadge } from "./PolicyBadge";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
@@ -52,6 +56,16 @@ interface ConsoleViewProps {
   onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
   onFetchAttachmentPreview: (urlOrPath: string) => Promise<string>;
+  workspaceAttachments?: WorkspaceAttachmentResponse[];
+  workspaceRepos?: WorkspaceRepoResponse[];
+  onUploadWorkspaceFile?: (file: File) => Promise<void>;
+  onDeleteWorkspaceAttachment?: (attachmentId: string) => Promise<void>;
+  onCloneWorkspaceRepo?: (
+    payload: Omit<CloneWorkspaceRepoRequest, "session_id">,
+  ) => Promise<WorkspaceRepoResponse>;
+  onUnshallowWorkspaceRepo?: (repoId: string) => Promise<void>;
+  onDetachWorkspaceRepo?: (repoId: string) => Promise<void>;
+  onDeleteWorkspaceRepo?: (repoId: string) => Promise<void>;
 }
 
 function readBlobAsBase64(blob: Blob): Promise<string> {
@@ -144,6 +158,13 @@ function formatTokenShort(tokens: number): string {
   return String(tokens);
 }
 
+function formatSizeShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
 function CompactionDivider({ compaction }: { compaction: CompactionRecord }) {
   const [open, setOpen] = useState(false);
   return (
@@ -199,14 +220,54 @@ export function ConsoleView({
   onInspectVision,
   onUploadImage,
   onFetchAttachmentPreview,
+  workspaceAttachments = [],
+  workspaceRepos = [],
+  onUploadWorkspaceFile,
+  onDeleteWorkspaceAttachment,
+  onCloneWorkspaceRepo,
+  onUnshallowWorkspaceRepo,
+  onDetachWorkspaceRepo,
+  onDeleteWorkspaceRepo,
 }: ConsoleViewProps) {
   const [draft, setDraft] = useState("");
   const [visionOpen, setVisionOpen] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [localPathDraft, setLocalPathDraft] = useState("");
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadingWorkspaceFile, setUploadingWorkspaceFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [cloneModalOpen, setCloneModalOpen] = useState(false);
+  const [confirmDeleteAttId, setConfirmDeleteAttId] = useState<string | null>(null);
+  const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
+  const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
+  const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
+  const plusImageInputRef = useRef<HTMLInputElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!plusMenuOpen) {
+      return;
+    }
+    const onDocMouseDown = (event: MouseEvent) => {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(event.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPlusMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onDocKeyDown);
+    };
+  }, [plusMenuOpen]);
 
   const visibleModels = models.filter((m) => !m.hidden_in_selector);
   const activeModel = models.find((m) => m.name === selectedProfile);
@@ -270,6 +331,47 @@ export function ConsoleView({
       return;
     }
     await uploadBlob(file, file.name);
+  };
+
+  const handleWorkspaceFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || !onUploadWorkspaceFile) {
+      return;
+    }
+    setUploadingWorkspaceFile(true);
+    setUploadError(null);
+    try {
+      await onUploadWorkspaceFile(file);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingWorkspaceFile(false);
+    }
+  };
+
+  const handlePlusImageChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    if (supportsVision) {
+      await uploadBlob(file, file.name);
+      return;
+    }
+    if (!onUploadWorkspaceFile) {
+      return;
+    }
+    setUploadingWorkspaceFile(true);
+    setUploadError(null);
+    try {
+      await onUploadWorkspaceFile(file);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingWorkspaceFile(false);
+    }
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -495,6 +597,185 @@ export function ConsoleView({
           void submitDraft();
         }}
       >
+        <label className="sr-only" htmlFor="console-workspace-file-input">
+          Upload workspace file
+        </label>
+        <input
+          ref={workspaceFileInputRef}
+          id="console-workspace-file-input"
+          name="workspace_file"
+          type="file"
+          accept=".pdf,.docx,.xlsx,.xlsm,.csv,.tsv,.md,.txt,.json,.yaml,.yml,.toml,.py,.ts,.tsx,.js,.jsx,.html,.css,.sh,.sql,.xml,.ini,.cfg,.log,.rs,.go,.c,.cpp,.h,.java,.rb,image/*"
+          className="sr-only"
+          onChange={(e) => void handleWorkspaceFileChange(e)}
+          disabled={sending || uploadingWorkspaceFile}
+        />
+
+        <label className="sr-only" htmlFor="console-plus-image-input">
+          Attach image via plus menu
+        </label>
+        <input
+          ref={plusImageInputRef}
+          id="console-plus-image-input"
+          name="plus_image_file"
+          type="file"
+          accept="image/*"
+          className="sr-only"
+          onChange={(e) => void handlePlusImageChange(e)}
+          disabled={sending || uploadingImage || uploadingWorkspaceFile}
+        />
+
+        {(workspaceAttachments.length > 0 || workspaceRepos.length > 0) && (
+          <div className="workspace-chips-strip" aria-label="Session workspace attachments and repos">
+            {workspaceAttachments.map((att) => {
+              const isConfirming = confirmDeleteAttId === att.id;
+              return (
+                <div key={att.id} className="workspace-chip">
+                  <span className="pill pill-neutral">{att.file_type.toUpperCase()}</span>
+                  <span className="workspace-chip-name" title={att.abs_path}>
+                    {att.filename}
+                  </span>
+                  <span className="workspace-chip-meta">{formatSizeShort(att.size_bytes)}</span>
+                  {att.parse_error && (
+                    <span className="pill pill-err" title={att.parse_error}>
+                      Parse Error
+                    </span>
+                  )}
+                  {onDeleteWorkspaceAttachment &&
+                    (isConfirming ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-deny btn-xs"
+                          onClick={() => {
+                            setConfirmDeleteAttId(null);
+                            void onDeleteWorkspaceAttachment(att.id);
+                          }}
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => setConfirmDeleteAttId(null)}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="attachment-chip-remove"
+                        aria-label={`Delete workspace file ${att.filename}`}
+                        onClick={() => setConfirmDeleteAttId(att.id)}
+                      >
+                        ×
+                      </button>
+                    ))}
+                </div>
+              );
+            })}
+
+            {workspaceRepos.map((repo) => {
+              const isConfirming = confirmDeleteRepoId === repo.id;
+              const isTreeOpen = expandedTreeRepoId === repo.id;
+              const isBusy = busyRepoId === repo.id;
+              return (
+                <div key={repo.id} className="workspace-chip workspace-chip-repo">
+                  <div className="workspace-repo-row">
+                    <span className={`pill ${repo.is_full_clone ? "pill-ok" : "pill-amber"}`}>
+                      {repo.is_full_clone ? "full" : "shallow"}
+                    </span>
+                    <strong className="workspace-chip-name" title={repo.local_path}>
+                      {repo.owner}/{repo.repo}
+                    </strong>
+                    <span className="workspace-chip-meta">{repo.file_count} files</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-expanded={isTreeOpen}
+                      onClick={() =>
+                        setExpandedTreeRepoId((prev) => (prev === repo.id ? null : repo.id))
+                      }
+                    >
+                      {isTreeOpen ? "Hide Tree" : "Tree"}
+                    </button>
+                    {!repo.is_full_clone && onUnshallowWorkspaceRepo && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setBusyRepoId(repo.id);
+                          void onUnshallowWorkspaceRepo(repo.id).finally(() =>
+                            setBusyRepoId(null),
+                          );
+                        }}
+                      >
+                        {isBusy ? "Fetching..." : "Full Clone"}
+                      </button>
+                    )}
+                    {onDetachWorkspaceRepo && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={isBusy}
+                        onClick={() => void onDetachWorkspaceRepo(repo.id)}
+                      >
+                        Detach
+                      </button>
+                    )}
+                    {onDeleteWorkspaceRepo &&
+                      (isConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-deny btn-xs"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setConfirmDeleteRepoId(null);
+                              void onDeleteWorkspaceRepo(repo.id);
+                            }}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            onClick={() => setConfirmDeleteRepoId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => setConfirmDeleteRepoId(repo.id)}
+                        >
+                          Delete Clone
+                        </button>
+                      ))}
+                  </div>
+                  {isTreeOpen && (
+                    <div className="workspace-tree-drawer">
+                      <pre className="mono-preview workspace-tree-pre">
+                        {repo.tree_text || "(empty repository)"}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {!supportsVision && uploadError && (
+          <div className="upload-error-text" role="status">
+            {uploadError}
+          </div>
+        )}
+
         {supportsVision && (
           <div className="vision-attachment-bar" aria-label="Vision image attachments">
             <div className="vision-attachment-controls">
@@ -592,6 +873,58 @@ export function ConsoleView({
         />
         <div className="composer-bar">
           <div className="composer-left">
+            <div className="composer-plus-wrap" ref={plusMenuRef}>
+              <button
+                id="console-plus-menu-btn"
+                type="button"
+                className="btn-ghost btn-xs composer-plus-btn"
+                aria-label="Add files, images, or GitHub repo"
+                aria-expanded={plusMenuOpen}
+                aria-haspopup="menu"
+                disabled={sending || uploadingWorkspaceFile}
+                onClick={() => setPlusMenuOpen((prev) => !prev)}
+              >
+                {uploadingWorkspaceFile ? "..." : "+"}
+              </button>
+              {plusMenuOpen && (
+                <div className="composer-plus-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-plus-item"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      workspaceFileInputRef.current?.click();
+                    }}
+                  >
+                    Upload File (PDF, DOCX, XLSX, MD, Code)
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-plus-item"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      plusImageInputRef.current?.click();
+                    }}
+                  >
+                    Attach Image
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-plus-item"
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      setCloneModalOpen(true);
+                    }}
+                  >
+                    Clone GitHub Repo
+                  </button>
+                </div>
+              )}
+            </div>
+
             <label className="sr-only" htmlFor="composer-profile-select">
               Active model profile
             </label>
@@ -672,6 +1005,14 @@ export function ConsoleView({
           </button>
         </div>
       </form>
+
+      {onCloneWorkspaceRepo && (
+        <GitHubCloneModal
+          open={cloneModalOpen}
+          onClose={() => setCloneModalOpen(false)}
+          onConfirmClone={onCloneWorkspaceRepo}
+        />
+      )}
     </main>
   );
 }

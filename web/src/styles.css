@@ -1847,3 +1847,259 @@ body,
   font-size: 11px;
   color: var(--ink-muted);
 }
+
+/* Task 8.4C: Unified Chat + Menu, Workspace Chips, GitHub Clone Modal & Ops Vault */
+.composer-plus-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.composer-plus-btn {
+  min-width: 28px;
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.composer-plus-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 260px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-surface);
+  box-shadow: 0 10px 28px rgba(34, 28, 22, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.composer-plus-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.composer-plus-item:hover {
+  background: var(--bg-stone);
+}
+
+.workspace-chips-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.workspace-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+
+.workspace-chip-repo {
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+}
+
+.workspace-repo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-chip-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.workspace-chip-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.workspace-tree-drawer {
+  margin-top: 6px;
+  border-top: 1px dashed var(--border-warm);
+  padding-top: 6px;
+}
+
+.workspace-tree-pre {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(24, 20, 16, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-dialog {
+  width: min(560px, 100%);
+  border-radius: 10px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-surface);
+  box-shadow: 0 18px 48px rgba(24, 20, 16, 0.24);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+}
+
+.modal-title {
+  margin: 0 0 2px;
+  font-size: 16px;
+}
+
+.modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.clone-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.clone-safety-banner {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.clone-private-gate {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid #d4a448;
+  background: #fdf6e6;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: #5c400a;
+}
+
+.ops-vault-upload-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.ops-vault-file-field {
+  flex: 1 1 220px;
+}
+
+.ops-vault-search-field {
+  flex: 1 1 220px;
+}
+
+.ops-asset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-asset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+}
+
+.ops-repo-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ops-repo-card .ops-asset-row {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.ops-asset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ops-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-subheading {
+  margin: 4px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}

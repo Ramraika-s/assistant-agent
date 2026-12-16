@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   DaemonApiClient,
+  DaemonApiError,
   deriveWsUrl,
   getDefaultDaemonToken,
   validateLoopbackBaseUrl,
@@ -501,5 +502,85 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       "POST /sessions/s-1/compact",
     ]);
     expect(calls[1]?.body).toBe(JSON.stringify({ focus: "postgres", keep_recent_turns: 4 }));
+  });
+
+  it("supports data/* vault, session workspace, and workspace repos/attachments APIs with Bearer auth and error codes", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; isFormData: boolean }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        isFormData: init?.body instanceof FormData,
+      });
+      if (String(input).endsWith("/workspace/repos/clone")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              detail: "Private repo requires explicit auth.",
+              code: "private_repo_auth_required",
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ws-tok");
+    const sampleFile = new File(["hello"], "notes.md", { type: "text/markdown" });
+
+    await client.listDataFiles({ category: "docs", q: "fedora" });
+    await client.searchDataVault("budget", { category: "pdfs", limit: 5 });
+    await client.reindexDataVault();
+    await client.uploadDataFile(sampleFile, "docs");
+    await client.deleteDataFile("docs/my notes.md");
+
+    await client.getSessionWorkspace("s-1");
+    await client.uploadSessionFile("s-1", sampleFile);
+    await client.deleteSessionAttachment("s-1", "att-1");
+    await client.listWorkspaceAttachments();
+    await client.deleteWorkspaceAttachment("att-1");
+    await client.listWorkspaceRepos();
+    await client.unshallowWorkspaceRepo("repo-1");
+    await client.detachSessionRepo("s-1", "repo-1");
+    await client.deleteWorkspaceRepo("repo-1");
+
+    await expect(
+      client.cloneWorkspaceRepo({ repo_url: "https://github.com/octocat/private", session_id: "s-1" }),
+    ).rejects.toMatchObject({
+      name: "DaemonApiError",
+      status: 403,
+      code: "private_repo_auth_required",
+    } satisfies Partial<DaemonApiError>);
+
+    expect(calls.every((c) => c.auth === "Bearer ws-tok")).toBe(true);
+    expect(calls[3]?.isFormData).toBe(true);
+    expect(calls[6]?.isFormData).toBe(true);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`),
+    ).toEqual([
+      "GET /data/files?category=docs&q=fedora",
+      "GET /data/search?q=budget&category=pdfs&limit=5",
+      "POST /data/reindex",
+      "POST /data/upload",
+      "DELETE /data/files/docs/my%20notes.md",
+      "GET /sessions/s-1/workspace",
+      "POST /sessions/s-1/attachments/file",
+      "DELETE /sessions/s-1/attachments/att-1",
+      "GET /workspace/attachments",
+      "DELETE /workspace/attachments/att-1",
+      "GET /workspace/repos",
+      "POST /workspace/repos/repo-1/unshallow",
+      "DELETE /sessions/s-1/repos/repo-1",
+      "DELETE /workspace/repos/repo-1",
+      "POST /workspace/repos/clone",
+    ]);
   });
 });

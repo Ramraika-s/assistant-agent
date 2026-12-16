@@ -535,6 +535,7 @@ export interface CleanupResponse {
   summary_by_category: Record<string, CleanupCategorySummary>;
   protected_paths: string[];
   skipped_referenced_uploads: number;
+  skipped_referenced_workspace_assets?: number;
   db_stats: Record<string, OpsDbStat>;
 }
 
@@ -639,5 +640,143 @@ export interface UpdateSkillRequest {
 
 export interface DeleteSkillResponse {
   deleted: boolean;
+  slug: string;
+}
+
+export interface DataFileItemResponse {
+  rel_path: string;
+  category: string;
+  file_type: string;
+  is_image: boolean;
+  size_bytes: number;
+  mtime_ns: number;
+  sha256: string;
+  chunk_count: number;
+  char_count: number;
+  metadata: Record<string, unknown>;
+  parse_error: string | null;
+  indexed_at: string;
+}
+
+export interface DataFilesListResponse {
+  data_dir: string;
+  total: number;
+  total_bytes: number;
+  counts_by_category: Record<string, number>;
+  files: DataFileItemResponse[];
+}
+
+export interface DataSearchHitResponse {
+  rel_path: string;
+  category: string;
+  file_type: string;
+  is_image: boolean;
+  chunk_index: number;
+  snippet: string;
+  score: number;
+  retrieval_mode: string;
+}
+
+export interface DataSearchResponse {
+  query: string;
+  retrieval_mode: string;
+  hits: DataSearchHitResponse[];
+}
+
+export interface DataReindexResponse {
+  data_dir: string;
+  indexed: number;
+  skipped: number;
+  removed: number;
+  errors: number;
+  total: number;
+  total_bytes: number;
+  counts_by_category: Record<string, number>;
+  files: DataFileItemResponse[];
+}
+
+export interface DataDeleteResponse {
+  deleted: boolean;
+  rel_path: string;
+}
+
+export interface WorkspaceAttachmentResponse {
+  id: string;
+  session_id: string;
+  session_title?: string | null;
+  filename: string;
+  rel_path: string;
+  abs_path: string;
+  file_type: string;
+  is_image: boolean;
+  size_bytes: number;
+  char_count: number;
+  extracted_preview: string;
+  parse_error: string | null;
+  created_at: string;
+}
+
+export interface WorkspaceAttachmentsListResponse {
+  attachments: WorkspaceAttachmentResponse[];
+  total: number;
+  total_bytes: number;
+}
+
+export interface DeleteWorkspaceAttachmentResponse {
+  deleted: boolean;
+  attachment_id: string;
+  session_id: string;
+  filename: string;
+}
+
+export interface WorkspaceRepoResponse {
+  id: string;
+  owner: string;
+  repo: string;
+  slug: string;
+  repo_url: string;
+  local_path: string;
+  branch: string;
+  is_full_clone: boolean;
+  used_private_auth: boolean;
+  file_count: number;
+  dir_count: number;
+  size_bytes: number;
+  tree_text: string;
+  tree_truncated: boolean;
+  linked_session_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceReposListResponse {
+  repos: WorkspaceRepoResponse[];
+  total: number;
+  total_bytes: number;
+}
+
+export interface CloneWorkspaceRepoRequest {
+  repo_url: string;
+  session_id?: string | null;
+  full_clone?: boolean;
+  allow_private_auth?: boolean;
+  branch?: string | null;
+}
+
+export interface SessionWorkspaceResponse {
+  session_id: string;
+  attachments: WorkspaceAttachmentResponse[];
+  repos: WorkspaceRepoResponse[];
+}
+
+export interface DetachSessionRepoResponse {
+  detached: boolean;
+  session_id: string;
+  repo_id: string;
+}
+
+export interface DeleteWorkspaceRepoResponse {
+  deleted: boolean;
+  repo_id: string;
   slug: string;
 }

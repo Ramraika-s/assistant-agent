@@ -6,16 +6,25 @@ import type {
   ChatRequest,
   ChatResponse,
   CleanupResponse,
+  CloneWorkspaceRepoRequest,
   CompactSessionRequest,
   CompactSessionResponse,
   CreateBackupResponse,
   CreateMemoryRequest,
   CreateSessionRequest,
   CreateSkillRequest,
+  DataDeleteResponse,
+  DataFileItemResponse,
+  DataFilesListResponse,
+  DataReindexResponse,
+  DataSearchResponse,
   DeleteBackupResponse,
   DeleteMemoryResponse,
   DeleteSessionResponse,
   DeleteSkillResponse,
+  DeleteWorkspaceAttachmentResponse,
+  DeleteWorkspaceRepoResponse,
+  DetachSessionRepoResponse,
   HealthResponse,
   MemoryItemResponse,
   MemoryListResponse,
@@ -32,6 +41,7 @@ import type {
   SessionContextResponse,
   SessionResponse,
   SessionWsEvent,
+  SessionWorkspaceResponse,
   SkillDetailResponse,
   SkillListResponse,
   SqliteCheckpointResponse,
@@ -45,6 +55,10 @@ import type {
   UserProfileResponse,
   VerifyBackupResponse,
   VisionInspectResponse,
+  WorkspaceAttachmentResponse,
+  WorkspaceAttachmentsListResponse,
+  WorkspaceRepoResponse,
+  WorkspaceReposListResponse,
 } from "../types";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -106,12 +120,14 @@ export function deriveWsUrl(baseUrl: string, sessionId: string, token?: string |
 export class DaemonApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly code: string | null;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code: string | null = null) {
     super(detail);
     this.name = "DaemonApiError";
     this.status = status;
     this.detail = detail;
+    this.code = code;
   }
 
   get isLlmUnavailable(): boolean {
@@ -137,6 +153,26 @@ export class DaemonApiClient {
     this.token = token === undefined ? getDefaultDaemonToken() : token?.trim() || null;
   }
 
+  private async parseErrorResponse(response: Response): Promise<DaemonApiError> {
+    let detail = `HTTP ${response.status}`;
+    let code: string | null = null;
+    try {
+      const body = (await response.json()) as { detail?: unknown; code?: unknown };
+      if (typeof body.detail === "string" && body.detail.trim()) {
+        detail = body.detail;
+      }
+      if (typeof body.code === "string" && body.code.trim()) {
+        code = body.code;
+      }
+    } catch {
+      const text = await response.text().catch(() => "");
+      if (text.trim()) {
+        detail = text.slice(0, 300);
+      }
+    }
+    return new DaemonApiError(response.status, detail, code);
+  }
+
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     const fetchFn = this.fetchImpl;
     const response = await fetchFn(`${this.baseUrl}${path}`, {
@@ -149,19 +185,24 @@ export class DaemonApiClient {
     });
 
     if (!response.ok) {
-      let detail = `HTTP ${response.status}`;
-      try {
-        const body = (await response.json()) as { detail?: unknown };
-        if (typeof body.detail === "string" && body.detail.trim()) {
-          detail = body.detail;
-        }
-      } catch {
-        const text = await response.text().catch(() => "");
-        if (text.trim()) {
-          detail = text.slice(0, 300);
-        }
-      }
-      throw new DaemonApiError(response.status, detail);
+      throw await this.parseErrorResponse(response);
+    }
+
+    return (await response.json()) as T;
+  }
+
+  private async requestMultipart<T>(path: string, formData: FormData): Promise<T> {
+    const fetchFn = this.fetchImpl;
+    const response = await fetchFn(`${this.baseUrl}${path}`, {
+      method: "POST",
+      body: formData,
+      headers: {
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      },
+    });
+
+    if (!response.ok) {
+      throw await this.parseErrorResponse(response);
     }
 
     return (await response.json()) as T;
@@ -431,6 +472,134 @@ export class DaemonApiClient {
     return this.requestJson<SkillListResponse>("/skills/reload", {
       method: "POST",
     });
+  }
+
+  listDataFiles(params?: { category?: string; q?: string }): Promise<DataFilesListResponse> {
+    const search = new URLSearchParams();
+    if (params?.category) {
+      search.set("category", params.category);
+    }
+    if (params?.q && params.q.trim()) {
+      search.set("q", params.q.trim());
+    }
+    const qs = search.toString();
+    return this.requestJson<DataFilesListResponse>(`/data/files${qs ? `?${qs}` : ""}`);
+  }
+
+  searchDataVault(
+    q: string,
+    params?: { category?: string; limit?: number },
+  ): Promise<DataSearchResponse> {
+    const search = new URLSearchParams({ q });
+    if (params?.category) {
+      search.set("category", params.category);
+    }
+    if (params?.limit) {
+      search.set("limit", String(params.limit));
+    }
+    return this.requestJson<DataSearchResponse>(`/data/search?${search.toString()}`);
+  }
+
+  reindexDataVault(): Promise<DataReindexResponse> {
+    return this.requestJson<DataReindexResponse>("/data/reindex", {
+      method: "POST",
+    });
+  }
+
+  uploadDataFile(file: File, folder = "files"): Promise<DataFileItemResponse> {
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("folder", folder);
+    return this.requestMultipart<DataFileItemResponse>("/data/upload", formData);
+  }
+
+  deleteDataFile(relPath: string): Promise<DataDeleteResponse> {
+    const encodedPath = relPath
+      .split("/")
+      .filter((seg) => seg.length > 0)
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return this.requestJson<DataDeleteResponse>(`/data/files/${encodedPath}`, {
+      method: "DELETE",
+    });
+  }
+
+  getSessionWorkspace(sessionId: string): Promise<SessionWorkspaceResponse> {
+    return this.requestJson<SessionWorkspaceResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/workspace`,
+    );
+  }
+
+  uploadSessionFile(sessionId: string, file: File): Promise<WorkspaceAttachmentResponse> {
+    const formData = new FormData();
+    formData.append("file", file);
+    return this.requestMultipart<WorkspaceAttachmentResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments/file`,
+      formData,
+    );
+  }
+
+  deleteSessionAttachment(
+    sessionId: string,
+    attachmentId: string,
+  ): Promise<DeleteWorkspaceAttachmentResponse> {
+    return this.requestJson<DeleteWorkspaceAttachmentResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  listWorkspaceAttachments(): Promise<WorkspaceAttachmentsListResponse> {
+    return this.requestJson<WorkspaceAttachmentsListResponse>("/workspace/attachments");
+  }
+
+  deleteWorkspaceAttachment(attachmentId: string): Promise<DeleteWorkspaceAttachmentResponse> {
+    return this.requestJson<DeleteWorkspaceAttachmentResponse>(
+      `/workspace/attachments/${encodeURIComponent(attachmentId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  listWorkspaceRepos(): Promise<WorkspaceReposListResponse> {
+    return this.requestJson<WorkspaceReposListResponse>("/workspace/repos");
+  }
+
+  cloneWorkspaceRepo(payload: CloneWorkspaceRepoRequest): Promise<WorkspaceRepoResponse> {
+    return this.requestJson<WorkspaceRepoResponse>("/workspace/repos/clone", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  unshallowWorkspaceRepo(repoId: string): Promise<WorkspaceRepoResponse> {
+    return this.requestJson<WorkspaceRepoResponse>(
+      `/workspace/repos/${encodeURIComponent(repoId)}/unshallow`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  detachSessionRepo(sessionId: string, repoId: string): Promise<DetachSessionRepoResponse> {
+    return this.requestJson<DetachSessionRepoResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/repos/${encodeURIComponent(repoId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  deleteWorkspaceRepo(repoId: string): Promise<DeleteWorkspaceRepoResponse> {
+    return this.requestJson<DeleteWorkspaceRepoResponse>(
+      `/workspace/repos/${encodeURIComponent(repoId)}`,
+      {
+        method: "DELETE",
+      },
+    );
   }
 
   getOpsStatus(): Promise<OpsStatusResponse> {

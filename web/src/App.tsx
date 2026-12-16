@@ -13,6 +13,7 @@ import { DaemonApiClient, DaemonApiError } from "./lib/api";
 import type {
   ApprovalResponse,
   AuditEventResponse,
+  CloneWorkspaceRepoRequest,
   CompactionRecord,
   ContextUsage,
   HealthResponse,
@@ -25,6 +26,8 @@ import type {
   ToolTraceItem,
   UploadImageRequest,
   UserProfileResponse,
+  WorkspaceAttachmentResponse,
+  WorkspaceRepoResponse,
 } from "./types";
 
 function formatCompactTokens(tokens: number): string {
@@ -112,6 +115,10 @@ export function App({ client: injectedClient }: AppProps) {
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [compactions, setCompactions] = useState<CompactionRecord[]>([]);
   const [compactionNotice, setCompactionNotice] = useState<string | null>(null);
+  const [workspaceAttachments, setWorkspaceAttachments] = useState<WorkspaceAttachmentResponse[]>(
+    [],
+  );
+  const [workspaceRepos, setWorkspaceRepos] = useState<WorkspaceRepoResponse[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
@@ -181,6 +188,19 @@ export function App({ client: injectedClient }: AppProps) {
     [client],
   );
 
+  const loadSessionWorkspace = useCallback(
+    async (sessionId: string) => {
+      try {
+        const ws = await client.getSessionWorkspace(sessionId);
+        setWorkspaceAttachments(ws.attachments);
+        setWorkspaceRepos(ws.repos);
+      } catch {
+        /* ignore workspace fetch errors when mocked or unavailable */
+      }
+    },
+    [client],
+  );
+
   useEffect(() => {
     void refreshGlobals();
   }, [refreshGlobals]);
@@ -191,10 +211,13 @@ export function App({ client: injectedClient }: AppProps) {
       setContextUsage(null);
       setCompactions([]);
       setCompactionNotice(null);
+      setWorkspaceAttachments([]);
+      setWorkspaceRepos([]);
       return;
     }
     void loadSessionMessages(activeSessionId);
     void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
+    void loadSessionWorkspace(activeSessionId);
 
     const socket = client.connectSessionWebSocket(activeSessionId, {
       onOpen: () => setWsReady(true),
@@ -301,6 +324,7 @@ export function App({ client: injectedClient }: AppProps) {
     client,
     loadSessionContext,
     loadSessionMessages,
+    loadSessionWorkspace,
     reasoningEffort,
     refreshGlobals,
     selectedProfile,
@@ -364,6 +388,75 @@ export function App({ client: injectedClient }: AppProps) {
 
   const handleUploadImage = async (payload: UploadImageRequest) => {
     return client.uploadImage(payload);
+  };
+
+  const ensureActiveSession = async (defaultTitle: string): Promise<string> => {
+    if (activeSessionId) {
+      return activeSessionId;
+    }
+    const created = await client.createSession({
+      title: defaultTitle,
+      model_profile: selectedProfile,
+    });
+    setSessions((prev) => [created, ...prev]);
+    setActiveSessionId(created.id);
+    return created.id;
+  };
+
+  const handleUploadWorkspaceFile = async (file: File) => {
+    setDiagnosticError(null);
+    const sid = await ensureActiveSession(file.name.slice(0, 48) || "Workspace Session");
+    await client.uploadSessionFile(sid, file);
+    await loadSessionWorkspace(sid);
+    void refreshGlobals();
+  };
+
+  const handleDeleteWorkspaceAttachment = async (attachmentId: string) => {
+    if (!activeSessionId) {
+      return;
+    }
+    setDiagnosticError(null);
+    await client.deleteSessionAttachment(activeSessionId, attachmentId);
+    await loadSessionWorkspace(activeSessionId);
+  };
+
+  const handleCloneWorkspaceRepo = async (
+    payload: Omit<CloneWorkspaceRepoRequest, "session_id">,
+  ): Promise<WorkspaceRepoResponse> => {
+    setDiagnosticError(null);
+    const sid = await ensureActiveSession("GitHub Workspace Session");
+    const cloned = await client.cloneWorkspaceRepo({
+      ...payload,
+      session_id: sid,
+    });
+    await loadSessionWorkspace(sid);
+    void refreshGlobals();
+    return cloned;
+  };
+
+  const handleUnshallowWorkspaceRepo = async (repoId: string) => {
+    setDiagnosticError(null);
+    await client.unshallowWorkspaceRepo(repoId);
+    if (activeSessionId) {
+      await loadSessionWorkspace(activeSessionId);
+    }
+  };
+
+  const handleDetachWorkspaceRepo = async (repoId: string) => {
+    if (!activeSessionId) {
+      return;
+    }
+    setDiagnosticError(null);
+    await client.detachSessionRepo(activeSessionId, repoId);
+    await loadSessionWorkspace(activeSessionId);
+  };
+
+  const handleDeleteWorkspaceRepo = async (repoId: string) => {
+    setDiagnosticError(null);
+    await client.deleteWorkspaceRepo(repoId);
+    if (activeSessionId) {
+      await loadSessionWorkspace(activeSessionId);
+    }
   };
 
   const handleFetchAttachmentPreview = useCallback(
@@ -577,6 +670,14 @@ export function App({ client: injectedClient }: AppProps) {
             onInspectVision={handleInspectVision}
             onUploadImage={handleUploadImage}
             onFetchAttachmentPreview={handleFetchAttachmentPreview}
+            workspaceAttachments={workspaceAttachments}
+            workspaceRepos={workspaceRepos}
+            onUploadWorkspaceFile={handleUploadWorkspaceFile}
+            onDeleteWorkspaceAttachment={handleDeleteWorkspaceAttachment}
+            onCloneWorkspaceRepo={handleCloneWorkspaceRepo}
+            onUnshallowWorkspaceRepo={handleUnshallowWorkspaceRepo}
+            onDetachWorkspaceRepo={handleDetachWorkspaceRepo}
+            onDeleteWorkspaceRepo={handleDeleteWorkspaceRepo}
           />
         )}
         {activeView === "audit" && (
