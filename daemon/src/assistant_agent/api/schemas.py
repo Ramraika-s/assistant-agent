@@ -505,6 +505,7 @@ class CleanupResponse(BaseModel):
     summary_by_category: dict[str, CleanupCategorySummary] = Field(default_factory=dict)
     protected_paths: list[str] = Field(default_factory=list)
     skipped_referenced_uploads: int = 0
+    skipped_referenced_workspace_assets: int = 0
     db_stats: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -677,3 +678,86 @@ class DataReindexResponse(BaseModel):
 class DataDeleteResponse(BaseModel):
     deleted: bool
     rel_path: str
+
+
+class WorkspaceAttachmentResponse(BaseModel):
+    id: str
+    session_id: str
+    session_title: str | None = None
+    filename: str
+    rel_path: str
+    abs_path: str
+    file_type: str
+    is_image: bool
+    size_bytes: int
+    char_count: int
+    extracted_preview: str = ""
+    parse_error: str | None = None
+    created_at: str
+
+
+class WorkspaceAttachmentsListResponse(BaseModel):
+    attachments: list[WorkspaceAttachmentResponse] = Field(default_factory=list)
+    total: int
+    total_bytes: int
+
+
+class DeleteWorkspaceAttachmentResponse(BaseModel):
+    deleted: bool
+    attachment_id: str
+    session_id: str
+    filename: str
+
+
+class WorkspaceRepoResponse(BaseModel):
+    id: str
+    owner: str
+    repo: str
+    slug: str
+    repo_url: str
+    local_path: str
+    branch: str
+    is_full_clone: bool
+    used_private_auth: bool
+    file_count: int
+    dir_count: int
+    size_bytes: int
+    tree_text: str
+    tree_truncated: bool
+    linked_session_ids: list[str] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class WorkspaceReposListResponse(BaseModel):
+    repos: list[WorkspaceRepoResponse] = Field(default_factory=list)
+    total: int
+    total_bytes: int
+
+
+class CloneWorkspaceRepoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_url: str = Field(min_length=1, max_length=300)
+    session_id: str | None = Field(default=None, min_length=1, max_length=120)
+    full_clone: bool = False
+    allow_private_auth: bool = False
+    branch: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class SessionWorkspaceResponse(BaseModel):
+    session_id: str
+    attachments: list[WorkspaceAttachmentResponse] = Field(default_factory=list)
+    repos: list[WorkspaceRepoResponse] = Field(default_factory=list)
+
+
+class DetachSessionRepoResponse(BaseModel):
+    detached: bool
+    session_id: str
+    repo_id: str
+
+
+class DeleteWorkspaceRepoResponse(BaseModel):
+    deleted: bool
+    repo_id: str
+    slug: str

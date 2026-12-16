@@ -516,12 +516,95 @@ class AgentOrchestrator:
                 )
         return "\n\n".join(blocks)
 
+    def _build_workspace_context(
+        self,
+        session_id: str,
+        *,
+        supports_vision: bool,
+    ) -> str:
+        """Build bounded per-session workspace context (attached files, images, GitHub repos)."""
+        attachments = self.db.list_session_attachments(session_id)
+        repos = self.db.list_session_repos(session_id)
+        if not attachments and not repos:
+            return ""
+
+        sections: list[str] = ["[Session Workspace Context]"]
+        doc_budget_remaining = 16_000
+        doc_lines: list[str] = []
+        image_lines: list[str] = []
+
+        for att in attachments:
+            if att.is_image:
+                if supports_vision:
+                    image_lines.append(
+                        f"- {att.filename} ({att.file_type}, path: {att.abs_path}) — "
+                        "attached workspace image (inspectable directly or via "
+                        "vision__inspect_image)."
+                    )
+                else:
+                    image_lines.append(
+                        f"- {att.filename} ({att.file_type}, path: {att.abs_path}) — "
+                        f'Call vision__inspect_image(path="{att.abs_path}") to inspect this image.'
+                    )
+                continue
+
+            header = f"### {att.filename} ({att.file_type}, path: {att.abs_path})"
+            if att.parse_error:
+                doc_lines.append(f"{header}\nParse error: {att.parse_error}")
+                continue
+            text = (att.extracted_text or "").strip()
+            if not text:
+                doc_lines.append(f"{header}\n(No extractable text)")
+                continue
+            if doc_budget_remaining <= 0:
+                doc_lines.append(
+                    f"{header}\n_(Total workspace document context budget reached; "
+                    f"read slices via files_rag at {att.abs_path})_"
+                )
+                continue
+            slice_limit = min(6_000, doc_budget_remaining)
+            snippet = text[:slice_limit]
+            doc_budget_remaining -= len(snippet)
+            if len(text) > slice_limit:
+                snippet += (
+                    f"\n_(Truncated {len(text) - slice_limit} chars; "
+                    f"read further slices via files_rag at {att.abs_path})_"
+                )
+            doc_lines.append(f"{header}\n{snippet}")
+
+        if doc_lines:
+            sections.append("Attached Documents:\n" + "\n\n".join(doc_lines))
+        if image_lines:
+            sections.append("Attached Workspace Images:\n" + "\n".join(image_lines))
+
+        if repos:
+            repo_blocks: list[str] = []
+            for repo in repos:
+                clone_mode = "full" if repo.is_full_clone else "shallow"
+                branch_note = f", branch={repo.branch}" if repo.branch else ""
+                trunc_note = " (tree truncated)" if repo.tree_truncated else ""
+                tree_body = repo.tree_text.strip() or "(empty repository)"
+                repo_blocks.append(
+                    f"### {repo.owner}/{repo.repo} ({clone_mode}{branch_note}, "
+                    f"{repo.file_count} files / {repo.dir_count} dirs, "
+                    f"local_path: {repo.local_path}){trunc_note}\n"
+                    f"```text\n{tree_body}\n```"
+                )
+            sections.append(
+                "Attached GitHub Repositories "
+                "(inspect/search files using files_rag or dev_ops under PolicyEngine):\n"
+                + "\n\n".join(repo_blocks)
+            )
+
+        return "\n\n".join(sections)
+
     def _build_openai_messages(
         self,
         session_id: str,
         *,
         turn_memory_context: str = "",
         turn_skills_context: str = "",
+        turn_workspace_context: str = "",
     ) -> list[dict[str, Any]]:
         system_prompt = self._compose_system_prompt()
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -569,7 +652,11 @@ class AgentOrchestrator:
             else:
                 content = msg.content
                 if idx == last_user_idx:
-                    prefix_parts = [p for p in (turn_memory_context, turn_skills_context) if p]
+                    prefix_parts = [
+                        p
+                        for p in (turn_memory_context, turn_skills_context, turn_workspace_context)
+                        if p
+                    ]
                     if prefix_parts:
                         content = "\n\n".join([*prefix_parts, content])
                 history_entries.append({"role": msg.role, "content": content})
@@ -1041,11 +1128,22 @@ class AgentOrchestrator:
             if self.config.uploads_dir.is_absolute()
             else (self.policy._repo_root / self.config.uploads_dir)
         ).resolve(strict=False)
+        ws_att_repo_root = (
+            self.policy._repo_root / "runtime" / "workspace" / "attachments"
+        ).resolve(strict=False)
+        ws_att_db_root = (self.config.db_path.parent / "workspace" / "attachments").resolve(
+            strict=False
+        )
         pictures_root = (self.policy._home_dir / "Pictures").resolve(strict=False)
 
         in_uploads = resolved.is_relative_to(uploads_root) and resolved != uploads_root
+        in_ws_attachments = (
+            resolved.is_relative_to(ws_att_repo_root) and resolved != ws_att_repo_root
+        ) or (resolved.is_relative_to(ws_att_db_root) and resolved != ws_att_db_root)
         in_pictures = resolved.is_relative_to(pictures_root) and resolved != pictures_root
-        if evaluation.decision is not PolicyDecision.AUTO_ALLOW and not (in_uploads or in_pictures):
+        if evaluation.decision is not PolicyDecision.AUTO_ALLOW and not (
+            in_uploads or in_ws_attachments or in_pictures
+        ):
             raise ValueError(
                 f"Attached image path {raw_path!r} is outside allowed image directories "
                 "(runtime/uploads, runtime/screenshots, ~/Documents, ~/Downloads, "
@@ -1212,6 +1310,10 @@ class AgentOrchestrator:
         turn_skills_context = self._build_active_skills_context(
             session, active_skills=active_skills
         )
+        turn_workspace_context = self._build_workspace_context(
+            session_id,
+            supports_vision=profile.supports_vision,
+        )
         tool_events: list[ToolEvent] = []
         tool_trace: list[dict[str, Any]] = []
         pending_approvals: list[ApprovalRecord] = []
@@ -1222,6 +1324,7 @@ class AgentOrchestrator:
                 session_id,
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
+                turn_workspace_context=turn_workspace_context,
             )
             if clean_attachments:
                 for idx in range(len(messages) - 1, -1, -1):

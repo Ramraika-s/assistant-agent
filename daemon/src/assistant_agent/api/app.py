@@ -68,6 +68,7 @@ from assistant_agent.skills import (
     SkillValidationError,
 )
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
+from assistant_agent.storage.db import SessionAttachmentRecord, WorkspaceRepoRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -75,6 +76,13 @@ from assistant_agent.vision import (
     verify_image_magic_bytes,
 )
 from assistant_agent.vision.inspector import SUPPORTED_IMAGE_MIME_TYPES
+from assistant_agent.workspace import (
+    PrivateRepoAuthRequiredError,
+    WorkspaceAssetsService,
+    WorkspaceNotFoundError,
+    WorkspaceOperationError,
+    WorkspaceValidationError,
+)
 
 from .auth import (
     SECURITY_HEADERS,
@@ -95,6 +103,7 @@ from .schemas import (
     ChatResponse,
     CleanupApplyRequest,
     CleanupResponse,
+    CloneWorkspaceRepoRequest,
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
@@ -114,6 +123,9 @@ from .schemas import (
     DeleteMemoryResponse,
     DeleteSessionResponse,
     DeleteSkillResponse,
+    DeleteWorkspaceAttachmentResponse,
+    DeleteWorkspaceRepoResponse,
+    DetachSessionRepoResponse,
     HealthResponse,
     MemoryItemResponse,
     MemoryListResponse,
@@ -131,6 +143,7 @@ from .schemas import (
     SessionContextResponse,
     SessionDetailResponse,
     SessionResponse,
+    SessionWorkspaceResponse,
     SkillDetailResponse,
     SkillListResponse,
     SkillSummaryResponse,
@@ -152,6 +165,10 @@ from .schemas import (
     VerifyBackupResponse,
     VisionInspectRequest,
     VisionInspectResponse,
+    WorkspaceAttachmentResponse,
+    WorkspaceAttachmentsListResponse,
+    WorkspaceRepoResponse,
+    WorkspaceReposListResponse,
 )
 
 
@@ -166,9 +183,53 @@ class AppState:
     memory_manager: MemoryManager
     skill_registry: SkillRegistry
     data_vault: DataVault
+    workspace_assets: WorkspaceAssetsService
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+
+
+def _to_workspace_attachment_response(
+    rec: SessionAttachmentRecord,
+) -> WorkspaceAttachmentResponse:
+    preview = (rec.extracted_text or "")[:360]
+    return WorkspaceAttachmentResponse(
+        id=rec.id,
+        session_id=rec.session_id,
+        session_title=rec.session_title,
+        filename=rec.filename,
+        rel_path=rec.rel_path,
+        abs_path=rec.abs_path,
+        file_type=rec.file_type,
+        is_image=rec.is_image,
+        size_bytes=rec.size_bytes,
+        char_count=rec.char_count,
+        extracted_preview=preview,
+        parse_error=rec.parse_error,
+        created_at=rec.created_at,
+    )
+
+
+def _to_workspace_repo_response(rec: WorkspaceRepoRecord) -> WorkspaceRepoResponse:
+    return WorkspaceRepoResponse(
+        id=rec.id,
+        owner=rec.owner,
+        repo=rec.repo,
+        slug=rec.slug,
+        repo_url=rec.repo_url,
+        local_path=rec.local_path,
+        branch=rec.branch,
+        is_full_clone=rec.is_full_clone,
+        used_private_auth=rec.used_private_auth,
+        file_count=rec.file_count,
+        dir_count=rec.dir_count,
+        size_bytes=rec.size_bytes,
+        tree_text=rec.tree_text,
+        tree_truncated=rec.tree_truncated,
+        linked_session_ids=list(rec.linked_session_ids),
+        created_at=rec.created_at,
+        updated_at=rec.updated_at,
+    )
 
 
 def _to_data_file_response(rec: DataFileRecord) -> DataFileItemResponse:
@@ -387,6 +448,7 @@ def create_app(
     vision_inspector: VisionInspector | None = None,
     skill_registry: SkillRegistry | None = None,
     ops_service: OpsService | None = None,
+    workspace_assets: WorkspaceAssetsService | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -460,6 +522,15 @@ def create_app(
             data_dir=cfg.data_dir,
             repo_root=resolved_root,
         )
+        resolved_workspace_assets = (
+            workspace_assets
+            if workspace_assets is not None
+            else WorkspaceAssetsService(
+                db=db,
+                runtime_dir=resolved_db_path.parent,
+                repo_root=resolved_root,
+            )
+        )
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -481,6 +552,7 @@ def create_app(
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
             data_vault=data_vault,
+            workspace_assets=resolved_workspace_assets,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
@@ -1605,6 +1677,294 @@ def create_app(
             duration_ms=elapsed_ms,
         )
         return DataDeleteResponse(deleted=True, rel_path=rel_path)
+
+    @app.get(
+        "/sessions/{session_id}/workspace",
+        response_model=SessionWorkspaceResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_workspace(session_id: str) -> SessionWorkspaceResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        attachments = st.db.list_session_attachments(session_id)
+        repos = st.db.list_session_repos(session_id)
+        return SessionWorkspaceResponse(
+            session_id=session_id,
+            attachments=[_to_workspace_attachment_response(a) for a in attachments],
+            repos=[_to_workspace_repo_response(r) for r in repos],
+        )
+
+    @app.post(
+        "/sessions/{session_id}/attachments/file",
+        response_model=WorkspaceAttachmentResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def upload_session_workspace_file(
+        session_id: str,
+        file: Annotated[UploadFile, File(...)],
+    ) -> WorkspaceAttachmentResponse:
+        st = _state()
+        t0 = time.monotonic()
+        content = await file.read()
+        try:
+            rec = st.workspace_assets.upload_session_attachment(
+                session_id,
+                file.filename or "attachment.bin",
+                content,
+            )
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=session_id,
+            tool_name="workspace.attachment_upload",
+            arguments={"filename": rec.filename, "size_bytes": rec.size_bytes},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"id": rec.id, "rel_path": rec.rel_path}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_workspace_attachment_response(rec)
+
+    @app.delete(
+        "/sessions/{session_id}/attachments/{attachment_id}",
+        response_model=DeleteWorkspaceAttachmentResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_session_workspace_attachment(
+        session_id: str,
+        attachment_id: str,
+    ) -> DeleteWorkspaceAttachmentResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.workspace_assets.delete_attachment(attachment_id, session_id=session_id)
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=session_id,
+            tool_name="workspace.attachment_delete",
+            arguments={"attachment_id": attachment_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "filename": rec.filename}),
+            duration_ms=elapsed_ms,
+        )
+        return DeleteWorkspaceAttachmentResponse(
+            deleted=True,
+            attachment_id=rec.id,
+            session_id=rec.session_id,
+            filename=rec.filename,
+        )
+
+    @app.get(
+        "/workspace/attachments",
+        response_model=WorkspaceAttachmentsListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_all_workspace_attachments() -> WorkspaceAttachmentsListResponse:
+        st = _state()
+        records = st.db.list_all_session_attachments()
+        total_bytes = sum(r.size_bytes for r in records)
+        return WorkspaceAttachmentsListResponse(
+            attachments=[_to_workspace_attachment_response(r) for r in records],
+            total=len(records),
+            total_bytes=total_bytes,
+        )
+
+    @app.delete(
+        "/workspace/attachments/{attachment_id}",
+        response_model=DeleteWorkspaceAttachmentResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_workspace_attachment(
+        attachment_id: str,
+    ) -> DeleteWorkspaceAttachmentResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.workspace_assets.delete_attachment(attachment_id)
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=rec.session_id,
+            tool_name="workspace.attachment_delete",
+            arguments={"attachment_id": attachment_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "filename": rec.filename}),
+            duration_ms=elapsed_ms,
+        )
+        return DeleteWorkspaceAttachmentResponse(
+            deleted=True,
+            attachment_id=rec.id,
+            session_id=rec.session_id,
+            filename=rec.filename,
+        )
+
+    @app.get(
+        "/workspace/repos",
+        response_model=WorkspaceReposListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_workspace_repos() -> WorkspaceReposListResponse:
+        st = _state()
+        repos = st.db.list_workspace_repos()
+        total_bytes = sum(r.size_bytes for r in repos)
+        return WorkspaceReposListResponse(
+            repos=[_to_workspace_repo_response(r) for r in repos],
+            total=len(repos),
+            total_bytes=total_bytes,
+        )
+
+    @app.post(
+        "/workspace/repos/clone",
+        response_model=WorkspaceRepoResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def clone_workspace_repo(
+        req: CloneWorkspaceRepoRequest,
+    ) -> Response | WorkspaceRepoResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = await st.workspace_assets.clone_github_repo(
+                repo_url=req.repo_url,
+                session_id=req.session_id,
+                full_clone=req.full_clone,
+                allow_private_auth=req.allow_private_auth,
+                branch=req.branch,
+            )
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PrivateRepoAuthRequiredError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": str(exc), "code": exc.code},
+            )
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceOperationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=req.session_id,
+            tool_name="workspace.repo_clone",
+            arguments={
+                "repo_url": req.repo_url,
+                "full_clone": req.full_clone,
+                "allow_private_auth": req.allow_private_auth,
+                "branch": req.branch,
+            },
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"repo_id": rec.id, "slug": rec.slug}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_workspace_repo_response(rec)
+
+    @app.post(
+        "/workspace/repos/{repo_id}/unshallow",
+        response_model=WorkspaceRepoResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def unshallow_workspace_repo(repo_id: str) -> Response | WorkspaceRepoResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = await st.workspace_assets.unshallow_repo(repo_id)
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PrivateRepoAuthRequiredError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": str(exc), "code": exc.code},
+            )
+        except WorkspaceOperationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="workspace.repo_unshallow",
+            arguments={"repo_id": repo_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"repo_id": rec.id, "is_full_clone": rec.is_full_clone}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_workspace_repo_response(rec)
+
+    @app.delete(
+        "/sessions/{session_id}/repos/{repo_id}",
+        response_model=DetachSessionRepoResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def detach_session_workspace_repo(
+        session_id: str,
+        repo_id: str,
+    ) -> DetachSessionRepoResponse:
+        st = _state()
+        try:
+            detached = st.workspace_assets.detach_session_repo(session_id, repo_id)
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return DetachSessionRepoResponse(
+            detached=detached,
+            session_id=session_id,
+            repo_id=repo_id,
+        )
+
+    @app.delete(
+        "/workspace/repos/{repo_id}",
+        response_model=DeleteWorkspaceRepoResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_workspace_repo(repo_id: str) -> DeleteWorkspaceRepoResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            rec = st.workspace_assets.delete_repo(repo_id)
+        except WorkspaceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkspaceValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="workspace.repo_delete",
+            arguments={"repo_id": repo_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "slug": rec.slug}),
+            duration_ms=elapsed_ms,
+        )
+        return DeleteWorkspaceRepoResponse(deleted=True, repo_id=rec.id, slug=rec.slug)
 
     @app.get(
         "/ops/status",

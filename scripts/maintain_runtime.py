@@ -476,11 +476,56 @@ def _find_referenced_uploads(runtime_dir: Path) -> tuple[set[str], set[str]]:
     return referenced_basenames, referenced_resolved_paths
 
 
+def _find_referenced_workspace_assets(runtime_dir: Path) -> tuple[set[str], set[str]]:
+    """Inspect runtime/assistant_agent.db read-only for referenced workspace attachments & repos."""
+    referenced_attachments: set[str] = set()
+    referenced_repos: set[str] = set()
+    db_path = runtime_dir / "assistant_agent.db"
+    if not db_path.is_file():
+        return referenced_attachments, referenced_repos
+
+    uri = f"{db_path.resolve(strict=False).as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table';"
+            ).fetchall()
+            if row and isinstance(row[0], str)
+        }
+        if "session_attachments" in tables:
+            for abs_path, rel_path in conn.execute(
+                "SELECT abs_path, rel_path FROM session_attachments"
+            ).fetchall():
+                if isinstance(abs_path, str) and abs_path.strip():
+                    referenced_attachments.add(
+                        str(Path(abs_path.strip()).resolve(strict=False))
+                    )
+                if isinstance(rel_path, str) and rel_path.strip():
+                    referenced_attachments.add(rel_path.strip().replace("\\", "/"))
+
+        if "workspace_repos" in tables:
+            for local_path, slug in conn.execute(
+                "SELECT local_path, slug FROM workspace_repos"
+            ).fetchall():
+                if isinstance(local_path, str) and local_path.strip():
+                    referenced_repos.add(
+                        str(Path(local_path.strip()).resolve(strict=False))
+                    )
+                if isinstance(slug, str) and slug.strip():
+                    referenced_repos.add(slug.strip())
+    finally:
+        conn.close()
+    return referenced_attachments, referenced_repos
+
+
 def _collect_cleanup_targets(
     runtime_dir: Path, cutoff: float
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, int]:
     targets: list[dict[str, Any]] = []
     skipped_referenced_uploads = 0
+    skipped_referenced_workspace_assets = 0
 
     screenshots_dir = runtime_dir / "screenshots"
     if screenshots_dir.is_dir() and not screenshots_dir.is_symlink():
@@ -523,7 +568,11 @@ def _collect_cleanup_targets(
     workspace_dir = runtime_dir / "workspace"
     if workspace_dir.is_dir() and not workspace_dir.is_symlink():
         for job_dir in sorted(workspace_dir.iterdir(), key=lambda p: p.name):
-            if job_dir.is_symlink() or not job_dir.is_dir():
+            if (
+                job_dir.is_symlink()
+                or not job_dir.is_dir()
+                or job_dir.name in {"attachments", "repos"}
+            ):
                 continue
             manifest_path = job_dir / "manifest.json"
             if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -572,7 +621,63 @@ def _collect_cleanup_targets(
                     }
                 )
 
-    return targets, skipped_referenced_uploads
+    ws_attachments_dir = workspace_dir / "attachments"
+    ws_repos_dir = workspace_dir / "repos"
+    if (ws_attachments_dir.is_dir() and not ws_attachments_dir.is_symlink()) or (
+        ws_repos_dir.is_dir() and not ws_repos_dir.is_symlink()
+    ):
+        ref_ws_attachments, ref_ws_repos = _find_referenced_workspace_assets(
+            runtime_dir
+        )
+
+        if ws_attachments_dir.is_dir() and not ws_attachments_dir.is_symlink():
+            for root, _dirs, files in os.walk(ws_attachments_dir, followlinks=False):
+                root_path = Path(root)
+                for fname in sorted(files):
+                    fpath = root_path / fname
+                    if fpath.is_symlink() or not fpath.is_file():
+                        continue
+                    st = fpath.stat()
+                    if st.st_mtime < cutoff:
+                        resolved_fpath = str(fpath.resolve(strict=False))
+                        rel_fpath = fpath.relative_to(ws_attachments_dir).as_posix()
+                        if (
+                            resolved_fpath in ref_ws_attachments
+                            or rel_fpath in ref_ws_attachments
+                        ):
+                            skipped_referenced_workspace_assets += 1
+                            continue
+                        targets.append(
+                            {
+                                "category": "workspace_orphan_attachment",
+                                "path": fpath,
+                                "size_bytes": st.st_size,
+                                "mtime": st.st_mtime,
+                                "kind": "file",
+                            }
+                        )
+
+        if ws_repos_dir.is_dir() and not ws_repos_dir.is_symlink():
+            for entry in sorted(ws_repos_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                size_bytes, latest_mtime = _tree_size_and_latest_mtime(entry)
+                if latest_mtime < cutoff:
+                    resolved_repo = str(entry.resolve(strict=False))
+                    if resolved_repo in ref_ws_repos or entry.name in ref_ws_repos:
+                        skipped_referenced_workspace_assets += 1
+                        continue
+                    targets.append(
+                        {
+                            "category": "workspace_orphan_repo",
+                            "path": entry,
+                            "size_bytes": size_bytes,
+                            "mtime": latest_mtime,
+                            "kind": "dir",
+                        }
+                    )
+
+    return targets, skipped_referenced_uploads, skipped_referenced_workspace_assets
 
 
 def _assert_safe_delete_target(runtime_dir: Path, target: Path) -> None:
@@ -590,6 +695,8 @@ def _assert_safe_delete_target(runtime_dir: Path, target: Path) -> None:
         or len(rel_parts) < 2
     ):
         raise RuntimeError(f"Refusing to delete non-ephemeral path: {target}")
+    if rel_parts in {("workspace", "attachments"), ("workspace", "repos")}:
+        raise RuntimeError(f"Refusing to delete workspace container path: {target}")
 
 
 def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
@@ -599,7 +706,9 @@ def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
     now = time.time()
     cutoff = now - (days * 86400.0)
     resolved_runtime = runtime_dir.resolve(strict=False)
-    targets, skipped_referenced_uploads = _collect_cleanup_targets(runtime_dir, cutoff)
+    targets, skipped_referenced_uploads, skipped_referenced_workspace_assets = (
+        _collect_cleanup_targets(runtime_dir, cutoff)
+    )
     reclaimed_bytes = 0
     items: list[dict[str, Any]] = []
     summary_by_category: dict[str, dict[str, int]] = {}
@@ -648,6 +757,7 @@ def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
         "summary_by_category": summary_by_category,
         "protected_paths": sorted(PROTECTED_NAMES | set(CANDIDATE_DBS) | {"backups"}),
         "skipped_referenced_uploads": skipped_referenced_uploads,
+        "skipped_referenced_workspace_assets": skipped_referenced_workspace_assets,
         "db_stats": _db_stats(runtime_dir),
     }
 

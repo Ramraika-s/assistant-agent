@@ -184,6 +184,28 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
             == 401
         )
         assert client.delete("/data/files/docs/a.txt").status_code == 401
+        assert client.get("/sessions/s1/workspace").status_code == 401
+        assert (
+            client.post(
+                "/sessions/s1/attachments/file",
+                files={"file": ("a.txt", b"hello", "text/plain")},
+            ).status_code
+            == 401
+        )
+        assert client.delete("/sessions/s1/attachments/att1").status_code == 401
+        assert client.get("/workspace/attachments").status_code == 401
+        assert client.delete("/workspace/attachments/att1").status_code == 401
+        assert client.get("/workspace/repos").status_code == 401
+        assert (
+            client.post(
+                "/workspace/repos/clone",
+                json={"repo_url": "https://github.com/octocat/hello-world"},
+            ).status_code
+            == 401
+        )
+        assert client.post("/workspace/repos/r1/unshallow").status_code == 401
+        assert client.delete("/sessions/s1/repos/r1").status_code == 401
+        assert client.delete("/workspace/repos/r1").status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

@@ -62,6 +62,48 @@ class CompactionRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionAttachmentRecord:
+    """Persisted per-session workspace file or image attachment."""
+
+    id: str
+    session_id: str
+    filename: str
+    rel_path: str
+    abs_path: str
+    file_type: str
+    is_image: bool
+    size_bytes: int
+    extracted_text: str
+    char_count: int
+    parse_error: str | None
+    created_at: str
+    session_title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRepoRecord:
+    """Persisted cloned GitHub repository in runtime/workspace/repos."""
+
+    id: str
+    owner: str
+    repo: str
+    slug: str
+    repo_url: str
+    local_path: str
+    branch: str
+    is_full_clone: bool
+    used_private_auth: bool
+    file_count: int
+    dir_count: int
+    size_bytes: int
+    tree_text: str
+    tree_truncated: bool
+    created_at: str
+    updated_at: str
+    linked_session_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MessageRecord:
     """Persisted conversation message."""
 
@@ -263,6 +305,50 @@ CREATE VIRTUAL TABLE IF NOT EXISTS data_chunks_fts USING fts5(
     chunk_id UNINDEXED,
     rel_path,
     content
+);
+
+CREATE TABLE IF NOT EXISTS session_attachments (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    abs_path TEXT NOT NULL,
+    file_type TEXT NOT NULL,
+    is_image INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL,
+    extracted_text TEXT NOT NULL DEFAULT '',
+    char_count INTEGER NOT NULL DEFAULT 0,
+    parse_error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_attachments_session_created
+    ON session_attachments (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS workspace_repos (
+    id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    repo_url TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    branch TEXT NOT NULL DEFAULT '',
+    is_full_clone INTEGER NOT NULL DEFAULT 0,
+    used_private_auth INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    dir_count INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    tree_text TEXT NOT NULL DEFAULT '',
+    tree_truncated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_repos (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    repo_id TEXT NOT NULL REFERENCES workspace_repos(id) ON DELETE CASCADE,
+    attached_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, repo_id)
 );
 """
 
@@ -1155,3 +1241,431 @@ class Database:
             current["memory_enabled"] = memory_enabled
         self._set_setting_json("user_profile", current)
         return current
+
+    @staticmethod
+    def _row_to_session_attachment(row: sqlite3.Row) -> SessionAttachmentRecord:
+        keys = row.keys()
+        return SessionAttachmentRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            filename=row["filename"],
+            rel_path=row["rel_path"],
+            abs_path=row["abs_path"],
+            file_type=row["file_type"],
+            is_image=bool(row["is_image"]),
+            size_bytes=int(row["size_bytes"]),
+            extracted_text=row["extracted_text"] or "",
+            char_count=int(row["char_count"] or 0),
+            parse_error=row["parse_error"],
+            created_at=row["created_at"],
+            session_title=row["session_title"] if "session_title" in keys else None,
+        )
+
+    def _linked_session_ids_for_repos(self, repo_ids: list[str]) -> dict[str, tuple[str, ...]]:
+        if not repo_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in repo_ids)
+        rows = self._conn.execute(
+            f"""
+            SELECT repo_id, session_id
+            FROM session_repos
+            WHERE repo_id IN ({placeholders})
+            ORDER BY attached_at ASC, rowid ASC
+            """,
+            repo_ids,
+        ).fetchall()
+        grouped: dict[str, list[str]] = {}
+        for row in rows:
+            grouped.setdefault(row["repo_id"], []).append(row["session_id"])
+        return {k: tuple(v) for k, v in grouped.items()}
+
+    @staticmethod
+    def _row_to_workspace_repo(
+        row: sqlite3.Row,
+        *,
+        linked_session_ids: tuple[str, ...] = (),
+    ) -> WorkspaceRepoRecord:
+        return WorkspaceRepoRecord(
+            id=row["id"],
+            owner=row["owner"],
+            repo=row["repo"],
+            slug=row["slug"],
+            repo_url=row["repo_url"],
+            local_path=row["local_path"],
+            branch=row["branch"] or "",
+            is_full_clone=bool(row["is_full_clone"]),
+            used_private_auth=bool(row["used_private_auth"]),
+            file_count=int(row["file_count"] or 0),
+            dir_count=int(row["dir_count"] or 0),
+            size_bytes=int(row["size_bytes"] or 0),
+            tree_text=row["tree_text"] or "",
+            tree_truncated=bool(row["tree_truncated"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            linked_session_ids=linked_session_ids,
+        )
+
+    def create_session_attachment(
+        self,
+        *,
+        session_id: str,
+        filename: str,
+        rel_path: str,
+        abs_path: str,
+        file_type: str,
+        is_image: bool,
+        size_bytes: int,
+        extracted_text: str = "",
+        char_count: int = 0,
+        parse_error: str | None = None,
+        attachment_id: str | None = None,
+    ) -> SessionAttachmentRecord:
+        """Persist a per-session workspace file or image attachment."""
+        aid = attachment_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_attachments (
+                    id, session_id, filename, rel_path, abs_path, file_type,
+                    is_image, size_bytes, extracted_text, char_count, parse_error, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    aid,
+                    session_id,
+                    filename,
+                    rel_path,
+                    abs_path,
+                    file_type,
+                    1 if is_image else 0,
+                    int(size_bytes),
+                    extracted_text,
+                    int(char_count),
+                    parse_error,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return SessionAttachmentRecord(
+            id=aid,
+            session_id=session_id,
+            filename=filename,
+            rel_path=rel_path,
+            abs_path=abs_path,
+            file_type=file_type,
+            is_image=bool(is_image),
+            size_bytes=int(size_bytes),
+            extracted_text=extracted_text,
+            char_count=int(char_count),
+            parse_error=parse_error,
+            created_at=now,
+        )
+
+    def get_session_attachment(self, attachment_id: str) -> SessionAttachmentRecord | None:
+        """Return a single session attachment by ID, or None."""
+        row = self._conn.execute(
+            """
+            SELECT a.id, a.session_id, a.filename, a.rel_path, a.abs_path, a.file_type,
+                   a.is_image, a.size_bytes, a.extracted_text, a.char_count, a.parse_error,
+                   a.created_at, s.title AS session_title
+            FROM session_attachments a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE a.id = ?
+            """,
+            (attachment_id,),
+        ).fetchone()
+        return self._row_to_session_attachment(row) if row is not None else None
+
+    def list_session_attachments(self, session_id: str) -> list[SessionAttachmentRecord]:
+        """List attachments for a session in chronological order."""
+        rows = self._conn.execute(
+            """
+            SELECT a.id, a.session_id, a.filename, a.rel_path, a.abs_path, a.file_type,
+                   a.is_image, a.size_bytes, a.extracted_text, a.char_count, a.parse_error,
+                   a.created_at, s.title AS session_title
+            FROM session_attachments a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE a.session_id = ?
+            ORDER BY a.created_at ASC, a.rowid ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_session_attachment(r) for r in rows]
+
+    def list_all_session_attachments(self, *, limit: int = 500) -> list[SessionAttachmentRecord]:
+        """List workspace attachments across all sessions, newest first."""
+        rows = self._conn.execute(
+            """
+            SELECT a.id, a.session_id, a.filename, a.rel_path, a.abs_path, a.file_type,
+                   a.is_image, a.size_bytes, a.extracted_text, a.char_count, a.parse_error,
+                   a.created_at, s.title AS session_title
+            FROM session_attachments a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            ORDER BY a.created_at DESC, a.rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [self._row_to_session_attachment(r) for r in rows]
+
+    def delete_session_attachment(
+        self, attachment_id: str, *, session_id: str | None = None
+    ) -> SessionAttachmentRecord | None:
+        """Delete a session attachment row and return it, or None if missing."""
+        existing = self.get_session_attachment(attachment_id)
+        if existing is None:
+            return None
+        if session_id is not None and existing.session_id != session_id:
+            return None
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM session_attachments WHERE id = ?",
+                (attachment_id,),
+            )
+        return existing
+
+    def upsert_workspace_repo(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        slug: str,
+        repo_url: str,
+        local_path: str,
+        branch: str = "",
+        is_full_clone: bool = False,
+        used_private_auth: bool = False,
+        file_count: int = 0,
+        dir_count: int = 0,
+        size_bytes: int = 0,
+        tree_text: str = "",
+        tree_truncated: bool = False,
+        repo_id: str | None = None,
+    ) -> WorkspaceRepoRecord:
+        """Insert or update a cloned GitHub repository record keyed by slug."""
+        now = _utc_now_iso()
+        existing = self.get_workspace_repo_by_slug(slug)
+        if existing is None:
+            rid = repo_id or str(uuid.uuid4())
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO workspace_repos (
+                        id, owner, repo, slug, repo_url, local_path, branch,
+                        is_full_clone, used_private_auth, file_count, dir_count,
+                        size_bytes, tree_text, tree_truncated, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        owner,
+                        repo,
+                        slug,
+                        repo_url,
+                        local_path,
+                        branch,
+                        1 if is_full_clone else 0,
+                        1 if used_private_auth else 0,
+                        int(file_count),
+                        int(dir_count),
+                        int(size_bytes),
+                        tree_text,
+                        1 if tree_truncated else 0,
+                        now,
+                        now,
+                    ),
+                )
+        else:
+            rid = existing.id
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE workspace_repos
+                    SET owner = ?, repo = ?, repo_url = ?, local_path = ?, branch = ?,
+                        is_full_clone = ?, used_private_auth = ?, file_count = ?,
+                        dir_count = ?, size_bytes = ?, tree_text = ?, tree_truncated = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        owner,
+                        repo,
+                        repo_url,
+                        local_path,
+                        branch,
+                        1 if is_full_clone else 0,
+                        1 if used_private_auth else 0,
+                        int(file_count),
+                        int(dir_count),
+                        int(size_bytes),
+                        tree_text,
+                        1 if tree_truncated else 0,
+                        now,
+                        rid,
+                    ),
+                )
+        refreshed = self.get_workspace_repo(rid)
+        assert refreshed is not None
+        return refreshed
+
+    def update_workspace_repo_metadata(
+        self,
+        repo_id: str,
+        *,
+        branch: str | None = None,
+        is_full_clone: bool | None = None,
+        used_private_auth: bool | None = None,
+        file_count: int | None = None,
+        dir_count: int | None = None,
+        size_bytes: int | None = None,
+        tree_text: str | None = None,
+        tree_truncated: bool | None = None,
+    ) -> WorkspaceRepoRecord | None:
+        """Update tree/clone metadata on an existing workspace repository."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if branch is not None:
+            updates.append("branch = ?")
+            params.append(branch)
+        if is_full_clone is not None:
+            updates.append("is_full_clone = ?")
+            params.append(1 if is_full_clone else 0)
+        if used_private_auth is not None:
+            updates.append("used_private_auth = ?")
+            params.append(1 if used_private_auth else 0)
+        if file_count is not None:
+            updates.append("file_count = ?")
+            params.append(int(file_count))
+        if dir_count is not None:
+            updates.append("dir_count = ?")
+            params.append(int(dir_count))
+        if size_bytes is not None:
+            updates.append("size_bytes = ?")
+            params.append(int(size_bytes))
+        if tree_text is not None:
+            updates.append("tree_text = ?")
+            params.append(tree_text)
+        if tree_truncated is not None:
+            updates.append("tree_truncated = ?")
+            params.append(1 if tree_truncated else 0)
+        updates.append("updated_at = ?")
+        params.append(_utc_now_iso())
+        params.append(repo_id)
+
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE workspace_repos SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_workspace_repo(repo_id)
+
+    def get_workspace_repo(self, repo_id: str) -> WorkspaceRepoRecord | None:
+        """Fetch a cloned workspace repository by ID."""
+        row = self._conn.execute(
+            """
+            SELECT id, owner, repo, slug, repo_url, local_path, branch,
+                   is_full_clone, used_private_auth, file_count, dir_count,
+                   size_bytes, tree_text, tree_truncated, created_at, updated_at
+            FROM workspace_repos
+            WHERE id = ?
+            """,
+            (repo_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        linked = self._linked_session_ids_for_repos([row["id"]])
+        return self._row_to_workspace_repo(row, linked_session_ids=linked.get(row["id"], ()))
+
+    def get_workspace_repo_by_slug(self, slug: str) -> WorkspaceRepoRecord | None:
+        """Fetch a cloned workspace repository by unique slug."""
+        row = self._conn.execute(
+            """
+            SELECT id, owner, repo, slug, repo_url, local_path, branch,
+                   is_full_clone, used_private_auth, file_count, dir_count,
+                   size_bytes, tree_text, tree_truncated, created_at, updated_at
+            FROM workspace_repos
+            WHERE slug = ?
+            """,
+            (slug,),
+        ).fetchone()
+        if row is None:
+            return None
+        linked = self._linked_session_ids_for_repos([row["id"]])
+        return self._row_to_workspace_repo(row, linked_session_ids=linked.get(row["id"], ()))
+
+    def list_workspace_repos(self) -> list[WorkspaceRepoRecord]:
+        """List all cloned workspace repositories, newest updated first."""
+        rows = self._conn.execute(
+            """
+            SELECT id, owner, repo, slug, repo_url, local_path, branch,
+                   is_full_clone, used_private_auth, file_count, dir_count,
+                   size_bytes, tree_text, tree_truncated, created_at, updated_at
+            FROM workspace_repos
+            ORDER BY updated_at DESC, rowid DESC
+            """
+        ).fetchall()
+        linked = self._linked_session_ids_for_repos([r["id"] for r in rows])
+        return [
+            self._row_to_workspace_repo(r, linked_session_ids=linked.get(r["id"], ())) for r in rows
+        ]
+
+    def list_session_repos(self, session_id: str) -> list[WorkspaceRepoRecord]:
+        """List cloned repositories attached to a specific session."""
+        rows = self._conn.execute(
+            """
+            SELECT r.id, r.owner, r.repo, r.slug, r.repo_url, r.local_path, r.branch,
+                   r.is_full_clone, r.used_private_auth, r.file_count, r.dir_count,
+                   r.size_bytes, r.tree_text, r.tree_truncated, r.created_at, r.updated_at
+            FROM workspace_repos r
+            INNER JOIN session_repos sr ON sr.repo_id = r.id
+            WHERE sr.session_id = ?
+            ORDER BY sr.attached_at ASC, sr.rowid ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        linked = self._linked_session_ids_for_repos([r["id"] for r in rows])
+        return [
+            self._row_to_workspace_repo(r, linked_session_ids=linked.get(r["id"], ())) for r in rows
+        ]
+
+    def attach_repo_to_session(self, session_id: str, repo_id: str) -> None:
+        """Attach an existing workspace repository to a session idempotently."""
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO session_repos (session_id, repo_id, attached_at)
+                VALUES (?, ?, ?)
+                """,
+                (session_id, repo_id, now),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+
+    def detach_repo_from_session(self, session_id: str, repo_id: str) -> bool:
+        """Detach a workspace repository from a session without deleting the clone."""
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM session_repos WHERE session_id = ? AND repo_id = ?",
+                (session_id, repo_id),
+            )
+        return cur.rowcount > 0
+
+    def delete_workspace_repo(self, repo_id: str) -> WorkspaceRepoRecord | None:
+        """Delete a workspace repository row (cascading session_repos links)."""
+        existing = self.get_workspace_repo(repo_id)
+        if existing is None:
+            return None
+        with self._conn:
+            self._conn.execute("DELETE FROM workspace_repos WHERE id = ?", (repo_id,))
+        return existing

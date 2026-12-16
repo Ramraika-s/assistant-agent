@@ -421,3 +421,76 @@ def test_cleanup_uploads_preserves_referenced_and_prunes_unreferenced(
     assert not orphan.exists()
     assert referenced.exists()
     assert recent.exists()
+
+
+def test_cleanup_preserves_referenced_workspace_assets_and_prunes_orphans(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from assistant_agent.storage import Database
+
+    runtime_dir = tmp_path / "runtime"
+    att_dir = runtime_dir / "workspace" / "attachments" / "sess-1"
+    repo_root = runtime_dir / "workspace" / "repos"
+    att_dir.mkdir(parents=True)
+    repo_root.mkdir(parents=True)
+
+    now = time.time()
+    old_mtime = now - (10 * 86400)
+
+    kept_att = att_dir / "kept.md"
+    orphan_att = att_dir / "orphan.md"
+    kept_att.write_text("keep", encoding="utf-8")
+    orphan_att.write_text("orphan", encoding="utf-8")
+    os.utime(kept_att, (old_mtime, old_mtime))
+    os.utime(orphan_att, (old_mtime, old_mtime))
+
+    kept_repo = repo_root / "octocat__kept"
+    orphan_repo = repo_root / "octocat__orphan"
+    for rdir in (kept_repo, orphan_repo):
+        rdir.mkdir(parents=True)
+        f = rdir / "README.md"
+        f.write_text("repo", encoding="utf-8")
+        os.utime(f, (old_mtime, old_mtime))
+        os.utime(rdir, (old_mtime, old_mtime))
+
+    with Database(runtime_dir / "assistant_agent.db") as db:
+        sess = db.create_session("WS Cleanup", session_id="sess-1")
+        db.create_session_attachment(
+            session_id=sess.id,
+            filename="kept.md",
+            rel_path="sess-1/kept.md",
+            abs_path=str(kept_att.resolve()),
+            file_type="md",
+            is_image=False,
+            size_bytes=4,
+        )
+        db.upsert_workspace_repo(
+            owner="octocat",
+            repo="kept",
+            slug="octocat__kept",
+            repo_url="https://github.com/octocat/kept.git",
+            local_path=str(kept_repo.resolve()),
+        )
+
+    dry_rc, dry_out, dry_err = _run_cli(
+        capsys, ["--runtime-dir", str(runtime_dir), "cleanup", "--days", "7"]
+    )
+    assert dry_rc == 0, dry_err
+    assert dry_out["skipped_referenced_workspace_assets"] == 2
+    assert dry_out["count"] == 2
+    assert {item["category"] for item in dry_out["items"]} == {
+        "workspace_orphan_attachment",
+        "workspace_orphan_repo",
+    }
+
+    apply_rc, apply_out, apply_err = _run_cli(
+        capsys, ["--runtime-dir", str(runtime_dir), "cleanup", "--days", "7", "--apply"]
+    )
+    assert apply_rc == 0, apply_err
+    assert apply_out["skipped_referenced_workspace_assets"] == 2
+    assert apply_out["count"] == 2
+    assert kept_att.exists()
+    assert kept_repo.exists()
+    assert not orphan_att.exists()
+    assert not orphan_repo.exists()
