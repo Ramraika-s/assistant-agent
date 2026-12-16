@@ -7,7 +7,7 @@
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
-| Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | In Progress | Task 3.1 verified; `assistant-agent-searxng.service` active on `127.0.0.1:8888` |
+| Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | In Progress | Tasks 3.1–3.2 verified; SearXNG active on `127.0.0.1:8888`, `mcp_servers/files_rag` + `sqlite-vec` verified |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
 
@@ -160,3 +160,12 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `bash -n infra/podman/install-searxng-quadlet.sh`, `mcp_servers/web_search` `ruff check` + `ruff format --check` + `pytest -v` (47 passed, including DLP, SSRF, redirect-to-loopback, mocked SearXNG/`fetch_page`, and real MCP stdio tests), and `daemon` `ruff check` + `ruff format --check` + `pytest -v` (65 passed).
   - Stage 2: `./infra/podman/install-searxng-quadlet.sh` + `podman pull docker.io/searxng/searxng:latest` + `systemctl --user start assistant-agent-searxng.service` -> `active (running)`; `ss -tlnp | grep 8888` confirmed `127.0.0.1:8888`; live `mcp_web_search.tools.web_search('Fedora Linux dnf5', max_results=3)` returned HTTP 200 (`ok: true`, `count: 3`).
+
+### MCP Server: `mcp_servers/files_rag` (Task 3.2)
+
+- **Package & Transport (`mcp_servers/files_rag/`):** Standalone Python 3.13+ `uv` package (`mcp==1.30.0` / `FastMCP("files_rag")` over stdio, `pydantic>=2.10`, `httpx>=0.28`, `pypdf>=5.0`, `sqlite-vec==0.1.9` native SQLite extension verified via `select vec_version() -> ('v0.1.9',)`).
+- **Deterministic Sensitivity Classifier (`sensitivity.py`):** Resolves every path via `Path.resolve(strict=False)` before classification (`TIER_0_COMMON` for non-sensitive paths inside `~/Documents`, `~/Downloads`, `~/Desktop`; `TIER_1_ELEVATED` for paths outside common roots or matching sensitive dirs/patterns/dotfiles; `HARD_DENY` for `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers*`, `/dev/*`, `/proc/*/mem`, browser credential/cookie DBs, and `runtime/searxng` / `runtime/assistant_agent.db*`).
+- **Copy-on-Write Workspace Staging (`workspace.py`):** Stages edits and relative directory moves inside `runtime/workspace/<job_id>/` (`manifest.json`, `original/`, `staged/`) with unified diff previews, external drift detection on apply, and full `discard` / `restore` rollback.
+- **Local Hybrid RAG (`rag_store.py`):** SQLite WAL + FTS5 BM25 + `sqlite-vec` (`vec0` `distance_metric=cosine`, 768-dim) combined via RRF, targeting strictly loopback `http://127.0.0.1:8080/v1/embeddings` (`model="embed"`, `nomic-embed-text-v1.5`), with incremental `(mtime_ns, size_bytes, sha256)` indexing and `pypdf` PDF extraction.
+- **8 Registered Tools & Policy Alignment (`server.py`, `daemon/src/assistant_agent/policy/engine.py`):** `list_directory`, `read_file`, `search_files` (Tier 0 on common roots, dynamic Tier 1 escalation + `dry_run=True` metadata preview on elevated/sensitive paths, `DENY` on hard-denied paths), `rag_index_directory`, `rag_query`, `write_or_edit_file`, `organize_directory`, `workspace_discard_or_restore`.
+- **Verification:** `mcp_servers/files_rag` `ruff check` + `ruff format --check` + `pytest -v` (17 passed, including live `nomic-embed-text-v1.5` smoke test against `127.0.0.1:8080` and real MCP stdio test) and `daemon` `ruff check` + `ruff format --check` + `pytest -v` (67 passed).

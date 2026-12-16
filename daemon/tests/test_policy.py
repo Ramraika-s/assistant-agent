@@ -312,3 +312,135 @@ def test_aligned_web_search_rules(
     assert ev.decision is expected_decision
     assert ev.requires_dry_run is expected_dry_run
     assert ev.requires_pkexec is expected_pkexec
+
+
+def test_files_rag_read_tools_tier0_tier1_and_hard_deny(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    docs = home / "Documents"
+    ssh_dir = home / ".ssh"
+    other = home / "Projects"
+    docs.mkdir(parents=True)
+    ssh_dir.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (repo / "runtime" / "searxng").mkdir(parents=True)
+
+    normal_file = docs / "notes.md"
+    normal_file.write_text("hello", encoding="utf-8")
+    env_file = docs / ".env"
+    env_file.write_text("SECRET=1", encoding="utf-8")
+    ssh_key = ssh_dir / "id_rsa"
+    ssh_key.write_text("PRIVATE", encoding="utf-8")
+
+    # Symlink inside Documents pointing outside to ~/.ssh/id_rsa and /etc/passwd
+    symlink_to_ssh = docs / "innocent.txt"
+    symlink_to_ssh.symlink_to(ssh_key)
+    symlink_to_shadow = docs / "shadow_link"
+    symlink_to_shadow.symlink_to("/etc/shadow")
+
+    engine = PolicyEngine(home_dir=home, repo_root=repo)
+
+    # Common non-sensitive -> Tier 0 AUTO_ALLOW
+    ev_doc = engine.evaluate("files_rag.read_file", {"path": str(normal_file)})
+    assert ev_doc.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev_doc.decision is PolicyDecision.AUTO_ALLOW
+    assert ev_doc.requires_dry_run is False
+
+    ev_list = engine.evaluate("files_rag.list_directory", {"path": str(docs)})
+    assert ev_list.decision is PolicyDecision.AUTO_ALLOW
+
+    ev_search = engine.evaluate(
+        "files_rag.search_files", {"directory": str(docs), "query": "hello"}
+    )
+    assert ev_search.decision is PolicyDecision.AUTO_ALLOW
+
+    # Elevated / sensitive -> escalate to Tier 1 REQUIRE_APPROVAL + dry_run=True
+    for elevated_target in (other, env_file, ssh_key, symlink_to_ssh, Path("/var/log/syslog")):
+        ev = engine.evaluate("files_rag.read_file", {"path": str(elevated_target)})
+        assert ev.tier is PolicyTier.TIER_1_LOCAL_WRITE
+        assert ev.decision is PolicyDecision.REQUIRE_APPROVAL
+        assert ev.requires_dry_run is True
+        assert ev.requires_pkexec is False
+
+    # Hard Deny -> DENY
+    for denied_target in (
+        Path("/etc/shadow"),
+        symlink_to_shadow,
+        docs / "Login Data",
+        home / "Downloads" / "cookies.sqlite",
+        repo / "runtime" / "searxng" / "settings.yml",
+        repo / "runtime" / "assistant_agent.db",
+    ):
+        ev = engine.evaluate("files_rag.read_file", {"path": str(denied_target)})
+        assert ev.decision is PolicyDecision.DENY
+        assert ev.requires_dry_run is False
+
+
+def test_files_rag_rag_and_write_policy_rules(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    docs = home / "Documents"
+    other = home / "Projects"
+    docs.mkdir(parents=True)
+    other.mkdir(parents=True)
+    (repo / "runtime").mkdir(parents=True)
+
+    engine = PolicyEngine(home_dir=home, repo_root=repo)
+
+    # rag_query -> Tier 0 AUTO_ALLOW
+    ev_q = engine.evaluate("files_rag.rag_query", {"query": "fedora"})
+    assert ev_q.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev_q.decision is PolicyDecision.AUTO_ALLOW
+
+    # rag_index_directory -> AUTO_ALLOW on Tier 0, DENY on elevated
+    assert (
+        engine.evaluate("files_rag.rag_index_directory", {"directory": str(docs)}).decision
+        is PolicyDecision.AUTO_ALLOW
+    )
+    assert (
+        engine.evaluate("files_rag.rag_index_directory", {"directory": str(other)}).decision
+        is PolicyDecision.DENY
+    )
+
+    # write_or_edit_file -> REQUIRE_APPROVAL on Tier 0, DENY on elevated/sensitive
+    ev_w_ok = engine.evaluate(
+        "files_rag.write_or_edit_file", {"path": str(docs / "plan.md"), "content": "hi"}
+    )
+    assert ev_w_ok.tier is PolicyTier.TIER_1_LOCAL_WRITE
+    assert ev_w_ok.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert ev_w_ok.requires_dry_run is True
+
+    assert (
+        engine.evaluate(
+            "files_rag.write_or_edit_file", {"path": str(docs / ".env"), "content": "x=1"}
+        ).decision
+        is PolicyDecision.DENY
+    )
+    assert (
+        engine.evaluate(
+            "files_rag.write_or_edit_file", {"path": str(other / "code.py"), "content": "x=1"}
+        ).decision
+        is PolicyDecision.DENY
+    )
+
+    # organize_directory -> REQUIRE_APPROVAL on Tier 0 moves, DENY if any move is sensitive
+    ev_org_ok = engine.evaluate(
+        "files_rag.organize_directory",
+        {"directory": str(docs), "moves": [{"src": "a.txt", "dst": "sub/a.txt"}]},
+    )
+    assert ev_org_ok.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert ev_org_ok.requires_dry_run is True
+
+    assert (
+        engine.evaluate(
+            "files_rag.organize_directory",
+            {"directory": str(docs), "moves": [{"src": ".env", "dst": "sub/.env"}]},
+        ).decision
+        is PolicyDecision.DENY
+    )
+
+    # workspace_discard_or_restore -> Tier 1 REQUIRE_APPROVAL
+    ev_restore = engine.evaluate("files_rag.workspace_discard_or_restore", {"job_id": "abc12345"})
+    assert ev_restore.tier is PolicyTier.TIER_1_LOCAL_WRITE
+    assert ev_restore.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert ev_restore.requires_dry_run is True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -164,6 +165,55 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Fetch a public web page with SSRF/DLP guards and extract readable text.",
         requires_dry_run=False,
     ),
+    # Phase 3: files_rag (Dynamic Tier 0/1 Read + Tier 0 RAG + Tier 1 CoW Write)
+    ToolPolicyRule(
+        tool_name="files_rag.list_directory",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List directory entries (auto-allow common; Tier 1 approval elsewhere).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.read_file",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read bounded file lines (auto-allow common; Tier 1 approval elsewhere).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.search_files",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Search files (auto-allow common folders; Tier 1 approval elsewhere).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.rag_index_directory",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Index non-sensitive Tier 0 common directory into local hybrid RAG.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.rag_query",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Query local hybrid FTS5 + vector RAG index.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.write_or_edit_file",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Stage and apply a Tier 0 file edit via CoW workspace.",
+        requires_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.organize_directory",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Stage and apply relative moves inside a Tier 0 directory via CoW workspace.",
+        requires_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="files_rag.workspace_discard_or_restore",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Discard an unapplied staged workspace job or restore original backup.",
+        requires_dry_run=True,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -281,11 +331,189 @@ def _check_allowlisted_paths(
     return None
 
 
+class _PathSensitivity(StrEnum):
+    TIER_0_COMMON = "tier_0_common"
+    TIER_1_ELEVATED = "tier_1_elevated"
+    HARD_DENY = "hard_deny"
+
+
+_COMMON_DIR_NAMES: tuple[str, ...] = ("Documents", "Downloads", "Desktop")
+_HARD_DENY_EXACT_PATHS: frozenset[Path] = frozenset(
+    {
+        Path("/etc/shadow"),
+        Path("/etc/gshadow"),
+        Path("/etc/sudoers"),
+    }
+)
+_HARD_DENY_DIR_PREFIXES: tuple[Path, ...] = (Path("/etc/sudoers.d"), Path("/dev"))
+_HARD_DENY_BROWSER_DB_NAMES: frozenset[str] = frozenset(
+    {
+        "login data",
+        "cookies",
+        "web data",
+        "cookies.sqlite",
+        "logins.json",
+        "key4.db",
+        "cert9.db",
+    }
+)
+_SENSITIVE_HOME_REL_DIRS: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".gnupg",),
+    (".aws",),
+    (".kube",),
+    (".pki",),
+    (".config",),
+    (".local", "share", "keyrings"),
+    (".password-store",),
+)
+_SENSITIVE_NAME_PATTERNS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.kdbx",
+    ".netrc",
+    ".git-credentials",
+    "id_rsa*",
+    "id_ed25519*",
+    "*secret*",
+    "*credential*",
+    "*password*",
+    "*token*",
+)
+
+_FILES_RAG_READ_TOOLS = frozenset(
+    {
+        "files_rag.list_directory",
+        "files_rag.read_file",
+        "files_rag.search_files",
+    }
+)
+_FILES_RAG_PATH_KEYS = {
+    "files_rag.list_directory": "path",
+    "files_rag.read_file": "path",
+    "files_rag.search_files": "directory",
+    "files_rag.rag_index_directory": "directory",
+    "files_rag.write_or_edit_file": "path",
+    "files_rag.organize_directory": "directory",
+}
+
+
+def _resolve_for_policy(raw_path: str, home_dir: Path) -> Path:
+    if raw_path == "~" or raw_path.startswith("~/"):
+        rel = raw_path[2:] if raw_path.startswith("~/") else ""
+        candidate = home_dir / rel if rel else home_dir
+    else:
+        candidate = Path(raw_path).expanduser()
+    return candidate.resolve(strict=False)
+
+
+def _classify_files_rag_path(
+    raw_path: str,
+    *,
+    home_dir: Path,
+    repo_root: Path,
+) -> tuple[_PathSensitivity, str, Path]:
+    resolved = _resolve_for_policy(raw_path, home_dir)
+
+    if resolved in _HARD_DENY_EXACT_PATHS:
+        return (
+            _PathSensitivity.HARD_DENY,
+            f"Hard-denied system credential file: {resolved}",
+            resolved,
+        )
+    for prefix in _HARD_DENY_DIR_PREFIXES:
+        if resolved == prefix or resolved.is_relative_to(prefix):
+            return _PathSensitivity.HARD_DENY, f"Hard-denied system path: {resolved}", resolved
+
+    parts = resolved.parts
+    if len(parts) >= 4 and parts[1] == "proc" and parts[3] == "mem":
+        return (
+            _PathSensitivity.HARD_DENY,
+            f"Hard-denied process memory path: {resolved}",
+            resolved,
+        )
+
+    if resolved.name.lower() in _HARD_DENY_BROWSER_DB_NAMES:
+        return (
+            _PathSensitivity.HARD_DENY,
+            f"Hard-denied browser credential/cookie database: {resolved.name}",
+            resolved,
+        )
+
+    runtime_dir = (repo_root / "runtime").resolve(strict=False)
+    searxng_dir = runtime_dir / "searxng"
+    if resolved == searxng_dir or resolved.is_relative_to(searxng_dir):
+        return (
+            _PathSensitivity.HARD_DENY,
+            "Hard-denied project runtime SearXNG secrets directory.",
+            resolved,
+        )
+    if resolved.parent == runtime_dir and resolved.name.startswith("assistant_agent.db"):
+        return (
+            _PathSensitivity.HARD_DENY,
+            f"Hard-denied project runtime database: {resolved.name}",
+            resolved,
+        )
+
+    for rel_parts in _SENSITIVE_HOME_REL_DIRS:
+        sens_dir = home_dir.joinpath(*rel_parts)
+        if resolved == sens_dir or resolved.is_relative_to(sens_dir):
+            return (
+                _PathSensitivity.TIER_1_ELEVATED,
+                f"Sensitive directory matched ({'/'.join(rel_parts)}).",
+                resolved,
+            )
+
+    lower_name = resolved.name.lower()
+    for pattern in _SENSITIVE_NAME_PATTERNS:
+        if fnmatch.fnmatch(lower_name, pattern):
+            return (
+                _PathSensitivity.TIER_1_ELEVATED,
+                f"Sensitive file pattern matched ({pattern}).",
+                resolved,
+            )
+
+    if resolved.is_relative_to(home_dir) and resolved != home_dir:
+        rel_parts = resolved.relative_to(home_dir).parts
+        if any(part.startswith(".") for part in rel_parts):
+            return (
+                _PathSensitivity.TIER_1_ELEVATED,
+                "Hidden dotfile or dot-directory inside user home.",
+                resolved,
+            )
+
+    common_roots = [home_dir / name for name in _COMMON_DIR_NAMES]
+    if any(resolved == root or resolved.is_relative_to(root) for root in common_roots):
+        return (
+            _PathSensitivity.TIER_0_COMMON,
+            "Non-sensitive path inside common folders (Documents/Downloads/Desktop).",
+            resolved,
+        )
+
+    return (
+        _PathSensitivity.TIER_1_ELEVATED,
+        "Path outside common folders (Documents/Downloads/Desktop).",
+        resolved,
+    )
+
+
 class PolicyEngine:
     """Pure, deterministic policy gatekeeper that evaluates tool calls before execution."""
 
-    def __init__(self, rules: Iterable[ToolPolicyRule] = DEFAULT_TOOL_RULES) -> None:
+    def __init__(
+        self,
+        rules: Iterable[ToolPolicyRule] = DEFAULT_TOOL_RULES,
+        *,
+        home_dir: Path | None = None,
+        repo_root: Path | None = None,
+    ) -> None:
         self._rules: dict[str, ToolPolicyRule] = {rule.tool_name: rule for rule in rules}
+        self._home_dir = (home_dir or Path.home()).resolve(strict=False)
+        self._repo_root = (repo_root or Path(__file__).resolve().parents[4]).resolve(strict=False)
 
     def get_rule(self, tool_name: str) -> ToolPolicyRule | None:
         """Return the registered rule for tool_name, or None if unregistered."""
@@ -339,6 +567,11 @@ class PolicyEngine:
                     requires_pkexec=False,
                 )
 
+        if tool_name in _FILES_RAG_PATH_KEYS:
+            path_eval = self._evaluate_files_rag_path(tool_name, rule, args)
+            if path_eval is not None:
+                return path_eval
+
         if rule.tier is PolicyTier.TIER_0_READ_ONLY:
             return PolicyEvaluation(
                 tool_name=tool_name,
@@ -367,3 +600,89 @@ class PolicyEngine:
             requires_dry_run=rule.requires_dry_run,
             requires_pkexec=True,
         )
+
+    def _evaluate_files_rag_path(
+        self,
+        tool_name: str,
+        rule: ToolPolicyRule,
+        args: Mapping[str, Any],
+    ) -> PolicyEvaluation | None:
+        arg_key = _FILES_RAG_PATH_KEYS[tool_name]
+        raw_path = args.get(arg_key)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=f"Missing or invalid {arg_key!r} argument for {tool_name}.",
+                requires_dry_run=False,
+                requires_pkexec=False,
+            )
+
+        level, reason, resolved = _classify_files_rag_path(
+            raw_path,
+            home_dir=self._home_dir,
+            repo_root=self._repo_root,
+        )
+        if level is _PathSensitivity.HARD_DENY:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=reason,
+                requires_dry_run=False,
+                requires_pkexec=False,
+            )
+
+        if tool_name in _FILES_RAG_READ_TOOLS:
+            if level is _PathSensitivity.TIER_1_ELEVATED:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=PolicyTier.TIER_1_LOCAL_WRITE,
+                    decision=PolicyDecision.REQUIRE_APPROVAL,
+                    reason=f"Elevated path requires explicit approval: {reason}",
+                    requires_dry_run=True,
+                    requires_pkexec=False,
+                )
+            return None
+
+        # rag_index_directory, write_or_edit_file, organize_directory require TIER_0_COMMON.
+        if level is not _PathSensitivity.TIER_0_COMMON:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=f"{tool_name} is restricted to non-sensitive Tier 0 folders: {reason}",
+                requires_dry_run=False,
+                requires_pkexec=False,
+            )
+
+        if tool_name == "files_rag.organize_directory":
+            moves = args.get("moves")
+            if isinstance(moves, Sequence) and not isinstance(moves, (str, bytes)):
+                for move in moves:
+                    if not isinstance(move, Mapping):
+                        continue
+                    for move_key in ("src", "dst"):
+                        rel = move.get(move_key)
+                        if isinstance(rel, str) and rel.strip():
+                            move_target = str(resolved / rel.strip())
+                            m_level, m_reason, _ = _classify_files_rag_path(
+                                move_target,
+                                home_dir=self._home_dir,
+                                repo_root=self._repo_root,
+                            )
+                            if m_level is not _PathSensitivity.TIER_0_COMMON:
+                                return PolicyEvaluation(
+                                    tool_name=tool_name,
+                                    tier=rule.tier,
+                                    decision=PolicyDecision.DENY,
+                                    reason=(
+                                        f"Move {move_key}={rel!r} violates Tier 0 policy: "
+                                        f"{m_reason}"
+                                    ),
+                                    requires_dry_run=False,
+                                    requires_pkexec=False,
+                                )
+
+        return None
