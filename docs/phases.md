@@ -60,3 +60,18 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 | qwen35 9B Q6_K                 |   6.84 GiB |     8.95 B | Vulkan     |  99 |   1 |   pp512 @ d4096 |        219.64 ± 3.18 |
 | qwen35 9B Q6_K                 |   6.84 GiB |     8.95 B | Vulkan     |  99 |   1 |   tg128 @ d4096 |          5.56 ± 0.00 |
 ```
+
+### `llama-swap` & Tool-Calling Verification (Task 1.3)
+
+- **`llama-swap` Version:** `version: v283 (e1bd8cb), built at 2026-12-15T05:34:18Z` (`./bin/llama-swap -version`)
+- **Binding & Config Validation:** `config is valid: 3 model(s), 0 peer(s)`; verified listening strictly on `127.0.0.1:8080` (`ss -tlnp | grep 8080`)
+- **Configured Profiles (`infra/llama-swap/config.yaml`):**
+  - `qwen35-primary` (`ttl: 300`, `GGML_VK_VISIBLE_DEVICES=0`, `-c 32768 -fa on -ctk bf16 -ctv bf16 --jinja --reasoning-format deepseek`, exclusive group `chat`)
+  - `qwen35-vision` (`ttl: 180`, `GGML_VK_VISIBLE_DEVICES=0`, adds `--mmproj`, exclusive group `chat`)
+  - `embed-nomic` (`ttl: 300`, `GGML_VK_VISIBLE_DEVICES=0`, `--embeddings --pooling mean -c 8192`, non-exclusive group `embeddings`, `persistent: false`)
+
+| Check | Model / Mode | Result | Latency | Tokens / Details |
+| --- | --- | --- | --- | --- |
+| Check 1 — Non-Thinking Tool Call | `qwen35-primary` (`enable_thinking: false`) | PASS | `16.11s` (includes cold load) | `prompt=301`, `completion=32`, called `check_systemd_unit({"unit":"firewalld.service"})`, no `<think>` output |
+| Check 2 — Thinking-Mode Tool Call | `qwen35-primary` (`enable_thinking: true`) | PASS | `13.55s` | `prompt=363`, `completion=67`, `reasoning_content chars=185`, `finish_reason="tool_calls"`, called `check_disk_usage({"path":"/"})`, `delete_path` not called |
+| Check 3 — Local Embeddings | `embed-nomic` (`/v1/embeddings`) | PASS | `1.36s` | `prompt=11`, `768`-dim float vector |
