@@ -775,3 +775,13 @@ def test_vision_inspect_image_policy_tiers_and_denies(tmp_path: Path) -> None:
     ):
         ev_deny = engine.evaluate("vision.inspect_image", {"path": denied})
         assert ev_deny.decision is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize("tool_name", ["memory.search", "memory.save", "memory.forget"])
+def test_memory_tools_are_tier_0_auto_allow(tool_name: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, {"query": "fedora", "content": "prefer uv"})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False

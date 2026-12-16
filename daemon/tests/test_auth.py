@@ -123,6 +123,11 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.get("/profile").status_code == 401
         assert client.put("/profile", json={"display_name": "Alice"}).status_code == 401
         assert client.get("/system/tools").status_code == 401
+        assert client.get("/memories").status_code == 401
+        assert client.post("/memories", json={"content": "Prefer uv"}).status_code == 401
+        assert client.patch("/memories/m1", json={"content": "Updated"}).status_code == 401
+        assert client.delete("/memories/m1").status_code == 401
+        assert client.post("/sessions/s1/summarize").status_code == 401
         assert (
             client.post(
                 "/approvals/ap1/resolve",

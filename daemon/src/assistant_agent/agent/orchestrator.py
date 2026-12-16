@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -12,11 +14,18 @@ from typing import Any, Literal
 from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMClient
 from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
+from assistant_agent.memory import (
+    MemoryManager,
+    MemorySecretRejectedError,
+    MemoryValidationError,
+)
 from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
 from .prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
 
@@ -44,6 +53,91 @@ VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = {
         },
     },
 }
+
+MEMORY_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "memory__search",
+            "description": (
+                "Search persisted local AI memories using hybrid keyword and vector similarity."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query text."},
+                    "memory_type": {
+                        "type": "string",
+                        "enum": ["core", "semantic", "episodic", "procedural"],
+                        "description": "Optional memory layer filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum results (1..10, default 5).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory__save",
+            "description": (
+                "Save a user preference, fact, or workflow rule into local AI memory "
+                "(secrets are blocked by DLP)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Concise 3..600 char fact, preference, or rule to remember.",
+                    },
+                    "memory_type": {
+                        "type": "string",
+                        "enum": ["core", "semantic", "procedural"],
+                        "description": "Memory layer (default 'semantic').",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional short lowercase tags.",
+                    },
+                    "importance": {
+                        "type": "integer",
+                        "description": "Importance 1..5 (default 3).",
+                    },
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory__forget",
+            "description": "Forget persisted local AI memories matching a query.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text or topic to forget."},
+                    "memory_type": {
+                        "type": "string",
+                        "enum": ["core", "semantic", "episodic", "procedural"],
+                        "description": "Optional memory layer filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum memories to remove (default 3).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+)
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
@@ -136,6 +230,8 @@ class AgentOrchestrator:
         llm_client: LocalLLMClient,
         mcp_hub: MCPHub,
         vision_inspector: VisionInspector | None = None,
+        memory_manager: MemoryManager | None = None,
+        enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
         self.config = config
@@ -153,6 +249,14 @@ class AgentOrchestrator:
                 home_dir=policy._home_dir,
             )
         )
+        self.memory_manager = (
+            memory_manager
+            if memory_manager is not None
+            else MemoryManager(db=db, llm_client=llm_client, config=config)
+        )
+        self.enable_auto_summarize = enable_auto_summarize
+        self._summarizing_sessions: set[str] = set()
+        self._background_tasks: set[asyncio.Task[None]] = set()
         self.max_steps = max_steps
 
     def _get_session(self, session_id: str) -> Any:
@@ -165,13 +269,34 @@ class AgentOrchestrator:
         sections = self.db.get_prompt_sections()
         user_profile = self.db.get_user_profile()
         display_name = str(user_profile.get("display_name") or "")
-        return compose_system_prompt(sections, user_display_name=display_name)
+        core_block = ""
+        if user_profile.get("memory_enabled", True):
+            try:
+                core_block = self.memory_manager.format_core_memories_block()
+            except Exception as exc:  # pragma: no cover - defensive fallback
+                logger.warning("Failed to load core memories: %s", exc)
+        return compose_system_prompt(
+            sections,
+            user_display_name=display_name,
+            core_memories_block=core_block,
+        )
 
-    def _build_openai_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def _build_openai_messages(
+        self,
+        session_id: str,
+        *,
+        turn_memory_context: str = "",
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._compose_system_prompt()}
         ]
-        for msg in self.db.get_messages(session_id):
+        db_msgs = self.db.get_messages(session_id)
+        last_user_idx = -1
+        for idx, msg in enumerate(db_msgs):
+            if msg.role == "user":
+                last_user_idx = idx
+
+        for idx, msg in enumerate(db_msgs):
             if msg.role == "assistant":
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
                 if msg.tool_calls_json:
@@ -189,7 +314,10 @@ class AgentOrchestrator:
                     entry["name"] = meta["name"]
                 messages.append(entry)
             else:
-                messages.append({"role": msg.role, "content": msg.content})
+                content = msg.content
+                if idx == last_user_idx and turn_memory_context:
+                    content = f"{turn_memory_context}\n\n{content}"
+                messages.append({"role": msg.role, "content": content})
         return messages
 
     def _append_tool_message(
@@ -233,9 +361,26 @@ class AgentOrchestrator:
             existing_names = {(item.get("function") or {}).get("name") for item in filtered}
             if "vision__inspect_image" not in existing_names:
                 filtered.append(VISION_INSPECT_TOOL_SCHEMA)
+        existing_names = {(item.get("function") or {}).get("name") for item in filtered}
+        for schema in MEMORY_TOOL_SCHEMAS:
+            wire = (schema.get("function") or {}).get("name")
+            if isinstance(wire, str) and wire not in existing_names:
+                try:
+                    canonical = wire_to_canonical_name(wire)
+                except ValueError:
+                    continue
+                if canonical in allowed_names:
+                    filtered.append(schema)
+                    existing_names.add(wire)
         return filtered
 
-    async def _execute_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
+    async def _execute_tool(
+        self,
+        canonical_name: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str | None = None,
+    ) -> str:
         if canonical_name == "vision.inspect_image":
             raw_prompt = arguments.get("prompt")
             prompt = (
@@ -249,7 +394,130 @@ class AgentOrchestrator:
                 dry_run=bool(arguments.get("dry_run", False)),
             )
             return json.dumps(result)
+        if canonical_name == "memory.search":
+            query = str(arguments.get("query", "")).strip()
+            memory_type = arguments.get("memory_type")
+            raw_limit = arguments.get("limit", 5)
+            limit = (
+                int(raw_limit)
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                else 5
+            )
+            try:
+                hits = await self.memory_manager.search_memories(
+                    query,
+                    memory_type=str(memory_type) if isinstance(memory_type, str) else None,
+                    limit=max(1, min(10, limit)),
+                )
+            except MemoryValidationError as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "count": len(hits),
+                    "memories": [
+                        {
+                            "id": m.id,
+                            "memory_type": m.memory_type,
+                            "content": m.content,
+                            "tags": list(m.tags),
+                            "importance": m.importance,
+                            "score": m.score,
+                            "retrieval_mode": m.retrieval_mode,
+                        }
+                        for m in hits
+                    ],
+                }
+            )
+        if canonical_name == "memory.save":
+            content = str(arguments.get("content", ""))
+            memory_type = str(arguments.get("memory_type") or "semantic")
+            tags = arguments.get("tags") if isinstance(arguments.get("tags"), list) else None
+            raw_imp = arguments.get("importance", 3)
+            importance = (
+                int(raw_imp) if isinstance(raw_imp, int) and not isinstance(raw_imp, bool) else 3
+            )
+            try:
+                saved = await self.memory_manager.save_memory(
+                    memory_type=memory_type,
+                    content=content,
+                    tags=tags,
+                    source="assistant_tool",
+                    session_id=session_id,
+                    importance=importance,
+                )
+            except (MemorySecretRejectedError, MemoryValidationError) as exc:
+                return json.dumps({"ok": False, "rejected": True, "error": str(exc)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "memory": {
+                        "id": saved.id,
+                        "memory_type": saved.memory_type,
+                        "content": saved.content,
+                        "tags": list(saved.tags),
+                        "importance": saved.importance,
+                    },
+                }
+            )
+        if canonical_name == "memory.forget":
+            query = str(arguments.get("query", ""))
+            memory_type = arguments.get("memory_type")
+            raw_limit = arguments.get("limit", 3)
+            limit = (
+                int(raw_limit)
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                else 3
+            )
+            try:
+                removed = self.memory_manager.forget_by_query(
+                    query,
+                    memory_type=str(memory_type) if isinstance(memory_type, str) else None,
+                    limit=max(1, min(10, limit)),
+                )
+            except MemoryValidationError as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "forgotten_count": len(removed),
+                    "forgotten_ids": [m.id for m in removed],
+                }
+            )
         return await self.mcp_hub.call_tool(canonical_name, arguments)
+
+    def _schedule_episodic_summary(self, session_id: str, user_profile: dict[str, Any]) -> None:
+        if not self.enable_auto_summarize:
+            return
+        if not user_profile.get("memory_enabled", True) or not user_profile.get(
+            "auto_episodic_summary", True
+        ):
+            return
+        if session_id in self._summarizing_sessions:
+            return
+        conv_msgs = [
+            m
+            for m in self.db.get_messages(session_id)
+            if m.role in ("user", "assistant") and m.content.strip()
+        ]
+        if len(conv_msgs) < 4:
+            return
+
+        async def _run_summary() -> None:
+            try:
+                await self.memory_manager.summarize_session(session_id)
+            except Exception as exc:  # pragma: no cover - background best-effort
+                logger.warning("Background episodic summary failed for %s: %s", session_id, exc)
+            finally:
+                self._summarizing_sessions.discard(session_id)
+
+        self._summarizing_sessions.add(session_id)
+        try:
+            task = asyncio.create_task(_run_summary())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        except RuntimeError:
+            self._summarizing_sessions.discard(session_id)
 
     async def _call_chat_completion(
         self,
@@ -305,13 +573,22 @@ class AgentOrchestrator:
         )
 
         tools_schema = self._list_policy_filtered_tools()
+        turn_memory_context = ""
+        if user_profile.get("memory_enabled", True):
+            try:
+                turn_memory_context = await self.memory_manager.retrieve_turn_context(user_content)
+            except Exception as exc:  # pragma: no cover - graceful degradation
+                logger.warning("Turn memory retrieval failed: %s", exc)
         tool_events: list[ToolEvent] = []
         tool_trace: list[dict[str, Any]] = []
         pending_approvals: list[ApprovalRecord] = []
         accumulated_reasoning: list[str] = []
 
         for _step in range(self.max_steps):
-            messages = self._build_openai_messages(session_id)
+            messages = self._build_openai_messages(
+                session_id,
+                turn_memory_context=turn_memory_context,
+            )
             response: LLMResponse = await self._call_chat_completion(
                 profile,
                 messages,
@@ -357,6 +634,7 @@ class AgentOrchestrator:
                         "tool_trace": tool_trace,
                     },
                 )
+                self._schedule_episodic_summary(session_id, user_profile)
                 return TurnResult(
                     session_id=session_id,
                     status="completed",
@@ -503,7 +781,11 @@ class AgentOrchestrator:
                     )
                     t0 = time.monotonic()
                     try:
-                        tool_output = await self._execute_tool(canonical_name, args)
+                        tool_output = await self._execute_tool(
+                            canonical_name,
+                            args,
+                            session_id=session_id,
+                        )
                         elapsed_ms = int((time.monotonic() - t0) * 1000)
                         summary = _truncate_summary(tool_output)
                         self.db.update_audit_result(

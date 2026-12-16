@@ -210,6 +210,17 @@ def test_http_endpoints_tier0_and_tier1_approval_roundtrip(tmp_path: Path) -> No
         audits = client.get(f"/audit?session_id={sid}&limit=50").json()
         assert len(audits) == 2
 
+        sys_tools = client.get("/system/tools").json()
+        groups = {s["server"]: s for s in sys_tools["servers"]}
+        assert "memory" in groups
+        assert {t["canonical_name"] for t in groups["memory"]["tools"]} == {
+            "memory.search",
+            "memory.save",
+            "memory.forget",
+        }
+        prof = client.get("/profile").json()
+        assert prof["memory_enabled"] is True
+
 
 def test_chat_returns_503_when_local_llm_unreachable(tmp_path: Path) -> None:
     cfg = DaemonConfig(db_path=tmp_path / "down.db")

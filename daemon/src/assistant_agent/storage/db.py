@@ -162,6 +162,32 @@ CREATE TABLE IF NOT EXISTS approvals (
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status_created
     ON approvals (status, created_at);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    memory_type TEXT NOT NULL CHECK (memory_type IN ('core', 'semantic', 'episodic', 'procedural')),
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL CHECK (source IN ('user', 'assistant_tool', 'episodic_summary')),
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    importance INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
+    embedding_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_accessed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_type_updated
+    ON memories (memory_type, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_memories_session_type
+    ON memories (session_id, memory_type);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    memory_id UNINDEXED,
+    content,
+    tags
+);
 """
 
 
@@ -707,6 +733,7 @@ class Database:
         "preferred_model": "primary",
         "default_reasoning_effort": "medium",
         "auto_episodic_summary": True,
+        "memory_enabled": True,
     }
     _ALLOWED_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
 
@@ -794,6 +821,8 @@ class Database:
             profile["default_reasoning_effort"] = stored["default_reasoning_effort"]
         if isinstance(stored.get("auto_episodic_summary"), bool):
             profile["auto_episodic_summary"] = stored["auto_episodic_summary"]
+        if isinstance(stored.get("memory_enabled"), bool):
+            profile["memory_enabled"] = stored["memory_enabled"]
         return profile
 
     def update_user_profile(
@@ -803,6 +832,7 @@ class Database:
         preferred_model: str | None = None,
         default_reasoning_effort: str | None = None,
         auto_episodic_summary: bool | None = None,
+        memory_enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Validate and persist user profile fields."""
         current = self.get_user_profile()
@@ -826,5 +856,9 @@ class Database:
             if not isinstance(auto_episodic_summary, bool):
                 raise ValueError("auto_episodic_summary must be a boolean")
             current["auto_episodic_summary"] = auto_episodic_summary
+        if memory_enabled is not None:
+            if not isinstance(memory_enabled, bool):
+                raise ValueError("memory_enabled must be a boolean")
+            current["memory_enabled"] = memory_enabled
         self._set_setting_json("user_profile", current)
         return current

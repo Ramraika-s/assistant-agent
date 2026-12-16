@@ -26,11 +26,17 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
-from assistant_agent.agent.orchestrator import VISION_INSPECT_TOOL_SCHEMA
+from assistant_agent.agent.orchestrator import MEMORY_TOOL_SCHEMAS, VISION_INSPECT_TOOL_SCHEMA
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
 from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root, wire_to_canonical_name
+from assistant_agent.memory import (
+    MemoryManager,
+    MemoryRecord,
+    MemorySecretRejectedError,
+    MemoryValidationError,
+)
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
@@ -50,9 +56,13 @@ from .schemas import (
     AuditEventResponse,
     ChatRequest,
     ChatResponse,
+    CreateMemoryRequest,
     CreateSessionRequest,
+    DeleteMemoryResponse,
     DeleteSessionResponse,
     HealthResponse,
+    MemoryItemResponse,
+    MemoryListResponse,
     MessageResponse,
     ModelProfileSummary,
     PromptSectionResponse,
@@ -62,11 +72,13 @@ from .schemas import (
     ResolveApprovalRequest,
     ResolveApprovalResponse,
     SessionResponse,
+    SummarizeSessionResponse,
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
     ToolEventResponse,
     ToolTraceItem,
+    UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
     UpdateUserProfileRequest,
     UserProfileResponse,
@@ -83,8 +95,27 @@ class AppState:
     llm_client: LocalLLMClient
     mcp_hub: MCPHub
     vision_inspector: VisionInspector
+    memory_manager: MemoryManager
     orchestrator: AgentOrchestrator
     api_token: str
+
+
+def _to_memory_response(rec: MemoryRecord) -> MemoryItemResponse:
+    return MemoryItemResponse(
+        id=rec.id,
+        memory_type=rec.memory_type,  # type: ignore[arg-type]
+        content=rec.content,
+        tags=list(rec.tags),
+        source=rec.source,
+        session_id=rec.session_id,
+        importance=rec.importance,
+        has_embedding=rec.has_embedding,
+        created_at=rec.created_at,
+        updated_at=rec.updated_at,
+        last_accessed_at=rec.last_accessed_at,
+        score=rec.score,
+        retrieval_mode=rec.retrieval_mode,
+    )
 
 
 def _parse_tool_trace(raw: str | None) -> list[ToolTraceItem]:
@@ -238,6 +269,16 @@ def create_app(
     async def lifespan(app: FastAPI):
         db = Database(cfg.db_path)
         await resolved_hub.start()
+        token_file = (
+            cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
+        )
+        memory_manager = MemoryManager(
+            db=db,
+            llm_client=resolved_llm,
+            token_path=token_file,
+            api_token=resolved_token,
+            config=cfg,
+        )
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -245,6 +286,7 @@ def create_app(
             llm_client=resolved_llm,
             mcp_hub=resolved_hub,
             vision_inspector=resolved_vision,
+            memory_manager=memory_manager,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -253,6 +295,7 @@ def create_app(
             llm_client=resolved_llm,
             mcp_hub=resolved_hub,
             vision_inspector=resolved_vision,
+            memory_manager=memory_manager,
             orchestrator=orchestrator,
             api_token=resolved_token,
         )
@@ -733,6 +776,7 @@ def create_app(
                 preferred_model=req.preferred_model,
                 default_reasoning_effort=req.default_reasoning_effort,
                 auto_episodic_summary=req.auto_episodic_summary,
+                memory_enabled=req.memory_enabled,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -751,6 +795,7 @@ def create_app(
 
         raw_tools = list(st.mcp_hub.list_openai_tools())
         raw_tools.append(VISION_INSPECT_TOOL_SCHEMA)
+        raw_tools.extend(MEMORY_TOOL_SCHEMAS)
 
         tier_counts: dict[str, int] = {}
         for entry in raw_tools:
@@ -799,6 +844,111 @@ def create_app(
             servers=server_groups,
             total_tools=total_tools,
             tier_counts=tier_counts,
+        )
+
+    @app.get(
+        "/memories",
+        response_model=MemoryListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_memories(
+        memory_type: Literal["core", "semantic", "episodic", "procedural"] | None = Query(
+            default=None
+        ),
+        q: str | None = Query(default=None, max_length=300),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> MemoryListResponse:
+        st = _state()
+        all_items, counts_by_type, total = st.memory_manager.list_memories(
+            memory_type=memory_type,
+            limit=limit,
+        )
+        if q is not None and q.strip():
+            hits = await st.memory_manager.search_memories(
+                q.strip(),
+                memory_type=memory_type,
+                limit=limit,
+            )
+            items = [_to_memory_response(m) for m in hits]
+        else:
+            items = [_to_memory_response(m) for m in all_items]
+        return MemoryListResponse(
+            memories=items,
+            counts_by_type=counts_by_type,
+            total=total,
+        )
+
+    @app.post(
+        "/memories",
+        response_model=MemoryItemResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_memory(req: CreateMemoryRequest) -> MemoryItemResponse:
+        st = _state()
+        try:
+            rec = await st.memory_manager.save_memory(
+                memory_type=req.memory_type,
+                content=req.content,
+                tags=req.tags,
+                source="user",
+                importance=req.importance,
+            )
+        except (MemorySecretRejectedError, MemoryValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _to_memory_response(rec)
+
+    @app.patch(
+        "/memories/{memory_id}",
+        response_model=MemoryItemResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_memory(memory_id: str, req: UpdateMemoryRequest) -> MemoryItemResponse:
+        st = _state()
+        try:
+            updated = await st.memory_manager.update_memory(
+                memory_id,
+                content=req.content,
+                memory_type=req.memory_type,
+                tags=req.tags,
+                importance=req.importance,
+            )
+        except (MemorySecretRejectedError, MemoryValidationError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id!r}")
+        return _to_memory_response(updated)
+
+    @app.delete(
+        "/memories/{memory_id}",
+        response_model=DeleteMemoryResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_memory(memory_id: str) -> DeleteMemoryResponse:
+        st = _state()
+        deleted = st.memory_manager.delete_memory(memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Memory not found: {memory_id!r}")
+        return DeleteMemoryResponse(deleted=True, memory_id=memory_id)
+
+    @app.post(
+        "/sessions/{session_id}/summarize",
+        response_model=SummarizeSessionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def summarize_session(session_id: str) -> SummarizeSessionResponse:
+        st = _state()
+        try:
+            rec = await st.memory_manager.summarize_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except MemoryValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return SummarizeSessionResponse(
+            session_id=session_id,
+            memory=_to_memory_response(rec),
         )
 
     @app.websocket("/ws/sessions/{session_id}")

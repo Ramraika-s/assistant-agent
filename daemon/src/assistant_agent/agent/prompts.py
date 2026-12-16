@@ -50,7 +50,10 @@ PROMPT_SECTIONS: tuple[PromptSectionSpec, ...] = (
             "- Search Discipline: Do not repeat overlapping web_search queries; if snippets lack "
             "details, call web_search.fetch_page on the top relevant URL.\n"
             "- Vision Delegation: Text models can call vision__inspect_image to inspect local "
-            "screenshots and images."
+            "screenshots and images.\n"
+            "- Local Memory: Use memory__save when the user asks you to remember a preference, "
+            "fact, or rule; use memory__forget when asked to forget something; and use "
+            "memory__search to recall earlier facts or sessions."
         ),
         warn_on_edit=False,
         max_length=4000,
@@ -98,6 +101,7 @@ DEFAULT_PROMPT_SECTIONS: dict[str, str] = {
 def compose_system_prompt(
     sections: Mapping[str, str],
     user_display_name: str = "",
+    core_memories_block: str = "",
 ) -> str:
     """Compose a strictly static system prompt from ordered sections and optional user name."""
     parts: list[str] = []
@@ -110,5 +114,9 @@ def compose_system_prompt(
     cleaned_name = user_display_name.strip() if isinstance(user_display_name, str) else ""
     if cleaned_name:
         parts.append(f"The user's preferred name is {cleaned_name}.")
+
+    cleaned_core = core_memories_block.strip() if isinstance(core_memories_block, str) else ""
+    if cleaned_core:
+        parts.append(cleaned_core)
 
     return "\n\n".join(parts)

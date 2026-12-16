@@ -245,6 +245,7 @@ class UserProfileResponse(BaseModel):
     preferred_model: str
     default_reasoning_effort: Literal["low", "medium", "high"]
     auto_episodic_summary: bool
+    memory_enabled: bool = True
 
 
 class UpdateUserProfileRequest(BaseModel):
@@ -254,6 +255,7 @@ class UpdateUserProfileRequest(BaseModel):
     preferred_model: str | None = None
     default_reasoning_effort: Literal["low", "medium", "high"] | None = None
     auto_episodic_summary: bool | None = None
+    memory_enabled: bool | None = None
 
     @field_validator("display_name")
     @classmethod
@@ -288,3 +290,53 @@ class SystemToolsResponse(BaseModel):
     servers: list[SystemToolServerGroup]
     total_tools: int
     tier_counts: dict[str, int]
+
+
+class MemoryItemResponse(BaseModel):
+    id: str
+    memory_type: Literal["core", "semantic", "episodic", "procedural"]
+    content: str
+    tags: list[str]
+    source: str
+    session_id: str | None = None
+    importance: int
+    has_embedding: bool
+    created_at: str
+    updated_at: str
+    last_accessed_at: str | None = None
+    score: float | None = None
+    retrieval_mode: str | None = None
+
+
+class MemoryListResponse(BaseModel):
+    memories: list[MemoryItemResponse]
+    counts_by_type: dict[str, int]
+    total: int
+
+
+class CreateMemoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    memory_type: Literal["core", "semantic", "episodic", "procedural"] = "semantic"
+    content: str = Field(min_length=3, max_length=600)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    importance: int = Field(default=3, ge=1, le=5)
+
+
+class UpdateMemoryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    memory_type: Literal["core", "semantic", "episodic", "procedural"] | None = None
+    content: str | None = Field(default=None, min_length=3, max_length=600)
+    tags: list[str] | None = Field(default=None, max_length=10)
+    importance: int | None = Field(default=None, ge=1, le=5)
+
+
+class DeleteMemoryResponse(BaseModel):
+    deleted: bool
+    memory_id: str
+
+
+class SummarizeSessionResponse(BaseModel):
+    session_id: str
+    memory: MemoryItemResponse

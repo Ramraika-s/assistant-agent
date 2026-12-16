@@ -440,6 +440,25 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=False,
         tool_supports_dry_run=True,
     ),
+    # Phase 6: memory (Tier 0 — Read/Write/Forget with DLP guard & audit_log)
+    ToolPolicyRule(
+        tool_name="memory.search",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Search persisted local AI memories using hybrid FTS5 and vector similarity.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="memory.save",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Save a preference, fact, or workflow rule to local AI memory (DLP-checked).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="memory.forget",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Forget matching local AI memories by query or ID.",
+        requires_dry_run=False,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

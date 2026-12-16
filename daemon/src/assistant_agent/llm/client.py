@@ -12,6 +12,7 @@ import httpx
 from assistant_agent.config import ModelProfile, default_model_profiles
 
 VISION_TIMEOUT_SECONDS = 180.0
+EMBED_TIMEOUT_SECONDS = 60.0
 _ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 
@@ -273,3 +274,66 @@ class LocalLLMClient:
             "model": data.get("model") or resolved_profile.model,
             "usage": data.get("usage") or {},
         }
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        model: str = "embed",
+    ) -> list[list[float]]:
+        """Generate dense embeddings via local llama-swap /v1/embeddings (zero cloud fallback)."""
+        if not texts:
+            return []
+
+        payload = {"model": model, "input": texts}
+        try:
+            resp = await self._client.post(
+                "/embeddings",
+                json=payload,
+                timeout=httpx.Timeout(EMBED_TIMEOUT_SECONDS),
+            )
+        except httpx.TimeoutException as exc:
+            raise LocalLLMUnavailableError(
+                f"Local embeddings request timed out at {self.base_url}/embeddings: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LocalLLMUnavailableError(
+                f"Local embeddings endpoint unreachable at {self.base_url}/embeddings: {exc}"
+            ) from exc
+
+        if resp.status_code != 200:
+            body_preview = resp.text[:400]
+            raise LocalLLMUnavailableError(
+                f"Local embeddings returned HTTP {resp.status_code} from "
+                f"{self.base_url}/embeddings: {body_preview}"
+            )
+
+        try:
+            data = resp.json()
+            items = data.get("data")
+            if not isinstance(items, list) or len(items) != len(texts):
+                raise ValueError(
+                    f"Expected {len(texts)} embedding items, got "
+                    f"{len(items) if isinstance(items, list) else type(items).__name__}"
+                )
+            indexed: list[tuple[int, list[float]]] = []
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise ValueError("Embedding item must be an object")
+                raw_vec = item.get("embedding")
+                if not isinstance(raw_vec, list) or not raw_vec:
+                    raise ValueError("Embedding vector must be a non-empty list")
+                vec: list[float] = []
+                for val in raw_vec:
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        raise ValueError("Embedding vector elements must be numeric")
+                    vec.append(float(val))
+                order = item.get("index", idx)
+                if isinstance(order, bool) or not isinstance(order, int):
+                    order = idx
+                indexed.append((order, vec))
+            indexed.sort(key=lambda pair: pair[0])
+            return [vec for _, vec in indexed]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LocalLLMUnavailableError(
+                f"Invalid JSON response from local embeddings endpoint: {exc}"
+            ) from exc

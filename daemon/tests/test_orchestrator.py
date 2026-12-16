@@ -590,3 +590,119 @@ async def test_vision_inspect_tier0_and_tier1_orchestrator_flow(tmp_path: Path) 
         assert len(llm.vision_calls) == 2
         assert resolved.assistant_message is not None
         assert "approval" in resolved.assistant_message.content.lower()
+
+
+@pytest.mark.anyio
+async def test_orchestrator_memory_tools_dlp_and_context_injection(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "mem_orch.db")
+    llm = FakeLLMClient(
+        [
+            # Turn 1: save semantic memory + attempt secret save (blocked by DLP)
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="m1",
+                        name="memory__save",
+                        arguments_raw=json.dumps(
+                            {
+                                "content": "User prefers uv instead of pip on Fedora 45.",
+                                "memory_type": "semantic",
+                                "tags": ["python", "tooling"],
+                            }
+                        ),
+                    ),
+                    LLMToolCall(
+                        id="m2",
+                        name="memory__save",
+                        arguments_raw=json.dumps(
+                            {
+                                "content": "My key is sk-secret1234567890",
+                                "memory_type": "semantic",
+                            }
+                        ),
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Saved your uv preference and blocked the secret.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+            # Turn 2: query about uv should inject retrieved memory before latest user message,
+            # leaving static system prompt unchanged.
+            LLMResponse(
+                content="Use uv for Python packages on Fedora 45.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+            # Turn 3: forget memory
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="m3",
+                        name="memory__forget",
+                        arguments_raw=json.dumps({"query": "uv"}),
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Forgotten.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    hub = FakeMCPHub()
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("Memory Orch")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=PolicyEngine(),
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+            enable_auto_summarize=False,
+        )
+
+        t1 = await orch.run_turn(session.id, "Remember I prefer uv instead of pip on Fedora 45.")
+        assert t1.status == "completed"
+        advertised = {t["function"]["name"] for t in llm.calls[0]["tools"]}
+        assert {"memory__search", "memory__save", "memory__forget"}.issubset(advertised)
+
+        # Verify DLP blocked the second save while first succeeded
+        items, _, total = orch.memory_manager.list_memories()
+        assert total == 1
+        assert "uv" in items[0].content
+
+        # Turn 2: retrieved memory injected into latest user message, not system prompt
+        sys_before = llm.calls[0]["messages"][0]["content"]
+        t2 = await orch.run_turn(session.id, "Which Python package tool do I prefer?")
+        assert t2.status == "completed"
+        sys_after = llm.calls[2]["messages"][0]["content"]
+        assert sys_before == sys_after
+        latest_user_msg = llm.calls[2]["messages"][-1]["content"]
+        assert "[Relevant Local Memory]" in latest_user_msg
+        assert "uv instead of pip" in latest_user_msg
+
+        # Turn 3: forget
+        t3 = await orch.run_turn(session.id, "Forget my uv preference.")
+        assert t3.status == "completed"
+        _, _, total_after = orch.memory_manager.list_memories()
+        assert total_after == 0
+        audits = db.list_audit_events(session_id=session.id)
+        assert {a.tool_name for a in audits} == {"memory.save", "memory.forget"}
