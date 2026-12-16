@@ -1,0 +1,38 @@
+[project]
+name = "assistant-kde-krunner"
+version = "0.1.0"
+description = "KDE Plasma 6 KRunner D-Bus runner for local-first assistant-agent"
+requires-python = ">=3.13"
+dependencies = [
+    "dbus-fast>=2.24",
+    "httpx>=0.28",
+    "pydantic>=2.10",
+]
+
+[project.scripts]
+assistant-krunner = "kde_krunner.main:run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kde_krunner"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

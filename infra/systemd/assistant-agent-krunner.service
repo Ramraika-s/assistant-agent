@@ -1,0 +1,20 @@
+[Unit]
+Description=assistant-agent KDE Plasma 6 KRunner D-Bus Runner
+After=graphical-session.target assistant-agent-daemon.service
+Wants=assistant-agent-daemon.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/shivam/Desktop/assistant-agent
+ExecStart=/home/shivam/Desktop/assistant-agent/clients/kde_krunner/.venv/bin/assistant-krunner
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+MemoryAccounting=yes
+MemoryHigh=256M
+MemoryMax=512M
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
