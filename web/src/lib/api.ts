@@ -9,6 +9,7 @@ import type {
   CloneWorkspaceRepoRequest,
   CompactSessionRequest,
   CompactSessionResponse,
+  ConnectorsResponse,
   CreateBackupResponse,
   CreateMemoryRequest,
   CreateSessionRequest,
@@ -40,6 +41,7 @@ import type {
   ServiceLogsResponse,
   SessionContextResponse,
   SessionResponse,
+  SessionSkillsResponse,
   SessionWsEvent,
   SessionWorkspaceResponse,
   SkillDetailResponse,
@@ -598,6 +600,23 @@ export class DaemonApiClient {
       `/workspace/repos/${encodeURIComponent(repoId)}`,
       {
         method: "DELETE",
+      },
+    );
+  }
+
+  getConnectors(): Promise<ConnectorsResponse> {
+    return this.requestJson<ConnectorsResponse>("/connectors");
+  }
+
+  updateSessionPinnedSkills(
+    sessionId: string,
+    pinnedSkills: string[],
+  ): Promise<SessionSkillsResponse> {
+    return this.requestJson<SessionSkillsResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/skills`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ pinned_skills: pinnedSkills }),
       },
     );
   }

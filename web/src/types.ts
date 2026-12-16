@@ -56,6 +56,7 @@ export interface SessionResponse {
   id: string;
   title: string;
   model_profile: string;
+  pinned_skills?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -88,6 +89,8 @@ export interface ChatRequest {
   model_profile?: string | null;
   reasoning_effort?: ThinkingLevel | null;
   attachments?: string[];
+  active_skills?: string[];
+  connectors?: string[];
 }
 
 export interface ToolEventResponse {
@@ -169,6 +172,7 @@ export interface ChatResponse {
   pending_approvals: ApprovalResponse[];
   tool_trace?: ToolTraceItem[];
   compaction?: CompactSessionResponse | null;
+  connector_warnings?: string[];
 }
 
 export interface ResolveApprovalRequest {
@@ -299,6 +303,13 @@ export type SessionWsEvent =
       content: string;
       reasoning_content: string | null;
       tool_trace?: ToolTraceItem[];
+      connector_warnings?: string[];
+    }
+  | {
+      type: "connectors_resolved";
+      session_id: string;
+      resolved: Array<Record<string, unknown>>;
+      warnings: string[];
     }
   | {
       type: "approval_resolved";
@@ -779,4 +790,36 @@ export interface DeleteWorkspaceRepoResponse {
   deleted: boolean;
   repo_id: string;
   slug: string;
+}
+
+export interface ConnectorItem {
+  id: string;
+  mention: string;
+  label: string;
+  kind: "mcp" | "builtin";
+  description: string;
+  requires_argument: boolean;
+  argument_hint: string;
+  tool_count: number;
+  available: boolean;
+}
+
+export interface SlashCommandItem {
+  name: string;
+  command: string;
+  argument_hint: string;
+  description: string;
+}
+
+export interface ConnectorsResponse {
+  connectors: ConnectorItem[];
+  commands: SlashCommandItem[];
+  total: number;
+  mcp_count: number;
+  builtin_count: number;
+}
+
+export interface SessionSkillsResponse {
+  session_id: string;
+  pinned_skills: string[];
 }

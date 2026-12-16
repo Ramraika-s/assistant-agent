@@ -583,4 +583,45 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       "POST /workspace/repos/clone",
     ]);
   });
+
+  it("supports getConnectors, updateSessionPinnedSkills, and chat with active_skills and connectors", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "conn-tok");
+    await client.getConnectors();
+    await client.updateSessionPinnedSkills("s-1", ["fedora-ops"]);
+    await client.chat("s-1", {
+      content: "Check status",
+      model_profile: "fast",
+      active_skills: ["fedora-ops"],
+      connectors: ["git", "file:README.md"],
+    });
+
+    expect(calls.every((c) => c.auth === "Bearer conn-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /connectors",
+      "PATCH /sessions/s-1/skills",
+      "POST /sessions/s-1/chat",
+    ]);
+    expect(calls[1]?.body).toBe(JSON.stringify({ pinned_skills: ["fedora-ops"] }));
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toMatchObject({
+      active_skills: ["fedora-ops"],
+      connectors: ["git", "file:README.md"],
+    });
+  });
 });

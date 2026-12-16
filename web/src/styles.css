@@ -2103,3 +2103,132 @@ body,
   font-weight: 600;
   color: var(--ink-secondary);
 }
+
+/* Task 8.5B: Composer / & @ Autocomplete Popover, Skill/Connector Chips & Warnings */
+.composer-autocomplete-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-autocomplete-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 45;
+  border-radius: 8px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-surface);
+  box-shadow: 0 12px 32px rgba(28, 24, 18, 0.16);
+  overflow: hidden;
+}
+
+.composer-autocomplete-header {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.composer-autocomplete-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  gap: 2px;
+}
+
+.composer-autocomplete-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.composer-autocomplete-item:hover,
+.composer-autocomplete-item.is-active {
+  background: var(--bg-stone);
+  border-color: var(--border-warm);
+}
+
+.composer-autocomplete-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-autocomplete-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.composer-autocomplete-hint {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.composer-autocomplete-desc {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.composer-chips-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.composer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+
+.composer-chip-pinned {
+  border-color: #7ea87e;
+  background: #f1f7f0;
+}
+
+.composer-chip-skill {
+  border-color: #b7c8e0;
+  background: #f3f7fc;
+}
+
+.composer-chip-connector {
+  border-color: #d6b984;
+  background: #fbf6eb;
+}
+
+.connector-warnings-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 18px 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid #d4a448;
+  background: #fdf6e6;
+  color: #5c400a;
+  font-size: 12px;
+}

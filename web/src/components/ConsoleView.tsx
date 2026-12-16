@@ -1,6 +1,7 @@
 import {
   Fragment,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -12,9 +13,12 @@ import type {
   ApprovalResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
+  ConnectorItem,
   ContextUsage,
   MessageResponse,
   ModelProfileSummary,
+  SkillSummaryResponse,
+  SlashCommandItem,
   ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
@@ -25,6 +29,12 @@ import type {
   WorkspaceRepoResponse,
 } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import {
+  ComposerAutocomplete,
+  detectActiveTrigger,
+  extractInlineFileConnectors,
+  type AutocompleteOption,
+} from "./ComposerAutocomplete";
 import { GitHubCloneModal } from "./GitHubCloneModal";
 import { PolicyBadge } from "./PolicyBadge";
 import { ThinkingDropdown } from "./ThinkingDropdown";
@@ -51,7 +61,11 @@ interface ConsoleViewProps {
   liveReasoning: string | null;
   liveToolTrace: ToolTraceItem[];
   diagnosticError: string | null;
-  onSendMessage: (content: string, attachments?: string[]) => Promise<void>;
+  onSendMessage: (
+    content: string,
+    attachments?: string[],
+    options?: { activeSkills?: string[]; connectors?: string[] },
+  ) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
   onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
@@ -66,6 +80,13 @@ interface ConsoleViewProps {
   onUnshallowWorkspaceRepo?: (repoId: string) => Promise<void>;
   onDetachWorkspaceRepo?: (repoId: string) => Promise<void>;
   onDeleteWorkspaceRepo?: (repoId: string) => Promise<void>;
+  availableSkills?: SkillSummaryResponse[];
+  connectors?: ConnectorItem[];
+  slashCommands?: SlashCommandItem[];
+  pinnedSkills?: string[];
+  onUpdatePinnedSkills?: (nextSlugs: string[]) => Promise<void>;
+  connectorWarnings?: string[];
+  onDismissConnectorWarnings?: () => void;
 }
 
 function readBlobAsBase64(blob: Blob): Promise<string> {
@@ -228,8 +249,21 @@ export function ConsoleView({
   onUnshallowWorkspaceRepo,
   onDetachWorkspaceRepo,
   onDeleteWorkspaceRepo,
+  availableSkills = [],
+  connectors = [],
+  slashCommands = [],
+  pinnedSkills = [],
+  onUpdatePinnedSkills,
+  connectorWarnings = [],
+  onDismissConnectorWarnings,
 }: ConsoleViewProps) {
   const [draft, setDraft] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+  const [activeSkills, setActiveSkills] = useState<string[]>([]);
+  const [activeConnectors, setActiveConnectors] = useState<string[]>([]);
+  const [pinningSlug, setPinningSlug] = useState<string | null>(null);
   const [visionOpen, setVisionOpen] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [localPathDraft, setLocalPathDraft] = useState("");
@@ -242,6 +276,8 @@ export function ConsoleView({
   const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingSelectionRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -404,21 +440,276 @@ export function ConsoleView({
     setLocalPathDraft("");
   };
 
+  const activeTrigger = detectActiveTrigger(draft, cursorPos);
+  const triggerKey = activeTrigger
+    ? `${activeTrigger.trigger}:${activeTrigger.start}:${activeTrigger.query}`
+    : null;
+
+  const autocompleteOptions: AutocompleteOption[] = (() => {
+    if (!activeTrigger) {
+      return [];
+    }
+    const q = activeTrigger.query.trim().toLowerCase();
+    if (activeTrigger.trigger === "/") {
+      const cmdOpts: AutocompleteOption[] = slashCommands
+        .filter(
+          (cmd) =>
+            !q ||
+            cmd.name.toLowerCase().includes(q) ||
+            cmd.command.toLowerCase().includes(q) ||
+            cmd.description.toLowerCase().includes(q),
+        )
+        .map((cmd) => ({
+          id: cmd.name,
+          key: `cmd:${cmd.name}`,
+          label: cmd.command,
+          badge: "Command",
+          badgeTone: "command",
+          description: cmd.description,
+          kind: "command",
+          argumentHint: cmd.argument_hint,
+          command: cmd.command,
+        }));
+      const skillOpts: AutocompleteOption[] = availableSkills
+        .filter((s) => s.enabled && !s.parse_error)
+        .filter(
+          (s) =>
+            !q ||
+            s.slug.toLowerCase().includes(q) ||
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q),
+        )
+        .map((s) => ({
+          id: s.slug,
+          key: `skill:${s.slug}`,
+          label: `/${s.slug}`,
+          badge: "Skill",
+          badgeTone: "skill",
+          description: s.description,
+          kind: "skill",
+          argumentHint: s.argument_hint,
+          slug: s.slug,
+        }));
+      return [...cmdOpts, ...skillOpts];
+    }
+
+    return connectors
+      .filter(
+        (c) =>
+          !q ||
+          c.id.toLowerCase().includes(q) ||
+          c.mention.toLowerCase().includes(q) ||
+          c.label.toLowerCase().includes(q) ||
+          c.description.toLowerCase().includes(q),
+      )
+      .map((c) => ({
+        id: c.id,
+        key: `conn:${c.id}`,
+        label: c.mention,
+        badge: c.kind === "mcp" ? `MCP · ${c.tool_count} tools` : "Built-in",
+        badgeTone: c.kind === "mcp" ? "mcp" : "builtin",
+        description: c.description,
+        kind: "connector",
+        requiresArgument: c.requires_argument,
+        argumentHint: c.argument_hint,
+        connectorId: c.id,
+      }));
+  })();
+
+  const autocompleteOpen =
+    Boolean(activeTrigger) &&
+    autocompleteOptions.length > 0 &&
+    dismissedTriggerKey !== triggerKey;
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [triggerKey]);
+
+  useLayoutEffect(() => {
+    if (pendingSelectionRef.current === null) {
+      return;
+    }
+    const pos = pendingSelectionRef.current;
+    pendingSelectionRef.current = null;
+    const el = composerInputRef.current;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    }
+  }, [draft]);
+
+  useEffect(() => {
+    if (!autocompleteOpen) {
+      return;
+    }
+    const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDismissedTriggerKey(triggerKey);
+      }
+    };
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => document.removeEventListener("keydown", onDocKeyDown);
+  }, [autocompleteOpen, triggerKey]);
+
+  const stripTriggerToken = (start: number, end: number, replacement = ""): string => {
+    const before = draft.slice(0, start);
+    const after = draft.slice(end);
+    const combined = `${before}${replacement}${after}`;
+    return replacement ? combined : combined.replace(/[ \t]{2,}/g, " ").replace(/^\s+/, "");
+  };
+
+  const handleSelectAutocomplete = (opt: AutocompleteOption) => {
+    if (!activeTrigger) {
+      return;
+    }
+    const { start, end } = activeTrigger;
+    let nextDraft = draft;
+    let nextCursor = start;
+
+    if (opt.kind === "command" && opt.command) {
+      const insertText = `${opt.command} `;
+      nextDraft = `${draft.slice(0, start)}${insertText}${draft.slice(end)}`;
+      nextCursor = start + insertText.length;
+    } else if (opt.kind === "skill" && opt.slug) {
+      const slug = opt.slug;
+      if (!pinnedSkills.includes(slug)) {
+        setActiveSkills((prev) => (prev.includes(slug) ? prev : [...prev, slug]));
+      }
+      nextDraft = stripTriggerToken(start, end);
+      nextCursor = Math.min(start, nextDraft.length);
+    } else if (opt.kind === "connector" && opt.connectorId) {
+      if (opt.requiresArgument) {
+        const insertText = `@${opt.connectorId}:`;
+        nextDraft = `${draft.slice(0, start)}${insertText}${draft.slice(end)}`;
+        nextCursor = start + insertText.length;
+      } else {
+        const cid = opt.connectorId;
+        setActiveConnectors((prev) => (prev.includes(cid) ? prev : [...prev, cid]));
+        nextDraft = stripTriggerToken(start, end);
+        nextCursor = Math.min(start, nextDraft.length);
+      }
+    }
+
+    pendingSelectionRef.current = nextCursor;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setDismissedTriggerKey(null);
+  };
+
+  const handleTriggerButtonClick = (char: "/" | "@") => {
+    const needsSpace = draft.length > 0 && !/\s$/.test(draft);
+    const nextDraft = `${draft}${needsSpace ? " " : ""}${char}`;
+    const nextCursor = nextDraft.length;
+    pendingSelectionRef.current = nextCursor;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setDismissedTriggerKey(null);
+  };
+
+  const handlePinSkill = async (slug: string) => {
+    if (!onUpdatePinnedSkills || pinningSlug) {
+      return;
+    }
+    setPinningSlug(slug);
+    try {
+      const next = pinnedSkills.includes(slug) ? pinnedSkills : [...pinnedSkills, slug];
+      await onUpdatePinnedSkills(next);
+      setActiveSkills((prev) => prev.filter((item) => item !== slug));
+    } finally {
+      setPinningSlug(null);
+    }
+  };
+
+  const handleUnpinSkill = async (slug: string) => {
+    if (!onUpdatePinnedSkills || pinningSlug) {
+      return;
+    }
+    setPinningSlug(slug);
+    try {
+      await onUpdatePinnedSkills(pinnedSkills.filter((item) => item !== slug));
+    } finally {
+      setPinningSlug(null);
+    }
+  };
+
   const submitDraft = async () => {
     const trimmed = draft.trim();
     if (!trimmed || sending || uploadingImage) {
       return;
     }
+    const { cleanedText, fileConnectors } = extractInlineFileConnectors(trimmed);
+    const outgoingConnectors = [...activeConnectors];
+    for (const fc of fileConnectors) {
+      if (!outgoingConnectors.includes(fc)) {
+        outgoingConnectors.push(fc);
+      }
+    }
+    const outgoingSkills = [...activeSkills];
     const outgoingAttachments = supportsVision ? [...attachments] : [];
     setDraft("");
+    setCursorPos(0);
+    setActiveSkills([]);
+    setActiveConnectors([]);
+    setDismissedTriggerKey(null);
     if (supportsVision) {
       setAttachments([]);
     }
     setUploadError(null);
-    await onSendMessage(trimmed, outgoingAttachments);
+    await onSendMessage(cleanedText, outgoingAttachments, {
+      activeSkills: outgoingSkills,
+      connectors: outgoingConnectors,
+    });
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (autocompleteOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setHighlightedIndex((prev) => (prev + 1) % autocompleteOptions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setHighlightedIndex(
+          (prev) => (prev - 1 + autocompleteOptions.length) % autocompleteOptions.length,
+        );
+        return;
+      }
+      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
+        event.preventDefault();
+        const chosen = autocompleteOptions[highlightedIndex] ?? autocompleteOptions[0];
+        if (chosen) {
+          handleSelectAutocomplete(chosen);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDismissedTriggerKey(triggerKey);
+        return;
+      }
+    }
+
+    if (event.key === " ") {
+      const pos = event.currentTarget.selectionStart ?? draft.length;
+      const before = draft.slice(0, pos);
+      const match = before.match(/(^|\s)@file:([^\s]+)$/);
+      if (match) {
+        event.preventDefault();
+        const fileToken = `file:${match[2]}`;
+        setActiveConnectors((prev) => (prev.includes(fileToken) ? prev : [...prev, fileToken]));
+        const tokenStart = pos - `@file:${match[2]}`.length;
+        const nextDraft = `${draft.slice(0, tokenStart)}${draft.slice(pos)}`.replace(
+          /^\s+/,
+          "",
+        );
+        const nextCursor = Math.min(tokenStart, nextDraft.length);
+        setDraft(nextDraft);
+        setCursorPos(nextCursor);
+        return;
+      }
+    }
+
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void submitDraft();
@@ -442,6 +733,24 @@ export function ConsoleView({
               className="btn-ghost btn-xs"
               aria-label="Dismiss compaction notice"
               onClick={onDismissCompactionNotice}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
+      {connectorWarnings.length > 0 && (
+        <div className="connector-warnings-banner" role="status">
+          <div>
+            <strong>Connector Notice:</strong> {connectorWarnings.join(" · ")}
+          </div>
+          {onDismissConnectorWarnings && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              aria-label="Dismiss connector warnings"
+              onClick={onDismissConnectorWarnings}
             >
               ×
             </button>
@@ -852,25 +1161,106 @@ export function ConsoleView({
           </div>
         )}
 
-        <label className="sr-only" htmlFor="chat-composer-input">
-          Message
-        </label>
-        <textarea
-          id="chat-composer-input"
-          name="chat_message"
-          className="composer-input"
-          rows={2}
-          placeholder={
-            supportsVision
-              ? "Ask about the attached image or paste a screenshot... (Enter to send, Shift+Enter for newline)"
-              : "Ask about systemd, journald, dnf5, disk usage, git, or rootless Podman... (Enter to send, Shift+Enter for newline)"
-          }
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onPaste={handlePaste}
-          onKeyDown={handleKeyDown}
-          disabled={sending}
-        />
+        {(pinnedSkills.length > 0 || activeSkills.length > 0 || activeConnectors.length > 0) && (
+          <div className="composer-chips-bar" aria-label="Active skills and connectors">
+            {pinnedSkills.map((slug) => (
+              <span key={`pinned:${slug}`} className="composer-chip composer-chip-pinned">
+                <span className="pill pill-ok">Pinned</span>
+                <code>/{slug}</code>
+                {onUpdatePinnedSkills && (
+                  <button
+                    type="button"
+                    className="attachment-chip-remove"
+                    aria-label={`Unpin skill ${slug}`}
+                    disabled={pinningSlug === slug}
+                    onClick={() => void handleUnpinSkill(slug)}
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            ))}
+
+            {activeSkills.map((slug) => (
+              <span key={`skill:${slug}`} className="composer-chip composer-chip-skill">
+                <code>/{slug}</code>
+                {onUpdatePinnedSkills && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    disabled={pinningSlug === slug}
+                    onClick={() => void handlePinSkill(slug)}
+                  >
+                    {pinningSlug === slug ? "Pinning..." : "Pin"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="attachment-chip-remove"
+                  aria-label={`Remove skill ${slug}`}
+                  onClick={() =>
+                    setActiveSkills((prev) => prev.filter((item) => item !== slug))
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+
+            {activeConnectors.map((conn) => (
+              <span key={`conn:${conn}`} className="composer-chip composer-chip-connector">
+                <code>@{conn}</code>
+                <button
+                  type="button"
+                  className="attachment-chip-remove"
+                  aria-label={`Remove connector ${conn}`}
+                  onClick={() =>
+                    setActiveConnectors((prev) => prev.filter((item) => item !== conn))
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="composer-autocomplete-wrap">
+          <ComposerAutocomplete
+            open={autocompleteOpen}
+            trigger={activeTrigger?.trigger ?? "/"}
+            options={autocompleteOptions}
+            highlightedIndex={highlightedIndex}
+            onHighlight={setHighlightedIndex}
+            onSelect={handleSelectAutocomplete}
+          />
+          <label className="sr-only" htmlFor="chat-composer-input">
+            Message
+          </label>
+          <textarea
+            ref={composerInputRef}
+            id="chat-composer-input"
+            name="chat_message"
+            className="composer-input"
+            rows={2}
+            placeholder={
+              supportsVision
+                ? "Ask about the attached image, or type / for skills & @ for connectors... (Enter to send)"
+                : "Ask about systemd, journald, dnf5, disk usage, git, or rootless Podman, or type / for skills & @ for connectors... (Enter to send)"
+            }
+            value={draft}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setDismissedTriggerKey(null);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            disabled={sending}
+          />
+        </div>
         <div className="composer-bar">
           <div className="composer-left">
             <div className="composer-plus-wrap" ref={plusMenuRef}>
@@ -924,6 +1314,30 @@ export function ConsoleView({
                 </div>
               )}
             </div>
+
+            <button
+              id="console-slash-trigger-btn"
+              type="button"
+              className="btn-ghost btn-xs"
+              title="Insert / to browse commands and skills"
+              aria-label="Insert slash command or skill"
+              disabled={sending}
+              onClick={() => handleTriggerButtonClick("/")}
+            >
+              /
+            </button>
+
+            <button
+              id="console-at-trigger-btn"
+              type="button"
+              className="btn-ghost btn-xs"
+              title="Insert @ to browse connectors"
+              aria-label="Insert @ connector"
+              disabled={sending}
+              onClick={() => handleTriggerButtonClick("@")}
+            >
+              @
+            </button>
 
             <label className="sr-only" htmlFor="composer-profile-select">
               Active model profile

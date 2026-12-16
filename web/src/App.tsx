@@ -15,12 +15,15 @@ import type {
   AuditEventResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
+  ConnectorItem,
   ContextUsage,
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
   SessionResponse,
   SessionWsEvent,
+  SkillSummaryResponse,
+  SlashCommandItem,
   ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
@@ -119,6 +122,10 @@ export function App({ client: injectedClient }: AppProps) {
     [],
   );
   const [workspaceRepos, setWorkspaceRepos] = useState<WorkspaceRepoResponse[]>([]);
+  const [availableSkills, setAvailableSkills] = useState<SkillSummaryResponse[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
+  const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
@@ -201,9 +208,29 @@ export function App({ client: injectedClient }: AppProps) {
     [client],
   );
 
+  const refreshComposerCatalog = useCallback(async () => {
+    const [connRes, skillsRes] = await Promise.all([
+      client.getConnectors().catch(() => null),
+      client.listSkills().catch(() => null),
+    ]);
+    if (connRes) {
+      setConnectors(connRes.connectors);
+      setSlashCommands(connRes.commands);
+    }
+    if (skillsRes) {
+      setAvailableSkills(skillsRes.skills);
+    }
+  }, [client]);
+
   useEffect(() => {
     void refreshGlobals();
   }, [refreshGlobals]);
+
+  useEffect(() => {
+    if (activeView === "console") {
+      void refreshComposerCatalog();
+    }
+  }, [activeView, refreshComposerCatalog]);
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -282,10 +309,15 @@ export function App({ client: injectedClient }: AppProps) {
             },
           ]);
           setSending(false);
+        } else if (event.type === "connectors_resolved") {
+          setConnectorWarnings(event.warnings ?? []);
         } else if (event.type === "assistant_message") {
           setSending(false);
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          if (event.connector_warnings && event.connector_warnings.length > 0) {
+            setConnectorWarnings(event.connector_warnings);
+          }
           void loadSessionMessages(activeSessionId);
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
@@ -459,6 +491,15 @@ export function App({ client: injectedClient }: AppProps) {
     }
   };
 
+  const handleUpdatePinnedSkills = async (nextSlugs: string[]) => {
+    setDiagnosticError(null);
+    const sid = await ensureActiveSession("Skills Session");
+    const updated = await client.updateSessionPinnedSkills(sid, nextSlugs);
+    setSessions((prev) =>
+      prev.map((s) => (s.id === sid ? { ...s, pinned_skills: updated.pinned_skills } : s)),
+    );
+  };
+
   const handleFetchAttachmentPreview = useCallback(
     (urlOrPath: string) => client.fetchUploadedImageBlobUrl(urlOrPath),
     [client],
@@ -504,11 +545,18 @@ export function App({ client: injectedClient }: AppProps) {
     }
   };
 
-  const handleSendMessage = async (content: string, attachments: string[] = []) => {
+  const handleSendMessage = async (
+    content: string,
+    attachments: string[] = [],
+    options?: { activeSkills?: string[]; connectors?: string[] },
+  ) => {
     setDiagnosticError(null);
+    setConnectorWarnings([]);
     setSending(true);
     setLiveReasoning(null);
     setLiveToolTrace([]);
+    const activeSkills = options?.activeSkills ?? [];
+    const activeConnectors = options?.connectors ?? [];
     const activeModel = models.find((m) => m.name === selectedProfile);
     const thinkingOptions = getModelThinkingOptions(activeModel);
     const effectiveEffort =
@@ -535,6 +583,8 @@ export function App({ client: injectedClient }: AppProps) {
             model_profile: selectedProfile,
             ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
+            ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
           }),
         );
         return;
@@ -545,7 +595,12 @@ export function App({ client: injectedClient }: AppProps) {
         model_profile: selectedProfile,
         ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
+        ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
+        ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
       });
+      if (resp.connector_warnings && resp.connector_warnings.length > 0) {
+        setConnectorWarnings(resp.connector_warnings);
+      }
       setToolEvents((prev) => [...prev, ...resp.tool_events]);
       if (resp.compaction) {
         setContextUsage(resp.compaction.context_usage);
@@ -611,6 +666,13 @@ export function App({ client: injectedClient }: AppProps) {
         : pendingApprovals,
     [activeSessionId, pendingApprovals],
   );
+
+  const activeSessionPinnedSkills = useMemo(() => {
+    if (!activeSessionId) {
+      return [];
+    }
+    return sessions.find((s) => s.id === activeSessionId)?.pinned_skills ?? [];
+  }, [activeSessionId, sessions]);
 
   return (
     <div className="app-shell">
@@ -678,6 +740,13 @@ export function App({ client: injectedClient }: AppProps) {
             onUnshallowWorkspaceRepo={handleUnshallowWorkspaceRepo}
             onDetachWorkspaceRepo={handleDetachWorkspaceRepo}
             onDeleteWorkspaceRepo={handleDeleteWorkspaceRepo}
+            availableSkills={availableSkills}
+            connectors={connectors}
+            slashCommands={slashCommands}
+            pinnedSkills={activeSessionPinnedSkills}
+            onUpdatePinnedSkills={handleUpdatePinnedSkills}
+            connectorWarnings={connectorWarnings}
+            onDismissConnectorWarnings={() => setConnectorWarnings([])}
           />
         )}
         {activeView === "audit" && (
