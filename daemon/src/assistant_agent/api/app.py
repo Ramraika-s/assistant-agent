@@ -32,7 +32,11 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
-from assistant_agent.agent.orchestrator import MEMORY_TOOL_SCHEMAS, VISION_INSPECT_TOOL_SCHEMA
+from assistant_agent.agent.orchestrator import (
+    MEMORY_TOOL_SCHEMAS,
+    SKILL_TOOL_SCHEMAS,
+    VISION_INSPECT_TOOL_SCHEMA,
+)
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
@@ -45,6 +49,14 @@ from assistant_agent.memory import (
 )
 from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState, OpsService
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
+from assistant_agent.skills import (
+    SkillAlreadyExistsError,
+    SkillDetail,
+    SkillNotFoundError,
+    SkillRegistry,
+    SkillSummary,
+    SkillValidationError,
+)
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
@@ -77,9 +89,11 @@ from .schemas import (
     CreateBackupResponse,
     CreateMemoryRequest,
     CreateSessionRequest,
+    CreateSkillRequest,
     DeleteBackupResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
+    DeleteSkillResponse,
     HealthResponse,
     MemoryItemResponse,
     MemoryListResponse,
@@ -95,15 +109,20 @@ from .schemas import (
     ResolveApprovalResponse,
     ServiceLogsResponse,
     SessionResponse,
+    SkillDetailResponse,
+    SkillListResponse,
+    SkillSummaryResponse,
     SqliteCheckpointResponse,
     SummarizeSessionResponse,
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
+    ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
+    UpdateSkillRequest,
     UpdateUserProfileRequest,
     UploadImageRequest,
     UploadImageResponse,
@@ -123,9 +142,53 @@ class AppState:
     mcp_hub: MCPHub
     vision_inspector: VisionInspector
     memory_manager: MemoryManager
+    skill_registry: SkillRegistry
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+
+
+def _to_skill_summary(summary: SkillSummary) -> SkillSummaryResponse:
+    return SkillSummaryResponse(
+        slug=summary.slug,
+        name=summary.name,
+        description=summary.description,
+        tags=list(summary.tags),
+        enabled=summary.enabled,
+        path=summary.path,
+        references=list(summary.references),
+        updated_at=summary.updated_at,
+        line_count=summary.line_count,
+        char_count=summary.char_count,
+        argument_hint=summary.argument_hint,
+        license=summary.license,
+        compatibility=summary.compatibility,
+        parse_error=summary.parse_error,
+        revision=summary.revision,
+    )
+
+
+def _to_skill_detail(detail: SkillDetail) -> SkillDetailResponse:
+    base = _to_skill_summary(detail.summary)
+    return SkillDetailResponse(
+        **base.model_dump(),
+        body=detail.body,
+        frontmatter=dict(detail.frontmatter),
+    )
+
+
+def _build_skill_list_response(
+    registry: SkillRegistry, *, force_reload: bool = False
+) -> SkillListResponse:
+    summaries = registry.reload() if force_reload else registry.list_skills(include_disabled=True)
+    enabled_count = sum(1 for s in summaries if s.enabled and s.parse_error is None)
+    return SkillListResponse(
+        skills=[_to_skill_summary(s) for s in summaries],
+        skills_dir=registry.display_skills_dir(),
+        revision=registry.revision,
+        total=len(summaries),
+        enabled_count=enabled_count,
+    )
 
 
 def _to_memory_response(rec: MemoryRecord) -> MemoryItemResponse:
@@ -282,6 +345,7 @@ def create_app(
     mcp_hub: MCPHub | None = None,
     policy: PolicyEngine | None = None,
     vision_inspector: VisionInspector | None = None,
+    skill_registry: SkillRegistry | None = None,
     ops_service: OpsService | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
@@ -321,6 +385,11 @@ def create_app(
     resolved_token_file = (
         cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
     ).resolve(strict=False)
+    resolved_skills = (
+        skill_registry
+        if skill_registry is not None
+        else SkillRegistry(cfg.skills_dir, repo_root=resolved_root)
+    )
     resolved_ops = (
         ops_service
         if ops_service is not None
@@ -353,6 +422,7 @@ def create_app(
             mcp_hub=resolved_hub,
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
+            skill_registry=resolved_skills,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -362,6 +432,7 @@ def create_app(
             mcp_hub=resolved_hub,
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
+            skill_registry=resolved_skills,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
@@ -566,6 +637,7 @@ def create_app(
                 model_profile=req.model_profile,
                 reasoning_effort=req.reasoning_effort,
                 attachments=req.attachments,
+                active_skills=req.active_skills,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -869,6 +941,7 @@ def create_app(
         raw_tools = list(st.mcp_hub.list_openai_tools())
         raw_tools.append(VISION_INSPECT_TOOL_SCHEMA)
         raw_tools.extend(MEMORY_TOOL_SCHEMAS)
+        raw_tools.extend(SKILL_TOOL_SCHEMAS)
 
         tier_counts: dict[str, int] = {}
         for entry in raw_tools:
@@ -1098,6 +1171,149 @@ def create_app(
             target.suffix.lower(), "application/octet-stream"
         )
         return Response(content=target.read_bytes(), media_type=mime_type)
+
+    @app.get(
+        "/skills",
+        response_model=SkillListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_skills() -> SkillListResponse:
+        return _build_skill_list_response(_state().skill_registry, force_reload=False)
+
+    @app.post(
+        "/skills/reload",
+        response_model=SkillListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reload_skills() -> SkillListResponse:
+        return _build_skill_list_response(_state().skill_registry, force_reload=True)
+
+    @app.post(
+        "/skills",
+        response_model=SkillDetailResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_skill(req: CreateSkillRequest) -> SkillDetailResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            detail = st.skill_registry.create_skill(
+                slug=req.slug,
+                description=req.description,
+                body=req.body,
+                tags=req.tags,
+                enabled=req.enabled,
+                argument_hint=req.argument_hint,
+            )
+        except SkillAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="skills.create",
+            arguments={"slug": detail.summary.slug, "enabled": detail.summary.enabled},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"slug": detail.summary.slug, "path": detail.summary.path}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_skill_detail(detail)
+
+    @app.get(
+        "/skills/{slug}",
+        response_model=SkillDetailResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_skill(slug: str) -> SkillDetailResponse:
+        try:
+            detail = _state().skill_registry.get_skill(slug)
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SkillNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _to_skill_detail(detail)
+
+    @app.put(
+        "/skills/{slug}",
+        response_model=SkillDetailResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_skill(slug: str, req: UpdateSkillRequest) -> SkillDetailResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            detail = st.skill_registry.update_skill(
+                slug,
+                description=req.description,
+                body=req.body,
+                tags=req.tags,
+                enabled=req.enabled,
+                argument_hint=req.argument_hint,
+            )
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except SkillNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="skills.update",
+            arguments={"slug": detail.summary.slug, "enabled": detail.summary.enabled},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"slug": detail.summary.slug, "path": detail.summary.path}),
+            duration_ms=elapsed_ms,
+        )
+        return _to_skill_detail(detail)
+
+    @app.patch(
+        "/skills/{slug}/toggle",
+        response_model=SkillDetailResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def toggle_skill(slug: str, req: ToggleSkillRequest) -> SkillDetailResponse:
+        try:
+            detail = _state().skill_registry.update_skill(slug, enabled=req.enabled)
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SkillNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _to_skill_detail(detail)
+
+    @app.delete(
+        "/skills/{slug}",
+        response_model=DeleteSkillResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_skill(slug: str) -> DeleteSkillResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            st.skill_registry.delete_skill(slug)
+        except SkillValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SkillNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="skills.delete",
+            arguments={"slug": slug},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": True, "slug": slug}),
+            duration_ms=elapsed_ms,
+        )
+        return DeleteSkillResponse(deleted=True, slug=slug)
 
     @app.get(
         "/ops/status",
@@ -1394,6 +1610,17 @@ def create_app(
                             {"detail": "attachments must be a list of at most 4 string paths"},
                         )
                         continue
+                    raw_active_skills = data.get("active_skills")
+                    if raw_active_skills is not None and (
+                        not isinstance(raw_active_skills, list)
+                        or len(raw_active_skills) > 6
+                        or not all(isinstance(s, str) for s in raw_active_skills)
+                    ):
+                        await _send_event(
+                            "error",
+                            {"detail": "active_skills must be a list of at most 6 skill slugs"},
+                        )
+                        continue
                     try:
                         await st.orchestrator.run_turn(
                             session_id,
@@ -1401,6 +1628,7 @@ def create_app(
                             model_profile=model_profile,
                             reasoning_effort=reasoning_effort,
                             attachments=raw_attachments,
+                            active_skills=raw_active_skills,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:

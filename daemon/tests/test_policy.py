@@ -785,3 +785,14 @@ def test_memory_tools_are_tier_0_auto_allow(tool_name: str) -> None:
     assert ev.decision is PolicyDecision.AUTO_ALLOW
     assert ev.requires_dry_run is False
     assert ev.requires_pkexec is False
+
+
+@pytest.mark.parametrize("tool_name", ["skills.load", "skills.read_resource"])
+def test_skills_tools_are_tier_0_auto_allow(tool_name: str) -> None:
+    engine = PolicyEngine()
+    assert tool_name in engine.registered_tool_names()
+    ev = engine.evaluate(tool_name, {"slug": "fedora-ops", "path": "guide.md"})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False

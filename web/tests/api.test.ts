@@ -408,4 +408,50 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     expect(calls[3]?.body).toBe(JSON.stringify({ keep: 5 }));
     expect(calls[7]?.body).toBe(JSON.stringify({ days: 14 }));
   });
+
+  it("supports all 7 /skills* endpoints with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, skills: [], deleted: true, slug: "fedora-ops" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "skills-tok");
+    await client.listSkills();
+    await client.getSkill("fedora-ops");
+    await client.createSkill({
+      slug: "supabase-ops",
+      description: "Supabase workflow",
+      body: "# Supabase",
+      tags: ["postgres"],
+      enabled: true,
+    });
+    await client.updateSkill("supabase-ops", { description: "Updated", body: "# New" });
+    await client.toggleSkill("supabase-ops", false);
+    await client.reloadSkills();
+    await client.deleteSkill("supabase-ops");
+
+    expect(calls.every((c) => c.auth === "Bearer skills-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /skills",
+      "GET /skills/fedora-ops",
+      "POST /skills",
+      "PUT /skills/supabase-ops",
+      "PATCH /skills/supabase-ops/toggle",
+      "POST /skills/reload",
+      "DELETE /skills/supabase-ops",
+    ]);
+    expect(calls[4]?.body).toBe(JSON.stringify({ enabled: false }));
+  });
 });

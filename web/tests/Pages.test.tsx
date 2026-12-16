@@ -374,6 +374,15 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       }
 
       if (url.endsWith("/system/tools")) return jsonResponse(systemTools);
+      if (url.endsWith("/skills")) {
+        return jsonResponse({
+          skills: [],
+          skills_dir: "skills",
+          revision: 1,
+          total: 0,
+          enabled_count: 0,
+        });
+      }
       if (url.endsWith("/ops/status")) {
         return jsonResponse({
           ok: true,
@@ -443,16 +452,17 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
 
-    // Verify sidebar navigation includes Profile, System, Operations, Settings in order
+    // Verify sidebar navigation includes Profile, Skills, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
     const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
     );
-    expect(navButtons.map((t) => t?.split(/(?=[A-Z])/)[0] ?? t)).toHaveLength(4);
+    expect(navButtons).toHaveLength(5);
     expect(navButtons[0]).toContain("Profile");
-    expect(navButtons[1]).toContain("System");
-    expect(navButtons[2]).toContain("Operations");
-    expect(navButtons[3]).toContain("Settings");
+    expect(navButtons[1]).toContain("Skills");
+    expect(navButtons[2]).toContain("System");
+    expect(navButtons[3]).toContain("Operations");
+    expect(navButtons[4]).toContain("Settings");
 
     // 1. Navigate to Profile page
     await user.click(await screen.findByRole("button", { name: /Profile/i }));

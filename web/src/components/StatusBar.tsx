@@ -4,6 +4,7 @@ export type ActiveView =
   | "console"
   | "audit"
   | "profile"
+  | "skills"
   | "system"
   | "operations"
   | "settings";
@@ -45,6 +46,11 @@ export function StatusBar({
       </div>
 
       <div className="status-actions">
+        {activeView === "skills" && (
+          <span className="pill pill-mcp" aria-label="Active workspace page">
+            Skills
+          </span>
+        )}
         {activeView === "operations" && (
           <span className="pill pill-mcp" aria-label="Active workspace page">
             Operations

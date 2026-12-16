@@ -165,6 +165,7 @@ class DaemonConfig(BaseModel):
     db_path: Path = Path("runtime/assistant_agent.db")
     token_path: Path = Path("runtime/daemon.token")
     uploads_dir: Path = Path("runtime/uploads")
+    skills_dir: Path = Path("skills")
     default_profile: str = "primary"
     model_profiles: dict[str, ModelProfile] = Field(default_factory=default_model_profiles)
 

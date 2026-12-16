@@ -26,6 +26,12 @@ from assistant_agent.memory import (
     MemoryValidationError,
 )
 from assistant_agent.policy import PolicyDecision, PolicyEngine
+from assistant_agent.skills import (
+    SkillDisabledError,
+    SkillNotFoundError,
+    SkillRegistry,
+    SkillValidationError,
+)
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
@@ -154,6 +160,51 @@ MEMORY_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "skills__load",
+            "description": (
+                "Load the full SKILL.md instructions for an enabled local skill by slug."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "Kebab-case slug of the skill to load (e.g. 'fedora-ops').",
+                    },
+                },
+                "required": ["slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "skills__read_resource",
+            "description": (
+                "Read a UTF-8 reference file inside an enabled skill's references/ directory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {
+                        "type": "string",
+                        "description": "Kebab-case slug of the skill.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path inside references/ (e.g. 'guide.md').",
+                    },
+                },
+                "required": ["slug", "path"],
+            },
+        },
+    },
+)
+
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
@@ -246,6 +297,7 @@ class AgentOrchestrator:
         mcp_hub: MCPHub,
         vision_inspector: VisionInspector | None = None,
         memory_manager: MemoryManager | None = None,
+        skill_registry: SkillRegistry | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -269,6 +321,11 @@ class AgentOrchestrator:
             if memory_manager is not None
             else MemoryManager(db=db, llm_client=llm_client, config=config)
         )
+        self.skill_registry = (
+            skill_registry
+            if skill_registry is not None
+            else SkillRegistry(config.skills_dir, repo_root=policy._repo_root)
+        )
         self.enable_auto_summarize = enable_auto_summarize
         self._summarizing_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -290,17 +347,69 @@ class AgentOrchestrator:
                 core_block = self.memory_manager.format_core_memories_block()
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.warning("Failed to load core memories: %s", exc)
+        skills_block = ""
+        try:
+            skills_block = self.skill_registry.format_skills_index_block()
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.warning("Failed to load skills index: %s", exc)
         return compose_system_prompt(
             sections,
             user_display_name=display_name,
             core_memories_block=core_block,
+            skills_index_block=skills_block,
         )
+
+    def _build_active_skills_context(
+        self,
+        session: Any,
+        active_skills: list[str] | None = None,
+    ) -> str:
+        """Load pinned + per-turn requested skill bodies for injection before latest user turn."""
+        ordered_slugs: list[str] = []
+        seen: set[str] = set()
+        raw_pinned = getattr(session, "pinned_skills_json", None)
+        if isinstance(raw_pinned, str) and raw_pinned.strip():
+            try:
+                parsed = json.loads(raw_pinned)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                            seen.add(item.strip())
+                            ordered_slugs.append(item.strip())
+            except ValueError:
+                pass
+        for item in active_skills or []:
+            if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                seen.add(item.strip())
+                ordered_slugs.append(item.strip())
+
+        if not ordered_slugs:
+            return ""
+
+        blocks: list[str] = []
+        for slug in ordered_slugs[:6]:
+            try:
+                detail = self.skill_registry.load_skill(slug)
+            except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
+                logger.warning("Skipping active skill %r: %s", slug, exc)
+                continue
+            header = f"[Active Skill: /{detail.summary.slug}]"
+            if detail.summary.references:
+                refs_line = ", ".join(detail.summary.references)
+                blocks.append(
+                    f"{header}\nDescription: {detail.summary.description}\n"
+                    f"References: {refs_line}\n\n{detail.body}"
+                )
+            else:
+                blocks.append(f"{header}\nDescription: {detail.summary.description}\n\n{detail.body}")
+        return "\n\n".join(blocks)
 
     def _build_openai_messages(
         self,
         session_id: str,
         *,
         turn_memory_context: str = "",
+        turn_skills_context: str = "",
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._compose_system_prompt()}
@@ -330,8 +439,10 @@ class AgentOrchestrator:
                 messages.append(entry)
             else:
                 content = msg.content
-                if idx == last_user_idx and turn_memory_context:
-                    content = f"{turn_memory_context}\n\n{content}"
+                if idx == last_user_idx:
+                    prefix_parts = [p for p in (turn_memory_context, turn_skills_context) if p]
+                    if prefix_parts:
+                        content = "\n\n".join([*prefix_parts, content])
                 messages.append({"role": msg.role, "content": content})
         return messages
 
@@ -377,7 +488,7 @@ class AgentOrchestrator:
             if "vision__inspect_image" not in existing_names:
                 filtered.append(VISION_INSPECT_TOOL_SCHEMA)
         existing_names = {(item.get("function") or {}).get("name") for item in filtered}
-        for schema in MEMORY_TOOL_SCHEMAS:
+        for schema in (*MEMORY_TOOL_SCHEMAS, *SKILL_TOOL_SCHEMAS):
             wire = (schema.get("function") or {}).get("name")
             if isinstance(wire, str) and wire not in existing_names:
                 try:
@@ -499,6 +610,30 @@ class AgentOrchestrator:
                     "forgotten_ids": [m.id for m in removed],
                 }
             )
+        if canonical_name == "skills.load":
+            slug = str(arguments.get("slug", "")).strip()
+            try:
+                detail = self.skill_registry.load_skill(slug)
+            except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps(
+                {
+                    "ok": True,
+                    "slug": detail.summary.slug,
+                    "name": detail.summary.name,
+                    "description": detail.summary.description,
+                    "instructions": detail.body,
+                    "references": list(detail.summary.references),
+                }
+            )
+        if canonical_name == "skills.read_resource":
+            slug = str(arguments.get("slug", "")).strip()
+            rel_path = str(arguments.get("path", "")).strip()
+            try:
+                res = self.skill_registry.read_reference(slug, rel_path)
+            except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
+                return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps(res)
         return await self.mcp_hub.call_tool(canonical_name, arguments)
 
     def _schedule_episodic_summary(self, session_id: str, user_profile: dict[str, Any]) -> None:
@@ -610,6 +745,7 @@ class AgentOrchestrator:
         model_profile: str | None = None,
         reasoning_effort: ThinkingLevel | None = None,
         attachments: list[str] | None = None,
+        active_skills: list[str] | None = None,
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
@@ -695,6 +831,9 @@ class AgentOrchestrator:
                 turn_memory_context = await self.memory_manager.retrieve_turn_context(user_content)
             except Exception as exc:  # pragma: no cover - graceful degradation
                 logger.warning("Turn memory retrieval failed: %s", exc)
+        turn_skills_context = self._build_active_skills_context(
+            session, active_skills=active_skills
+        )
         tool_events: list[ToolEvent] = []
         tool_trace: list[dict[str, Any]] = []
         pending_approvals: list[ApprovalRecord] = []
@@ -704,6 +843,7 @@ class AgentOrchestrator:
             messages = self._build_openai_messages(
                 session_id,
                 turn_memory_context=turn_memory_context,
+                turn_skills_context=turn_skills_context,
             )
             if clean_attachments:
                 for idx in range(len(messages) - 1, -1, -1):

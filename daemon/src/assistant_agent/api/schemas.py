@@ -109,6 +109,7 @@ class ChatRequest(BaseModel):
     model_profile: str | None = None
     reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
     attachments: list[str] = Field(default_factory=list, max_length=4)
+    active_skills: list[str] = Field(default_factory=list, max_length=6)
 
 
 class ToolEventResponse(BaseModel):
@@ -501,3 +502,66 @@ class AuditJobResponse(BaseModel):
     duration_ms: int | None = None
     exit_code: int | None = None
     output_lines: list[str] = Field(default_factory=list)
+
+
+class SkillSummaryResponse(BaseModel):
+    slug: str
+    name: str
+    description: str
+    tags: list[str] = Field(default_factory=list)
+    enabled: bool
+    path: str
+    references: list[str] = Field(default_factory=list)
+    updated_at: str
+    line_count: int
+    char_count: int
+    argument_hint: str = ""
+    license: str = ""
+    compatibility: str = ""
+    parse_error: str | None = None
+    revision: int = 0
+
+
+class SkillDetailResponse(SkillSummaryResponse):
+    body: str
+    frontmatter: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkillListResponse(BaseModel):
+    skills: list[SkillSummaryResponse]
+    skills_dir: str
+    revision: int
+    total: int
+    enabled_count: int
+
+
+class CreateSkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=1024)
+    body: str = Field(default="", max_length=65536)
+    tags: list[str] = Field(default_factory=list, max_length=16)
+    enabled: bool = True
+    argument_hint: str = Field(default="", max_length=200)
+
+
+class UpdateSkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(default=None, min_length=1, max_length=1024)
+    body: str | None = Field(default=None, max_length=65536)
+    tags: list[str] | None = Field(default=None, max_length=16)
+    enabled: bool | None = None
+    argument_hint: str | None = Field(default=None, max_length=200)
+
+
+class ToggleSkillRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class DeleteSkillResponse(BaseModel):
+    deleted: bool
+    slug: str

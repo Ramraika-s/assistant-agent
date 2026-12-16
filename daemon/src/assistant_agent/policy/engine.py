@@ -459,6 +459,19 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Forget matching local AI memories by query or ID.",
         requires_dry_run=False,
     ),
+    # Phase 8: skills (Tier 0 — Read-Only Progressive Disclosure)
+    ToolPolicyRule(
+        tool_name="skills.load",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Load full SKILL.md instructions for an enabled local skill by slug.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="skills.read_resource",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read a reference file inside an enabled skill's references/ directory.",
+        requires_dry_run=False,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

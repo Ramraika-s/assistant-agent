@@ -157,6 +157,19 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.get("/ops/logs/daemon").status_code == 401
         assert client.post("/ops/audit/run").status_code == 401
         assert client.get("/ops/audit/status").status_code == 401
+        assert client.get("/skills").status_code == 401
+        assert client.post("/skills/reload").status_code == 401
+        assert (
+            client.post(
+                "/skills",
+                json={"slug": "demo-skill", "description": "Demo", "body": "# Demo"},
+            ).status_code
+            == 401
+        )
+        assert client.get("/skills/demo-skill").status_code == 401
+        assert client.put("/skills/demo-skill", json={"description": "New"}).status_code == 401
+        assert client.patch("/skills/demo-skill/toggle", json={"enabled": False}).status_code == 401
+        assert client.delete("/skills/demo-skill").status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

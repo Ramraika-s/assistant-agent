@@ -527,3 +527,56 @@ export interface AuditJobResponse {
   exit_code: number | null;
   output_lines: string[];
 }
+
+export interface SkillSummaryResponse {
+  slug: string;
+  name: string;
+  description: string;
+  tags: string[];
+  enabled: boolean;
+  path: string;
+  references: string[];
+  updated_at: string;
+  line_count: number;
+  char_count: number;
+  argument_hint: string;
+  license: string;
+  compatibility: string;
+  parse_error: string | null;
+  revision: number;
+}
+
+export interface SkillDetailResponse extends SkillSummaryResponse {
+  body: string;
+  frontmatter: Record<string, unknown>;
+}
+
+export interface SkillListResponse {
+  skills: SkillSummaryResponse[];
+  skills_dir: string;
+  revision: number;
+  total: number;
+  enabled_count: number;
+}
+
+export interface CreateSkillRequest {
+  slug: string;
+  description: string;
+  body: string;
+  tags?: string[];
+  enabled?: boolean;
+  argument_hint?: string;
+}
+
+export interface UpdateSkillRequest {
+  description?: string;
+  body?: string;
+  tags?: string[];
+  enabled?: boolean;
+  argument_hint?: string;
+}
+
+export interface DeleteSkillResponse {
+  deleted: boolean;
+  slug: string;
+}

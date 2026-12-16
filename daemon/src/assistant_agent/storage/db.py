@@ -38,6 +38,7 @@ class SessionRecord:
     model_profile: str
     created_at: str
     updated_at: str
+    pinned_skills_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +106,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     model_profile TEXT NOT NULL,
+    pinned_skills_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -211,6 +213,11 @@ class Database:
 
     def _migrate(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
+        session_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(sessions);").fetchall()
+        }
+        if "pinned_skills_json" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN pinned_skills_json TEXT;")
         cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(messages);").fetchall()
         }
@@ -238,12 +245,14 @@ class Database:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        keys = row.keys()
         return SessionRecord(
             id=row["id"],
             title=row["title"],
             model_profile=row["model_profile"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            pinned_skills_json=row["pinned_skills_json"] if "pinned_skills_json" in keys else None,
         )
 
     @staticmethod
@@ -323,7 +332,7 @@ class Database:
         """List sessions ordered by most recently updated first."""
         rows = self._conn.execute(
             """
-            SELECT id, title, model_profile, created_at, updated_at
+            SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
             FROM sessions
             ORDER BY updated_at DESC, rowid DESC
             LIMIT ?
@@ -331,6 +340,31 @@ class Database:
             (limit,),
         ).fetchall()
         return [self._row_to_session(row) for row in rows]
+
+    def set_session_pinned_skills(self, session_id: str, slugs: list[str]) -> SessionRecord | None:
+        """Update pinned skills JSON for a session, or return None if missing."""
+        now = _utc_now_iso()
+        serialized = json.dumps(slugs, separators=(",", ":")) if slugs else None
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE sessions
+                SET pinned_skills_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (serialized, now, session_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
+                FROM sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        return self._row_to_session(row) if row is not None else None
 
     def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
         """Update a session's title and updated_at timestamp, or return None if missing."""
@@ -348,7 +382,7 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, created_at, updated_at
+                SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,

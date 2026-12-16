@@ -9,9 +9,11 @@ import type {
   CreateBackupResponse,
   CreateMemoryRequest,
   CreateSessionRequest,
+  CreateSkillRequest,
   DeleteBackupResponse,
   DeleteMemoryResponse,
   DeleteSessionResponse,
+  DeleteSkillResponse,
   HealthResponse,
   MemoryItemResponse,
   MemoryListResponse,
@@ -27,10 +29,13 @@ import type {
   ServiceLogsResponse,
   SessionResponse,
   SessionWsEvent,
+  SkillDetailResponse,
+  SkillListResponse,
   SqliteCheckpointResponse,
   SummarizeSessionResponse,
   SystemToolsResponse,
   UpdateMemoryRequest,
+  UpdateSkillRequest,
   UpdateUserProfileRequest,
   UploadImageRequest,
   UploadImageResponse,
@@ -352,6 +357,47 @@ export class DaemonApiClient {
 
   getSystemTools(): Promise<SystemToolsResponse> {
     return this.requestJson<SystemToolsResponse>("/system/tools");
+  }
+
+  listSkills(): Promise<SkillListResponse> {
+    return this.requestJson<SkillListResponse>("/skills");
+  }
+
+  getSkill(slug: string): Promise<SkillDetailResponse> {
+    return this.requestJson<SkillDetailResponse>(`/skills/${encodeURIComponent(slug)}`);
+  }
+
+  createSkill(payload: CreateSkillRequest): Promise<SkillDetailResponse> {
+    return this.requestJson<SkillDetailResponse>("/skills", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateSkill(slug: string, payload: UpdateSkillRequest): Promise<SkillDetailResponse> {
+    return this.requestJson<SkillDetailResponse>(`/skills/${encodeURIComponent(slug)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  toggleSkill(slug: string, enabled: boolean): Promise<SkillDetailResponse> {
+    return this.requestJson<SkillDetailResponse>(`/skills/${encodeURIComponent(slug)}/toggle`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  deleteSkill(slug: string): Promise<DeleteSkillResponse> {
+    return this.requestJson<DeleteSkillResponse>(`/skills/${encodeURIComponent(slug)}`, {
+      method: "DELETE",
+    });
+  }
+
+  reloadSkills(): Promise<SkillListResponse> {
+    return this.requestJson<SkillListResponse>("/skills/reload", {
+      method: "POST",
+    });
   }
 
   getOpsStatus(): Promise<OpsStatusResponse> {

@@ -6,6 +6,7 @@ import { OperationsView } from "./components/OperationsView";
 import { ProfileView } from "./components/ProfileView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
+import { SkillsView } from "./components/SkillsView";
 import { StatusBar, type ActiveView } from "./components/StatusBar";
 import { SystemView } from "./components/SystemView";
 import { DaemonApiClient, DaemonApiError } from "./lib/api";
@@ -474,6 +475,7 @@ export function App({ client: injectedClient }: AppProps) {
             onOpenSettings={() => setActiveView("settings")}
           />
         )}
+        {activeView === "skills" && <SkillsView client={client} />}
         {activeView === "system" && <SystemView client={client} models={models} />}
         {activeView === "operations" && <OperationsView client={client} />}
         {activeView === "settings" && (
