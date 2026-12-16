@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
+from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
     DataVault,
     DataVaultNotFoundError,
@@ -331,6 +332,7 @@ class TurnResult:
     pending_approvals: tuple[ApprovalRecord, ...]
     tool_trace: tuple[dict[str, Any], ...] = ()
     compaction: CompactionOutcome | None = None
+    connector_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +400,7 @@ class AgentOrchestrator:
         memory_manager: MemoryManager | None = None,
         skill_registry: SkillRegistry | None = None,
         data_vault: DataVault | None = None,
+        connector_registry: ConnectorRegistry | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -434,6 +437,20 @@ class AgentOrchestrator:
                 llm_client=llm_client,
                 data_dir=config.data_dir,
                 repo_root=policy._repo_root,
+            )
+        )
+        self.connector_registry = (
+            connector_registry
+            if connector_registry is not None
+            else ConnectorRegistry(
+                db=db,
+                policy=policy,
+                mcp_hub=mcp_hub,
+                vision_inspector=self.vision_inspector,
+                data_dir=config.data_dir,
+                runtime_dir=config.db_path.parent,
+                repo_root=policy._repo_root,
+                extra_secrets_provider=self.memory_manager._extra_secrets,
             )
         )
         self.enable_auto_summarize = enable_auto_summarize
@@ -497,7 +514,7 @@ class AgentOrchestrator:
             return ""
 
         blocks: list[str] = []
-        for slug in ordered_slugs[:6]:
+        for slug in ordered_slugs[:16]:
             try:
                 detail = self.skill_registry.load_skill(slug)
             except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
@@ -605,6 +622,7 @@ class AgentOrchestrator:
         turn_memory_context: str = "",
         turn_skills_context: str = "",
         turn_workspace_context: str = "",
+        turn_connectors_context: str = "",
     ) -> list[dict[str, Any]]:
         system_prompt = self._compose_system_prompt()
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -654,7 +672,12 @@ class AgentOrchestrator:
                 if idx == last_user_idx:
                     prefix_parts = [
                         p
-                        for p in (turn_memory_context, turn_skills_context, turn_workspace_context)
+                        for p in (
+                            turn_memory_context,
+                            turn_skills_context,
+                            turn_workspace_context,
+                            turn_connectors_context,
+                        )
                         if p
                     ]
                     if prefix_parts:
@@ -1178,6 +1201,7 @@ class AgentOrchestrator:
         reasoning_effort: ThinkingLevel | None = None,
         attachments: list[str] | None = None,
         active_skills: list[str] | None = None,
+        connectors: list[str] | None = None,
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
@@ -1238,6 +1262,35 @@ class AgentOrchestrator:
         clean_attachments = [
             a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()
         ][:4]
+
+        turn_connectors_context = ""
+        connector_warnings: list[str] = []
+        if connectors:
+            resolved_connectors = await self.connector_registry.resolve_connectors(
+                session_id,
+                connectors,
+                supports_vision=profile.supports_vision,
+            )
+            connector_warnings = list(resolved_connectors.warnings)
+            for extra_img in resolved_connectors.extra_image_attachments:
+                if extra_img not in clean_attachments and len(clean_attachments) < 4:
+                    clean_attachments.append(extra_img)
+            ctx_parts = list(resolved_connectors.context_blocks)
+            if connector_warnings:
+                ctx_parts.append(
+                    "[Connector Warnings]\n" + "\n".join(f"- {w}" for w in connector_warnings)
+                )
+            turn_connectors_context = "\n\n".join(ctx_parts)
+            await _emit(
+                on_event,
+                "connectors_resolved",
+                {
+                    "session_id": session_id,
+                    "resolved": resolved_connectors.resolved_items,
+                    "warnings": connector_warnings,
+                },
+            )
+
         self.db.add_message(
             session_id,
             "user",
@@ -1325,6 +1378,7 @@ class AgentOrchestrator:
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
                 turn_workspace_context=turn_workspace_context,
+                turn_connectors_context=turn_connectors_context,
             )
             if clean_attachments:
                 for idx in range(len(messages) - 1, -1, -1):
@@ -1409,6 +1463,7 @@ class AgentOrchestrator:
                     tool_events=tuple(tool_events),
                     pending_approvals=tuple(pending_approvals),
                     tool_trace=tuple(tool_trace),
+                    connector_warnings=tuple(connector_warnings),
                 )
 
             self.db.add_message(
@@ -1731,6 +1786,7 @@ class AgentOrchestrator:
                     tool_events=tuple(tool_events),
                     pending_approvals=tuple(pending_approvals),
                     tool_trace=tuple(tool_trace),
+                    connector_warnings=tuple(connector_warnings),
                 )
 
         combined_reasoning = "\n\n".join(accumulated_reasoning) or None
@@ -1759,6 +1815,7 @@ class AgentOrchestrator:
             tool_events=tuple(tool_events),
             pending_approvals=(),
             tool_trace=tuple(tool_trace),
+            connector_warnings=tuple(connector_warnings),
         )
 
     def _get_approval_record(self, approval_id: str) -> ApprovalRecord:

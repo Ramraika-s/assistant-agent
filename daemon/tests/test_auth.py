@@ -206,6 +206,11 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.post("/workspace/repos/r1/unshallow").status_code == 401
         assert client.delete("/sessions/s1/repos/r1").status_code == 401
         assert client.delete("/workspace/repos/r1").status_code == 401
+        assert client.get("/connectors").status_code == 401
+        assert (
+            client.patch("/sessions/s1/skills", json={"pinned_skills": ["fedora-ops"]}).status_code
+            == 401
+        )
 
         # Wrong bearer token returns 401.
         assert (

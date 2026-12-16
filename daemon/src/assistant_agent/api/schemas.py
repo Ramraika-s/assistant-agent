@@ -75,6 +75,7 @@ class SessionResponse(BaseModel):
     id: str
     title: str
     model_profile: str
+    pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -110,6 +111,7 @@ class ChatRequest(BaseModel):
     reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
     attachments: list[str] = Field(default_factory=list, max_length=4)
     active_skills: list[str] = Field(default_factory=list, max_length=6)
+    connectors: list[str] = Field(default_factory=list, max_length=8)
 
 
 class ToolEventResponse(BaseModel):
@@ -198,6 +200,7 @@ class ChatResponse(BaseModel):
     pending_approvals: list[ApprovalResponse]
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     compaction: CompactSessionResponse | None = None
+    connector_warnings: list[str] = Field(default_factory=list)
 
 
 class ResolveApprovalRequest(BaseModel):
@@ -761,3 +764,41 @@ class DeleteWorkspaceRepoResponse(BaseModel):
     deleted: bool
     repo_id: str
     slug: str
+
+
+class UpdateSessionSkillsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pinned_skills: list[str] = Field(default_factory=list, max_length=10)
+
+
+class SessionSkillsResponse(BaseModel):
+    session_id: str
+    pinned_skills: list[str] = Field(default_factory=list)
+
+
+class ConnectorDescriptorResponse(BaseModel):
+    id: str
+    mention: str
+    label: str
+    kind: Literal["mcp", "builtin"]
+    description: str
+    requires_argument: bool = False
+    argument_hint: str = ""
+    tool_count: int = 0
+    available: bool = True
+
+
+class SlashCommandResponse(BaseModel):
+    name: str
+    command: str
+    argument_hint: str
+    description: str
+
+
+class ConnectorsListResponse(BaseModel):
+    connectors: list[ConnectorDescriptorResponse] = Field(default_factory=list)
+    commands: list[SlashCommandResponse] = Field(default_factory=list)
+    total: int
+    mcp_count: int
+    builtin_count: int

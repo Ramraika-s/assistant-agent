@@ -666,6 +666,47 @@ class Database:
         ).fetchone()
         return self._row_to_compaction(row) if row is not None else None
 
+    @staticmethod
+    def parse_pinned_skills_json(raw: str | None) -> list[str]:
+        """Parse and deduplicate pinned skill slugs from sessions.pinned_skills_json."""
+        if not isinstance(raw, str) or not raw.strip():
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in parsed:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned)
+        return out
+
+    def get_session_pinned_skills(self, session_id: str) -> list[str]:
+        """Return pinned skill slugs for a session, raising KeyError if missing."""
+        session = self.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Session not found: {session_id!r}")
+        return self.parse_pinned_skills_json(session.pinned_skills_json)
+
+    def update_session_pinned_skills(
+        self, session_id: str, skill_slugs: list[str]
+    ) -> SessionRecord | None:
+        """Normalize/deduplicate and persist pinned skill slugs for a session."""
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in skill_slugs:
+            slug = str(raw).strip()
+            if slug and slug not in seen:
+                seen.add(slug)
+                cleaned.append(slug)
+        return self.set_session_pinned_skills(session_id, cleaned)
+
     def set_session_pinned_skills(self, session_id: str, slugs: list[str]) -> SessionRecord | None:
         """Update pinned skills JSON for a session, or return None if missing."""
         now = _utc_now_iso()

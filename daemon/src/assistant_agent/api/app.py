@@ -43,6 +43,7 @@ from assistant_agent.agent.orchestrator import (
 )
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.config import DaemonConfig
+from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
     DataFileRecord,
     DataVault,
@@ -66,9 +67,10 @@ from assistant_agent.skills import (
     SkillRegistry,
     SkillSummary,
     SkillValidationError,
+    validate_skill_slug,
 )
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
-from assistant_agent.storage.db import SessionAttachmentRecord, WorkspaceRepoRecord
+from assistant_agent.storage.db import SessionAttachmentRecord, SessionRecord, WorkspaceRepoRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -107,6 +109,8 @@ from .schemas import (
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
+    ConnectorDescriptorResponse,
+    ConnectorsListResponse,
     ContextUsageResponse,
     CreateBackupRequest,
     CreateBackupResponse,
@@ -143,10 +147,12 @@ from .schemas import (
     SessionContextResponse,
     SessionDetailResponse,
     SessionResponse,
+    SessionSkillsResponse,
     SessionWorkspaceResponse,
     SkillDetailResponse,
     SkillListResponse,
     SkillSummaryResponse,
+    SlashCommandResponse,
     SqliteCheckpointResponse,
     SummarizeSessionResponse,
     SystemToolItem,
@@ -157,6 +163,7 @@ from .schemas import (
     ToolTraceItem,
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
+    UpdateSessionSkillsRequest,
     UpdateSkillRequest,
     UpdateUserProfileRequest,
     UploadImageRequest,
@@ -184,9 +191,21 @@ class AppState:
     skill_registry: SkillRegistry
     data_vault: DataVault
     workspace_assets: WorkspaceAssetsService
+    connector_registry: ConnectorRegistry
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+
+
+def _to_session_response(rec: SessionRecord) -> SessionResponse:
+    return SessionResponse(
+        id=rec.id,
+        title=rec.title,
+        model_profile=rec.model_profile,
+        pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
+        created_at=rec.created_at,
+        updated_at=rec.updated_at,
+    )
 
 
 def _to_workspace_attachment_response(
@@ -449,6 +468,7 @@ def create_app(
     skill_registry: SkillRegistry | None = None,
     ops_service: OpsService | None = None,
     workspace_assets: WorkspaceAssetsService | None = None,
+    connector_registry: ConnectorRegistry | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -531,6 +551,20 @@ def create_app(
                 repo_root=resolved_root,
             )
         )
+        resolved_connectors = (
+            connector_registry
+            if connector_registry is not None
+            else ConnectorRegistry(
+                db=db,
+                policy=resolved_policy,
+                mcp_hub=resolved_hub,
+                vision_inspector=resolved_vision,
+                data_dir=cfg.data_dir,
+                runtime_dir=resolved_db_path.parent,
+                repo_root=resolved_root,
+                extra_secrets_provider=memory_manager._extra_secrets,
+            )
+        )
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -541,6 +575,7 @@ def create_app(
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
             data_vault=data_vault,
+            connector_registry=resolved_connectors,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -553,6 +588,7 @@ def create_app(
             skill_registry=resolved_skills,
             data_vault=data_vault,
             workspace_assets=resolved_workspace_assets,
+            connector_registry=resolved_connectors,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
@@ -675,13 +711,7 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         rec = st.db.create_session(title=req.title, model_profile=profile_name)
-        return SessionResponse(
-            id=rec.id,
-            title=rec.title,
-            model_profile=rec.model_profile,
-            created_at=rec.created_at,
-            updated_at=rec.updated_at,
-        )
+        return _to_session_response(rec)
 
     @app.get(
         "/sessions",
@@ -690,16 +720,7 @@ def create_app(
     )
     async def list_sessions(limit: int = Query(default=100, ge=1, le=500)) -> list[SessionResponse]:
         st = _state()
-        return [
-            SessionResponse(
-                id=s.id,
-                title=s.title,
-                model_profile=s.model_profile,
-                created_at=s.created_at,
-                updated_at=s.updated_at,
-            )
-            for s in st.db.list_sessions(limit=limit)
-        ]
+        return [_to_session_response(s) for s in st.db.list_sessions(limit=limit)]
 
     @app.patch(
         "/sessions/{session_id}",
@@ -711,13 +732,48 @@ def create_app(
         updated = st.db.rename_session(session_id, req.title)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
-        return SessionResponse(
-            id=updated.id,
-            title=updated.title,
-            model_profile=updated.model_profile,
-            created_at=updated.created_at,
-            updated_at=updated.updated_at,
+        return _to_session_response(updated)
+
+    @app.patch(
+        "/sessions/{session_id}/skills",
+        response_model=SessionSkillsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_session_skills(
+        session_id: str,
+        req: UpdateSessionSkillsRequest,
+    ) -> SessionSkillsResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_slug in req.pinned_skills:
+            try:
+                slug = validate_skill_slug(raw_slug)
+                st.skill_registry.get_skill(slug)
+            except (SkillValidationError, SkillNotFoundError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if slug not in seen:
+                seen.add(slug)
+                cleaned.append(slug)
+
+        t0 = time.monotonic()
+        st.db.update_session_pinned_skills(session_id, cleaned)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=session_id,
+            tool_name="session.pinned_skills_update",
+            arguments={"pinned_skills": cleaned},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"pinned_skills": cleaned}),
+            duration_ms=elapsed_ms,
         )
+        return SessionSkillsResponse(session_id=session_id, pinned_skills=cleaned)
 
     @app.delete(
         "/sessions/{session_id}",
@@ -746,6 +802,7 @@ def create_app(
             id=rec.id,
             title=rec.title,
             model_profile=rec.model_profile,
+            pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,
             context_usage=ContextUsageResponse(**asdict(usage)),
@@ -845,6 +902,7 @@ def create_app(
                 reasoning_effort=req.reasoning_effort,
                 attachments=req.attachments,
                 active_skills=req.active_skills,
+                connectors=req.connectors,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -881,6 +939,7 @@ def create_app(
                 if turn.compaction is not None
                 else None
             ),
+            connector_warnings=list(turn.connector_warnings),
         )
 
     @app.get(
@@ -1217,6 +1276,25 @@ def create_app(
             servers=server_groups,
             total_tools=total_tools,
             tier_counts=tier_counts,
+        )
+
+    @app.get(
+        "/connectors",
+        response_model=ConnectorsListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_connectors() -> ConnectorsListResponse:
+        st = _state()
+        items = st.connector_registry.list_connectors()
+        cmds = st.connector_registry.list_commands()
+        mcp_count = sum(1 for item in items if item.kind == "mcp")
+        builtin_count = sum(1 for item in items if item.kind == "builtin")
+        return ConnectorsListResponse(
+            connectors=[ConnectorDescriptorResponse(**asdict(item)) for item in items],
+            commands=[SlashCommandResponse(**asdict(cmd)) for cmd in cmds],
+            total=len(items),
+            mcp_count=mcp_count,
+            builtin_count=builtin_count,
         )
 
     @app.get(
@@ -2272,6 +2350,17 @@ def create_app(
                             {"detail": "active_skills must be a list of at most 6 skill slugs"},
                         )
                         continue
+                    raw_connectors = data.get("connectors")
+                    if raw_connectors is not None and (
+                        not isinstance(raw_connectors, list)
+                        or len(raw_connectors) > 8
+                        or not all(isinstance(c, str) for c in raw_connectors)
+                    ):
+                        await _send_event(
+                            "error",
+                            {"detail": "connectors must be a list of at most 8 strings"},
+                        )
+                        continue
                     try:
                         await st.orchestrator.run_turn(
                             session_id,
@@ -2280,6 +2369,7 @@ def create_app(
                             reasoning_effort=reasoning_effort,
                             attachments=raw_attachments,
                             active_skills=raw_active_skills,
+                            connectors=raw_connectors,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
