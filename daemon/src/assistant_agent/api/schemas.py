@@ -802,3 +802,56 @@ class ConnectorsListResponse(BaseModel):
     total: int
     mcp_count: int
     builtin_count: int
+
+
+class ActivityItemResponse(BaseModel):
+    id: str
+    session_id: str | None = None
+    session_title: str | None = None
+    event_scope: str
+    action_type: str
+    tool_name: str
+    target_resource: str = ""
+    arguments_json: str
+    policy_tier: str
+    decision: str
+    status: str
+    dry_run_preview: str | None = None
+    approval_status: str | None = None
+    approved_by: str | None = None
+    result_summary: str | None = None
+    error_text: str | None = None
+    duration_ms: int | None = None
+    model_profile: str = ""
+    created_at: str
+
+
+class ActivitySessionOption(BaseModel):
+    id: str
+    title: str
+
+
+class ActivityListResponse(BaseModel):
+    items: list[ActivityItemResponse] = Field(default_factory=list)
+    total: int
+    limit: int
+    offset: int
+    scope: Literal["all", "agent_chat", "system_ops"]
+    counts_by_action: dict[str, int] = Field(default_factory=dict)
+    counts_by_scope: dict[str, int] = Field(default_factory=dict)
+    sessions: list[ActivitySessionOption] = Field(default_factory=list)
+
+
+class DeleteActivityEntryResponse(BaseModel):
+    deleted: bool
+    id: str
+
+
+class DeleteActivityBulkResponse(BaseModel):
+    deleted_count: int
+    mode: Literal["range", "older_than_days"]
+    scope: Literal["all", "agent_chat", "system_ops"]
+    from_date: str | None = None
+    to_date: str | None = None
+    older_than_days: int | None = None
+    cutoff_iso: str | None = None

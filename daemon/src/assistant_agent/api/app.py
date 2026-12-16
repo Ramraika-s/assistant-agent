@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -58,6 +61,7 @@ from assistant_agent.memory import (
     MemorySecretRejectedError,
     MemoryValidationError,
 )
+from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState, OpsService
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.skills import (
@@ -70,7 +74,12 @@ from assistant_agent.skills import (
     validate_skill_slug,
 )
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
-from assistant_agent.storage.db import SessionAttachmentRecord, SessionRecord, WorkspaceRepoRecord
+from assistant_agent.storage.db import (
+    ActivityRecord,
+    SessionAttachmentRecord,
+    SessionRecord,
+    WorkspaceRepoRecord,
+)
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -97,6 +106,9 @@ from .auth import (
     verify_token,
 )
 from .schemas import (
+    ActivityItemResponse,
+    ActivityListResponse,
+    ActivitySessionOption,
     ApprovalResponse,
     AuditEventResponse,
     AuditJobResponse,
@@ -123,6 +135,8 @@ from .schemas import (
     DataReindexResponse,
     DataSearchHitResponse,
     DataSearchResponse,
+    DeleteActivityBulkResponse,
+    DeleteActivityEntryResponse,
     DeleteBackupResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
@@ -453,6 +467,91 @@ def _to_approval_response(rec: ApprovalRecord) -> ApprovalResponse:
         status=rec.status.value,
         created_at=rec.created_at,
         resolved_at=rec.resolved_at,
+    )
+
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_activity_date(
+    raw: str | None,
+    *,
+    is_end: bool,
+) -> tuple[str | None, datetime | None]:
+    if raw is None:
+        return None, None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    if _DATE_ONLY_RE.fullmatch(cleaned):
+        try:
+            d = date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ISO date: {raw!r}") from exc
+        if is_end:
+            dt = datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=UTC)
+        else:
+            dt = datetime(d.year, d.month, d.day, 0, 0, 0, 0, tzinfo=UTC)
+        return dt.isoformat(), dt
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid ISO date/datetime: {raw!r}") from exc
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    return dt.isoformat(), dt
+
+
+def _parse_activity_date_range(
+    from_date: str | None,
+    to_date: str | None,
+) -> tuple[str | None, str | None]:
+    norm_from, dt_from = _parse_activity_date(from_date, is_end=False)
+    norm_to, dt_to = _parse_activity_date(to_date, is_end=True)
+    if dt_from is not None and dt_to is not None and dt_from > dt_to:
+        raise HTTPException(status_code=400, detail="from_date must not be after to_date")
+    return norm_from, norm_to
+
+
+def _csv_safe_cell(value: Any, *, extra_secrets: tuple[str, ...] = ()) -> str:
+    if value is None:
+        return ""
+    text = redact_secrets(str(value), extra_secrets=extra_secrets)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _to_activity_item_response(
+    rec: ActivityRecord,
+    *,
+    redact: bool = False,
+    extra_secrets: tuple[str, ...] = (),
+) -> ActivityItemResponse:
+    def _maybe_scrub(val: str | None) -> str | None:
+        if val is None or not redact:
+            return val
+        return redact_secrets(val, extra_secrets=extra_secrets)
+
+    return ActivityItemResponse(
+        id=rec.id,
+        session_id=rec.session_id,
+        session_title=rec.session_title,
+        event_scope=rec.event_scope,
+        action_type=rec.action_type,
+        tool_name=rec.tool_name,
+        target_resource=_maybe_scrub(rec.target_resource) or "",
+        arguments_json=_maybe_scrub(rec.arguments_json) or "",
+        policy_tier=rec.policy_tier,
+        decision=rec.decision,
+        status=rec.status,
+        dry_run_preview=_maybe_scrub(rec.dry_run_preview),
+        approval_status=rec.approval_status,
+        approved_by=rec.approved_by,
+        result_summary=_maybe_scrub(rec.result_summary),
+        error_text=_maybe_scrub(rec.error_text),
+        duration_ms=rec.duration_ms,
+        model_profile=rec.model_profile,
+        created_at=rec.created_at,
     )
 
 
@@ -1044,6 +1143,276 @@ def create_app(
             )
             for e in events
         ]
+
+    @app.get(
+        "/activity",
+        response_model=ActivityListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_activity(
+        scope: Literal["all", "agent_chat", "system_ops"] = Query(default="agent_chat"),
+        action_type: Literal["read", "local_write", "external_send", "privileged", "system"]
+        | None = Query(default=None),
+        session_id: str | None = Query(default=None),
+        tool_name: str | None = Query(default=None),
+        activity_status: Literal[
+            "completed",
+            "error",
+            "denied",
+            "pending",
+            "expired",
+            "auto_allowed",
+            "approved",
+            "awaiting_approval",
+        ]
+        | None = Query(default=None, alias="status"),
+        q: str | None = Query(default=None, max_length=300),
+        from_date: str | None = Query(default=None),
+        to_date: str | None = Query(default=None),
+        sort_by: Literal[
+            "created_at",
+            "action_type",
+            "tool_name",
+            "session_title",
+            "status",
+            "duration_ms",
+        ] = Query(default="created_at"),
+        sort_dir: Literal["asc", "desc"] = Query(default="desc"),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> ActivityListResponse:
+        st = _state()
+        norm_from, norm_to = _parse_activity_date_range(from_date, to_date)
+        result = st.db.query_activity(
+            scope=scope,
+            action_type=action_type,
+            session_id=session_id,
+            tool_name=tool_name,
+            status=activity_status,
+            q=q,
+            from_date=norm_from,
+            to_date=norm_to,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            limit=limit,
+            offset=offset,
+        )
+        return ActivityListResponse(
+            items=[_to_activity_item_response(item) for item in result.items],
+            total=result.total,
+            limit=limit,
+            offset=offset,
+            scope=scope,
+            counts_by_action=result.counts_by_action,
+            counts_by_scope=result.counts_by_scope,
+            sessions=[ActivitySessionOption(id=s.id, title=s.title) for s in result.sessions],
+        )
+
+    @app.get(
+        "/activity/export",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def export_activity(
+        export_format: Literal["json", "csv"] = Query(default="json", alias="format"),
+        scope: Literal["all", "agent_chat", "system_ops"] = Query(default="agent_chat"),
+        action_type: Literal["read", "local_write", "external_send", "privileged", "system"]
+        | None = Query(default=None),
+        session_id: str | None = Query(default=None),
+        tool_name: str | None = Query(default=None),
+        activity_status: Literal[
+            "completed",
+            "error",
+            "denied",
+            "pending",
+            "expired",
+            "auto_allowed",
+            "approved",
+            "awaiting_approval",
+        ]
+        | None = Query(default=None, alias="status"),
+        q: str | None = Query(default=None, max_length=300),
+        from_date: str | None = Query(default=None),
+        to_date: str | None = Query(default=None),
+        sort_by: Literal[
+            "created_at",
+            "action_type",
+            "tool_name",
+            "session_title",
+            "status",
+            "duration_ms",
+        ] = Query(default="created_at"),
+        sort_dir: Literal["asc", "desc"] = Query(default="desc"),
+        limit: int = Query(default=5000, ge=1, le=20000),
+    ) -> Response:
+        st = _state()
+        norm_from, norm_to = _parse_activity_date_range(from_date, to_date)
+        result = st.db.query_activity(
+            scope=scope,
+            action_type=action_type,
+            session_id=session_id,
+            tool_name=tool_name,
+            status=activity_status,
+            q=q,
+            from_date=norm_from,
+            to_date=norm_to,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            limit=limit,
+            offset=0,
+        )
+        extra_secrets = tuple(st.memory_manager._extra_secrets())
+        scrubbed_items = [
+            _to_activity_item_response(item, redact=True, extra_secrets=extra_secrets)
+            for item in result.items
+        ]
+
+        if export_format == "csv":
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(
+                [
+                    "id",
+                    "created_at",
+                    "event_scope",
+                    "action_type",
+                    "tool_name",
+                    "target_resource",
+                    "status",
+                    "approval_status",
+                    "approved_by",
+                    "policy_tier",
+                    "decision",
+                    "duration_ms",
+                    "model_profile",
+                    "session_id",
+                    "session_title",
+                    "arguments_json",
+                    "result_summary",
+                    "error_text",
+                ]
+            )
+            for item in scrubbed_items:
+                writer.writerow(
+                    [
+                        _csv_safe_cell(item.id, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.created_at, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.event_scope, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.action_type, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.tool_name, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.target_resource, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.status, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.approval_status, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.approved_by, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.policy_tier, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.decision, extra_secrets=extra_secrets),
+                        "" if item.duration_ms is None else str(item.duration_ms),
+                        _csv_safe_cell(item.model_profile, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.session_id, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.session_title, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.arguments_json, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.result_summary, extra_secrets=extra_secrets),
+                        _csv_safe_cell(item.error_text, extra_secrets=extra_secrets),
+                    ]
+                )
+            return Response(
+                content=buf.getvalue(),
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": 'attachment; filename="assistant-activity.csv"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        payload = {
+            "exported_at": datetime.now(UTC).isoformat(),
+            "scope": scope,
+            "count": len(scrubbed_items),
+            "total_matching": result.total,
+            "items": [item.model_dump() for item in scrubbed_items],
+        }
+        return Response(
+            content=json.dumps(payload, indent=2),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": 'attachment; filename="assistant-activity.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.delete(
+        "/activity/{entry_id}",
+        response_model=DeleteActivityEntryResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_activity_entry(entry_id: str) -> DeleteActivityEntryResponse:
+        st = _state()
+        deleted = st.db.delete_activity_entry(entry_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Activity entry not found: {entry_id!r}")
+        return DeleteActivityEntryResponse(deleted=True, id=entry_id)
+
+    @app.delete(
+        "/activity",
+        response_model=DeleteActivityBulkResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_activity_bulk(
+        from_date: str | None = Query(default=None),
+        to_date: str | None = Query(default=None),
+        older_than_days: int | None = Query(default=None),
+        scope: Literal["all", "agent_chat", "system_ops"] = Query(default="all"),
+    ) -> DeleteActivityBulkResponse:
+        st = _state()
+        cleaned_from = (
+            from_date.strip() if isinstance(from_date, str) and from_date.strip() else None
+        )
+        cleaned_to = to_date.strip() if isinstance(to_date, str) and to_date.strip() else None
+        has_range = cleaned_from is not None or cleaned_to is not None
+        has_retention = older_than_days is not None
+
+        if not has_range and not has_retention:
+            raise HTTPException(
+                status_code=400,
+                detail="Specify either a date range (from_date/to_date) or older_than_days.",
+            )
+        if has_range and has_retention:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot combine date range (from_date/to_date) with older_than_days.",
+            )
+
+        if has_retention:
+            assert older_than_days is not None
+            if older_than_days < 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="older_than_days must be >= 1.",
+                )
+            deleted_count, cutoff_iso = st.db.delete_activity_older_than(
+                older_than_days=older_than_days,
+                scope=scope,
+            )
+            return DeleteActivityBulkResponse(
+                deleted_count=deleted_count,
+                mode="older_than_days",
+                scope=scope,
+                older_than_days=older_than_days,
+                cutoff_iso=cutoff_iso,
+            )
+
+        norm_from, norm_to = _parse_activity_date_range(cleaned_from, cleaned_to)
+        deleted_count = st.db.delete_activity_range(
+            from_date=norm_from,
+            to_date=norm_to,
+            scope=scope,
+        )
+        return DeleteActivityBulkResponse(
+            deleted_count=deleted_count,
+            mode="range",
+            scope=scope,
+            from_date=norm_from,
+            to_date=norm_to,
+        )
 
     @app.post(
         "/vision/inspect",

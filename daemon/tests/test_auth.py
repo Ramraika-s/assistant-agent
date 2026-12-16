@@ -109,6 +109,10 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.get("/sessions").status_code == 401
         assert client.get("/approvals").status_code == 401
         assert client.get("/audit").status_code == 401
+        assert client.get("/activity").status_code == 401
+        assert client.get("/activity/export").status_code == 401
+        assert client.delete("/activity/a1").status_code == 401
+        assert client.delete("/activity?older_than_days=30").status_code == 401
         assert (
             client.post("/vision/inspect", json={"path": "runtime/screenshots/a.png"}).status_code
             == 401
@@ -229,6 +233,7 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.get("/sessions", headers=auth_headers).status_code == 200
         assert client.get(f"/sessions/{sid}/messages", headers=auth_headers).status_code == 200
         assert client.get("/audit", headers=auth_headers).status_code == 200
+        assert client.get("/activity", headers=auth_headers).status_code == 200
 
         # WebSocket rejects missing or invalid token with 4401.
         with (

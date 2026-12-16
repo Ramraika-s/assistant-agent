@@ -56,6 +56,7 @@ from assistant_agent.vision.inspector import (
     resolve_vision_image_path,
 )
 
+from .activity import classify_activity, extract_target_resource
 from .compaction import (
     CompactionOutcome,
     ContextUsage,
@@ -776,6 +777,14 @@ class AgentOrchestrator:
                 }
             ),
             duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+            target_resource=extract_target_resource(
+                tool_name,
+                {"focus": focus, "trigger": trigger},
+                extra_secrets=extra_secrets,
+            ),
+            model_profile=profile_name,
         )
         await _emit(
             on_event,
@@ -1309,9 +1318,17 @@ class AgentOrchestrator:
 
         multimodal_uris: list[str] = []
         if profile.supports_vision and clean_attachments:
+            extra_secrets = self.memory_manager._extra_secrets()
             for raw_path in clean_attachments:
+                t_att = time.perf_counter()
+                att_target = extract_target_resource(
+                    "vision.direct_attachment",
+                    {"path": raw_path},
+                    extra_secrets=extra_secrets,
+                )
                 try:
                     uri = self._resolve_and_encode_vision_attachment(raw_path)
+                    att_ms = int((time.perf_counter() - t_att) * 1000)
                     multimodal_uris.append(uri)
                     self.db.record_audit_event(
                         session_id=session_id,
@@ -1320,8 +1337,14 @@ class AgentOrchestrator:
                         policy_tier="tier_0_read_only",
                         decision="auto_allow",
                         approval_status="auto_allowed",
+                        duration_ms=att_ms,
+                        event_scope="agent_chat",
+                        action_type="read",
+                        target_resource=att_target,
+                        model_profile=profile_name,
                     )
                 except (ValueError, FileNotFoundError) as exc:
+                    att_ms = int((time.perf_counter() - t_att) * 1000)
                     err_text = f"Image attachment rejected: {exc}"
                     self.db.record_audit_event(
                         session_id=session_id,
@@ -1331,6 +1354,11 @@ class AgentOrchestrator:
                         decision="deny",
                         approval_status="denied",
                         error_text=err_text,
+                        duration_ms=att_ms,
+                        event_scope="agent_chat",
+                        action_type="read",
+                        target_resource=att_target,
+                        model_profile=profile_name,
                     )
                     err_msg = self.db.add_message(session_id, "assistant", err_text)
                     await _emit(
@@ -1494,6 +1522,17 @@ class AgentOrchestrator:
                 )
 
                 if parse_error is not None or args is None:
+                    _, parse_action = classify_activity(
+                        "tool_call",
+                        canonical_name,
+                        "unknown",
+                        session_id=session_id,
+                    )
+                    parse_target = extract_target_resource(
+                        canonical_name,
+                        {"raw": tc.arguments_raw},
+                        extra_secrets=self.memory_manager._extra_secrets(),
+                    )
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
@@ -1502,6 +1541,10 @@ class AgentOrchestrator:
                         decision=PolicyDecision.DENY.value,
                         approval_status="denied",
                         error_text=parse_error,
+                        event_scope="agent_chat",
+                        action_type=parse_action,
+                        target_resource=parse_target,
+                        model_profile=profile_name,
                     )
                     self._append_tool_message(
                         session_id,
@@ -1541,6 +1584,17 @@ class AgentOrchestrator:
                 tier_label = (
                     evaluation.tier.value if evaluation.tier is not None else "unregistered"
                 )
+                _, activity_action = classify_activity(
+                    "tool_call",
+                    canonical_name,
+                    tier_label,
+                    session_id=session_id,
+                )
+                target_res = extract_target_resource(
+                    canonical_name,
+                    args,
+                    extra_secrets=self.memory_manager._extra_secrets(),
+                )
 
                 if evaluation.decision is PolicyDecision.DENY:
                     audit = self.db.record_audit_event(
@@ -1551,6 +1605,10 @@ class AgentOrchestrator:
                         decision=evaluation.decision.value,
                         approval_status="denied",
                         error_text=evaluation.reason,
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
                     )
                     self._append_tool_message(
                         session_id,
@@ -1600,15 +1658,19 @@ class AgentOrchestrator:
                         policy_tier=tier_label,
                         decision=evaluation.decision.value,
                         approval_status="auto_allowed",
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
                     )
-                    t0 = time.monotonic()
+                    t0 = time.perf_counter()
                     try:
                         tool_output = await self._execute_tool(
                             canonical_name,
                             args,
                             session_id=session_id,
                         )
-                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         summary = _truncate_summary(tool_output)
                         self.db.update_audit_result(
                             audit.id,
@@ -1641,7 +1703,7 @@ class AgentOrchestrator:
                             "status": "completed",
                         }
                     except Exception as exc:
-                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         err_text = str(exc)
                         self.db.update_audit_result(
                             audit.id,
@@ -1715,6 +1777,10 @@ class AgentOrchestrator:
                     decision=evaluation.decision.value,
                     dry_run_preview=dry_run_preview,
                     approval_status=ApprovalStatus.PENDING.value,
+                    event_scope="agent_chat",
+                    action_type=activity_action,
+                    target_resource=target_res,
+                    model_profile=profile_name,
                 )
                 approval = self.db.create_approval(
                     audit_id=audit.id,
@@ -1882,15 +1948,15 @@ class AgentOrchestrator:
             raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
 
         exec_args = {**args, "dry_run": False} if evaluation.tool_supports_dry_run else dict(args)
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         result_summary: str | None = None
         error_text: str | None = None
         try:
             tool_output = await self._execute_tool(existing.tool_name, exec_args)
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             result_summary = _truncate_summary(tool_output)
         except Exception as exc:
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             error_text = str(exc)
             tool_output = json.dumps({"ok": False, "error": error_text})
 

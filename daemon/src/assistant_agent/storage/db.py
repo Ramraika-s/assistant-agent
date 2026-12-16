@@ -7,11 +7,16 @@ import sqlite3
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from assistant_agent.agent.activity import (
+    classify_activity,
+    extract_target_resource,
+    sanitize_target_resource,
+)
 from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
 
 
@@ -135,6 +140,54 @@ class AuditRecord:
     error_text: str | None
     duration_ms: int | None
     created_at: str
+    event_scope: str = ""
+    action_type: str = ""
+    target_resource: str = ""
+    model_profile: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityRecord:
+    """Enriched unified activity ledger entry returned by Database.query_activity."""
+
+    id: str
+    session_id: str | None
+    session_title: str | None
+    event_scope: str
+    action_type: str
+    tool_name: str
+    target_resource: str
+    arguments_json: str
+    policy_tier: str
+    decision: str
+    status: str
+    dry_run_preview: str | None
+    approval_status: str | None
+    approved_by: str | None
+    result_summary: str | None
+    error_text: str | None
+    duration_ms: int | None
+    model_profile: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivitySessionRef:
+    """Distinct session reference present in the activity ledger."""
+
+    id: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityQueryResult:
+    """Paginated and faceted activity ledger query response."""
+
+    items: list[ActivityRecord]
+    total: int
+    counts_by_action: dict[str, int]
+    counts_by_scope: dict[str, int]
+    sessions: list[ActivitySessionRef]
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +280,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
     result_summary TEXT,
     error_text TEXT,
     duration_ms INTEGER,
+    event_scope TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT '',
+    target_resource TEXT NOT NULL DEFAULT '',
+    model_profile TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -398,6 +455,36 @@ class Database:
             self._conn.execute("ALTER TABLE messages ADD COLUMN tool_trace_json TEXT;")
         if "attachments_json" not in cols:
             self._conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT;")
+        audit_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(audit_log);").fetchall()
+        }
+        if "event_scope" not in audit_cols:
+            self._conn.execute(
+                "ALTER TABLE audit_log ADD COLUMN event_scope TEXT NOT NULL DEFAULT '';"
+            )
+        if "action_type" not in audit_cols:
+            self._conn.execute(
+                "ALTER TABLE audit_log ADD COLUMN action_type TEXT NOT NULL DEFAULT '';"
+            )
+        if "target_resource" not in audit_cols:
+            self._conn.execute(
+                "ALTER TABLE audit_log ADD COLUMN target_resource TEXT NOT NULL DEFAULT '';"
+            )
+        if "duration_ms" not in audit_cols:
+            self._conn.execute("ALTER TABLE audit_log ADD COLUMN duration_ms INTEGER;")
+        if "model_profile" not in audit_cols:
+            self._conn.execute(
+                "ALTER TABLE audit_log ADD COLUMN model_profile TEXT NOT NULL DEFAULT '';"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_scope_created "
+            "ON audit_log (event_scope, created_at);"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_action_created "
+            "ON audit_log (action_type, created_at);"
+        )
+        self._backfill_legacy_activity_rows()
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -467,6 +554,7 @@ class Database:
 
     @staticmethod
     def _row_to_audit(row: sqlite3.Row) -> AuditRecord:
+        keys = row.keys()
         return AuditRecord(
             id=row["id"],
             session_id=row["session_id"],
@@ -481,6 +569,10 @@ class Database:
             error_text=row["error_text"],
             duration_ms=row["duration_ms"],
             created_at=row["created_at"],
+            event_scope=row["event_scope"] if "event_scope" in keys else "",
+            action_type=row["action_type"] if "action_type" in keys else "",
+            target_resource=row["target_resource"] if "target_resource" in keys else "",
+            model_profile=row["model_profile"] if "model_profile" in keys else "",
         )
 
     @staticmethod
@@ -866,6 +958,41 @@ class Database:
         ).fetchall()
         return [self._row_to_message(row) for row in rows]
 
+    def _backfill_legacy_activity_rows(self) -> None:
+        rows = self._conn.execute(
+            """
+            SELECT id, session_id, tool_name, arguments_json, policy_tier,
+                   event_scope, action_type, target_resource, result_summary
+            FROM audit_log
+            WHERE event_scope = '' OR action_type = ''
+            """
+        ).fetchall()
+        if not rows:
+            return
+        with self._conn:
+            for row in rows:
+                inferred_scope, inferred_action = classify_activity(
+                    "tool_call",
+                    row["tool_name"],
+                    row["policy_tier"],
+                    session_id=row["session_id"],
+                )
+                new_scope = row["event_scope"] or inferred_scope
+                new_action = row["action_type"] or inferred_action
+                new_target = row["target_resource"] or extract_target_resource(
+                    row["tool_name"],
+                    row["arguments_json"],
+                    row["result_summary"],
+                )
+                self._conn.execute(
+                    """
+                    UPDATE audit_log
+                    SET event_scope = ?, action_type = ?, target_resource = ?
+                    WHERE id = ?
+                    """,
+                    (new_scope, new_action, new_target, row["id"]),
+                )
+
     def record_audit_event(
         self,
         *,
@@ -881,10 +1008,32 @@ class Database:
         error_text: str | None = None,
         duration_ms: int | None = None,
         audit_id: str | None = None,
+        event_scope: str | None = None,
+        action_type: str | None = None,
+        target_resource: str | None = None,
+        model_profile: str | None = None,
+        event_type: str = "tool_call",
     ) -> AuditRecord:
         """Insert a tool policy evaluation and execution record into audit_log."""
         aid = audit_id or str(uuid.uuid4())
         args_json = _serialize_json_arg(arguments)
+        inferred_scope, inferred_action = classify_activity(
+            event_type,
+            tool_name,
+            policy_tier,
+            session_id=session_id,
+        )
+        resolved_scope = event_scope if event_scope is not None else inferred_scope
+        resolved_action = action_type if action_type is not None else inferred_action
+        if target_resource is not None:
+            resolved_target = sanitize_target_resource(target_resource)
+        else:
+            resolved_target = extract_target_resource(
+                tool_name,
+                arguments if isinstance(arguments, Mapping) else args_json,
+                result_summary,
+            )
+        resolved_model = (model_profile or "").strip()
         now = _utc_now_iso()
         with self._conn:
             self._conn.execute(
@@ -892,9 +1041,10 @@ class Database:
                 INSERT INTO audit_log (
                     id, session_id, tool_name, arguments_json, policy_tier, decision,
                     dry_run_preview, approval_status, approved_by, result_summary,
-                    error_text, duration_ms, created_at
+                    error_text, duration_ms, event_scope, action_type, target_resource,
+                    model_profile, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     aid,
@@ -909,6 +1059,10 @@ class Database:
                     result_summary,
                     error_text,
                     duration_ms,
+                    resolved_scope,
+                    resolved_action,
+                    resolved_target,
+                    resolved_model,
                     now,
                 ),
             )
@@ -926,6 +1080,10 @@ class Database:
             error_text=error_text,
             duration_ms=duration_ms,
             created_at=now,
+            event_scope=resolved_scope,
+            action_type=resolved_action,
+            target_resource=resolved_target,
+            model_profile=resolved_model,
         )
 
     def update_audit_result(
@@ -970,7 +1128,8 @@ class Database:
                 """
                 SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
                        dry_run_preview, approval_status, approved_by, result_summary,
-                       error_text, duration_ms, created_at
+                       error_text, duration_ms, event_scope, action_type, target_resource,
+                       model_profile, created_at
                 FROM audit_log
                 WHERE id = ?
                 """,
@@ -992,7 +1151,8 @@ class Database:
                 """
                 SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
                        dry_run_preview, approval_status, approved_by, result_summary,
-                       error_text, duration_ms, created_at
+                       error_text, duration_ms, event_scope, action_type, target_resource,
+                       model_profile, created_at
                 FROM audit_log
                 WHERE session_id = ?
                 ORDER BY created_at DESC, rowid DESC
@@ -1005,7 +1165,8 @@ class Database:
                 """
                 SELECT id, session_id, tool_name, arguments_json, policy_tier, decision,
                        dry_run_preview, approval_status, approved_by, result_summary,
-                       error_text, duration_ms, created_at
+                       error_text, duration_ms, event_scope, action_type, target_resource,
+                       model_profile, created_at
                 FROM audit_log
                 ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
@@ -1013,6 +1174,305 @@ class Database:
                 (limit,),
             ).fetchall()
         return [self._row_to_audit(row) for row in rows]
+
+    _ACTIVITY_SCOPES: frozenset[str] = frozenset({"all", "agent_chat", "system_ops"})
+    _ACTIVITY_ACTIONS: tuple[str, ...] = (
+        "read",
+        "local_write",
+        "external_send",
+        "privileged",
+        "system",
+    )
+    _ACTIVITY_STATUS_CASE_SQL: str = (
+        "CASE "
+        "WHEN COALESCE(a.approval_status, '') = 'denied' OR a.decision = 'deny' THEN 'denied' "
+        "WHEN COALESCE(a.approval_status, '') = 'pending' THEN 'pending' "
+        "WHEN COALESCE(a.approval_status, '') = 'expired' THEN 'expired' "
+        "WHEN COALESCE(a.error_text, '') != '' THEN 'error' "
+        "ELSE 'completed' "
+        "END"
+    )
+    _ACTIVITY_SORT_COLUMNS: dict[str, str] = {
+        "created_at": "a.created_at",
+        "action_type": "a.action_type",
+        "tool_name": "a.tool_name",
+        "session_title": "LOWER(COALESCE(s.title, ''))",
+        "status": _ACTIVITY_STATUS_CASE_SQL,
+        "duration_ms": "COALESCE(a.duration_ms, -1)",
+    }
+    _ACTIVITY_SORT_DIRS: dict[str, str] = {"asc": "ASC", "desc": "DESC"}
+
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def query_activity(
+        self,
+        *,
+        scope: str = "agent_chat",
+        action_type: str | None = None,
+        session_id: str | None = None,
+        tool_name: str | None = None,
+        status: str | None = None,
+        q: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        sort_by: str = "created_at",
+        sort_dir: str = "desc",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> ActivityQueryResult:
+        """Query the unified activity ledger with strict sort allowlists and faceted counts."""
+        if scope not in self._ACTIVITY_SCOPES:
+            raise ValueError(f"Unsupported activity scope: {scope!r}")
+        sort_col = self._ACTIVITY_SORT_COLUMNS.get(sort_by)
+        if sort_col is None:
+            raise ValueError(f"Unsupported sort_by column: {sort_by!r}")
+        sort_sql = self._ACTIVITY_SORT_DIRS.get(sort_dir.lower())
+        if sort_sql is None:
+            raise ValueError(f"Unsupported sort_dir: {sort_dir!r}")
+
+        self._backfill_legacy_activity_rows()
+
+        base_clauses: list[str] = []
+        base_params: list[Any] = []
+        if session_id:
+            base_clauses.append("a.session_id = ?")
+            base_params.append(session_id)
+        if tool_name:
+            base_clauses.append("a.tool_name = ?")
+            base_params.append(tool_name)
+        if status:
+            norm_status = status.strip().lower()
+            if norm_status in {"auto_allowed", "approved"}:
+                base_clauses.append("a.approval_status = ?")
+                base_params.append(norm_status)
+            elif norm_status == "awaiting_approval":
+                base_clauses.append(f"({self._ACTIVITY_STATUS_CASE_SQL}) = 'pending'")
+            else:
+                base_clauses.append(f"({self._ACTIVITY_STATUS_CASE_SQL}) = ?")
+                base_params.append(norm_status)
+        if q and q.strip():
+            pattern = f"%{self._escape_like(q.strip().lower())}%"
+            base_clauses.append(
+                "("
+                "LOWER(a.tool_name) LIKE ? ESCAPE '\\' OR "
+                "LOWER(a.target_resource) LIKE ? ESCAPE '\\' OR "
+                "LOWER(a.arguments_json) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(a.result_summary, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(a.error_text, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(s.title, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(a.model_profile) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(a.approved_by, '')) LIKE ? ESCAPE '\\'"
+                ")"
+            )
+            base_params.extend([pattern] * 8)
+        if from_date:
+            base_clauses.append("a.created_at >= ?")
+            base_params.append(from_date)
+        if to_date:
+            base_clauses.append("a.created_at <= ?")
+            base_params.append(to_date)
+
+        scope_clauses = list(base_clauses)
+        scope_params = list(base_params)
+        if scope != "all":
+            scope_clauses.append("a.event_scope = ?")
+            scope_params.append(scope)
+
+        full_clauses = list(scope_clauses)
+        full_params = list(scope_params)
+        if action_type:
+            full_clauses.append("a.action_type = ?")
+            full_params.append(action_type)
+
+        base_where = f"WHERE {' AND '.join(base_clauses)}" if base_clauses else ""
+        scope_where = f"WHERE {' AND '.join(scope_clauses)}" if scope_clauses else ""
+        full_where = f"WHERE {' AND '.join(full_clauses)}" if full_clauses else ""
+
+        total_row = self._conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM audit_log a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            {full_where}
+            """,
+            full_params,
+        ).fetchone()
+        total = int(total_row["cnt"]) if total_row is not None else 0
+
+        rows = self._conn.execute(
+            f"""
+            SELECT a.id, a.session_id, s.title AS session_title,
+                   a.event_scope, a.action_type, a.tool_name, a.target_resource,
+                   a.arguments_json, a.policy_tier, a.decision,
+                   ({self._ACTIVITY_STATUS_CASE_SQL}) AS computed_status,
+                   a.dry_run_preview, a.approval_status, a.approved_by,
+                   a.result_summary, a.error_text, a.duration_ms,
+                   a.model_profile, a.created_at
+            FROM audit_log a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            {full_where}
+            ORDER BY {sort_col} {sort_sql}, a.created_at DESC, a.rowid DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*full_params, limit, offset],
+        ).fetchall()
+
+        items = [
+            ActivityRecord(
+                id=row["id"],
+                session_id=row["session_id"],
+                session_title=row["session_title"],
+                event_scope=row["event_scope"],
+                action_type=row["action_type"],
+                tool_name=row["tool_name"],
+                target_resource=row["target_resource"],
+                arguments_json=row["arguments_json"],
+                policy_tier=row["policy_tier"],
+                decision=row["decision"],
+                status=row["computed_status"],
+                dry_run_preview=row["dry_run_preview"],
+                approval_status=row["approval_status"],
+                approved_by=row["approved_by"],
+                result_summary=row["result_summary"],
+                error_text=row["error_text"],
+                duration_ms=row["duration_ms"],
+                model_profile=row["model_profile"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+        counts_by_action: dict[str, int] = {k: 0 for k in self._ACTIVITY_ACTIONS}
+        action_rows = self._conn.execute(
+            f"""
+            SELECT a.action_type, COUNT(*) AS cnt
+            FROM audit_log a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            {scope_where}
+            GROUP BY a.action_type
+            """,
+            scope_params,
+        ).fetchall()
+        for r in action_rows:
+            atype = r["action_type"]
+            if atype:
+                counts_by_action[atype] = int(r["cnt"])
+
+        counts_by_scope: dict[str, int] = {"agent_chat": 0, "system_ops": 0}
+        scope_rows = self._conn.execute(
+            f"""
+            SELECT a.event_scope, COUNT(*) AS cnt
+            FROM audit_log a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            {base_where}
+            GROUP BY a.event_scope
+            """,
+            base_params,
+        ).fetchall()
+        for r in scope_rows:
+            escope = r["event_scope"]
+            if escope:
+                counts_by_scope[escope] = int(r["cnt"])
+
+        sess_clauses = ["a.session_id IS NOT NULL"]
+        sess_params: list[Any] = []
+        if scope != "all":
+            sess_clauses.append("a.event_scope = ?")
+            sess_params.append(scope)
+        sess_rows = self._conn.execute(
+            f"""
+            SELECT a.session_id, COALESCE(s.title, '(Deleted session)') AS title,
+                   MAX(a.created_at) AS last_at
+            FROM audit_log a
+            LEFT JOIN sessions s ON s.id = a.session_id
+            WHERE {" AND ".join(sess_clauses)}
+            GROUP BY a.session_id
+            ORDER BY last_at DESC
+            """,
+            sess_params,
+        ).fetchall()
+        sessions = [ActivitySessionRef(id=r["session_id"], title=r["title"]) for r in sess_rows]
+
+        return ActivityQueryResult(
+            items=items,
+            total=total,
+            counts_by_action=counts_by_action,
+            counts_by_scope=counts_by_scope,
+            sessions=sessions,
+        )
+
+    def delete_activity_entry(self, entry_id: str | int) -> bool:
+        """Delete a single activity ledger entry by ID; return True if a row was deleted."""
+        target_id = str(entry_id)
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM audit_log WHERE id = ?", (target_id,))
+        return cur.rowcount > 0
+
+    def delete_activity_range(
+        self,
+        *,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        scope: str | None = None,
+    ) -> int:
+        """Delete activity ledger entries within an explicit ISO date range (fail-closed)."""
+        if from_date is None and to_date is None:
+            raise ValueError("At least one of from_date or to_date is required for range deletion")
+        if scope is not None and scope not in self._ACTIVITY_SCOPES:
+            raise ValueError(f"Unsupported activity scope: {scope!r}")
+
+        if scope is not None and scope != "all":
+            self._backfill_legacy_activity_rows()
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if from_date is not None:
+            clauses.append("created_at >= ?")
+            params.append(from_date)
+        if to_date is not None:
+            clauses.append("created_at <= ?")
+            params.append(to_date)
+        if scope is not None and scope != "all":
+            clauses.append("event_scope = ?")
+            params.append(scope)
+
+        with self._conn:
+            cur = self._conn.execute(
+                f"DELETE FROM audit_log WHERE {' AND '.join(clauses)}",
+                params,
+            )
+        return int(cur.rowcount)
+
+    def delete_activity_older_than(
+        self,
+        *,
+        older_than_days: int,
+        scope: str | None = None,
+    ) -> tuple[int, str]:
+        """Delete activity entries older than N days and return (deleted_count, cutoff_iso)."""
+        if isinstance(older_than_days, bool) or older_than_days < 1:
+            raise ValueError("older_than_days must be an integer >= 1")
+        if scope is not None and scope not in self._ACTIVITY_SCOPES:
+            raise ValueError(f"Unsupported activity scope: {scope!r}")
+
+        if scope is not None and scope != "all":
+            self._backfill_legacy_activity_rows()
+
+        cutoff_iso = (datetime.now(UTC) - timedelta(days=older_than_days)).isoformat()
+        clauses = ["created_at < ?"]
+        params: list[Any] = [cutoff_iso]
+        if scope is not None and scope != "all":
+            clauses.append("event_scope = ?")
+            params.append(scope)
+
+        with self._conn:
+            cur = self._conn.execute(
+                f"DELETE FROM audit_log WHERE {' AND '.join(clauses)}",
+                params,
+            )
+        return int(cur.rowcount), cutoff_iso
 
     def create_approval(
         self,
