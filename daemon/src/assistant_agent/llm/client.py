@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -39,6 +39,17 @@ def extract_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str 
         resolved_reasoning = "\n\n".join(think_blocks)
 
     return cleaned_content, (resolved_reasoning or None)
+
+
+def build_multimodal_user_content(
+    text: str,
+    image_data_uris: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Build OpenAI-compatible multimodal user message content parts."""
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for uri in image_data_uris:
+        parts.append({"type": "image_url", "image_url": {"url": uri}})
+    return parts
 
 
 class LocalLLMUnavailableError(RuntimeError):
@@ -162,7 +173,12 @@ class LocalLLMClient:
             reasoning_effort=reasoning_effort,
         )
         try:
-            resp = await self._client.post("/chat/completions", json=payload)
+            req_timeout = (
+                httpx.Timeout(VISION_TIMEOUT_SECONDS)
+                if profile.supports_vision
+                else httpx.Timeout(self.timeout)
+            )
+            resp = await self._client.post("/chat/completions", json=payload, timeout=req_timeout)
         except httpx.TimeoutException as exc:
             raise LocalLLMUnavailableError(
                 f"Local LLM request timed out at {self.base_url}/chat/completions: {exc}"

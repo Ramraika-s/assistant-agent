@@ -52,6 +52,7 @@ class MessageRecord:
     tool_calls_json: str | None
     created_at: str
     tool_trace_json: str | None = None
+    attachments_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,7 @@ CREATE TABLE IF NOT EXISTS messages (
     reasoning_content TEXT,
     tool_calls_json TEXT,
     tool_trace_json TEXT,
+    attachments_json TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -216,6 +218,8 @@ class Database:
             self._conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT;")
         if "tool_trace_json" not in cols:
             self._conn.execute("ALTER TABLE messages ADD COLUMN tool_trace_json TEXT;")
+        if "attachments_json" not in cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT;")
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -253,6 +257,7 @@ class Database:
             tool_calls_json=row["tool_calls_json"],
             created_at=row["created_at"],
             tool_trace_json=row["tool_trace_json"],
+            attachments_json=row["attachments_json"],
         )
 
     @staticmethod
@@ -378,6 +383,8 @@ class Database:
         tool_calls_json: str | None = None,
         tool_trace: list[dict[str, Any]] | None = None,
         tool_trace_json: str | None = None,
+        attachments: list[str] | None = None,
+        attachments_json: str | None = None,
         message_id: str | None = None,
     ) -> MessageRecord:
         """Append a message to a session and bump the session's updated_at timestamp."""
@@ -385,6 +392,8 @@ class Database:
             raise ValueError("Specify either tool_calls or tool_calls_json, not both")
         if tool_trace is not None and tool_trace_json is not None:
             raise ValueError("Specify either tool_trace or tool_trace_json, not both")
+        if attachments is not None and attachments_json is not None:
+            raise ValueError("Specify either attachments or attachments_json, not both")
         serialized_tool_calls = (
             json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
             if tool_calls is not None
@@ -395,6 +404,11 @@ class Database:
             if tool_trace is not None
             else tool_trace_json
         )
+        serialized_attachments = (
+            json.dumps(attachments, separators=(",", ":"))
+            if attachments is not None
+            else attachments_json
+        )
         mid = message_id or str(uuid.uuid4())
         now = _utc_now_iso()
         with self._conn:
@@ -402,9 +416,9 @@ class Database:
                 """
                 INSERT INTO messages (
                     id, session_id, role, content, reasoning_content,
-                    tool_calls_json, tool_trace_json, created_at
+                    tool_calls_json, tool_trace_json, attachments_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -414,6 +428,7 @@ class Database:
                     reasoning_content,
                     serialized_tool_calls,
                     serialized_tool_trace,
+                    serialized_attachments,
                     now,
                 ),
             )
@@ -430,6 +445,7 @@ class Database:
             tool_calls_json=serialized_tool_calls,
             created_at=now,
             tool_trace_json=serialized_tool_trace,
+            attachments_json=serialized_attachments,
         )
 
     def get_messages(self, session_id: str) -> list[MessageRecord]:
@@ -437,7 +453,7 @@ class Database:
         rows = self._conn.execute(
             """
             SELECT id, session_id, role, content, reasoning_content,
-                   tool_calls_json, tool_trace_json, created_at
+                   tool_calls_json, tool_trace_json, attachments_json, created_at
             FROM messages
             WHERE session_id = ?
             ORDER BY created_at ASC, rowid ASC

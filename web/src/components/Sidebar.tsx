@@ -108,12 +108,13 @@ export function Sidebar({
           {models.length === 0 ? (
             <option value={selectedProfile}>{selectedProfile}</option>
           ) : (
-            models.map((m) => (
-              <option key={m.name} value={m.name}>
-                {m.name} ({m.model}
-                {m.reasoning_effort ? `, ${m.reasoning_effort}` : ""})
-              </option>
-            ))
+            models
+              .filter((m) => !m.hidden_in_selector)
+              .map((m) => (
+                <option key={m.name} value={m.name}>
+                  {m.short_label || m.display_name || m.name}
+                </option>
+              ))
           )}
         </select>
       </div>

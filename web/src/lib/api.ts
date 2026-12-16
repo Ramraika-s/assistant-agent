@@ -12,6 +12,8 @@ import type {
   ResolveApprovalResponse,
   SessionResponse,
   SessionWsEvent,
+  UploadImageRequest,
+  UploadImageResponse,
   VisionInspectResponse,
 } from "../types";
 
@@ -179,6 +181,31 @@ export class DaemonApiClient {
         ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
       }),
     });
+  }
+
+  uploadImage(payload: UploadImageRequest): Promise<UploadImageResponse> {
+    return this.requestJson<UploadImageResponse>("/uploads/image", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async fetchUploadedImageBlobUrl(urlOrPath: string): Promise<string> {
+    const filename = urlOrPath.split("/").pop() ?? "";
+    const fetchFn = this.fetchImpl;
+    const response = await fetchFn(
+      `${this.baseUrl}/uploads/image/${encodeURIComponent(filename)}`,
+      {
+        headers: {
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        },
+      },
+    );
+    if (!response.ok) {
+      throw new DaemonApiError(response.status, `Failed to load uploaded image (${response.status})`);
+    }
+    const blob = await response.blob();
+    return URL.createObjectURL(blob);
   }
 
   getMessages(sessionId: string): Promise<MessageResponse[]> {

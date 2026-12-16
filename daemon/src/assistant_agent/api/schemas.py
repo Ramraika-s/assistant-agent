@@ -94,6 +94,7 @@ class MessageResponse(BaseModel):
     reasoning_content: str | None = None
     tool_calls_json: str | None = None
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    attachments: list[str] = Field(default_factory=list)
     created_at: str
 
 
@@ -103,6 +104,7 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1)
     model_profile: str | None = None
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    attachments: list[str] = Field(default_factory=list, max_length=4)
 
 
 class ToolEventResponse(BaseModel):
@@ -340,3 +342,19 @@ class DeleteMemoryResponse(BaseModel):
 class SummarizeSessionResponse(BaseModel):
     session_id: str
     memory: MemoryItemResponse
+
+
+class UploadImageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1, max_length=255)
+    mime_type: Literal["image/png", "image/jpeg", "image/webp"]
+    data_base64: str = Field(min_length=1, max_length=20_000_000)
+
+
+class UploadImageResponse(BaseModel):
+    filename: str
+    path: str
+    mime_type: Literal["image/png", "image/jpeg", "image/webp"]
+    size_bytes: int
+    url: str

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
@@ -12,7 +13,12 @@ from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from assistant_agent.config import DaemonConfig, ModelProfile
-from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMClient
+from assistant_agent.llm import (
+    LLMResponse,
+    LLMToolCall,
+    LocalLLMClient,
+)
+from assistant_agent.llm.client import build_multimodal_user_content
 from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
 from assistant_agent.memory import (
     MemoryManager,
@@ -21,7 +27,16 @@ from assistant_agent.memory import (
 )
 from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
-from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
+from assistant_agent.vision import (
+    DEFAULT_VISION_PROMPT,
+    MAX_IMAGE_BYTES,
+    VisionInspector,
+    verify_image_magic_bytes,
+)
+from assistant_agent.vision.inspector import (
+    SUPPORTED_IMAGE_MIME_TYPES,
+    resolve_vision_image_path,
+)
 
 from .prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
 
@@ -541,6 +556,52 @@ class AgentOrchestrator:
             tools=tools,
         )
 
+    def _resolve_and_encode_vision_attachment(self, raw_path: str) -> str:
+        """Validate a user-attached image path against policy/MIME/magic-bytes and base64-encode."""
+        evaluation = self.policy.evaluate("vision.inspect_image", {"path": raw_path})
+        if evaluation.decision is PolicyDecision.DENY:
+            raise ValueError(evaluation.reason)
+
+        resolved = resolve_vision_image_path(
+            raw_path,
+            home_dir=self.policy._home_dir,
+            repo_root=self.policy._repo_root,
+        )
+        uploads_root = (
+            self.config.uploads_dir
+            if self.config.uploads_dir.is_absolute()
+            else (self.policy._repo_root / self.config.uploads_dir)
+        ).resolve(strict=False)
+        pictures_root = (self.policy._home_dir / "Pictures").resolve(strict=False)
+
+        in_uploads = resolved.is_relative_to(uploads_root) and resolved != uploads_root
+        in_pictures = resolved.is_relative_to(pictures_root) and resolved != pictures_root
+        if evaluation.decision is not PolicyDecision.AUTO_ALLOW and not (in_uploads or in_pictures):
+            raise ValueError(
+                f"Attached image path {raw_path!r} is outside allowed image directories "
+                "(runtime/uploads, runtime/screenshots, ~/Documents, ~/Downloads, "
+                "~/Desktop, ~/Pictures)."
+            )
+        if resolved.name.startswith("."):
+            raise ValueError("Hidden dotfile image attachments are not permitted.")
+
+        suffix = resolved.suffix.lower()
+        mime_type = SUPPORTED_IMAGE_MIME_TYPES.get(suffix)
+        if mime_type is None:
+            raise ValueError(f"Unsupported image extension {resolved.suffix!r}")
+        if not resolved.exists() or not resolved.is_file():
+            raise FileNotFoundError(f"Attached image file not found: {raw_path}")
+
+        size_bytes = resolved.stat().st_size
+        if size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
+            raise ValueError(f"Attached image size out of bounds (1..{MAX_IMAGE_BYTES} bytes)")
+
+        raw = resolved.read_bytes()
+        if not verify_image_magic_bytes(raw, mime_type):
+            raise ValueError(f"Image magic bytes do not match declared type {mime_type}")
+        b64 = base64.b64encode(raw).decode("ascii")
+        return f"data:{mime_type};base64,{b64}"
+
     async def run_turn(
         self,
         session_id: str,
@@ -548,6 +609,7 @@ class AgentOrchestrator:
         *,
         model_profile: str | None = None,
         reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        attachments: list[str] | None = None,
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
@@ -561,7 +623,15 @@ class AgentOrchestrator:
             user_default_reasoning_effort=user_default_effort,
         )
 
-        self.db.add_message(session_id, "user", user_content)
+        clean_attachments = [
+            a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()
+        ][:4]
+        self.db.add_message(
+            session_id,
+            "user",
+            user_content,
+            attachments=clean_attachments or None,
+        )
         await _emit(
             on_event,
             "turn_started",
@@ -572,7 +642,53 @@ class AgentOrchestrator:
             },
         )
 
-        tools_schema = self._list_policy_filtered_tools()
+        multimodal_uris: list[str] = []
+        if profile.supports_vision and clean_attachments:
+            for raw_path in clean_attachments:
+                try:
+                    uri = self._resolve_and_encode_vision_attachment(raw_path)
+                    multimodal_uris.append(uri)
+                    self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name="vision.direct_attachment",
+                        arguments={"path": raw_path},
+                        policy_tier="tier_0_read_only",
+                        decision="auto_allow",
+                        approval_status="auto_allowed",
+                    )
+                except (ValueError, FileNotFoundError) as exc:
+                    err_text = f"Image attachment rejected: {exc}"
+                    self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name="vision.direct_attachment",
+                        arguments={"path": raw_path},
+                        policy_tier="tier_0_read_only",
+                        decision="deny",
+                        approval_status="denied",
+                        error_text=err_text,
+                    )
+                    err_msg = self.db.add_message(session_id, "assistant", err_text)
+                    await _emit(
+                        on_event,
+                        "assistant_message",
+                        {
+                            "session_id": session_id,
+                            "message_id": err_msg.id,
+                            "content": err_msg.content,
+                            "reasoning_content": None,
+                            "tool_trace": [],
+                        },
+                    )
+                    return TurnResult(
+                        session_id=session_id,
+                        status="completed",
+                        assistant_message=err_msg,
+                        tool_events=(),
+                        pending_approvals=(),
+                        tool_trace=(),
+                    )
+
+        tools_schema = [] if profile.supports_vision else self._list_policy_filtered_tools()
         turn_memory_context = ""
         if user_profile.get("memory_enabled", True):
             try:
@@ -589,6 +705,23 @@ class AgentOrchestrator:
                 session_id,
                 turn_memory_context=turn_memory_context,
             )
+            if clean_attachments:
+                for idx in range(len(messages) - 1, -1, -1):
+                    if messages[idx].get("role") == "user":
+                        if profile.supports_vision and multimodal_uris:
+                            text_part = str(messages[idx].get("content") or "")
+                            messages[idx]["content"] = build_multimodal_user_content(
+                                text_part,
+                                multimodal_uris,
+                            )
+                        elif not profile.supports_vision:
+                            paths_note = ", ".join(clean_attachments)
+                            messages[idx]["content"] = (
+                                f"{messages[idx]['content']}\n\n"
+                                f"[Attached local image(s): {paths_note}. "
+                                "Use vision__inspect_image if you need to inspect them.]"
+                            )
+                        break
             response: LLMResponse = await self._call_chat_completion(
                 profile,
                 messages,

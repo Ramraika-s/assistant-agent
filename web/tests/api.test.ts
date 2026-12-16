@@ -268,4 +268,28 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       },
     ]);
   });
+
+  it("supports uploadImage with Bearer auth", async () => {
+    const fetchMock: typeof fetch = (_input, _init) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            filename: "00000000-0000-0000-0000-000000000001.png",
+            path: "runtime/uploads/00000000-0000-0000-0000-000000000001.png",
+            mime_type: "image/png",
+            size_bytes: 16,
+            url: "/uploads/image/00000000-0000-0000-0000-000000000001.png",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "up-tok");
+    const res = await client.uploadImage({
+      filename: "test.png",
+      mime_type: "image/png",
+      data_base64: "iVBORw0KGgo=",
+    });
+    expect(res.path).toBe("runtime/uploads/00000000-0000-0000-0000-000000000001.png");
+  });
 });

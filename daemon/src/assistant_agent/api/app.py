@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import os
+import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -39,7 +44,13 @@ from assistant_agent.memory import (
 )
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
-from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
+from assistant_agent.vision import (
+    DEFAULT_VISION_PROMPT,
+    MAX_IMAGE_BYTES,
+    VisionInspector,
+    verify_image_magic_bytes,
+)
+from assistant_agent.vision.inspector import SUPPORTED_IMAGE_MIME_TYPES
 
 from .auth import (
     SECURITY_HEADERS,
@@ -81,6 +92,8 @@ from .schemas import (
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
     UpdateUserProfileRequest,
+    UploadImageRequest,
+    UploadImageResponse,
     UserProfileResponse,
     VisionInspectRequest,
     VisionInspectResponse,
@@ -134,6 +147,18 @@ def _parse_tool_trace(raw: str | None) -> list[ToolTraceItem]:
     return items
 
 
+def _parse_attachments(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, str) and item.strip()]
+
+
 def _to_message_response(msg: MessageRecord) -> MessageResponse:
     return MessageResponse(
         id=msg.id,
@@ -143,8 +168,17 @@ def _to_message_response(msg: MessageRecord) -> MessageResponse:
         reasoning_content=msg.reasoning_content,
         tool_calls_json=msg.tool_calls_json,
         tool_trace=_parse_tool_trace(msg.tool_trace_json),
+        attachments=_parse_attachments(msg.attachments_json),
         created_at=msg.created_at,
     )
+
+
+_UPLOAD_FILENAME_RE = re.compile(r"^[a-f0-9-]{36}\.(png|jpg|jpeg|webp)$")
+_MIME_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
 
 
 def _summarize_tool_parameters(schema: dict[str, Any]) -> str:
@@ -493,6 +527,7 @@ def create_app(
                 req.content,
                 model_profile=req.model_profile,
                 reasoning_effort=req.reasoning_effort,
+                attachments=req.attachments,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -951,6 +986,81 @@ def create_app(
             memory=_to_memory_response(rec),
         )
 
+    @app.post(
+        "/uploads/image",
+        response_model=UploadImageResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def upload_image(req: UploadImageRequest) -> UploadImageResponse:
+        raw_b64 = req.data_base64.strip()
+        if raw_b64.startswith("data:") and "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1].strip()
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=422, detail=f"Invalid base64 image data: {exc}"
+            ) from exc
+
+        if len(decoded) == 0:
+            raise HTTPException(status_code=422, detail="Uploaded image cannot be empty")
+        if len(decoded) > MAX_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded image exceeds 10 MiB limit ({len(decoded)} > {MAX_IMAGE_BYTES})",
+            )
+        if not verify_image_magic_bytes(decoded, req.mime_type):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Image magic bytes do not match declared mime_type {req.mime_type!r}",
+            )
+
+        uploads_root = (
+            cfg.uploads_dir if cfg.uploads_dir.is_absolute() else (resolved_root / cfg.uploads_dir)
+        ).resolve(strict=False)
+        uploads_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(uploads_root, 0o700)
+
+        ext = _MIME_TO_EXT[req.mime_type]
+        stored_name = f"{uuid.uuid4()}{ext}"
+        dest = (uploads_root / stored_name).resolve(strict=False)
+        if not dest.is_relative_to(uploads_root):
+            raise HTTPException(status_code=400, detail="Invalid upload destination")
+        dest.write_bytes(decoded)
+        os.chmod(dest, 0o600)
+
+        try:
+            rel_path = dest.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_path = str(dest)
+
+        return UploadImageResponse(
+            filename=stored_name,
+            path=rel_path,
+            mime_type=req.mime_type,
+            size_bytes=len(decoded),
+            url=f"/uploads/image/{stored_name}",
+        )
+
+    @app.get(
+        "/uploads/image/{filename}",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_uploaded_image(filename: str) -> Response:
+        if not _UPLOAD_FILENAME_RE.fullmatch(filename):
+            raise HTTPException(status_code=400, detail="Invalid uploaded image filename")
+        uploads_root = (
+            cfg.uploads_dir if cfg.uploads_dir.is_absolute() else (resolved_root / cfg.uploads_dir)
+        ).resolve(strict=False)
+        target = (uploads_root / filename).resolve(strict=False)
+        if not target.is_relative_to(uploads_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Uploaded image not found")
+        mime_type = SUPPORTED_IMAGE_MIME_TYPES.get(
+            target.suffix.lower(), "application/octet-stream"
+        )
+        return Response(content=target.read_bytes(), media_type=mime_type)
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         if not is_allowed_host(
@@ -980,7 +1090,7 @@ def create_app(
             while True:
                 data = await websocket.receive_json()
                 msg_type = data.get("type")
-                if msg_type == "chat":
+                if msg_type in {"chat", "user_message"}:
                     content = data.get("content")
                     if not isinstance(content, str) or not content.strip():
                         await _send_event("error", {"detail": "content must be non-empty"})
@@ -997,12 +1107,24 @@ def create_app(
                             {"detail": "reasoning_effort must be 'low', 'medium', or 'high'"},
                         )
                         continue
+                    raw_attachments = data.get("attachments")
+                    if raw_attachments is not None and (
+                        not isinstance(raw_attachments, list)
+                        or len(raw_attachments) > 4
+                        or not all(isinstance(a, str) for a in raw_attachments)
+                    ):
+                        await _send_event(
+                            "error",
+                            {"detail": "attachments must be a list of at most 4 string paths"},
+                        )
+                        continue
                     try:
                         await st.orchestrator.run_turn(
                             session_id,
                             content,
                             model_profile=model_profile,
                             reasoning_effort=reasoning_effort,
+                            attachments=raw_attachments,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:

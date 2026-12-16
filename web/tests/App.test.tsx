@@ -43,6 +43,36 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
     presence_penalty: 0.0,
     reasoning_effort: "low",
     enable_thinking: null,
+    display_name: "GPT-OSS",
+    parameter_size: "20B",
+    short_label: "GPT-OSS (20B)",
+    supports_reasoning_effort: true,
+    reasoning_efforts: ["low", "medium", "high"],
+    default_reasoning_effort: "medium",
+    supports_vision: false,
+    supports_tools: true,
+    hidden_in_selector: false,
+  },
+  {
+    name: "primary_deep",
+    model: "primary",
+    temperature: 1.0,
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 0.0,
+    reasoning_effort: "medium",
+    enable_thinking: null,
+    display_name: "GPT-OSS",
+    parameter_size: "20B",
+    short_label: "GPT-OSS (20B)",
+    supports_reasoning_effort: true,
+    reasoning_efforts: ["low", "medium", "high"],
+    default_reasoning_effort: "high",
+    supports_vision: false,
+    supports_tools: true,
+    hidden_in_selector: true,
   },
   {
     name: "fast",
@@ -55,6 +85,36 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
     presence_penalty: 0.0,
     reasoning_effort: null,
     enable_thinking: false,
+    display_name: "Ling 3.0 Tiny",
+    parameter_size: "7.9B",
+    short_label: "Ling 3.0 Tiny (7.9B)",
+    supports_reasoning_effort: false,
+    reasoning_efforts: [],
+    default_reasoning_effort: null,
+    supports_vision: false,
+    supports_tools: true,
+    hidden_in_selector: false,
+  },
+  {
+    name: "vision",
+    model: "vision",
+    temperature: 0.7,
+    top_p: 0.8,
+    top_k: 20,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 1.5,
+    reasoning_effort: null,
+    enable_thinking: false,
+    display_name: "Qwen 3.5 Vision",
+    parameter_size: "9B",
+    short_label: "Qwen 3.5 Vision (9B)",
+    supports_reasoning_effort: false,
+    reasoning_efforts: [],
+    default_reasoning_effort: null,
+    supports_vision: true,
+    supports_tools: false,
+    hidden_in_selector: false,
   },
 ];
 
@@ -83,7 +143,13 @@ describe("Operator Console App", () => {
     expect(screen.getByText(/dev_ops \(8\)/i)).toBeInTheDocument();
 
     const select = screen.getByLabelText("Model Profile") as HTMLSelectElement;
-    expect(select.options).toHaveLength(2);
+    // primary_deep is hidden_in_selector=true, so only 3 models appear
+    expect(select.options).toHaveLength(3);
+    expect(Array.from(select.options).map((o) => o.text)).toEqual([
+      "GPT-OSS (20B)",
+      "Ling 3.0 Tiny (7.9B)",
+      "Qwen 3.5 Vision (9B)",
+    ]);
   });
 
   it("creates a session, sends a chat turn, and displays Tier 0 tool trace and answer", async () => {
@@ -479,5 +545,149 @@ describe("Operator Console App", () => {
       expect(el.getAttribute("name")).toBeTruthy();
     }
     expect(new Set(auditIds).size).toBe(auditIds.length);
+  });
+
+  it("renders closed-by-default Thinking & nested Tool Calls dropdowns, dynamic Thinking selector, and Vision composer", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-ux",
+        title: "UX Test",
+        model_profile: "primary",
+        created_at: "2026-12-16T04:00:00Z",
+        updated_at: "2026-12-16T04:00:00Z",
+      },
+    ];
+    let messages: MessageResponse[] = [
+      {
+        id: "m-u1",
+        session_id: "s-ux",
+        role: "user",
+        content: "What date is it?",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-16T04:00:01Z",
+      },
+      {
+        id: "m-a1",
+        session_id: "s-ux",
+        role: "assistant",
+        content: "Today is 2026-12-16.",
+        reasoning_content: "Checked local system clock first.",
+        tool_calls_json: null,
+        tool_trace: [
+          {
+            call_id: "c1",
+            tool_name: "fedora_sys.get_current_time",
+            arguments: {},
+            output: '{"ok": true, "date": "2026-12-16"}',
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 2,
+            status: "completed",
+          },
+        ],
+        created_at: "2026-12-16T04:00:02Z",
+      },
+    ];
+
+    const chatBodies: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.includes("/sessions/s-ux/messages")) return jsonResponse(messages);
+      if (url.endsWith("/sessions/s-ux/chat")) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        chatBodies.push(body);
+        messages = [
+          ...messages,
+          {
+            id: `m-${messages.length + 1}`,
+            session_id: "s-ux",
+            role: "user",
+            content: String(body.content),
+            reasoning_content: null,
+            tool_calls_json: null,
+            attachments: (body.attachments as string[] | undefined) ?? [],
+            created_at: "2026-12-16T04:01:00Z",
+          },
+        ];
+        return jsonResponse({
+          session_id: "s-ux",
+          status: "completed",
+          assistant_message: null,
+          tool_events: [],
+          pending_approvals: [],
+          tool_trace: [],
+        });
+      }
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    const { container } = render(<App client={client} />);
+
+    await user.click(await screen.findByText("UX Test"));
+
+    // Thinking dropdown is closed by default and expands on click
+    const thinkingToggle = await screen.findByRole("button", { name: /Thinking/i });
+    expect(thinkingToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Checked local system clock first.")).not.toBeInTheDocument();
+    await user.click(thinkingToggle);
+    expect(thinkingToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Checked local system clock first.")).toBeInTheDocument();
+
+    // Nested Tool Calls dropdown: closed by default -> Tool Calls (1) -> call -> Requested Tool Call + Tool Output
+    const toolsToggle = screen.getByRole("button", { name: /Tool Calls \(1\)/i });
+    expect(toolsToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toolsToggle);
+    const callToggle = screen.getByRole("button", { name: /fedora_sys\.get_current_time/i });
+    await user.click(callToggle);
+    await user.click(screen.getByRole("button", { name: /Requested Tool Call/i }));
+    await user.click(screen.getByRole("button", { name: /Tool Output/i }));
+    expect(screen.getByText(/"date": "2026-12-16"/)).toBeInTheDocument();
+
+    // Dynamic Thinking selector visible for primary, hidden for fast/vision
+    const reasoningSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
+    expect(reasoningSelect).toBeInTheDocument();
+    await user.selectOptions(reasoningSelect, "high");
+
+    await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Check again{Enter}");
+    await waitFor(() => {
+      expect(chatBodies).toHaveLength(1);
+    });
+    expect(chatBodies[0].reasoning_effort).toBe("high");
+
+    // Switch to Qwen 3.5 Vision (9B): Thinking selector disappears, Vision Attachment Bar unlocks
+    await user.selectOptions(screen.getByLabelText("Active model profile"), "vision");
+    expect(screen.queryByLabelText("Thinking level")).not.toBeInTheDocument();
+    const attachInput = screen.getByLabelText("Attach local image path");
+    await user.type(attachInput, "runtime/screenshots/shot.png");
+    await user.click(screen.getByRole("button", { name: "Attach Path" }));
+    expect(screen.getByText("runtime/screenshots/shot.png")).toBeInTheDocument();
+
+    // All form controls in Vision mode have unique id and non-empty name
+    const controls = Array.from(container.querySelectorAll("input, select, textarea"));
+    const ids = controls.map((el) => el.getAttribute("id"));
+    for (const el of controls) {
+      expect(el.getAttribute("id")).toBeTruthy();
+      expect(el.getAttribute("name")).toBeTruthy();
+    }
+    expect(new Set(ids).size).toBe(ids.length);
+
+    await user.type(
+      screen.getByPlaceholderText(/Ask about the attached image/i),
+      "What is in this screenshot?{Enter}",
+    );
+    await waitFor(() => {
+      expect(chatBodies).toHaveLength(2);
+    });
+    expect(chatBodies[1].model_profile).toBe("vision");
+    expect(chatBodies[1].attachments).toEqual(["runtime/screenshots/shot.png"]);
   });
 });

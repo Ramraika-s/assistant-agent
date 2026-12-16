@@ -130,6 +130,16 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.post("/sessions/s1/summarize").status_code == 401
         assert (
             client.post(
+                "/uploads/image",
+                json={"filename": "a.png", "mime_type": "image/png", "data_base64": "AA=="},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get("/uploads/image/00000000-0000-0000-0000-000000000000.png").status_code == 401
+        )
+        assert (
+            client.post(
                 "/approvals/ap1/resolve",
                 json={"decision": "denied", "approved_by": "test"},
             ).status_code

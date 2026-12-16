@@ -21,6 +21,15 @@ export interface ModelProfileSummary {
   presence_penalty: number;
   reasoning_effort: ReasoningEffort | null;
   enable_thinking: boolean | null;
+  display_name?: string;
+  parameter_size?: string;
+  short_label?: string;
+  supports_reasoning_effort?: boolean;
+  reasoning_efforts?: ReasoningEffort[];
+  default_reasoning_effort?: ReasoningEffort | null;
+  supports_vision?: boolean;
+  supports_tools?: boolean;
+  hidden_in_selector?: boolean;
 }
 
 export interface CreateSessionRequest {
@@ -45,6 +54,17 @@ export interface SessionResponse {
   updated_at: string;
 }
 
+export interface ToolTraceItem {
+  call_id: string;
+  tool_name: string;
+  arguments: unknown;
+  output: string | null;
+  tier: string;
+  decision: string;
+  duration_ms: number | null;
+  status: string;
+}
+
 export interface MessageResponse {
   id: string;
   session_id: string;
@@ -52,12 +72,16 @@ export interface MessageResponse {
   content: string;
   reasoning_content: string | null;
   tool_calls_json: string | null;
+  tool_trace?: ToolTraceItem[];
+  attachments?: string[];
   created_at: string;
 }
 
 export interface ChatRequest {
   content: string;
   model_profile?: string | null;
+  reasoning_effort?: ReasoningEffort | null;
+  attachments?: string[];
 }
 
 export interface ToolEventResponse {
@@ -90,6 +114,7 @@ export interface ChatResponse {
   assistant_message: MessageResponse | null;
   tool_events: ToolEventResponse[];
   pending_approvals: ApprovalResponse[];
+  tool_trace?: ToolTraceItem[];
 }
 
 export interface ResolveApprovalRequest {
@@ -141,11 +166,57 @@ export interface VisionInspectResponse {
   message: string | null;
 }
 
+export interface UploadImageRequest {
+  filename: string;
+  mime_type: "image/png" | "image/jpeg" | "image/webp";
+  data_base64: string;
+}
+
+export interface UploadImageResponse {
+  filename: string;
+  path: string;
+  mime_type: "image/png" | "image/jpeg" | "image/webp";
+  size_bytes: number;
+  url: string;
+}
+
 export type SessionWsEvent =
   | {
       type: "turn_started";
       session_id: string;
       model_profile: string;
+      reasoning_effort?: ReasoningEffort | null;
+    }
+  | {
+      type: "reasoning_chunk";
+      session_id: string;
+      step: number;
+      text: string;
+    }
+  | {
+      type: "reasoning_done";
+      session_id: string;
+      step: number;
+      reasoning_content: string;
+    }
+  | {
+      type: "tool_call_started";
+      session_id: string;
+      call_id: string;
+      tool_name: string;
+      arguments: unknown;
+    }
+  | {
+      type: "tool_call_finished";
+      session_id: string;
+      call_id: string;
+      tool_name: string;
+      arguments: unknown;
+      output: string | null;
+      tier: string;
+      decision: string;
+      duration_ms: number | null;
+      status: string;
     }
   | {
       type: "tool_event";
@@ -173,6 +244,7 @@ export type SessionWsEvent =
       message_id: string;
       content: string;
       reasoning_content: string | null;
+      tool_trace?: ToolTraceItem[];
     }
   | {
       type: "approval_resolved";

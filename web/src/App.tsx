@@ -11,9 +11,12 @@ import type {
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
+  ReasoningEffort,
   SessionResponse,
   SessionWsEvent,
   ToolEventResponse,
+  ToolTraceItem,
+  UploadImageRequest,
 } from "./types";
 
 interface AppProps {
@@ -28,10 +31,13 @@ export function App({ client: injectedClient }: AppProps) {
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [models, setModels] = useState<ModelProfileSummary[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("medium");
   const [sessions, setSessions] = useState<SessionResponse[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
+  const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
+  const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEventResponse[]>([]);
   const [activeView, setActiveView] = useState<ActiveView>("console");
@@ -96,7 +102,46 @@ export function App({ client: injectedClient }: AppProps) {
       onClose: () => setWsReady(false),
       onError: () => setWsReady(false),
       onEvent: (event: SessionWsEvent) => {
-        if (event.type === "tool_event") {
+        if (event.type === "turn_started") {
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
+        } else if (event.type === "reasoning_chunk") {
+          setLiveReasoning((prev) => (prev ? `${prev}\n\n${event.text}` : event.text));
+        } else if (event.type === "reasoning_done") {
+          setLiveReasoning(event.reasoning_content);
+        } else if (event.type === "tool_call_started") {
+          setLiveToolTrace((prev) => [
+            ...prev,
+            {
+              call_id: event.call_id,
+              tool_name: event.tool_name,
+              arguments: event.arguments,
+              output: null,
+              tier: "pending",
+              decision: "pending",
+              duration_ms: null,
+              status: "running",
+            },
+          ]);
+        } else if (event.type === "tool_call_finished") {
+          setLiveToolTrace((prev) => {
+            const updatedItem: ToolTraceItem = {
+              call_id: event.call_id,
+              tool_name: event.tool_name,
+              arguments: event.arguments,
+              output: event.output,
+              tier: event.tier,
+              decision: event.decision,
+              duration_ms: event.duration_ms,
+              status: event.status,
+            };
+            const idx = prev.findIndex((t) => t.call_id === event.call_id);
+            if (idx === -1) {
+              return [...prev, updatedItem];
+            }
+            return prev.map((t) => (t.call_id === event.call_id ? updatedItem : t));
+          });
+        } else if (event.type === "tool_event") {
           setToolEvents((prev) => [...prev, event]);
         } else if (event.type === "approval_required") {
           setPendingApprovals((prev) => [
@@ -117,6 +162,8 @@ export function App({ client: injectedClient }: AppProps) {
           setSending(false);
         } else if (event.type === "assistant_message") {
           setSending(false);
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
           void loadSessionMessages(activeSessionId);
           void refreshGlobals();
         } else if (event.type === "approval_resolved") {
@@ -125,6 +172,8 @@ export function App({ client: injectedClient }: AppProps) {
           void refreshGlobals();
         } else if (event.type === "error") {
           setSending(false);
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
           setDiagnosticError(event.detail);
         }
       },
@@ -193,9 +242,22 @@ export function App({ client: injectedClient }: AppProps) {
     return resp;
   };
 
-  const handleSendMessage = async (content: string) => {
+  const handleUploadImage = async (payload: UploadImageRequest) => {
+    return client.uploadImage(payload);
+  };
+
+  const handleFetchAttachmentPreview = useCallback(
+    (urlOrPath: string) => client.fetchUploadedImageBlobUrl(urlOrPath),
+    [client],
+  );
+
+  const handleSendMessage = async (content: string, attachments: string[] = []) => {
     setDiagnosticError(null);
     setSending(true);
+    setLiveReasoning(null);
+    setLiveToolTrace([]);
+    const activeModel = models.find((m) => m.name === selectedProfile);
+    const effectiveEffort = activeModel?.supports_reasoning_effort ? reasoningEffort : undefined;
     try {
       let sid = activeSessionId;
       if (!sid) {
@@ -211,15 +273,22 @@ export function App({ client: injectedClient }: AppProps) {
       if (wsReady && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
-            type: "chat",
+            type: "user_message",
             content,
             model_profile: selectedProfile,
+            ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
+            ...(attachments.length > 0 ? { attachments } : {}),
           }),
         );
         return;
       }
 
-      const resp = await client.chat(sid, { content, model_profile: selectedProfile });
+      const resp = await client.chat(sid, {
+        content,
+        model_profile: selectedProfile,
+        ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
       setToolEvents((prev) => [...prev, ...resp.tool_events]);
       if (resp.pending_approvals.length > 0) {
         setPendingApprovals((prev) => {
@@ -312,11 +381,17 @@ export function App({ client: injectedClient }: AppProps) {
             models={models}
             selectedProfile={selectedProfile}
             onSelectProfile={setSelectedProfile}
+            reasoningEffort={reasoningEffort}
+            onChangeReasoningEffort={setReasoningEffort}
             sending={sending}
+            liveReasoning={liveReasoning}
+            liveToolTrace={liveToolTrace}
             diagnosticError={diagnosticError}
             onSendMessage={handleSendMessage}
             onResolveApproval={handleResolveApproval}
             onInspectVision={handleInspectVision}
+            onUploadImage={handleUploadImage}
+            onFetchAttachmentPreview={handleFetchAttachmentPreview}
           />
         ) : (
           <AuditLogView
