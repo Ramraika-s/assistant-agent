@@ -1,7 +1,7 @@
 [Unit]
 Description=assistant-agent core daemon and local Web UI (127.0.0.1:8787)
-After=network.target assistant-agent-llm.service
-Wants=assistant-agent-llm.service
+After=network.target assistant-agent-llm.service assistant-agent-searxng.service
+Wants=assistant-agent-llm.service assistant-agent-searxng.service
 
 [Service]
 Type=simple
@@ -12,8 +12,8 @@ RestartSec=3
 KillMode=control-group
 TimeoutStopSec=15
 MemoryAccounting=yes
-MemoryHigh=2G
-MemoryMax=4G
+MemoryHigh=3G
+MemoryMax=5G
 PrivateTmp=yes
 # NoNewPrivileges MUST stay 'no' so Tier 2 MCP tools can invoke setuid pkexec for KDE Polkit prompts
 NoNewPrivileges=no

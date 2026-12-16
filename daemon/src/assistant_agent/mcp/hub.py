@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ class MCPServerSpec:
     command: str
     args: tuple[str, ...]
     cwd: Path | None = None
+    inherit_env: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +70,7 @@ def find_repo_root() -> Path:
 
 
 def default_server_specs(repo_root: Path | None = None) -> tuple[MCPServerSpec, ...]:
-    """Return the default Phase 2 local stdio MCP server specs."""
+    """Return the default Phase 3 local stdio MCP server specs."""
     root = repo_root if repo_root is not None else find_repo_root()
     return (
         MCPServerSpec(
@@ -82,6 +84,25 @@ def default_server_specs(repo_root: Path | None = None) -> tuple[MCPServerSpec, 
             command=str(root / "mcp_servers" / "dev_ops" / ".venv" / "bin" / "python"),
             args=("-m", "mcp_dev_ops.server"),
             cwd=root / "mcp_servers" / "dev_ops",
+        ),
+        MCPServerSpec(
+            name="web_search",
+            command=str(root / "mcp_servers" / "web_search" / ".venv" / "bin" / "python"),
+            args=("-m", "mcp_web_search.server"),
+            cwd=root / "mcp_servers" / "web_search",
+        ),
+        MCPServerSpec(
+            name="files_rag",
+            command=str(root / "mcp_servers" / "files_rag" / ".venv" / "bin" / "python"),
+            args=("-m", "mcp_files_rag.server"),
+            cwd=root / "mcp_servers" / "files_rag",
+        ),
+        MCPServerSpec(
+            name="browser",
+            command=str(root / "mcp_servers" / "browser" / "run_browser_mcp.sh"),
+            args=(),
+            cwd=root / "mcp_servers" / "browser",
+            inherit_env=True,
         ),
     )
 
@@ -109,6 +130,7 @@ class MCPHub:
                     command=spec.command,
                     args=list(spec.args),
                     cwd=str(spec.cwd) if spec.cwd is not None else None,
+                    env=dict(os.environ) if spec.inherit_env else None,
                 )
                 read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
                 session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
@@ -155,7 +177,10 @@ class MCPHub:
         """Return mapping of connected server name to discovered tool count."""
         return dict(self._server_tool_counts)
 
-    def list_openai_tools(self) -> list[dict[str, Any]]:
+    def list_openai_tools(
+        self,
+        allowed_canonical_names: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Return discovered tools formatted for OpenAI-compatible chat completions."""
         return [
             {
@@ -167,6 +192,7 @@ class MCPHub:
                 },
             }
             for entry in self._tools_by_canonical.values()
+            if allowed_canonical_names is None or entry.canonical_name in allowed_canonical_names
         ]
 
     async def call_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:

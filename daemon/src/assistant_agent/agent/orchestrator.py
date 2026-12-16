@@ -17,9 +17,11 @@ from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, Me
 
 SYSTEM_PROMPT = (
     "You are assistant-agent, a local-first AI assistant running on Fedora Linux 45 "
-    "and KDE Plasma (Wayland). Prefer read-only inspection tools first before proposing any "
-    "local writes or privileged actions. Never fabricate command outputs; report tool results "
-    "and errors honestly and concisely."
+    "and KDE Plasma (Wayland). You have 5 local tool suites: fedora_sys, dev_ops, "
+    "web_search, files_rag, and browser. Prefer read-only inspection tools first before "
+    "proposing any local writes, browser interactions, or privileged actions. Never send "
+    "personal files, local paths, or secrets over web_search or browser. Never fabricate "
+    "command outputs; report tool results and errors honestly and concisely."
 )
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
@@ -168,6 +170,25 @@ class AgentOrchestrator:
             ),
         )
 
+    def _list_policy_filtered_tools(self) -> list[dict[str, Any]]:
+        allowed_names = self.policy.registered_tool_names()
+        sig = inspect.signature(self.mcp_hub.list_openai_tools)
+        if "allowed_canonical_names" in sig.parameters:
+            return self.mcp_hub.list_openai_tools(allowed_canonical_names=allowed_names)
+        raw_tools = self.mcp_hub.list_openai_tools()
+        filtered: list[dict[str, Any]] = []
+        for item in raw_tools:
+            wire_name = (item.get("function") or {}).get("name")
+            if not isinstance(wire_name, str):
+                continue
+            try:
+                canonical = wire_to_canonical_name(wire_name)
+            except ValueError:
+                continue
+            if canonical in allowed_names:
+                filtered.append(item)
+        return filtered
+
     async def run_turn(
         self,
         session_id: str,
@@ -188,7 +209,7 @@ class AgentOrchestrator:
             {"session_id": session_id, "model_profile": profile_name},
         )
 
-        tools_schema = self.mcp_hub.list_openai_tools()
+        tools_schema = self._list_policy_filtered_tools()
         tool_events: list[ToolEvent] = []
         pending_approvals: list[ApprovalRecord] = []
 
@@ -368,12 +389,29 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
-                # Tier 1 / Tier 2: force dry_run=True to obtain deterministic preview
-                dry_run_args = {**args, "dry_run": True}
-                try:
-                    dry_run_preview = await self.mcp_hub.call_tool(canonical_name, dry_run_args)
-                except Exception as exc:
-                    dry_run_preview = json.dumps({"ok": False, "preview_error": str(exc)})
+                # Tier 1 / Tier 2: obtain deterministic preview
+                if evaluation.tool_supports_dry_run:
+                    dry_run_args = {**args, "dry_run": True}
+                    try:
+                        dry_run_preview = await self.mcp_hub.call_tool(canonical_name, dry_run_args)
+                    except Exception as exc:
+                        dry_run_preview = json.dumps({"ok": False, "preview_error": str(exc)})
+                else:
+                    dry_run_preview = json.dumps(
+                        {
+                            "ok": True,
+                            "dry_run": True,
+                            "external_preview": True,
+                            "tool_name": canonical_name,
+                            "arguments": args,
+                            "reason": evaluation.reason,
+                            "message": (
+                                "External tool does not support dry-run; "
+                                "it will execute with these exact arguments only after approval."
+                            ),
+                        },
+                        indent=2,
+                    )
 
                 audit = self.db.record_audit_event(
                     session_id=session_id,
@@ -524,7 +562,7 @@ class AgentOrchestrator:
             self.db.update_audit_result(existing.audit_id, error_text=evaluation.reason)
             raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
 
-        exec_args = {**args, "dry_run": False}
+        exec_args = {**args, "dry_run": False} if evaluation.tool_supports_dry_run else dict(args)
         t0 = time.monotonic()
         result_summary: str | None = None
         error_text: str | None = None

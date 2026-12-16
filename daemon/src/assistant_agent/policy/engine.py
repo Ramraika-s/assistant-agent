@@ -694,6 +694,8 @@ _BROWSER_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _BROWSER_LOCAL_HOSTNAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
 _BROWSER_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 _GENERIC_USERNAMES = frozenset({"home", "root", "user", "nobody"})
+_OUTBOUND_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_OUTBOUND_CC_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
 
 
 def _browser_usernames(home_dir: Path) -> set[str]:
@@ -807,6 +809,10 @@ class PolicyEngine:
         """Return all registered tool rules."""
         return tuple(self._rules.values())
 
+    def registered_tool_names(self) -> set[str]:
+        """Return the set of canonical tool names registered in this policy engine."""
+        return set(self._rules.keys())
+
     def evaluate(
         self,
         tool_name: str,
@@ -860,6 +866,11 @@ class PolicyEngine:
             browser_eval = self._evaluate_browser_policy(tool_name, rule, args)
             if browser_eval is not None:
                 return browser_eval
+
+        if tool_name.startswith("web_search."):
+            web_eval = self._evaluate_web_search_policy(tool_name, rule, args)
+            if web_eval is not None:
+                return web_eval
 
         if rule.tier is PolicyTier.TIER_0_READ_ONLY:
             return PolicyEvaluation(
@@ -1050,5 +1061,57 @@ class PolicyEngine:
                     requires_pkexec=False,
                     tool_supports_dry_run=rule.tool_supports_dry_run,
                 )
+
+        return None
+
+    def _evaluate_web_search_policy(
+        self,
+        tool_name: str,
+        rule: ToolPolicyRule,
+        args: Mapping[str, Any],
+    ) -> PolicyEvaluation | None:
+        usernames = _browser_usernames(self._home_dir)
+
+        def _deny(reason: str) -> PolicyEvaluation:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=reason,
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+            )
+
+        for text, _ in _iter_argument_strings(args):
+            dlp_reason = _check_browser_dlp_text(text, usernames=usernames)
+            if dlp_reason is not None:
+                return _deny(dlp_reason.replace("Browser input", "Outbound web_search"))
+            if _OUTBOUND_EMAIL_RE.search(text):
+                return _deny("Outbound web_search blocked by DLP guard: email address.")
+            for match in _OUTBOUND_CC_RE.finditer(text):
+                digits = re.sub(r"\D", "", match.group(0))
+                if 13 <= len(digits) <= 19:
+                    return _deny(
+                        "Outbound web_search blocked by DLP guard: credit-card-like digit sequence."
+                    )
+
+        if tool_name == "web_search.web_search" and "query" in args:
+            query_val = args.get("query")
+            if not isinstance(query_val, str) or not query_val.strip():
+                return _deny("web_search.web_search requires a non-empty 'query' string.")
+            if len(query_val.strip()) > 300:
+                return _deny(
+                    "web_search.web_search blocked by DLP guard: "
+                    f"query exceeds max length ({len(query_val.strip())} > 300)."
+                )
+
+        if tool_name == "web_search.fetch_page" and "url" in args:
+            url_val = args.get("url")
+            if not isinstance(url_val, str) or not url_val.strip():
+                return _deny("web_search.fetch_page requires a non-empty 'url' string.")
+            ssrf_reason = _check_browser_url_ssrf(url_val)
+            if ssrf_reason is not None:
+                return _deny(ssrf_reason.replace("Browser URL", "web_search URL"))
 
         return None

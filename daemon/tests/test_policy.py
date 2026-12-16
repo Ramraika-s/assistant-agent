@@ -559,3 +559,69 @@ def test_browser_dlp_blocks_personal_data_egress(tool_name: str, args: dict[str,
     engine = PolicyEngine()
     ev = engine.evaluate(tool_name, args)
     assert ev.decision is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize(
+    "bad_query",
+    [
+        "",
+        "   ",
+        "a" * 301,
+        "read /home/shivam/secret.txt",
+        "check ~/.ssh/id_rsa",
+        "my token ghp_1234567890abcdef",
+        "sk-proj1234567890abcdef",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "email alice@example.com",
+        "card 4111 1111 1111 1111",
+        "password=secret123",
+    ],
+)
+def test_web_search_dlp_blocks_at_daemon_policy_layer(bad_query: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate("web_search.web_search", {"query": bad_query})
+    assert ev.decision is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "http://127.0.0.1:8888/search",
+        "http://localhost:8080/v1/models",
+        "http://192.168.1.1/",
+        "file:///etc/passwd",
+        "https://example.com/?leak=/home/shivam/secret.txt",
+    ],
+)
+def test_web_search_fetch_page_ssrf_and_dlp_blocked_in_policy(bad_url: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate("web_search.fetch_page", {"url": bad_url})
+    assert ev.decision is PolicyDecision.DENY
+
+
+def test_web_search_valid_calls_auto_allow_and_registered_names() -> None:
+    engine = PolicyEngine()
+    assert (
+        engine.evaluate("web_search.web_search", {"query": "fedora dnf5"}).decision
+        is PolicyDecision.AUTO_ALLOW
+    )
+    assert (
+        engine.evaluate("web_search.fetch_page", {"url": "https://docs.fedoraproject.org"}).decision
+        is PolicyDecision.AUTO_ALLOW
+    )
+
+    names = engine.registered_tool_names()
+    assert "fedora_sys.disk_usage" in names
+    assert "dev_ops.git_status" in names
+    assert "web_search.web_search" in names
+    assert "files_rag.read_file" in names
+    assert "browser.browser_navigate" in names
+    assert "browser.browser_click" in names
+    for forbidden in (
+        "browser.browser_evaluate",
+        "browser.browser_run_code_unsafe",
+        "browser.browser_file_upload",
+        "browser.browser_network_request",
+    ):
+        assert forbidden not in names

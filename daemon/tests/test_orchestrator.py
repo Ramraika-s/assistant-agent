@@ -60,7 +60,10 @@ class FakeMCPHub:
     def list_connected_servers(self) -> dict[str, int]:
         return {"fedora_sys": 1, "dev_ops": 1}
 
-    def list_openai_tools(self) -> list[dict[str, Any]]:
+    def list_openai_tools(
+        self,
+        allowed_canonical_names: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         return [
             {
                 "type": "function",
@@ -71,6 +74,7 @@ class FakeMCPHub:
                 },
             }
             for name, desc in self._tools.items()
+            if allowed_canonical_names is None or name in allowed_canonical_names
         ]
 
     async def call_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
@@ -308,3 +312,162 @@ async def test_hard_deny_guard_blocks_before_mcp_invocation(tmp_path: Path) -> N
         assert len(audits) == 1
         assert audits[0].decision == "deny"
         assert audits[0].approval_status == "denied"
+
+
+@pytest.mark.anyio
+async def test_external_tier1_tool_skips_pre_approval_call_and_dry_run_key(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "ext_approve.db")
+    llm = FakeLLMClient(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="call_click",
+                        name="browser__browser_click",
+                        arguments_raw='{"element": "Submit", "ref": "e1"}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Clicked Submit after your approval.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    hub = FakeMCPHub(
+        tools_by_canonical={
+            "browser.browser_click": "Click element.",
+            "browser.browser_evaluate": "Run JS.",
+        }
+    )
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("External browser click")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=PolicyEngine(),
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+        )
+        turn = await orch.run_turn(session.id, "Click submit")
+
+        assert turn.status == "awaiting_approval"
+        assert hub.calls == []
+        # Forbidden tool must be filtered out of tools sent to LLM
+        advertised_names = [t["function"]["name"] for t in llm.calls[0]["tools"]]
+        assert "browser__browser_click" in advertised_names
+        assert "browser__browser_evaluate" not in advertised_names
+
+        ap = turn.pending_approvals[0]
+        preview = json.loads(ap.dry_run_preview)
+        assert preview["external_preview"] is True
+        assert preview["tool_name"] == "browser.browser_click"
+
+        resolved = await orch.resolve_approval(ap.id, "approved", approved_by="tester")
+        assert resolved.approval.status == ApprovalStatus.APPROVED
+        assert hub.calls == [("browser.browser_click", {"element": "Submit", "ref": "e1"})]
+        assert "dry_run" not in hub.calls[0][1]
+
+
+@pytest.mark.anyio
+async def test_external_tier1_denial_never_calls_mcp_hub(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "ext_deny.db")
+    llm = FakeLLMClient(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="call_type",
+                        name="browser__browser_type",
+                        arguments_raw='{"element": "Search", "ref": "e2", "text": "fedora"}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            )
+        ]
+    )
+    hub = FakeMCPHub(tools_by_canonical={"browser.browser_type": "Type text."})
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("External browser deny")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=PolicyEngine(),
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+        )
+        turn = await orch.run_turn(session.id, "Type fedora")
+        assert turn.status == "awaiting_approval"
+        assert hub.calls == []
+
+        res = await orch.resolve_approval(
+            turn.pending_approvals[0].id, "denied", approved_by="user"
+        )
+        assert res.approval.status == ApprovalStatus.DENIED
+        assert hub.calls == []
+
+
+@pytest.mark.anyio
+async def test_elevated_files_rag_read_forces_dry_run_preview_then_executes(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "elevated_read.db")
+    llm = FakeLLMClient(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="call_read",
+                        name="files_rag__read_file",
+                        arguments_raw='{"path": "/var/log/boot.log", "dry_run": false}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Read /var/log/boot.log after approval.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    hub = FakeMCPHub(tools_by_canonical={"files_rag.read_file": "Read file lines."})
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("Elevated read test")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=PolicyEngine(),
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+        )
+        turn = await orch.run_turn(session.id, "Read /var/log/boot.log")
+        assert turn.status == "awaiting_approval"
+        assert hub.calls == [
+            ("files_rag.read_file", {"path": "/var/log/boot.log", "dry_run": True})
+        ]
+
+        res = await orch.resolve_approval(
+            turn.pending_approvals[0].id, "approved", approved_by="user"
+        )
+        assert res.approval.status == ApprovalStatus.APPROVED
+        assert hub.calls[-1] == (
+            "files_rag.read_file",
+            {"path": "/var/log/boot.log", "dry_run": False},
+        )
