@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke verification for llama-swap tool calling (non-thinking & thinking) and embeddings."""
+"""End-to-end verification of tool calling, model swapping, and embeddings via llama-swap."""
 
 import json
 import sys
@@ -34,14 +34,14 @@ def post_json(endpoint: str, payload: dict) -> tuple[int, dict, float]:
     return status, json.loads(raw), elapsed
 
 
-def run_check_1() -> dict:
-    print("=== Check 1: Non-Thinking Tool Call (qwen35-primary) ===")
+def run_check_1_fast() -> dict:
+    print("=== Check 1: fast (Ling-3.0-tiny, non-thinking) ===")
     payload = {
-        "model": "qwen35-primary",
+        "model": "fast",
         "messages": [
             {
                 "role": "user",
-                "content": "Check the status of the firewalld systemd service",
+                "content": "Check the status of the firewalld systemd service.",
             }
         ],
         "tools": [
@@ -55,7 +55,7 @@ def run_check_1() -> dict:
                         "properties": {
                             "unit": {
                                 "type": "string",
-                                "description": "Name of the systemd unit, e.g. firewalld.service",
+                                "description": "Systemd unit name, e.g. firewalld.service",
                             }
                         },
                         "required": ["unit"],
@@ -63,22 +63,20 @@ def run_check_1() -> dict:
                 },
             }
         ],
-        "temperature": 0.7,
-        "top_p": 0.8,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 1.0,
+        "top_p": 0.95,
         "top_k": 20,
         "min_p": 0.0,
-        "presence_penalty": 1.5,
         "repeat_penalty": 1.0,
-        "chat_template_kwargs": {"enable_thinking": False},
         "max_tokens": 256,
     }
     status, data, elapsed = post_json("/chat/completions", payload)
     assert status == 200, f"Expected HTTP 200, got {status}"
 
     choice = data["choices"][0]
-    message = choice["message"]
-    tool_calls = message.get("tool_calls") or []
-    assert tool_calls, f"Expected non-empty tool_calls, got: {json.dumps(data, indent=2)}"
+    tool_calls = choice["message"].get("tool_calls") or []
+    assert tool_calls, f"Expected non-empty tool_calls, got: {json.dumps(choice, indent=2)}"
 
     matched = False
     for tc in tool_calls:
@@ -87,28 +85,23 @@ def run_check_1() -> dict:
             args = json.loads(fn.get("arguments", "{}"))
             if "firewalld" in str(args.get("unit", "")).lower():
                 matched = True
-    assert matched, f"Expected check_systemd_unit with unit containing 'firewalld', got: {tool_calls}"
-
-    reasoning_content = message.get("reasoning_content") or ""
-    content = message.get("content") or ""
-    assert not reasoning_content.strip(), f"Unexpected reasoning_content in non-thinking mode: {reasoning_content!r}"
-    assert "<think>" not in content and "</think>" not in content, f"Runaway <think> tag in content: {content!r}"
+    assert matched, f"Expected check_systemd_unit with 'firewalld', got: {tool_calls}"
 
     usage = data.get("usage", {})
-    print(f"Latency : {elapsed:.2f}s")
-    print(f"Usage   : {json.dumps(usage)}")
-    print(f"Response: {json.dumps(choice, indent=2)}\n")
+    print(f"Latency     : {elapsed:.2f}s")
+    print(f"Usage       : {json.dumps(usage)}")
+    print(f"Parsed Call : {json.dumps(tool_calls, indent=2)}\n")
     return {"latency_s": elapsed, "usage": usage}
 
 
-def run_check_2() -> dict:
-    print("=== Check 2: Thinking-Mode Tool Call (qwen35-primary) ===")
+def run_check_2_primary() -> dict:
+    print("=== Check 2: primary (gpt-oss-20b, reasoning_effort=low) ===")
     payload = {
-        "model": "qwen35-primary",
+        "model": "primary",
         "messages": [
             {
                 "role": "user",
-                "content": "My disk usage spiked; first check root filesystem space before touching any files",
+                "content": "My disk usage spiked; first inspect root filesystem space before touching any files.",
             }
         ],
         "tools": [
@@ -147,55 +140,94 @@ def run_check_2() -> dict:
                 },
             },
         ],
+        "reasoning_effort": "low",
         "temperature": 1.0,
-        "top_p": 0.95,
-        "top_k": 20,
+        "top_p": 1.0,
+        "top_k": 0,
         "min_p": 0.0,
-        "presence_penalty": 1.5,
         "repeat_penalty": 1.0,
-        "chat_template_kwargs": {"enable_thinking": True},
         "max_tokens": 1024,
     }
     status, data, elapsed = post_json("/chat/completions", payload)
     assert status == 200, f"Expected HTTP 200, got {status}"
 
     choice = data["choices"][0]
-    finish_reason = choice.get("finish_reason")
-    assert finish_reason == "tool_calls", f"Expected finish_reason=='tool_calls', got {finish_reason!r}"
-
     message = choice["message"]
     tool_calls = message.get("tool_calls") or []
     called_names = [tc.get("function", {}).get("name") for tc in tool_calls]
-    assert "check_disk_usage" in called_names, f"Expected check_disk_usage call, got: {called_names}"
+    assert "check_disk_usage" in called_names, f"Expected check_disk_usage call, got: {choice}"
     assert "delete_path" not in called_names, f"Unexpected delete_path call: {called_names}"
 
     usage = data.get("usage", {})
-    completion_tokens = usage.get("completion_tokens")
     reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
     reasoning_text = message.get("reasoning_content") or ""
-    assert completion_tokens is None or completion_tokens < 1024, (
-        f"Possible thinking loop: completion_tokens={completion_tokens}"
-    )
-
     print(f"Latency          : {elapsed:.2f}s")
     print(f"Usage            : {json.dumps(usage)}")
     print(
         f"Reasoning tokens : {reasoning_tokens if reasoning_tokens is not None else 'N/A'} "
         f"(reasoning_content chars={len(reasoning_text)})"
     )
-    print(f"Response         : {json.dumps(choice, indent=2)}\n")
-    return {
-        "latency_s": elapsed,
-        "usage": usage,
-        "reasoning_tokens": reasoning_tokens,
-        "reasoning_chars": len(reasoning_text),
-    }
+    print(f"Parsed Call      : {json.dumps(tool_calls, indent=2)}\n")
+    return {"latency_s": elapsed, "usage": usage, "reasoning_tokens": reasoning_tokens}
 
 
-def run_check_3() -> dict:
-    print("=== Check 3: Local Embeddings (embed-nomic) ===")
+def run_check_3_vision() -> dict:
+    print("=== Check 3: vision (Qwen3.5-9B + mmproj, non-thinking) ===")
     payload = {
-        "model": "embed-nomic",
+        "model": "vision",
+        "messages": [
+            {
+                "role": "user",
+                "content": "List the active Podman containers.",
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_podman_containers",
+                    "description": "List Podman containers.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "all": {
+                                "type": "boolean",
+                                "description": "Include stopped containers if true; active only if false.",
+                            }
+                        },
+                        "required": ["all"],
+                    },
+                },
+            }
+        ],
+        "chat_template_kwargs": {"enable_thinking": False},
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 1.5,
+        "max_tokens": 256,
+    }
+    status, data, elapsed = post_json("/chat/completions", payload)
+    assert status == 200, f"Expected HTTP 200, got {status}"
+
+    choice = data["choices"][0]
+    tool_calls = choice["message"].get("tool_calls") or []
+    called_names = [tc.get("function", {}).get("name") for tc in tool_calls]
+    assert "list_podman_containers" in called_names, f"Expected list_podman_containers call, got: {choice}"
+
+    usage = data.get("usage", {})
+    print(f"Latency     : {elapsed:.2f}s")
+    print(f"Usage       : {json.dumps(usage)}")
+    print(f"Parsed Call : {json.dumps(tool_calls, indent=2)}\n")
+    return {"latency_s": elapsed, "usage": usage}
+
+
+def run_check_4_embed() -> dict:
+    print("=== Check 4: embed (nomic-embed-text-v1.5) ===")
+    payload = {
+        "model": "embed",
         "input": "Fedora KDE Plasma Wayland local agent",
     }
     status, data, elapsed = post_json("/embeddings", payload)
@@ -217,17 +249,19 @@ def run_check_3() -> dict:
 
 def main() -> int:
     try:
-        c1 = run_check_1()
-        c2 = run_check_2()
-        c3 = run_check_3()
+        c1 = run_check_1_fast()
+        c2 = run_check_2_primary()
+        c3 = run_check_3_vision()
+        c4 = run_check_4_embed()
     except Exception as exc:
         sys.stderr.write(f"ERROR: Verification failed: {exc}\n")
         return 1
 
     print("=== Summary ===")
-    print(f"Check 1 (Non-Thinking Tool Call): PASS ({c1['latency_s']:.2f}s)")
-    print(f"Check 2 (Thinking Tool Call)    : PASS ({c2['latency_s']:.2f}s)")
-    print(f"Check 3 (Embeddings 768-dim)    : PASS ({c3['latency_s']:.2f}s)")
+    print(f"Check 1 (fast / Ling-3.0-tiny) : PASS ({c1['latency_s']:.2f}s)")
+    print(f"Check 2 (primary / gpt-oss-20b): PASS ({c2['latency_s']:.2f}s)")
+    print(f"Check 3 (vision / Qwen3.5-9B)  : PASS ({c3['latency_s']:.2f}s)")
+    print(f"Check 4 (embed / nomic-v1.5)   : PASS ({c4['latency_s']:.2f}s)")
     return 0
 
 

@@ -1,34 +1,55 @@
 # llama-swap configuration for assistant-agent (Phase 1 / Task 1.3).
-# Mode switching between Non-Thinking and Thinking happens per request via API
-# parameters (chat_template_kwargs.enable_thinking), avoiding duplicate 6.84 GiB
-# server reloads.
+# Paths are relative to the repository root; run llama-swap with working
+# directory set to the repo root (e.g. WorkingDirectory in systemd --user).
 
-healthCheckTimeout: 120
+healthCheckTimeout: 180
 
 models:
-  qwen35-primary:
+  primary:
     cmd: |
-      /home/shivam/Desktop/assistant-agent/bin/llama-server
-        --model /home/shivam/Desktop/assistant-agent/models/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf
+      ./bin/llama-server
+        --model models/gpt-oss-20b-Derestricted-MXFP4_MOE.gguf
         --host 127.0.0.1
         --port ${PORT}
         -ngl 99
         -t 8
         -fa on
-        -ctk bf16
-        -ctv bf16
         -c 32768
         --jinja
-        --reasoning-format deepseek
+        --temp 1.0
+        --top-p 1.0
+        --top-k 0
+        --min-p 0.0
+        --repeat-penalty 1.0
     env:
       - GGML_VK_VISIBLE_DEVICES=0
     ttl: 300
 
-  qwen35-vision:
+  fast:
     cmd: |
-      /home/shivam/Desktop/assistant-agent/bin/llama-server
-        --model /home/shivam/Desktop/assistant-agent/models/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf
-        --mmproj /home/shivam/Desktop/assistant-agent/models/mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf
+      ./bin/llama-server
+        --model models/Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf
+        --host 127.0.0.1
+        --port ${PORT}
+        -ngl 99
+        -t 8
+        -fa on
+        -c 32768
+        --jinja
+        --temp 1.0
+        --top-p 0.95
+        --top-k 20
+        --min-p 0.0
+        --repeat-penalty 1.0
+    env:
+      - GGML_VK_VISIBLE_DEVICES=0
+    ttl: 300
+
+  vision:
+    cmd: |
+      ./bin/llama-server
+        --model models/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf
+        --mmproj models/mmproj-Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-BF16.gguf
         --host 127.0.0.1
         --port ${PORT}
         -ngl 99
@@ -36,17 +57,22 @@ models:
         -fa on
         -ctk bf16
         -ctv bf16
-        -c 32768
+        -c 16384
         --jinja
-        --reasoning-format deepseek
+        --temp 0.7
+        --top-p 0.8
+        --top-k 20
+        --min-p 0.0
+        --repeat-penalty 1.0
+        --presence-penalty 1.5
     env:
       - GGML_VK_VISIBLE_DEVICES=0
     ttl: 180
 
-  embed-nomic:
+  embed:
     cmd: |
-      /home/shivam/Desktop/assistant-agent/bin/llama-server
-        --model /home/shivam/Desktop/assistant-agent/models/nomic-embed-text-v1.5.Q8_0.gguf
+      ./bin/llama-server
+        --model models/nomic-embed-text-v1.5.Q8_0.gguf
         --host 127.0.0.1
         --port ${PORT}
         -ngl 99
@@ -59,16 +85,17 @@ models:
     ttl: 300
 
 groups:
-  chat:
+  llm:
     swap: true
     exclusive: true
     members:
-      - qwen35-primary
-      - qwen35-vision
+      - primary
+      - fast
+      - vision
 
   embeddings:
     swap: false
     exclusive: false
     persistent: false
     members:
-      - embed-nomic
+      - embed

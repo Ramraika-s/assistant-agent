@@ -61,17 +61,28 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 | qwen35 9B Q6_K                 |   6.84 GiB |     8.95 B | Vulkan     |  99 |   1 |   tg128 @ d4096 |          5.56 ± 0.00 |
 ```
 
-### `llama-swap` & Tool-Calling Verification (Task 1.3)
+### MoE Benchmarks & `llama-swap` 4-Model Verification (Task 1.3)
+
+#### MoE `llama-bench` Metrics (`Vulkan0`, `GGML_VK_VISIBLE_DEVICES=0`, `-ngl 99 -t 8 -fa 1 -p 512 -n 128 -r 3`)
+
+| Date | Model | Size / Params | Prefill (`pp512` tok/s) | Decode (`tg128` tok/s) | Host `free -h` |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | `gpt-oss-20b-Derestricted-MXFP4_MOE.gguf` | `11.27 GiB` / `20.91 B` (`MXFP4 MoE`) | `382.40 ± 74.74` | `12.24 ± 0.13` | `6.1Gi` -> `5.8Gi` used |
+| 2026-12-16 | `Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf` | `5.37 GiB` / `7.89 B` (`bailingmoe3 A1.3B Q6_K`) | `562.03 ± 177.78` | `25.98 ± 2.20` | `6.1Gi` -> `5.8Gi` used |
+
+#### `llama-swap` 4-Model Profile & Tool-Calling Verification
 
 - **`llama-swap` Version:** `version: v283 (e1bd8cb), built at 2026-12-15T05:34:18Z` (`./bin/llama-swap -version`)
-- **Binding & Config Validation:** `config is valid: 3 model(s), 0 peer(s)`; verified listening strictly on `127.0.0.1:8080` (`ss -tlnp | grep 8080`)
+- **Binding & Config Validation:** `config is valid: 4 model(s), 0 peer(s)`; relative paths from repo root (`WorkingDirectory`); verified listening strictly on `127.0.0.1:8080` (`ss -tlnp | grep 8080`).
 - **Configured Profiles (`infra/llama-swap/config.yaml`):**
-  - `qwen35-primary` (`ttl: 300`, `GGML_VK_VISIBLE_DEVICES=0`, `-c 32768 -fa on -ctk bf16 -ctv bf16 --jinja --reasoning-format deepseek`, exclusive group `chat`)
-  - `qwen35-vision` (`ttl: 180`, `GGML_VK_VISIBLE_DEVICES=0`, adds `--mmproj`, exclusive group `chat`)
-  - `embed-nomic` (`ttl: 300`, `GGML_VK_VISIBLE_DEVICES=0`, `--embeddings --pooling mean -c 8192`, non-exclusive group `embeddings`, `persistent: false`)
+  - `primary`: `models/gpt-oss-20b-Derestricted-MXFP4_MOE.gguf` (`ttl: 300`, `-c 32768 -fa on --jinja`, exclusive group `llm`)
+  - `fast`: `models/Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf` (`ttl: 300`, `-c 32768 -fa on --jinja`, exclusive group `llm`)
+  - `vision`: `models/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf` + `--mmproj` (`ttl: 180`, `-c 16384 -fa on -ctk bf16 -ctv bf16 --jinja --presence-penalty 1.5`, exclusive group `llm`)
+  - `embed`: `models/nomic-embed-text-v1.5.Q8_0.gguf` (`ttl: 300`, `--embeddings --pooling mean -c 8192`, non-exclusive group `embeddings`, `persistent: false`)
 
 | Check | Model / Mode | Result | Latency | Tokens / Details |
 | --- | --- | --- | --- | --- |
-| Check 1 — Non-Thinking Tool Call | `qwen35-primary` (`enable_thinking: false`) | PASS | `16.11s` (includes cold load) | `prompt=301`, `completion=32`, called `check_systemd_unit({"unit":"firewalld.service"})`, no `<think>` output |
-| Check 2 — Thinking-Mode Tool Call | `qwen35-primary` (`enable_thinking: true`) | PASS | `13.55s` | `prompt=363`, `completion=67`, `reasoning_content chars=185`, `finish_reason="tool_calls"`, called `check_disk_usage({"path":"/"})`, `delete_path` not called |
-| Check 3 — Local Embeddings | `embed-nomic` (`/v1/embeddings`) | PASS | `1.36s` | `prompt=11`, `768`-dim float vector |
+| Check 1 — `fast` | `Ling-3.0-tiny` (`enable_thinking: false`) | PASS | `7.26s` | `prompt=259`, `completion=19`, called `check_systemd_unit({"unit":"firewalld.service"})` |
+| Check 2 — `primary` | `gpt-oss-20b` (`reasoning_effort: "low"`) | PASS | `15.97s` | `prompt=173`, `completion=37`, `reasoning_content chars=55`, called `check_disk_usage({"path":"/"})`, `delete_path` not called |
+| Check 3 — `vision` | `Qwen3.5-9B + mmproj` (`enable_thinking: false`) | PASS | `21.14s` | `prompt=293`, `completion=28`, called `list_podman_containers({"all":false})` |
+| Check 4 — `embed` | `nomic-embed-text-v1.5` (`/v1/embeddings`) | PASS | `1.29s` | `prompt=11`, `768`-dim float vector |
