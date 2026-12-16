@@ -1,0 +1,38 @@
+[project]
+name = "assistant-kde-tray"
+version = "0.1.0"
+description = "KDE Plasma 6 System Tray (StatusNotifierItem) & interactive approval notifications"
+requires-python = ">=3.13"
+dependencies = [
+    "dbus-fast>=2.24",
+    "httpx>=0.28",
+    "pydantic>=2.10",
+]
+
+[project.scripts]
+assistant-tray = "kde_tray.main:run"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kde_tray"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

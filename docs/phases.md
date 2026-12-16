@@ -8,7 +8,7 @@
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
-| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | In Progress | Tasks 4.1–4.3 verified (`mcp-kde-wayland` + local vision + `assistant-agent-krunner.service`) |
+| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Complete | Tasks 4.1–4.4 verified; 5 `systemd --user` services active (`llm`, `searxng`, `daemon`, `krunner`, `tray`) |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
 
 ---
@@ -218,3 +218,13 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `clients/kde_krunner` `ruff check` + `ruff format --check` + `pytest -v` (5 passed), `bash -n infra/systemd/install-krunner-service.sh`, and `systemd-analyze --user verify infra/systemd/assistant-agent-krunner.service`.
   - Stage 2: `./infra/systemd/install-krunner-service.sh`, `systemctl --user enable --now assistant-agent-krunner.service` -> `active (running)`, `busctl --user introspect org.assistantagent.KRunner /KRunner org.kde.krunner1` confirmed `.Actions`, `.Match`, `.Run`, `busctl --user call ... Match s "ai check battery"` returned `ask:7ec210d17f28` (`fast` + `run-primary`/`open-console` actions) and `open-console` with zero LLM calls, and `systemctl --user restart` -> `active`.
+
+### KDE Plasma 6 System Tray, Interactive Notifications & Phase 4 Closure (`clients/kde_tray/`, Task 4.4)
+
+- **Package & Loopback Client (`clients/kde_tray/`):** Standalone Python 3.13+ `uv` package (`dbus-fast==5.2.0`, `httpx>=0.28`, `pydantic>=2.10`, `hatchling`) exposing `assistant-tray = "kde_tray.main:run"`, with `TrayConfig` enforcing loopback-only `daemon_base_url` (`http://127.0.0.1:8787`) and `0.5..30.0`s polling.
+- **Interactive Desktop Notifications (`notifications.py`):** `ApprovalNotificationManager` talks directly to `org.freedesktop.Notifications` over `dbus-fast`, sending persistent prompts (`approve` / `deny` / `open` actions, urgency `2` for Tier 2 `pkexec` / `1` for Tier 1, 300-char plain-text preview), preventing duplicate clicks, and calling `CloseNotification` when approvals are resolved externally.
+- **Plasma 6 SNI & DBusMenu (`sni.py`, `app.py`, `main.py`):** Exports `org.kde.StatusNotifierItem` (`/StatusNotifierItem`) and `com.canonical.dbusmenu` (`/MenuBar`) on `org.assistantagent.Tray`, registers with `org.kde.StatusNotifierWatcher`, and updates `Status` (`Active` / `NeedsAttention`), `IconName` (`utilities-terminal` / `dialog-warning` / `network-offline`), and `ToolTip` via `TrayApp.poll_once()`.
+- **`systemd --user` Unit (`infra/systemd/assistant-agent-tray.service`, `install-tray-service.sh`):** Symlinked into `~/.config/systemd/user/assistant-agent-tray.service` (`MemoryHigh=256M`, `MemoryMax=512M`, `NoNewPrivileges=yes`, `PrivateTmp=yes`).
+- **Verification:**
+  - Stage 1: `clients/kde_tray` `ruff check` + `ruff format --check` + `pytest -v` (6 passed), `bash -n infra/systemd/install-tray-service.sh`, and `systemd-analyze --user verify infra/systemd/assistant-agent-tray.service`.
+  - Stage 2: `./infra/systemd/install-tray-service.sh`, `systemctl --user enable --now assistant-agent-tray.service` -> `active (running)`, `busctl --user introspect org.assistantagent.Tray /StatusNotifierItem org.kde.StatusNotifierItem` & `/MenuBar com.canonical.dbusmenu` confirmed (`Status="Active"`, `IconName="utilities-terminal"`, `ToolTip="Daemon: OK | LLM: OK | 6 MCPs | Pending: 0"`), `systemctl --user restart assistant-agent-tray.service` -> `active`, and `systemctl --user is-active` confirmed all 5 services (`llm`, `searxng`, `daemon`, `krunner`, `tray`) `active`.
