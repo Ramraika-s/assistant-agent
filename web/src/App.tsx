@@ -15,14 +15,44 @@ import type {
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
-  ReasoningEffort,
   SessionResponse,
   SessionWsEvent,
+  ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
   UploadImageRequest,
   UserProfileResponse,
 } from "./types";
+
+function getModelThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
+  if (!model) {
+    return [];
+  }
+  if (model.thinking_options && model.thinking_options.length > 0) {
+    return model.thinking_options;
+  }
+  if (model.supports_reasoning_effort) {
+    return model.reasoning_efforts && model.reasoning_efforts.length > 0
+      ? model.reasoning_efforts
+      : ["low", "medium", "high"];
+  }
+  return [];
+}
+
+function reconcileThinkingLevel(
+  model: ModelProfileSummary | undefined,
+  current: ThinkingLevel,
+): ThinkingLevel {
+  const options = getModelThinkingOptions(model);
+  if (options.length === 0) {
+    return current;
+  }
+  if (options.includes(current)) {
+    return current;
+  }
+  const fallback = model?.default_thinking ?? model?.default_reasoning_effort ?? options[0];
+  return fallback && options.includes(fallback) ? fallback : options[0];
+}
 
 interface AppProps {
   client?: DaemonApiClient;
@@ -36,7 +66,7 @@ export function App({ client: injectedClient }: AppProps) {
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [models, setModels] = useState<ModelProfileSummary[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("medium");
+  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
   const [userProfile, setUserProfile] = useState<UserProfileResponse | null>(null);
   const profileInitializedRef = useRef(false);
   const [sessions, setSessions] = useState<SessionResponse[]>([]);
@@ -74,8 +104,9 @@ export function App({ client: injectedClient }: AppProps) {
         setUserProfile(prof);
         if (!profileInitializedRef.current) {
           profileInitializedRef.current = true;
+          const prefModel = m.find((item) => item.name === prof.preferred_model);
           setSelectedProfile(prof.preferred_model);
-          setReasoningEffort(prof.default_reasoning_effort);
+          setReasoningEffort(reconcileThinkingLevel(prefModel, prof.default_reasoning_effort));
         }
       }
       if (!h.llm_reachable) {
@@ -268,13 +299,26 @@ export function App({ client: injectedClient }: AppProps) {
     [client],
   );
 
+  const handleSelectProfile = useCallback(
+    (profileName: string) => {
+      setSelectedProfile(profileName);
+      const nextModel = models.find((m) => m.name === profileName);
+      setReasoningEffort((prev) => reconcileThinkingLevel(nextModel, prev));
+    },
+    [models],
+  );
+
   const handleSendMessage = async (content: string, attachments: string[] = []) => {
     setDiagnosticError(null);
     setSending(true);
     setLiveReasoning(null);
     setLiveToolTrace([]);
     const activeModel = models.find((m) => m.name === selectedProfile);
-    const effectiveEffort = activeModel?.supports_reasoning_effort ? reasoningEffort : undefined;
+    const thinkingOptions = getModelThinkingOptions(activeModel);
+    const effectiveEffort =
+      thinkingOptions.length > 0
+        ? reconcileThinkingLevel(activeModel, reasoningEffort)
+        : undefined;
     try {
       let sid = activeSessionId;
       if (!sid) {
@@ -381,7 +425,7 @@ export function App({ client: injectedClient }: AppProps) {
           userDisplayName={userProfile?.display_name}
           models={models}
           selectedProfile={selectedProfile}
-          onSelectProfile={setSelectedProfile}
+          onSelectProfile={handleSelectProfile}
           onSelectSession={(sid) => {
             setActiveSessionId(sid);
             setActiveView("console");
@@ -401,7 +445,7 @@ export function App({ client: injectedClient }: AppProps) {
             pendingApprovals={sessionPendingApprovals}
             models={models}
             selectedProfile={selectedProfile}
-            onSelectProfile={setSelectedProfile}
+            onSelectProfile={handleSelectProfile}
             reasoningEffort={reasoningEffort}
             onChangeReasoningEffort={setReasoningEffort}
             sending={sending}
@@ -439,8 +483,11 @@ export function App({ client: injectedClient }: AppProps) {
             userProfile={userProfile}
             onProfileUpdated={(updated) => {
               setUserProfile(updated);
+              const prefModel = models.find((item) => item.name === updated.preferred_model);
               setSelectedProfile(updated.preferred_model);
-              setReasoningEffort(updated.default_reasoning_effort);
+              setReasoningEffort(
+                reconcileThinkingLevel(prefModel, updated.default_reasoning_effort),
+              );
             }}
           />
         )}

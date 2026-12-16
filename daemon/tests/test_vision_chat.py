@@ -202,10 +202,11 @@ def test_direct_vision_chat_and_hard_deny_attachment_rejection(tmp_path: Path) -
         assert cdata["assistant_message"]["content"] == "I see a blue test rectangle."
         assert cdata["assistant_message"]["reasoning_content"] == "Checked multimodal image parts."
 
-        # Verify multimodal payload and tools=None
+        # Verify multimodal payload AND tools are both passed (Qwen 3.5 9B supports tools + vision)
         assert len(llm.calls) == 1
         assert llm.calls[0]["profile"] == "vision"
-        assert llm.calls[0]["tools"] is None
+        assert llm.calls[0]["tools"] is not None
+        assert len(llm.calls[0]["tools"]) > 0
         last_user = llm.calls[0]["messages"][-1]
         assert isinstance(last_user["content"], list)
         assert last_user["content"][0]["type"] == "text"
@@ -253,3 +254,28 @@ def test_direct_vision_chat_and_hard_deny_attachment_rejection(tmp_path: Path) -
                 json.loads(json.dumps(vision_calls[1]["messages"][-1]["content"]))[1]["type"]
                 == "image_url"
             )
+            # Prior assistant turn's reasoning_content must NEVER be re-sent in subsequent history
+            for hist_msg in vision_calls[1]["messages"]:
+                assert "reasoning_content" not in hist_msg
+                assert "Checked multimodal image parts." not in json.dumps(hist_msg)
+
+        # Qwen 3.5 (4B) ("fast") also supports multimodal image_url + tools + thinking toggle
+        fast_chat = client.post(
+            f"/sessions/{sid}/chat",
+            json={
+                "content": "Check this screenshot with 4B and tools",
+                "model_profile": "fast",
+                "reasoning_effort": "on",
+                "attachments": [rel_path],
+            },
+        )
+        assert fast_chat.status_code == 200
+        fast_tool_calls = [
+            c for c in llm.calls if c["profile"] == "fast" and c["tools"] is not None
+        ]
+        assert len(fast_tool_calls) == 1
+        fast_call = fast_tool_calls[0]
+        assert fast_call["reasoning_effort"] == "on"
+        assert len(fast_call["tools"]) > 0
+        assert isinstance(fast_call["messages"][-1]["content"], list)
+        assert fast_call["messages"][-1]["content"][1]["type"] == "image_url"

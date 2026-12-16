@@ -459,6 +459,10 @@ def create_app(
                 supports_reasoning_effort=profile.supports_reasoning_effort,
                 reasoning_efforts=list(profile.reasoning_efforts),
                 default_reasoning_effort=profile.default_reasoning_effort,
+                thinking_mode=profile.thinking_mode,
+                thinking_options=list(profile.thinking_options),
+                default_thinking=profile.default_thinking,
+                context_window=profile.context_window,
                 supports_vision=profile.supports_vision,
                 supports_tools=profile.supports_tools,
                 hidden_in_selector=profile.hidden_in_selector,
@@ -1366,10 +1370,17 @@ def create_app(
                         "low",
                         "medium",
                         "high",
+                        "off",
+                        "on",
                     }:
                         await _send_event(
                             "error",
-                            {"detail": "reasoning_effort must be 'low', 'medium', or 'high'"},
+                            {
+                                "detail": (
+                                    "reasoning_effort must be 'low', 'medium', 'high', "
+                                    "'off', or 'on'"
+                                )
+                            },
                         )
                         continue
                     raw_attachments = data.get("attachments")

@@ -12,6 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 ALLOWED_DAEMON_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
+ThinkingMode = Literal["effort", "toggle", "none"]
+ThinkingLevel = Literal["low", "medium", "high", "off", "on"]
+
+
 class ModelProfile(BaseModel):
     """Sampling and reasoning configuration for a local llama-swap model profile."""
 
@@ -32,13 +36,17 @@ class ModelProfile(BaseModel):
     supports_reasoning_effort: bool = False
     reasoning_efforts: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
     default_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    thinking_mode: ThinkingMode = "none"
+    thinking_options: list[str] = Field(default_factory=list)
+    default_thinking: str | None = None
+    context_window: int = Field(default=32768, ge=1024)
     supports_vision: bool = False
     supports_tools: bool = True
     hidden_in_selector: bool = False
 
 
 def default_model_profiles() -> dict[str, ModelProfile]:
-    """Return the built-in sampling presets verified in Phase 1."""
+    """Return the built-in sampling presets for local llama-swap profiles."""
     return {
         "primary": ModelProfile(
             model="primary",
@@ -55,6 +63,10 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             supports_reasoning_effort=True,
             reasoning_efforts=["low", "medium", "high"],
             default_reasoning_effort="medium",
+            thinking_mode="effort",
+            thinking_options=["low", "medium", "high"],
+            default_thinking="medium",
+            context_window=32768,
             supports_vision=False,
             supports_tools=True,
             hidden_in_selector=False,
@@ -74,26 +86,34 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             supports_reasoning_effort=True,
             reasoning_efforts=["low", "medium", "high"],
             default_reasoning_effort="high",
+            thinking_mode="effort",
+            thinking_options=["low", "medium", "high"],
+            default_thinking="high",
+            context_window=32768,
             supports_vision=False,
             supports_tools=True,
             hidden_in_selector=True,
         ),
         "fast": ModelProfile(
             model="fast",
-            temperature=1.0,
-            top_p=0.95,
+            temperature=0.7,
+            top_p=0.8,
             top_k=20,
             min_p=0.0,
             repeat_penalty=1.0,
-            presence_penalty=0.0,
+            presence_penalty=1.5,
             enable_thinking=False,
-            display_name="Ling 3.0 Tiny",
-            parameter_size="7.9B",
-            short_label="Ling 3.0 Tiny (7.9B)",
+            display_name="Qwen 3.5",
+            parameter_size="4B",
+            short_label="Qwen 3.5 (4B)",
             supports_reasoning_effort=False,
             reasoning_efforts=[],
             default_reasoning_effort=None,
-            supports_vision=False,
+            thinking_mode="toggle",
+            thinking_options=["off", "on"],
+            default_thinking="off",
+            context_window=32768,
+            supports_vision=True,
             supports_tools=True,
             hidden_in_selector=False,
         ),
@@ -106,14 +126,18 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             repeat_penalty=1.0,
             presence_penalty=1.5,
             enable_thinking=False,
-            display_name="Qwen 3.5 Vision",
+            display_name="Qwen 3.5",
             parameter_size="9B",
-            short_label="Qwen 3.5 Vision (9B)",
+            short_label="Qwen 3.5 (9B)",
             supports_reasoning_effort=False,
             reasoning_efforts=[],
             default_reasoning_effort=None,
+            thinking_mode="toggle",
+            thinking_options=["off", "on"],
+            default_thinking="off",
+            context_window=65536,
             supports_vision=True,
-            supports_tools=False,
+            supports_tools=True,
             hidden_in_selector=False,
         ),
     }
@@ -188,23 +212,45 @@ class DaemonConfig(BaseModel):
     def resolve_profile_and_effort(
         self,
         profile_name: str | None = None,
-        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        reasoning_effort: ThinkingLevel | None = None,
         *,
-        user_default_reasoning_effort: Literal["low", "medium", "high"] | None = None,
-    ) -> tuple[ModelProfile, Literal["low", "medium", "high"] | None]:
-        """Resolve profile (including legacy primary_deep alias) and effective reasoning_effort."""
+        user_default_reasoning_effort: str | None = None,
+    ) -> tuple[ModelProfile, str | None]:
+        """Resolve profile (including legacy primary_deep alias) and effective thinking level."""
         key = self.default_profile if profile_name is None else profile_name
         if key == "primary_deep" and "primary" in self.model_profiles:
-            return (self.model_profiles["primary"], reasoning_effort or "high")
+            primary = self.model_profiles["primary"]
+            valid_efforts = set(primary.thinking_options or ["low", "medium", "high"])
+            eff = reasoning_effort if reasoning_effort in valid_efforts else "high"
+            return (primary, eff)
 
         profile = self.get_profile(key)
-        if not profile.supports_reasoning_effort:
-            return (profile, None)
+        mode = profile.thinking_mode
+        if mode == "none" and profile.supports_reasoning_effort:
+            mode = "effort"
 
-        resolved_effort = (
-            reasoning_effort
-            or user_default_reasoning_effort
-            or profile.default_reasoning_effort
-            or profile.reasoning_effort
-        )
-        return (profile, resolved_effort)
+        if mode == "effort":
+            valid = set(
+                profile.thinking_options
+                or list(profile.reasoning_efforts)
+                or ["low", "medium", "high"]
+            )
+            if reasoning_effort in valid:
+                return (profile, reasoning_effort)
+            if user_default_reasoning_effort in valid:
+                return (profile, user_default_reasoning_effort)
+            return (
+                profile,
+                profile.default_thinking
+                or profile.default_reasoning_effort
+                or profile.reasoning_effort,
+            )
+
+        if mode == "toggle":
+            valid = set(profile.thinking_options or ["off", "on"])
+            if reasoning_effort in valid:
+                return (profile, reasoning_effort)
+            fallback = profile.default_thinking or ("on" if profile.enable_thinking else "off")
+            return (profile, fallback)
+
+        return (profile, None)

@@ -28,22 +28,28 @@ models:
   fast:
     cmd: |
       ./bin/llama-server
-        --model models/Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf
+        --model models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf
+        --mmproj models/mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf
         --host 127.0.0.1
         --port ${PORT}
         -ngl 99
         -t 8
         -fa on
+        -ctk bf16
+        -ctv bf16
         -c 32768
         --jinja
-        --temp 1.0
-        --top-p 0.95
+        --reasoning auto
+        --reasoning-format deepseek
+        --temp 0.7
+        --top-p 0.8
         --top-k 20
         --min-p 0.0
         --repeat-penalty 1.0
+        --presence-penalty 1.5
     env:
       - GGML_VK_VISIBLE_DEVICES=0
-    ttl: 300
+    ttl: 600
 
   vision:
     cmd: |
@@ -57,8 +63,10 @@ models:
         -fa on
         -ctk bf16
         -ctv bf16
-        -c 16384
+        -c 65536
         --jinja
+        --reasoning auto
+        --reasoning-format deepseek
         --temp 0.7
         --top-p 0.8
         --top-k 20
@@ -67,7 +75,7 @@ models:
         --presence-penalty 1.5
     env:
       - GGML_VK_VISIBLE_DEVICES=0
-    ttl: 180
+    ttl: 300
 
   embed:
     cmd: |

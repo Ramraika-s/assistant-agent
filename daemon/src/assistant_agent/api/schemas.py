@@ -36,6 +36,10 @@ class ModelProfileSummary(BaseModel):
     supports_reasoning_effort: bool = False
     reasoning_efforts: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
     default_reasoning_effort: Literal["low", "medium", "high"] | None = None
+    thinking_mode: Literal["effort", "toggle", "none"] = "none"
+    thinking_options: list[str] = Field(default_factory=list)
+    default_thinking: str | None = None
+    context_window: int = 32768
     supports_vision: bool = False
     supports_tools: bool = True
     hidden_in_selector: bool = False
@@ -103,7 +107,7 @@ class ChatRequest(BaseModel):
 
     content: str = Field(min_length=1)
     model_profile: str | None = None
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
     attachments: list[str] = Field(default_factory=list, max_length=4)
 
 

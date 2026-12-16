@@ -63,16 +63,16 @@ Every tool call passes through deterministic rules in `daemon/src/assistant_agen
 - **`files_rag` (8 tools):** `list_directory`, `read_file`, `search_files` (Tier 0 on `~/Documents`, `~/Downloads`, `~/Desktop`; Tier 1 elsewhere), `rag_index_directory`, `rag_query` (Tier 0), `write_or_edit_file`, `organize_directory`, `workspace_discard_or_restore` (Tier 1 CoW workspace).
 - **`browser` (25 tools):** `@playwright/mcp` using isolated `runtime/browser-profile/` (Tier 0 navigation/snapshot/observation; Tier 1 interactive clicks/typing/forms; `browser_evaluate` / `browser_run_code_unsafe` / `browser_file_upload` / `browser_network_request` fail-closed `DENY`).
 - **`kde_wayland` (8 tools):** `audio_status`, `display_and_session_info`, `desktop_notify` (Tier 0); `clipboard_read`, `clipboard_write`, `screenshot_capture`, `audio_set_control`, `power_profile_set` (Tier 1).
-- **Built-in Vision (`vision.inspect_image`):** Local multimodal analysis via `Qwen3.5-9B + mmproj` (Tier 0 for `runtime/screenshots/` and common folders; Tier 1 elsewhere).
+- **Built-in Vision (`vision.inspect_image`):** Local multimodal analysis via `Qwen 3.5 (9B) + mmproj` (Tier 0 for `runtime/screenshots/` and common folders; Tier 1 elsewhere), plus direct multimodal + tool-calling chat on both `Qwen 3.5 (4B)` and `Qwen 3.5 (9B)`.
 
 ## Local Model Profiles (`infra/llama-swap/config.yaml`)
 
 | Profile | Model (`models/*.gguf`) | Params / Context | TTL | Notes |
 | --- | --- | --- | --- | --- |
-| `primary` | `gpt-oss-20b-Derestricted-MXFP4_MOE.gguf` | `20B` (`20.91B`) / `32768` | `300s` | Supports `reasoning_effort` (`low` \| `medium` \| `high`); legacy `primary_deep` maps here with `high`. |
-| `fast` | `Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf` | `7.9B` (`7.89B A1.3B`) / `32768` | `300s` | Fast tool-calling profile (`enable_thinking: false`). |
-| `vision` | `Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf` + `mmproj` | `9B` (`8.95B`) / `16384` | `180s` | Multimodal image inspection (`supports_vision: true`). |
-| `embed` | `nomic-embed-text-v1.5.Q8_0.gguf` | `768`-dim / `8192` | `300s` | Non-exclusive embeddings server for `files_rag`. |
+| `primary` | `gpt-oss-20b-Derestricted-MXFP4_MOE.gguf` | `20B` (`20.91B`) / `32768` | `300s` | Tools + `reasoning_effort` (`low` \| `medium` \| `high`); legacy `primary_deep` maps here with `high`. |
+| `fast` | `Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf` + `mmproj` | `4B` / `32768` | `600s` | Fast multimodal + tools profile with per-request thinking toggle (`off` \| `on`, default `off`). |
+| `vision` | `Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf` + `mmproj` | `9B` (`8.95B`) / `65536` | `300s` | Full multimodal + tools profile with per-request thinking toggle (`off` \| `on`, default `off`); also powers `vision.inspect_image`. |
+| `embed` | `nomic-embed-text-v1.5.Q8_0.gguf` | `768`-dim / `8192` | `300s` | Non-exclusive embeddings server for `files_rag` and memory. |
 
 ## Daily Operator Commands
 

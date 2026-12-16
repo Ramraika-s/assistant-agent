@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 import httpx
 
@@ -14,6 +14,13 @@ from assistant_agent.config import ModelProfile, default_model_profiles
 VISION_TIMEOUT_SECONDS = 180.0
 EMBED_TIMEOUT_SECONDS = 60.0
 _ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+_ALLOWED_TOGGLE_VALUES = frozenset({"off", "on"})
+_ALLOWED_THINKING_VALUES = _ALLOWED_REASONING_EFFORTS | _ALLOWED_TOGGLE_VALUES
+_EFFORT_DEFAULT_MAX_TOKENS: dict[str, int] = {
+    "low": 2048,
+    "medium": 4096,
+    "high": 8192,
+}
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 
 
@@ -74,6 +81,9 @@ class LLMResponse:
     tool_calls: tuple[LLMToolCall, ...]
     model: str | None
     usage: dict[str, Any]
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
 
 
 class LocalLLMClient:
@@ -106,43 +116,98 @@ class LocalLLMClient:
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
-        max_tokens: int = 2048,
-        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
-        """Build the exact Phase 1 verified OpenAI-compatible payload for llama-swap."""
+        """Build the OpenAI-compatible payload with unified per-model thinking & sampling."""
+        if reasoning_effort is not None and reasoning_effort not in _ALLOWED_THINKING_VALUES:
+            raise ValueError(
+                f"Invalid reasoning_effort {reasoning_effort!r}; "
+                f"expected one of {sorted(_ALLOWED_THINKING_VALUES)}"
+            )
+
+        mode = profile.thinking_mode
+        if mode == "none" and profile.supports_reasoning_effort:
+            mode = "effort"
+
+        temperature = profile.temperature
+        top_p = profile.top_p
+        top_k = profile.top_k
+        min_p = profile.min_p
+        repeat_penalty = profile.repeat_penalty
+        presence_penalty = profile.presence_penalty
+        effective_max_tokens = max_tokens if max_tokens is not None else 2048
+        template_kwargs: dict[str, Any] = {}
+        payload_reasoning_effort: str | None = None
+
+        if mode == "effort":
+            valid_efforts = set(
+                profile.thinking_options
+                or list(profile.reasoning_efforts)
+                or _ALLOWED_REASONING_EFFORTS
+            )
+            if reasoning_effort in valid_efforts:
+                resolved_effort = reasoning_effort
+            else:
+                resolved_effort = (
+                    profile.default_thinking
+                    or profile.default_reasoning_effort
+                    or profile.reasoning_effort
+                )
+            if resolved_effort is not None:
+                payload_reasoning_effort = resolved_effort
+                template_kwargs["reasoning_effort"] = resolved_effort
+                if max_tokens is None:
+                    effective_max_tokens = _EFFORT_DEFAULT_MAX_TOKENS.get(resolved_effort, 4096)
+        elif mode == "toggle":
+            valid_toggles = set(profile.thinking_options or _ALLOWED_TOGGLE_VALUES)
+            if reasoning_effort in valid_toggles:
+                resolved_toggle = reasoning_effort
+            else:
+                resolved_toggle = profile.default_thinking or (
+                    "on" if profile.enable_thinking else "off"
+                )
+            if resolved_toggle == "on":
+                template_kwargs["enable_thinking"] = True
+                temperature = 0.6
+                top_p = 0.95
+                top_k = 20
+                min_p = 0.0
+                presence_penalty = 0.0
+                repeat_penalty = 1.0
+                if max_tokens is None:
+                    effective_max_tokens = 8192
+            else:
+                template_kwargs["enable_thinking"] = False
+                temperature = 0.7
+                top_p = 0.8
+                top_k = 20
+                min_p = 0.0
+                presence_penalty = 1.5
+                repeat_penalty = 1.0
+                if max_tokens is None:
+                    effective_max_tokens = 2048
+        else:
+            if profile.enable_thinking is not None:
+                template_kwargs["enable_thinking"] = profile.enable_thinking
+            if profile.reasoning_effort is not None:
+                payload_reasoning_effort = profile.reasoning_effort
+
         payload: dict[str, Any] = {
             "model": profile.model,
             "messages": messages,
-            "temperature": profile.temperature,
-            "top_p": profile.top_p,
-            "top_k": profile.top_k,
-            "min_p": profile.min_p,
-            "repeat_penalty": profile.repeat_penalty,
-            "presence_penalty": profile.presence_penalty,
-            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "repeat_penalty": repeat_penalty,
+            "presence_penalty": presence_penalty,
+            "max_tokens": effective_max_tokens,
         }
         if tools:
             payload["tools"] = tools
-
-        template_kwargs: dict[str, Any] = {}
-        if profile.enable_thinking is not None:
-            template_kwargs["enable_thinking"] = profile.enable_thinking
-
-        if profile.supports_reasoning_effort:
-            resolved_effort = (
-                reasoning_effort or profile.default_reasoning_effort or profile.reasoning_effort
-            )
-            if resolved_effort is not None:
-                if resolved_effort not in _ALLOWED_REASONING_EFFORTS:
-                    raise ValueError(
-                        f"Invalid reasoning_effort {resolved_effort!r}; "
-                        f"expected one of {sorted(_ALLOWED_REASONING_EFFORTS)}"
-                    )
-                payload["reasoning_effort"] = resolved_effort
-                template_kwargs["reasoning_effort"] = resolved_effort
-        elif profile.reasoning_effort is not None:
-            payload["reasoning_effort"] = profile.reasoning_effort
-
+        if payload_reasoning_effort is not None:
+            payload["reasoning_effort"] = payload_reasoning_effort
         if template_kwargs:
             payload["chat_template_kwargs"] = template_kwargs
         return payload
@@ -161,8 +226,8 @@ class LocalLLMClient:
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
-        max_tokens: int = 2048,
-        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         """Execute a chat completion against local inference with zero cloud fallback."""
         payload = self.build_payload(
@@ -219,12 +284,20 @@ class LocalLLMClient:
             )
 
         content, reasoning_content = extract_reasoning_and_content(msg)
+        raw_usage = data.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
         return LLMResponse(
             content=content,
             reasoning_content=reasoning_content,
             tool_calls=tuple(parsed_calls),
             model=data.get("model"),
-            usage=data.get("usage") or {},
+            usage=usage,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
         )
 
     async def vision_completion(
@@ -251,6 +324,7 @@ class LocalLLMClient:
             messages,
             tools=None,
             max_tokens=max_tokens,
+            reasoning_effort="off",
         )
         try:
             resp = await self._client.post(

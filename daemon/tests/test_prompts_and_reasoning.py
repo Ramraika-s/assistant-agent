@@ -182,6 +182,22 @@ def test_extract_reasoning_and_content_handles_structured_and_think_tags() -> No
 def test_build_payload_passes_reasoning_effort_and_preserves_vision_kwargs() -> None:
     cfg = DaemonConfig()
     primary = cfg.get_profile("primary")
+    payload_low = LocalLLMClient.build_payload(
+        primary,
+        [{"role": "user", "content": "Hi"}],
+        reasoning_effort="low",
+    )
+    assert payload_low["reasoning_effort"] == "low"
+    assert payload_low["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert payload_low["max_tokens"] == 2048
+
+    payload_med = LocalLLMClient.build_payload(
+        primary,
+        [{"role": "user", "content": "Hi"}],
+        reasoning_effort="medium",
+    )
+    assert payload_med["max_tokens"] == 4096
+
     payload_high = LocalLLMClient.build_payload(
         primary,
         [{"role": "user", "content": "Hi"}],
@@ -189,15 +205,58 @@ def test_build_payload_passes_reasoning_effort_and_preserves_vision_kwargs() -> 
     )
     assert payload_high["reasoning_effort"] == "high"
     assert payload_high["chat_template_kwargs"] == {"reasoning_effort": "high"}
+    assert payload_high["max_tokens"] == 8192
 
-    vision = cfg.get_profile("vision")
-    payload_vision = LocalLLMClient.build_payload(
-        vision,
+    # Explicit caller max_tokens override is respected
+    payload_override = LocalLLMClient.build_payload(
+        primary,
         [{"role": "user", "content": "Hi"}],
         reasoning_effort="high",
+        max_tokens=512,
     )
-    assert "reasoning_effort" not in payload_vision
-    assert payload_vision["chat_template_kwargs"] == {"enable_thinking": False}
+    assert payload_override["max_tokens"] == 512
+
+    # Qwen 3.5 (4B) and (9B) toggle mode: off -> non-thinking sampling, on -> thinking sampling
+    for prof_key in ("fast", "vision"):
+        prof = cfg.get_profile(prof_key)
+        payload_off = LocalLLMClient.build_payload(
+            prof,
+            [{"role": "user", "content": "Hi"}],
+            reasoning_effort="off",
+        )
+        assert "reasoning_effort" not in payload_off
+        assert payload_off["chat_template_kwargs"] == {"enable_thinking": False}
+        assert payload_off["temperature"] == 0.7
+        assert payload_off["top_p"] == 0.8
+        assert payload_off["top_k"] == 20
+        assert payload_off["min_p"] == 0.0
+        assert payload_off["presence_penalty"] == 1.5
+        assert payload_off["repeat_penalty"] == 1.0
+        assert payload_off["max_tokens"] == 2048
+
+        payload_on = LocalLLMClient.build_payload(
+            prof,
+            [{"role": "user", "content": "Hi"}],
+            reasoning_effort="on",
+        )
+        assert "reasoning_effort" not in payload_on
+        assert payload_on["chat_template_kwargs"] == {"enable_thinking": True}
+        assert payload_on["temperature"] == 0.6
+        assert payload_on["top_p"] == 0.95
+        assert payload_on["top_k"] == 20
+        assert payload_on["min_p"] == 0.0
+        assert payload_on["presence_penalty"] == 0.0
+        assert payload_on["repeat_penalty"] == 1.0
+        assert payload_on["max_tokens"] == 8192
+
+        # Cross-mode effort value falls back cleanly to default_thinking ("off")
+        payload_cross = LocalLLMClient.build_payload(
+            prof,
+            [{"role": "user", "content": "Hi"}],
+            reasoning_effort="high",
+        )
+        assert "reasoning_effort" not in payload_cross
+        assert payload_cross["chat_template_kwargs"] == {"enable_thinking": False}
 
     # Legacy primary_deep alias maps to primary + high
     resolved_prof, resolved_eff = cfg.resolve_profile_and_effort("primary_deep")
@@ -218,7 +277,7 @@ async def test_local_llm_client_extracts_think_tags_over_http() -> None:
                 "choices": [
                     {"message": {"content": "<think>Checking time first.</think>It is 2026-12-16."}}
                 ],
-                "usage": {"total_tokens": 20},
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
             },
         )
 
@@ -238,6 +297,10 @@ async def test_local_llm_client_extracts_think_tags_over_http() -> None:
     assert captured["body"]["chat_template_kwargs"] == {"reasoning_effort": "medium"}
     assert resp.content == "It is 2026-12-16."
     assert resp.reasoning_content == "Checking time first."
+    assert resp.prompt_tokens == 12
+    assert resp.completion_tokens == 8
+    assert resp.total_tokens == 20
+    assert resp.usage["total_tokens"] == 20
 
 
 def test_sqlite_migration_adds_tool_trace_json_without_data_loss(tmp_path: Path) -> None:
@@ -324,10 +387,26 @@ def test_prompt_profile_system_tools_and_trace_endpoints(tmp_path: Path) -> None
         assert by_name["primary"]["short_label"] == "GPT-OSS (20B)"
         assert by_name["primary"]["supports_reasoning_effort"] is True
         assert by_name["primary"]["reasoning_efforts"] == ["low", "medium", "high"]
+        assert by_name["primary"]["thinking_mode"] == "effort"
+        assert by_name["primary"]["thinking_options"] == ["low", "medium", "high"]
+        assert by_name["primary"]["default_thinking"] == "medium"
+        assert by_name["primary"]["context_window"] == 32768
         assert by_name["primary"]["hidden_in_selector"] is False
         assert by_name["primary_deep"]["hidden_in_selector"] is True
-        assert by_name["fast"]["short_label"] == "Ling 3.0 Tiny (7.9B)"
+        assert by_name["fast"]["short_label"] == "Qwen 3.5 (4B)"
+        assert by_name["fast"]["thinking_mode"] == "toggle"
+        assert by_name["fast"]["thinking_options"] == ["off", "on"]
+        assert by_name["fast"]["default_thinking"] == "off"
+        assert by_name["fast"]["context_window"] == 32768
+        assert by_name["fast"]["supports_vision"] is True
+        assert by_name["fast"]["supports_tools"] is True
+        assert by_name["vision"]["short_label"] == "Qwen 3.5 (9B)"
+        assert by_name["vision"]["thinking_mode"] == "toggle"
+        assert by_name["vision"]["thinking_options"] == ["off", "on"]
+        assert by_name["vision"]["default_thinking"] == "off"
+        assert by_name["vision"]["context_window"] == 65536
         assert by_name["vision"]["supports_vision"] is True
+        assert by_name["vision"]["supports_tools"] is True
 
         # Prompt settings GET / PUT / validation / reset
         prompts0 = client.get("/settings/prompts")

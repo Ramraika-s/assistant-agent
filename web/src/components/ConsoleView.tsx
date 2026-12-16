@@ -11,7 +11,7 @@ import type {
   ApprovalResponse,
   MessageResponse,
   ModelProfileSummary,
-  ReasoningEffort,
+  ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
   UploadImageRequest,
@@ -32,8 +32,8 @@ interface ConsoleViewProps {
   models: ModelProfileSummary[];
   selectedProfile: string;
   onSelectProfile: (profile: string) => void;
-  reasoningEffort: ReasoningEffort;
-  onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  reasoningEffort: ThinkingLevel;
+  onChangeReasoningEffort: (effort: ThinkingLevel) => void;
   sending: boolean;
   liveReasoning: string | null;
   liveToolTrace: ToolTraceItem[];
@@ -104,6 +104,29 @@ function AttachmentThumbnail({
   );
 }
 
+const THINKING_OPTION_LABELS: Record<ThinkingLevel, string> = {
+  low: "Thinking: Low",
+  medium: "Thinking: Medium",
+  high: "Thinking: High",
+  off: "Thinking: Off",
+  on: "Thinking: On",
+};
+
+function getThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
+  if (!model) {
+    return [];
+  }
+  if (model.thinking_options && model.thinking_options.length > 0) {
+    return model.thinking_options;
+  }
+  if (model.supports_reasoning_effort) {
+    return model.reasoning_efforts && model.reasoning_efforts.length > 0
+      ? model.reasoning_efforts
+      : ["low", "medium", "high"];
+  }
+  return [];
+}
+
 export function ConsoleView({
   activeSessionId,
   messages,
@@ -134,7 +157,10 @@ export function ConsoleView({
 
   const visibleModels = models.filter((m) => !m.hidden_in_selector);
   const activeModel = models.find((m) => m.name === selectedProfile);
-  const supportsReasoning = Boolean(activeModel?.supports_reasoning_effort);
+  const thinkingOptions = getThinkingOptions(activeModel);
+  const resolvedThinkingValue = thinkingOptions.includes(reasoningEffort)
+    ? reasoningEffort
+    : (activeModel?.default_thinking ?? thinkingOptions[0] ?? reasoningEffort);
   const supportsVision = Boolean(activeModel?.supports_vision);
 
   const hasStructuredToolTrace = messages.some(
@@ -495,7 +521,7 @@ export function ConsoleView({
               )}
             </select>
 
-            {supportsReasoning && (
+            {thinkingOptions.length > 0 && (
               <div className="reasoning-control">
                 <label className="sr-only" htmlFor="composer-reasoning-select">
                   Thinking level
@@ -504,13 +530,15 @@ export function ConsoleView({
                   id="composer-reasoning-select"
                   name="composer_reasoning_effort"
                   className="select-input select-compact"
-                  value={reasoningEffort}
-                  onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningEffort)}
+                  value={resolvedThinkingValue}
+                  onChange={(e) => onChangeReasoningEffort(e.target.value as ThinkingLevel)}
                   disabled={sending}
                 >
-                  <option value="low">Thinking: Low</option>
-                  <option value="medium">Thinking: Medium</option>
-                  <option value="high">Thinking: High</option>
+                  {thinkingOptions.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {THINKING_OPTION_LABELS[opt] ?? `Thinking: ${opt}`}
+                    </option>
+                  ))}
                 </select>
               </div>
             )}

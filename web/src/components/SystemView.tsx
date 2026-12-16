@@ -114,11 +114,17 @@ export function SystemView({ client, models }: SystemViewProps) {
                 {m.parameter_size && (
                   <span className="pill pill-neutral">{m.parameter_size}</span>
                 )}
-                {m.supports_tools && <span className="pill pill-ok">Tools</span>}
-                {m.supports_reasoning_effort && (
-                  <span className="pill pill-mcp">
-                    Thinking ({(m.reasoning_efforts ?? []).join("/")})
+                {m.context_window && (
+                  <span className="pill pill-neutral">
+                    {Math.round(m.context_window / 1024)}K ctx
                   </span>
+                )}
+                {m.supports_tools && <span className="pill pill-ok">Tools</span>}
+                {(m.thinking_mode === "effort" || m.supports_reasoning_effort) && (
+                  <span className="pill pill-mcp">Thinking (Low / Med / High)</span>
+                )}
+                {m.thinking_mode === "toggle" && (
+                  <span className="pill pill-mcp">Thinking (Off / On)</span>
                 )}
                 {m.supports_vision && <span className="pill pill-amber">Vision</span>}
                 {m.hidden_in_selector && <span className="pill pill-neutral">Alias</span>}

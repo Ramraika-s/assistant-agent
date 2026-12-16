@@ -180,7 +180,10 @@ def test_http_endpoints_tier0_and_tier1_approval_roundtrip(tmp_path: Path) -> No
 
         assert len(client.get("/sessions").json()) == 1
 
-        chat1 = client.post(f"/sessions/{sid}/chat", json={"content": "Check disk"})
+        chat1 = client.post(
+            f"/sessions/{sid}/chat",
+            json={"content": "Check disk", "reasoning_effort": "off"},
+        )
         assert chat1.status_code == 200
         assert chat1.json()["status"] == "completed"
         assert "99.1 GiB" in chat1.json()["assistant_message"]["content"]

@@ -49,6 +49,10 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
     supports_reasoning_effort: true,
     reasoning_efforts: ["low", "medium", "high"],
     default_reasoning_effort: "medium",
+    thinking_mode: "effort",
+    thinking_options: ["low", "medium", "high"],
+    default_thinking: "medium",
+    context_window: 32768,
     supports_vision: false,
     supports_tools: true,
     hidden_in_selector: false,
@@ -70,6 +74,10 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
     supports_reasoning_effort: true,
     reasoning_efforts: ["low", "medium", "high"],
     default_reasoning_effort: "high",
+    thinking_mode: "effort",
+    thinking_options: ["low", "medium", "high"],
+    default_thinking: "high",
+    context_window: 32768,
     supports_vision: false,
     supports_tools: true,
     hidden_in_selector: true,
@@ -77,21 +85,25 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
   {
     name: "fast",
     model: "fast",
-    temperature: 1.0,
-    top_p: 0.95,
+    temperature: 0.7,
+    top_p: 0.8,
     top_k: 20,
     min_p: 0.0,
     repeat_penalty: 1.0,
-    presence_penalty: 0.0,
+    presence_penalty: 1.5,
     reasoning_effort: null,
     enable_thinking: false,
-    display_name: "Ling 3.0 Tiny",
-    parameter_size: "7.9B",
-    short_label: "Ling 3.0 Tiny (7.9B)",
+    display_name: "Qwen 3.5",
+    parameter_size: "4B",
+    short_label: "Qwen 3.5 (4B)",
     supports_reasoning_effort: false,
     reasoning_efforts: [],
     default_reasoning_effort: null,
-    supports_vision: false,
+    thinking_mode: "toggle",
+    thinking_options: ["off", "on"],
+    default_thinking: "off",
+    context_window: 32768,
+    supports_vision: true,
     supports_tools: true,
     hidden_in_selector: false,
   },
@@ -106,14 +118,18 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
     presence_penalty: 1.5,
     reasoning_effort: null,
     enable_thinking: false,
-    display_name: "Qwen 3.5 Vision",
+    display_name: "Qwen 3.5",
     parameter_size: "9B",
-    short_label: "Qwen 3.5 Vision (9B)",
+    short_label: "Qwen 3.5 (9B)",
     supports_reasoning_effort: false,
     reasoning_efforts: [],
     default_reasoning_effort: null,
+    thinking_mode: "toggle",
+    thinking_options: ["off", "on"],
+    default_thinking: "off",
+    context_window: 65536,
     supports_vision: true,
-    supports_tools: false,
+    supports_tools: true,
     hidden_in_selector: false,
   },
 ];
@@ -147,8 +163,8 @@ describe("Operator Console App", () => {
     expect(select.options).toHaveLength(3);
     expect(Array.from(select.options).map((o) => o.text)).toEqual([
       "GPT-OSS (20B)",
-      "Ling 3.0 Tiny (7.9B)",
-      "Qwen 3.5 Vision (9B)",
+      "Qwen 3.5 (4B)",
+      "Qwen 3.5 (9B)",
     ]);
   });
 
@@ -652,9 +668,14 @@ describe("Operator Console App", () => {
     await user.click(screen.getByRole("button", { name: /Tool Output/i }));
     expect(screen.getByText(/"date": "2026-12-16"/)).toBeInTheDocument();
 
-    // Dynamic Thinking selector visible for primary, hidden for fast/vision
+    // Unified Thinking selector: Low/Medium/High for GPT-OSS (20B)
     const reasoningSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(reasoningSelect).toBeInTheDocument();
+    expect(Array.from(reasoningSelect.options).map((o) => o.text)).toEqual([
+      "Thinking: Low",
+      "Thinking: Medium",
+      "Thinking: High",
+    ]);
     await user.selectOptions(reasoningSelect, "high");
 
     await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Check again{Enter}");
@@ -663,9 +684,27 @@ describe("Operator Console App", () => {
     });
     expect(chatBodies[0].reasoning_effort).toBe("high");
 
-    // Switch to Qwen 3.5 Vision (9B): Thinking selector disappears, Vision Attachment Bar unlocks
+    // Switch to Qwen 3.5 (4B): auto-reconciles to "off", shows Off/On, unlocks Image Attachment Bar
+    await user.selectOptions(screen.getByLabelText("Active model profile"), "fast");
+    const fastThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
+    expect(Array.from(fastThinkingSelect.options).map((o) => o.text)).toEqual([
+      "Thinking: Off",
+      "Thinking: On",
+    ]);
+    expect(fastThinkingSelect.value).toBe("off");
+    expect(screen.getByLabelText("Attach local image path")).toBeInTheDocument();
+    await user.selectOptions(fastThinkingSelect, "on");
+    expect(fastThinkingSelect.value).toBe("on");
+
+    // Switch to Qwen 3.5 (9B): keeps Off/On selector, Image Attachment Bar stays unlocked
     await user.selectOptions(screen.getByLabelText("Active model profile"), "vision");
-    expect(screen.queryByLabelText("Thinking level")).not.toBeInTheDocument();
+    const visionThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
+    expect(Array.from(visionThinkingSelect.options).map((o) => o.text)).toEqual([
+      "Thinking: Off",
+      "Thinking: On",
+    ]);
+    await user.selectOptions(visionThinkingSelect, "off");
+
     const attachInput = screen.getByLabelText("Attach local image path");
     await user.type(attachInput, "runtime/screenshots/shot.png");
     await user.click(screen.getByRole("button", { name: "Attach Path" }));
@@ -688,6 +727,11 @@ describe("Operator Console App", () => {
       expect(chatBodies).toHaveLength(2);
     });
     expect(chatBodies[1].model_profile).toBe("vision");
+    expect(chatBodies[1].reasoning_effort).toBe("off");
     expect(chatBodies[1].attachments).toEqual(["runtime/screenshots/shot.png"]);
+
+    // Switching back to GPT-OSS (20B) auto-reconciles from "off" to "medium"
+    await user.selectOptions(screen.getByLabelText("Active model profile"), "primary");
+    expect((screen.getByLabelText("Thinking level") as HTMLSelectElement).value).toBe("medium");
   });
 });

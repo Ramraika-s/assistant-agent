@@ -1,4 +1,6 @@
 export type ReasoningEffort = "low" | "medium" | "high";
+export type ThinkingMode = "effort" | "toggle" | "none";
+export type ThinkingLevel = "low" | "medium" | "high" | "off" | "on";
 
 export interface HealthResponse {
   status: string;
@@ -27,6 +29,10 @@ export interface ModelProfileSummary {
   supports_reasoning_effort?: boolean;
   reasoning_efforts?: ReasoningEffort[];
   default_reasoning_effort?: ReasoningEffort | null;
+  thinking_mode?: ThinkingMode;
+  thinking_options?: ThinkingLevel[];
+  default_thinking?: ThinkingLevel | null;
+  context_window?: number;
   supports_vision?: boolean;
   supports_tools?: boolean;
   hidden_in_selector?: boolean;
@@ -80,7 +86,7 @@ export interface MessageResponse {
 export interface ChatRequest {
   content: string;
   model_profile?: string | null;
-  reasoning_effort?: ReasoningEffort | null;
+  reasoning_effort?: ThinkingLevel | null;
   attachments?: string[];
 }
 
@@ -185,7 +191,7 @@ export type SessionWsEvent =
       type: "turn_started";
       session_id: string;
       model_profile: string;
-      reasoning_effort?: ReasoningEffort | null;
+      reasoning_effort?: ThinkingLevel | null;
     }
   | {
       type: "reasoning_chunk";

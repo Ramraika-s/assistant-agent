@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
-from assistant_agent.config import DaemonConfig, ModelProfile
+from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
 from assistant_agent.llm import (
     LLMResponse,
     LLMToolCall,
@@ -540,7 +540,7 @@ class AgentOrchestrator:
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None,
-        reasoning_effort: Literal["low", "medium", "high"] | None,
+        reasoning_effort: str | None,
     ) -> LLMResponse:
         sig = inspect.signature(self.llm_client.chat_completion)
         if "reasoning_effort" in sig.parameters:
@@ -608,7 +608,7 @@ class AgentOrchestrator:
         user_content: str,
         *,
         model_profile: str | None = None,
-        reasoning_effort: Literal["low", "medium", "high"] | None = None,
+        reasoning_effort: ThinkingLevel | None = None,
         attachments: list[str] | None = None,
         on_event: EventCallback | None = None,
     ) -> TurnResult:
@@ -688,7 +688,7 @@ class AgentOrchestrator:
                         tool_trace=(),
                     )
 
-        tools_schema = [] if profile.supports_vision else self._list_policy_filtered_tools()
+        tools_schema = self._list_policy_filtered_tools() if profile.supports_tools else []
         turn_memory_context = ""
         if user_profile.get("memory_enabled", True):
             try:

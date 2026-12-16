@@ -12,6 +12,7 @@
 | Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Complete | Tasks 5.1–5.4 verified; bearer auth, DNS-rebinding guard, online SQLite backups, Web UI polish & `scripts/doctor.py` live |
 | Phase 6 | Repo Docs, Modular Prompts, Model Reasoning/Traces & Operator Console Overhaul | Complete | Tasks 6.1–6.4 verified (`README.md`/`docs/runbook.md`, modular prompts, `reasoning_content`/tool traces, hybrid memory, Chat UX overhaul, `Profile`/`System`/`Settings` pages, combined Chrome DevTools audit) |
 | Phase 7 | Operator Maintenance, Prompt Hygiene & Ops Control Plane | Complete | Tasks 7.1–7.2 verified: greeting zero-tool-call prompt fix, uploads-safe runtime maintenance, bearer-protected `/ops/*` backend, and dedicated `Operations` Web UI page |
+| Phase 8 | Qwen 3.5 Multimodal+Tools Upgrade, Unified Thinking Controls & Agent Ergonomics | In Progress | Task 8.1 verified: replaced `Ling 3.0 Tiny` with `Qwen 3.5 (4B)` + `mmproj`, upgraded `Qwen 3.5 (9B)` to 64K multimodal + tools, unified per-model thinking controls, exact token usage capture |
 
 ---
 
@@ -336,3 +337,27 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
   - Stage 2: `systemctl --user restart assistant-agent-daemon.service` -> `active`; `GET /health` -> `llm_reachable: true` (6 MCPs, `60` tools); `GET /` confirmed serving `index-BquHHfyK.js`; live Chrome DevTools audit (`ignoreCache: true`) at `http://127.0.0.1:8787/` passed with `0` console errors and `0` failed network requests (`104/104` succeeded):
     - Verified sidebar order (**Profile**, **System**, **Operations**, **Settings**), unique `id`/`name` on all 4 Operations form controls, `daemon.token: 0600` + live storage sizes, **Checkpoint SQLite WAL** (`1.16 MiB` -> `0 B`), Backup Manager round-trip (`Create Backup Now` `backup_20261216_110527Z` -> `Verified OK (1 DB)` -> 2-step `Delete -> Confirm` reclaimed `248.3 KiB`), Cleanup dry-run preview (`Candidates: 0`, Protected Runtime Paths), **Run Doctor** (all 8 check cards + RAM/VRAM/GTT bars + **Export Diagnostics JSON**), Service Logs switch (`daemon` -> `llm`), and **Run Full-Stack Audit** (`Status: RUNNING` -> `Status: PASSED`, `Exit: 0`, `193.8s`, `Approvals: 0`).
   - `python3 scripts/doctor.py` exited `0` (`overall: WARN` — 7/8 `PASS`, `sqlite_and_backups` `WARN: 0 backups found in runtime/backups/`).
+
+---
+
+## Phase 8 — Qwen 3.5 Multimodal+Tools Upgrade & Agent Ergonomics
+
+### Replace Ling 3.0 Tiny with Qwen 3.5 (4B) + mmproj, Upgrade Qwen 3.5 (9B) to 64K Multimodal + Tools, Unified Thinking Controls & Token Usage Capture (Task 8.1)
+
+- **KV Cache Benchmark (`bf16` vs `q8_0`, Vulkan RADV on AMD Radeon 780M, `GGML_VK_VISIBLE_DEVICES=0`, `./bin/llama-bench -m models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf -ngl 99 -t 8 -fa 1 -p 512 -n 128 -r 1 -v`):**
+  - `q8_0` (`-ctk q8_0 -ctv q8_0`): `pp512 = 348.83 tok/s`, `tg128 = 7.67 tok/s`, zero CPU fallback warnings.
+  - `bf16` (`-ctk bf16 -ctv bf16`): `pp512 = 332.37 tok/s` (`-4.7%`), `tg128 = 7.52 tok/s` (`-2.0%`), zero CPU fallback warnings.
+  - Selected `-ctk bf16 -ctv bf16` for both `fast` (`Qwen 3.5 4B`, `-c 32768`, `ttl: 600`) and `vision` (`Qwen 3.5 9B`, `-c 65536`, `ttl: 300`) in `infra/llama-swap/config.yaml` with `--mmproj`, `--jinja`, `--reasoning auto`, and `--reasoning-format deepseek`.
+- **Daemon & Web UI (`daemon/`, `web/`, `README.md`):**
+  - Extended `ModelProfile` / `ModelProfileSummary` with `thinking_mode`, `thinking_options`, `default_thinking`, and `context_window` (`GPT-OSS (20B)` `32768` `effort` `low|medium|high`, `Qwen 3.5 (4B)` `32768` `toggle` `off|on` + tools + vision, `Qwen 3.5 (9B)` `65536` `toggle` `off|on` + tools + vision; hidden `primary_deep` preserved).
+  - Updated `LocalLLMClient` for per-mode thinking kwargs, Qwen 3.5 non-thinking vs thinking sampling presets, effort `max_tokens` scaling (`2048`/`4096`/`8192`), `vision_completion` forcing `reasoning_effort="off"`, and exact `prompt_tokens`/`completion_tokens`/`total_tokens` capture on `LLMResponse`.
+  - Updated `AgentOrchestrator` to pass `tools` whenever `profile.supports_tools` is `True` (enabling multimodal + MCP/memory tools on both Qwen 3.5 4B & 9B) with zero prior `reasoning_content` history bloat; updated `ChatRequest` and WS validation to accept `low|medium|high|off|on`.
+  - Unified Web UI Thinking selector (`Low`/`Medium`/`High` vs `Off`/`On`) with automatic model-switch reconciliation, Image Attachment Bar unlocked for both Qwen 3.5 4B & 9B, and `SystemView` context-window & thinking pills.
+- **Verification:**
+  - Stage 1: `cd daemon && .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/pytest -v` (`176 passed` across 39 formatted files); `cd web && pnpm typecheck && pnpm test --run && pnpm build` (`5 passed (5)` / `22 passed (22)`, emitted `dist/assets/index-CKyCH-6I.js`).
+  - Stage 2:
+    - `systemctl --user restart assistant-agent-llm.service assistant-agent-daemon.service` -> both `active`; `GET /health` -> `ok` (`llm_reachable: true`, 6 MCPs / `60` tools); `GET /models` -> `GPT-OSS (20B)`, `Qwen 3.5 (4B)`, `Qwen 3.5 (9B)` + hidden `primary_deep`; `GET /` -> `index-CKyCH-6I.js`.
+    - Live `Qwen 3.5 (4B)` (`fast`, `-c 32768`, `GTT 8201.1/24576.0 MiB`): `off` (`39.37s` cold load, `reasoning=None`, `"Four"`), `on` (`20.18s`, `reasoning_chars=226`, `"391"`), MCP `fedora_sys.get_current_time` (`10.11s`), direct blue PNG vision (`9.55s`, `"Blue"`, zero reload).
+    - Live `Qwen 3.5 (9B)` (`vision`, `-c 65536`, `GTT 11826.2/24576.0 MiB`): `off` (`68.86s` swap + 64K ctx load, `reasoning=None`, `"4"`), `on` (`8.49s`, `reasoning_chars=73`, `"391"`), MCP `fedora_sys.get_current_time` (`81.29s`), direct blue PNG vision (`71.67s`, `"Blue"`).
+    - Temp sessions and blue PNG upload deleted cleanly; deleted `models/Ling-3.0-tiny-abliterated-APEX-I-Quality.gguf` (`models/` now `24G`, 6 files).
+    - `python3 scripts/doctor.py` exited `0` (`overall: WARN` — 7/8 `PASS`, `sqlite_and_backups` `WARN: 0 backups found in runtime/backups/`).

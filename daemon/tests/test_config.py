@@ -18,6 +18,7 @@ def test_default_config_and_profiles() -> None:
 
     primary = cfg.get_profile("primary")
     assert primary.model == "primary"
+    assert primary.short_label == "GPT-OSS (20B)"
     assert primary.temperature == 1.0
     assert primary.top_p == 1.0
     assert primary.top_k == 0
@@ -25,24 +26,58 @@ def test_default_config_and_profiles() -> None:
     assert primary.repeat_penalty == 1.0
     assert primary.presence_penalty == 0.0
     assert primary.reasoning_effort == "low"
+    assert primary.thinking_mode == "effort"
+    assert primary.thinking_options == ["low", "medium", "high"]
+    assert primary.default_thinking == "medium"
+    assert primary.context_window == 32768
+    assert primary.supports_tools is True
+    assert primary.supports_vision is False
 
     primary_deep = cfg.get_profile("primary_deep")
     assert primary_deep.model == "primary"
     assert primary_deep.reasoning_effort == "medium"
+    assert primary_deep.default_thinking == "high"
+    assert primary_deep.hidden_in_selector is True
 
     fast = cfg.get_profile("fast")
     assert fast.model == "fast"
-    assert fast.top_p == 0.95
+    assert fast.short_label == "Qwen 3.5 (4B)"
+    assert fast.temperature == 0.7
+    assert fast.top_p == 0.8
     assert fast.top_k == 20
+    assert fast.presence_penalty == 1.5
     assert fast.enable_thinking is False
+    assert fast.thinking_mode == "toggle"
+    assert fast.thinking_options == ["off", "on"]
+    assert fast.default_thinking == "off"
+    assert fast.context_window == 32768
+    assert fast.supports_tools is True
+    assert fast.supports_vision is True
 
     vision = cfg.get_profile("vision")
     assert vision.model == "vision"
+    assert vision.short_label == "Qwen 3.5 (9B)"
     assert vision.temperature == 0.7
     assert vision.top_p == 0.8
     assert vision.top_k == 20
     assert vision.presence_penalty == 1.5
     assert vision.enable_thinking is False
+    assert vision.thinking_mode == "toggle"
+    assert vision.thinking_options == ["off", "on"]
+    assert vision.default_thinking == "off"
+    assert vision.context_window == 65536
+    assert vision.supports_tools is True
+    assert vision.supports_vision is True
+
+    # Profile/thinking resolution reconciles cross-mode values cleanly
+    _, eff_fast_default = cfg.resolve_profile_and_effort(
+        "fast", None, user_default_reasoning_effort="medium"
+    )
+    assert eff_fast_default == "off"
+    _, eff_fast_on = cfg.resolve_profile_and_effort("fast", "on")
+    assert eff_fast_on == "on"
+    _, eff_vision_cross = cfg.resolve_profile_and_effort("vision", "high")
+    assert eff_vision_cross == "off"
 
 
 def test_accepts_loopback_hosts_and_urls() -> None:

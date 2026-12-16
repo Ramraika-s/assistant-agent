@@ -706,3 +706,81 @@ async def test_orchestrator_memory_tools_dlp_and_context_injection(tmp_path: Pat
         assert total_after == 0
         audits = db.list_audit_events(session_id=session.id)
         assert {a.tool_name for a in audits} == {"memory.save", "memory.forget"}
+
+
+@pytest.mark.anyio
+async def test_multimodal_tools_and_zero_reasoning_history_bloat(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    shots = repo / "runtime" / "screenshots"
+    shots.mkdir(parents=True)
+    shot_png = shots / "ui.png"
+    shot_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    cfg = DaemonConfig(db_path=tmp_path / "mm_tools.db")
+    llm = FakeLLMClient(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content="SECRET_PRIOR_THINKING_STEP_1",
+                tool_calls=(
+                    LLMToolCall(
+                        id="c_disk",
+                        name="fedora_sys__disk_usage",
+                        arguments_raw='{"path": "/"}',
+                    ),
+                ),
+                model="fast",
+                usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            ),
+            LLMResponse(
+                content="Disk has 120.5 GiB free and the screenshot looks fine.",
+                reasoning_content="SECRET_PRIOR_THINKING_STEP_2",
+                tool_calls=(),
+                model="fast",
+                usage={"prompt_tokens": 150, "completion_tokens": 25, "total_tokens": 175},
+            ),
+            LLMResponse(
+                content="Follow-up answer without old thinking.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="fast",
+                usage={"prompt_tokens": 180, "completion_tokens": 15, "total_tokens": 195},
+            ),
+        ]
+    )
+    hub = FakeMCPHub()
+    policy = PolicyEngine(home_dir=tmp_path, repo_root=repo)
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("Qwen3.5 4B Multimodal + Tools", model_profile="fast")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=policy,
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+            enable_auto_summarize=False,
+        )
+        t1 = await orch.run_turn(
+            session.id,
+            "Inspect this image and check disk usage",
+            model_profile="fast",
+            reasoning_effort="on",
+            attachments=[str(shot_png)],
+        )
+        assert t1.status == "completed"
+        assert llm.calls[0]["profile"] == "fast"
+        assert llm.calls[0]["reasoning_effort"] == "on"
+        assert llm.calls[0]["tools"] is not None
+        assert isinstance(llm.calls[0]["messages"][-1]["content"], list)
+        assert llm.calls[0]["messages"][-1]["content"][1]["type"] == "image_url"
+
+        # Follow-up turn must NEVER include prior reasoning_content in history
+        t2 = await orch.run_turn(session.id, "Summarize that again", model_profile="fast")
+        assert t2.status == "completed"
+        assert llm.calls[2]["reasoning_effort"] == "off"
+        serialized_history = json.dumps(llm.calls[2]["messages"])
+        assert "SECRET_PRIOR_THINKING_STEP_1" not in serialized_history
+        assert "SECRET_PRIOR_THINKING_STEP_2" not in serialized_history
+        for msg in llm.calls[2]["messages"]:
+            assert "reasoning_content" not in msg
