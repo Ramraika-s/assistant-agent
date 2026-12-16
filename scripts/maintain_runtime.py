@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -29,6 +30,19 @@ PROTECTED_NAMES: frozenset[str] = frozenset(
     }
 )
 SAFE_CLEANUP_WORKSPACE_STATUSES: frozenset[str] = frozenset({"discarded", "restored"})
+BACKUP_NAME_RE = re.compile(r"^backup_\d{8}_\d{6}Z$")
+
+
+def validate_backup_name(backup_name: str) -> str:
+    """Strictly validate a backup directory name (no path traversal or extra suffixes)."""
+    if (
+        not isinstance(backup_name, str)
+        or BACKUP_NAME_RE.fullmatch(backup_name) is None
+    ):
+        raise ValueError(
+            f"Invalid backup name {backup_name!r}; expected format backup_YYYYMMDD_HHMMSSZ"
+        )
+    return backup_name
 
 
 def _sha256_file(path: Path) -> str:
@@ -309,8 +323,164 @@ def cmd_verify(runtime_dir: Path, backup_dir: Path | None) -> dict[str, Any]:
     }
 
 
-def _collect_cleanup_targets(runtime_dir: Path, cutoff: float) -> list[dict[str, Any]]:
+def list_backups(runtime_dir: Path) -> list[dict[str, Any]]:
+    """List all backup_* directories (newest first) with manifest metadata and size."""
+    backups_root = runtime_dir / "backups"
+    results: list[dict[str, Any]] = []
+    for bdir in _list_backup_dirs(backups_root):
+        manifest_path = bdir / "manifest.json"
+        created_at_utc: str | None = None
+        databases: list[dict[str, Any]] = []
+        manifest_valid = False
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                manifest = None
+            if isinstance(manifest, dict):
+                raw_created = manifest.get("created_at_utc")
+                if isinstance(raw_created, str):
+                    created_at_utc = raw_created
+                entries = manifest.get("databases")
+                if isinstance(entries, list) and entries:
+                    all_entries_valid = True
+                    normalized: list[dict[str, Any]] = []
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            all_entries_valid = False
+                            break
+                        filename = entry.get("filename")
+                        expected_sha = entry.get("sha256")
+                        size_bytes = entry.get("size_bytes")
+                        if (
+                            not isinstance(filename, str)
+                            or not filename
+                            or Path(filename).name != filename
+                            or filename in {".", ".."}
+                            or not isinstance(expected_sha, str)
+                            or not expected_sha
+                            or not isinstance(size_bytes, int)
+                            or isinstance(size_bytes, bool)
+                            or not (bdir / filename).is_file()
+                        ):
+                            all_entries_valid = False
+                            break
+                        normalized.append(
+                            {
+                                "filename": filename,
+                                "size_bytes": size_bytes,
+                                "sha256": expected_sha,
+                                "integrity_check": entry.get("integrity_check"),
+                            }
+                        )
+                    if all_entries_valid:
+                        databases = normalized
+                        manifest_valid = True
+
+        total_size_bytes = _dir_summary(bdir)["size_bytes"]
+        results.append(
+            {
+                "name": bdir.name,
+                "path": str(bdir),
+                "created_at_utc": created_at_utc,
+                "total_size_bytes": total_size_bytes,
+                "databases": databases,
+                "manifest_valid": manifest_valid,
+            }
+        )
+    return results
+
+
+def cmd_list_backups(runtime_dir: Path) -> dict[str, Any]:
+    backups = list_backups(runtime_dir)
+    return {
+        "ok": True,
+        "count": len(backups),
+        "backups": backups,
+    }
+
+
+def delete_backup(runtime_dir: Path, backup_name: str) -> dict[str, Any]:
+    """Safely validate and delete a named backup directory inside runtime/backups."""
+    validate_backup_name(backup_name)
+    backups_dir = (runtime_dir / "backups").resolve(strict=False)
+    raw_target = backups_dir / backup_name
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to delete symlink backup target: {backup_name!r}")
+    target = raw_target.resolve(strict=False)
+    if target.parent != backups_dir:
+        raise ValueError(f"Invalid backup target path for {backup_name!r}")
+    if not target.is_dir():
+        raise FileNotFoundError(f"Backup directory not found: {backup_name}")
+
+    reclaimed_bytes = _dir_summary(target)["size_bytes"]
+    shutil.rmtree(target)
+    remaining_backups = [p.name for p in _list_backup_dirs(backups_dir)]
+    return {
+        "ok": True,
+        "deleted": True,
+        "name": backup_name,
+        "reclaimed_bytes": reclaimed_bytes,
+        "remaining_backups": remaining_backups,
+    }
+
+
+def _find_referenced_uploads(runtime_dir: Path) -> tuple[set[str], set[str]]:
+    """Inspect runtime/assistant_agent.db read-only for uploads referenced in messages."""
+    referenced_basenames: set[str] = set()
+    referenced_resolved_paths: set[str] = set()
+    db_path = runtime_dir / "assistant_agent.db"
+    if not db_path.is_file():
+        return referenced_basenames, referenced_resolved_paths
+
+    uri = f"{db_path.resolve(strict=False).as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(messages);").fetchall()
+            if len(row) > 1
+        }
+        if "attachments_json" not in cols:
+            return referenced_basenames, referenced_resolved_paths
+        rows = conn.execute(
+            "SELECT attachments_json FROM messages "
+            "WHERE attachments_json IS NOT NULL AND attachments_json != ''"
+        ).fetchall()
+        for (raw_json,) in rows:
+            try:
+                parsed = json.loads(raw_json)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            for item in parsed:
+                if not isinstance(item, str):
+                    continue
+                cleaned = item.strip()
+                if not cleaned:
+                    continue
+                att_path = Path(cleaned)
+                referenced_basenames.add(att_path.name)
+                if att_path.is_absolute():
+                    referenced_resolved_paths.add(str(att_path.resolve(strict=False)))
+                else:
+                    referenced_resolved_paths.add(
+                        str((runtime_dir.parent / att_path).resolve(strict=False))
+                    )
+                    referenced_resolved_paths.add(
+                        str((runtime_dir / att_path).resolve(strict=False))
+                    )
+    finally:
+        conn.close()
+    return referenced_basenames, referenced_resolved_paths
+
+
+def _collect_cleanup_targets(
+    runtime_dir: Path, cutoff: float
+) -> tuple[list[dict[str, Any]], int]:
     targets: list[dict[str, Any]] = []
+    skipped_referenced_uploads = 0
 
     screenshots_dir = runtime_dir / "screenshots"
     if screenshots_dir.is_dir() and not screenshots_dir.is_symlink():
@@ -328,6 +498,8 @@ def _collect_cleanup_targets(runtime_dir: Path, cutoff: float) -> list[dict[str,
                         "category": "screenshot",
                         "path": entry,
                         "size_bytes": st.st_size,
+                        "mtime": st.st_mtime,
+                        "kind": "file",
                     }
                 )
 
@@ -343,6 +515,8 @@ def _collect_cleanup_targets(runtime_dir: Path, cutoff: float) -> list[dict[str,
                         "category": "browser_artifact",
                         "path": entry,
                         "size_bytes": size_bytes,
+                        "mtime": latest_mtime,
+                        "kind": "dir" if entry.is_dir() else "file",
                     }
                 )
 
@@ -363,17 +537,42 @@ def _collect_cleanup_targets(runtime_dir: Path, cutoff: float) -> list[dict[str,
             status = manifest.get("status")
             if status not in SAFE_CLEANUP_WORKSPACE_STATUSES:
                 continue
-            if manifest_path.stat().st_mtime < cutoff:
+            manifest_mtime = manifest_path.stat().st_mtime
+            if manifest_mtime < cutoff:
                 size_bytes, _ = _tree_size_and_latest_mtime(job_dir)
                 targets.append(
                     {
                         "category": f"workspace_{status}",
                         "path": job_dir,
                         "size_bytes": size_bytes,
+                        "mtime": manifest_mtime,
+                        "kind": "dir",
                     }
                 )
 
-    return targets
+    uploads_dir = runtime_dir / "uploads"
+    if uploads_dir.is_dir() and not uploads_dir.is_symlink():
+        ref_names, ref_paths = _find_referenced_uploads(runtime_dir)
+        for entry in sorted(uploads_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            st = entry.stat()
+            if st.st_mtime < cutoff:
+                resolved_entry = str(entry.resolve(strict=False))
+                if entry.name in ref_names or resolved_entry in ref_paths:
+                    skipped_referenced_uploads += 1
+                    continue
+                targets.append(
+                    {
+                        "category": "upload",
+                        "path": entry,
+                        "size_bytes": st.st_size,
+                        "mtime": st.st_mtime,
+                        "kind": "file",
+                    }
+                )
+
+    return targets, skipped_referenced_uploads
 
 
 def _assert_safe_delete_target(runtime_dir: Path, target: Path) -> None:
@@ -387,7 +586,7 @@ def _assert_safe_delete_target(runtime_dir: Path, target: Path) -> None:
     if not rel_parts or rel_parts[0] in PROTECTED_NAMES:
         raise RuntimeError(f"Refusing to delete protected runtime path: {target}")
     if (
-        rel_parts[0] not in {"screenshots", "browser-artifacts", "workspace"}
+        rel_parts[0] not in {"screenshots", "browser-artifacts", "workspace", "uploads"}
         or len(rel_parts) < 2
     ):
         raise RuntimeError(f"Refusing to delete non-ephemeral path: {target}")
@@ -397,10 +596,13 @@ def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
     if days < 0:
         raise ValueError("--days must be non-negative")
 
-    cutoff = time.time() - (days * 86400.0)
-    targets = _collect_cleanup_targets(runtime_dir, cutoff)
+    now = time.time()
+    cutoff = now - (days * 86400.0)
+    resolved_runtime = runtime_dir.resolve(strict=False)
+    targets, skipped_referenced_uploads = _collect_cleanup_targets(runtime_dir, cutoff)
     reclaimed_bytes = 0
     items: list[dict[str, Any]] = []
+    summary_by_category: dict[str, dict[str, int]] = {}
 
     for item in targets:
         target: Path = item["path"]
@@ -410,12 +612,28 @@ def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
                 shutil.rmtree(target)
             elif target.exists():
                 target.unlink()
-        reclaimed_bytes += int(item["size_bytes"])
+        size_bytes = int(item["size_bytes"])
+        category = str(item["category"])
+        reclaimed_bytes += size_bytes
+
+        cat_summary = summary_by_category.setdefault(
+            category, {"count": 0, "size_bytes": 0}
+        )
+        cat_summary["count"] += 1
+        cat_summary["size_bytes"] += size_bytes
+
+        relative_path = (
+            target.resolve(strict=False).relative_to(resolved_runtime).as_posix()
+        )
+        age_days = round(max(0.0, (now - float(item["mtime"])) / 86400.0), 2)
         items.append(
             {
-                "category": item["category"],
+                "category": category,
                 "path": str(target),
-                "size_bytes": item["size_bytes"],
+                "relative_path": relative_path,
+                "size_bytes": size_bytes,
+                "age_days": age_days,
+                "kind": item["kind"],
                 "deleted": apply,
             }
         )
@@ -427,6 +645,9 @@ def cmd_cleanup(runtime_dir: Path, days: float, apply: bool) -> dict[str, Any]:
         "count": len(items),
         "reclaimed_bytes": reclaimed_bytes,
         "items": items,
+        "summary_by_category": summary_by_category,
+        "protected_paths": sorted(PROTECTED_NAMES | set(CANDIDATE_DBS) | {"backups"}),
+        "skipped_referenced_uploads": skipped_referenced_uploads,
         "db_stats": _db_stats(runtime_dir),
     }
 
@@ -459,6 +680,7 @@ def cmd_status(runtime_dir: Path) -> dict[str, Any]:
         "directories": {
             "backups": _dir_summary(backups_root),
             "screenshots": _dir_summary(runtime_dir / "screenshots"),
+            "uploads": _dir_summary(runtime_dir / "uploads"),
             "workspace": _dir_summary(runtime_dir / "workspace"),
             "browser-artifacts": _dir_summary(runtime_dir / "browser-artifacts"),
             "browser-profile": _dir_summary(runtime_dir / "browser-profile"),
@@ -547,6 +769,30 @@ def _build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
+
+    p_list_backups = sub.add_parser(
+        "list-backups", help="List available backup_* directories and metadata."
+    )
+    p_list_backups.add_argument(
+        "--runtime-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+
+    p_delete_backup = sub.add_parser(
+        "delete-backup", help="Safely delete a named backup_* directory."
+    )
+    p_delete_backup.add_argument(
+        "--runtime-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    p_delete_backup.add_argument(
+        "backup_name",
+        help="Exact backup directory name (backup_YYYYMMDD_HHMMSSZ).",
+    )
     return parser
 
 
@@ -566,6 +812,10 @@ def main(argv: list[str] | None = None) -> int:
             result = cmd_cleanup(runtime_dir, days=args.days, apply=args.apply)
         elif args.command == "status":
             result = cmd_status(runtime_dir)
+        elif args.command == "list-backups":
+            result = cmd_list_backups(runtime_dir)
+        elif args.command == "delete-backup":
+            result = delete_backup(runtime_dir, args.backup_name)
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2

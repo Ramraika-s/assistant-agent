@@ -314,3 +314,110 @@ def test_status_handles_empty_and_populated_runtime_dir(
     assert s_out["databases"]["assistant_agent.db"]["exists"] is True
     assert s_out["backups"]["count"] == 1
     assert s_out["backups"]["latest_backup"].startswith("backup_")
+    assert "uploads" in s_out["directories"]
+
+
+def test_list_and_delete_backups_valid_and_traversal_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True)
+    token_path = runtime_dir / "daemon.token"
+    token_path.write_text("keep-me-secret\n", encoding="utf-8")
+    conn = _create_wal_db(runtime_dir / "assistant_agent.db", "items", [(1, "ok")])
+    conn.close()
+
+    b_rc, b_out, b_err = _run_cli(capsys, ["--runtime-dir", str(runtime_dir), "backup"])
+    assert b_rc == 0, b_err
+    backup_name = Path(b_out["backup_dir"]).name
+
+    l_rc, l_out, l_err = _run_cli(capsys, ["--runtime-dir", str(runtime_dir), "list-backups"])
+    assert l_rc == 0, l_err
+    assert l_out["count"] == 1
+    entry = l_out["backups"][0]
+    assert entry["name"] == backup_name
+    assert entry["manifest_valid"] is True
+    assert entry["total_size_bytes"] > 0
+    assert entry["databases"][0]["filename"] == "assistant_agent.db"
+
+    mod = _load_maintain_runtime()
+    for bad_name in ("../daemon.token", "backup_bad", f"{backup_name}_extra", "backups"):
+        with pytest.raises(ValueError):
+            mod.delete_backup(runtime_dir, bad_name)
+        bad_rc, _, bad_err = _run_cli(
+            capsys, ["--runtime-dir", str(runtime_dir), "delete-backup", bad_name]
+        )
+        assert bad_rc != 0
+        assert bad_err.strip()
+    assert token_path.exists()
+
+    d_rc, d_out, d_err = _run_cli(
+        capsys, ["--runtime-dir", str(runtime_dir), "delete-backup", backup_name]
+    )
+    assert d_rc == 0, d_err
+    assert d_out["deleted"] is True
+    assert d_out["name"] == backup_name
+    assert d_out["reclaimed_bytes"] > 0
+    assert d_out["remaining_backups"] == []
+    assert not (runtime_dir / "backups" / backup_name).exists()
+
+
+def test_cleanup_uploads_preserves_referenced_and_prunes_unreferenced(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from assistant_agent.storage import Database
+
+    runtime_dir = tmp_path / "runtime"
+    uploads_dir = runtime_dir / "uploads"
+    uploads_dir.mkdir(parents=True)
+
+    with Database(runtime_dir / "assistant_agent.db") as db:
+        sess = db.create_session("Upload Test")
+        db.add_message(
+            sess.id,
+            "user",
+            "Check this image",
+            attachments=["runtime/uploads/referenced.png"],
+        )
+
+    now = time.time()
+    old_mtime = now - (10 * 86400)
+    new_mtime = now - (1 * 86400)
+
+    def _make_upload(name: str, mtime: float) -> Path:
+        p = uploads_dir / name
+        p.write_bytes(b"png-bytes-" + name.encode("utf-8"))
+        os.utime(p, (mtime, mtime))
+        return p
+
+    referenced = _make_upload("referenced.png", old_mtime)
+    orphan = _make_upload("orphan.png", old_mtime)
+    recent = _make_upload("recent.png", new_mtime)
+
+    dry_rc, dry_out, dry_err = _run_cli(
+        capsys, ["--runtime-dir", str(runtime_dir), "cleanup", "--days", "7"]
+    )
+    assert dry_rc == 0, dry_err
+    assert dry_out["dry_run"] is True
+    assert dry_out["skipped_referenced_uploads"] == 1
+    assert dry_out["count"] == 1
+    assert dry_out["items"][0]["relative_path"] == "uploads/orphan.png"
+    assert dry_out["items"][0]["category"] == "upload"
+    assert dry_out["items"][0]["kind"] == "file"
+    assert dry_out["items"][0]["age_days"] >= 9.9
+    assert dry_out["summary_by_category"]["upload"]["count"] == 1
+    assert "daemon.token" in dry_out["protected_paths"]
+    assert referenced.exists() and orphan.exists() and recent.exists()
+
+    apply_rc, apply_out, apply_err = _run_cli(
+        capsys, ["--runtime-dir", str(runtime_dir), "cleanup", "--days", "7", "--apply"]
+    )
+    assert apply_rc == 0, apply_err
+    assert apply_out["dry_run"] is False
+    assert apply_out["skipped_referenced_uploads"] == 1
+    assert apply_out["count"] == 1
+    assert not orphan.exists()
+    assert referenced.exists()
+    assert recent.exists()

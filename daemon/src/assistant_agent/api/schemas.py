@@ -358,3 +358,142 @@ class UploadImageResponse(BaseModel):
     mime_type: Literal["image/png", "image/jpeg", "image/webp"]
     size_bytes: int
     url: str
+
+
+class BackupDbInfo(BaseModel):
+    filename: str
+    size_bytes: int
+    sha256: str
+    integrity_check: str | None = None
+
+
+class BackupItemResponse(BaseModel):
+    name: str
+    path: str
+    created_at_utc: str | None = None
+    total_size_bytes: int
+    databases: list[BackupDbInfo] = Field(default_factory=list)
+    manifest_valid: bool
+
+
+class BackupListResponse(BaseModel):
+    ok: bool = True
+    count: int
+    backups: list[BackupItemResponse]
+
+
+class CreateBackupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    keep: int = Field(default=7, ge=1, le=50)
+
+
+class CreateBackupResponse(BaseModel):
+    ok: bool
+    backup_dir: str
+    created_at_utc: str
+    databases: list[BackupDbInfo]
+    kept_backups: list[str]
+    pruned_backups: list[str]
+
+
+class VerifyBackupResponse(BaseModel):
+    ok: bool
+    backup_name: str
+    backup_dir: str
+    created_at_utc: str | None = None
+    verified_databases: list[BackupDbInfo] = Field(default_factory=list)
+    error: str | None = None
+
+
+class DeleteBackupResponse(BaseModel):
+    ok: bool
+    deleted: bool
+    name: str
+    reclaimed_bytes: int
+    remaining_backups: list[str]
+
+
+class CleanupItemResponse(BaseModel):
+    category: str
+    path: str
+    relative_path: str
+    size_bytes: int
+    age_days: float
+    kind: Literal["file", "dir"]
+    deleted: bool
+
+
+class CleanupCategorySummary(BaseModel):
+    count: int
+    size_bytes: int
+
+
+class CleanupApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    days: int = Field(default=7, ge=0, le=365)
+
+
+class CleanupResponse(BaseModel):
+    ok: bool
+    dry_run: bool
+    days: float
+    count: int
+    reclaimed_bytes: int
+    items: list[CleanupItemResponse]
+    summary_by_category: dict[str, CleanupCategorySummary] = Field(default_factory=dict)
+    protected_paths: list[str] = Field(default_factory=list)
+    skipped_referenced_uploads: int = 0
+    db_stats: dict[str, Any] = Field(default_factory=dict)
+
+
+class SqliteCheckpointResponse(BaseModel):
+    ok: bool
+    busy: int
+    log_frames: int
+    checkpointed_frames: int
+    wal_bytes_before: int
+    wal_bytes_after: int
+
+
+class ServiceLogsResponse(BaseModel):
+    service: str
+    unit: str
+    lines: int
+    log_text: str
+
+
+class DoctorCheckItem(BaseModel):
+    name: str
+    status: Literal["pass", "warn", "fail"]
+    summary: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class OpsDoctorResponse(BaseModel):
+    overall_status: Literal["pass", "warn", "fail"]
+    timestamp_utc: str
+    runtime_dir: str
+    checks: list[DoctorCheckItem]
+
+
+class OpsStatusResponse(BaseModel):
+    ok: bool = True
+    runtime_dir: str
+    databases: dict[str, Any]
+    directories: dict[str, Any]
+    backups_summary: dict[str, Any]
+    backups: list[BackupItemResponse]
+    daemon_token: dict[str, Any]
+    audit_running: bool
+
+
+class AuditJobResponse(BaseModel):
+    status: Literal["idle", "running", "passed", "failed"]
+    job_id: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    duration_ms: int | None = None
+    exit_code: int | None = None
+    output_lines: list[str] = Field(default_factory=list)

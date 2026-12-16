@@ -7,10 +7,11 @@ import binascii
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +43,7 @@ from assistant_agent.memory import (
     MemorySecretRejectedError,
     MemoryValidationError,
 )
+from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState, OpsService
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import (
@@ -65,10 +67,17 @@ from .auth import (
 from .schemas import (
     ApprovalResponse,
     AuditEventResponse,
+    AuditJobResponse,
+    BackupListResponse,
     ChatRequest,
     ChatResponse,
+    CleanupApplyRequest,
+    CleanupResponse,
+    CreateBackupRequest,
+    CreateBackupResponse,
     CreateMemoryRequest,
     CreateSessionRequest,
+    DeleteBackupResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
     HealthResponse,
@@ -76,13 +85,17 @@ from .schemas import (
     MemoryListResponse,
     MessageResponse,
     ModelProfileSummary,
+    OpsDoctorResponse,
+    OpsStatusResponse,
     PromptSectionResponse,
     PromptSettingsResponse,
     RenameSessionRequest,
     ResetPromptSettingsRequest,
     ResolveApprovalRequest,
     ResolveApprovalResponse,
+    ServiceLogsResponse,
     SessionResponse,
+    SqliteCheckpointResponse,
     SummarizeSessionResponse,
     SystemToolItem,
     SystemToolServerGroup,
@@ -95,6 +108,7 @@ from .schemas import (
     UploadImageRequest,
     UploadImageResponse,
     UserProfileResponse,
+    VerifyBackupResponse,
     VisionInspectRequest,
     VisionInspectResponse,
 )
@@ -110,6 +124,7 @@ class AppState:
     vision_inspector: VisionInspector
     memory_manager: MemoryManager
     orchestrator: AgentOrchestrator
+    ops_service: OpsService
     api_token: str
 
 
@@ -267,6 +282,7 @@ def create_app(
     mcp_hub: MCPHub | None = None,
     policy: PolicyEngine | None = None,
     vision_inspector: VisionInspector | None = None,
+    ops_service: OpsService | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -299,13 +315,29 @@ def create_app(
         )
     )
 
+    resolved_db_path = (
+        cfg.db_path if cfg.db_path.is_absolute() else (resolved_root / cfg.db_path)
+    ).resolve(strict=False)
+    resolved_token_file = (
+        cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
+    ).resolve(strict=False)
+    resolved_ops = (
+        ops_service
+        if ops_service is not None
+        else OpsService(
+            repo_root=resolved_root,
+            runtime_dir=resolved_db_path.parent,
+            db_path=resolved_db_path,
+            token_path=resolved_token_file,
+            api_token=resolved_token,
+        )
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(cfg.db_path)
         await resolved_hub.start()
-        token_file = (
-            cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
-        )
+        token_file = resolved_token_file
         memory_manager = MemoryManager(
             db=db,
             llm_client=resolved_llm,
@@ -331,11 +363,13 @@ def create_app(
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
             orchestrator=orchestrator,
+            ops_service=resolved_ops,
             api_token=resolved_token,
         )
         try:
             yield
         finally:
+            await resolved_ops.aclose()
             if owns_hub:
                 await resolved_hub.stop()
             if owns_llm:
@@ -1060,6 +1094,237 @@ def create_app(
             target.suffix.lower(), "application/octet-stream"
         )
         return Response(content=target.read_bytes(), media_type=mime_type)
+
+    @app.get(
+        "/ops/status",
+        response_model=OpsStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_ops_status() -> OpsStatusResponse:
+        return OpsStatusResponse(**(await _state().ops_service.get_status()))
+
+    @app.post(
+        "/ops/doctor",
+        response_model=OpsDoctorResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def run_ops_doctor() -> OpsDoctorResponse:
+        return OpsDoctorResponse(**(await _state().ops_service.run_doctor()))
+
+    @app.get(
+        "/ops/backups",
+        response_model=BackupListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_ops_backups() -> BackupListResponse:
+        backups = await _state().ops_service.list_backups()
+        return BackupListResponse(count=len(backups), backups=backups)
+
+    @app.post(
+        "/ops/backups",
+        response_model=CreateBackupResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_ops_backup(
+        req: CreateBackupRequest | None = None,
+    ) -> CreateBackupResponse:
+        st = _state()
+        keep = req.keep if req is not None else 7
+        t0 = time.monotonic()
+        try:
+            res = await st.ops_service.create_backup(keep=keep)
+        except (FileNotFoundError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="ops.backup_create",
+            arguments={"keep": keep},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "backup_dir": Path(res["backup_dir"]).name,
+                    "kept_backups": len(res.get("kept_backups") or []),
+                    "pruned_backups": len(res.get("pruned_backups") or []),
+                }
+            ),
+            duration_ms=elapsed_ms,
+        )
+        return CreateBackupResponse(**res)
+
+    @app.post(
+        "/ops/backups/{backup_name}/verify",
+        response_model=VerifyBackupResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def verify_ops_backup(backup_name: str) -> VerifyBackupResponse:
+        try:
+            res = await _state().ops_service.verify_backup(backup_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return VerifyBackupResponse(**res)
+
+    @app.delete(
+        "/ops/backups/{backup_name}",
+        response_model=DeleteBackupResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_ops_backup(backup_name: str) -> DeleteBackupResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            res = await st.ops_service.delete_backup(backup_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="ops.backup_delete",
+            arguments={"backup_name": backup_name},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "deleted": True,
+                    "name": res["name"],
+                    "reclaimed_bytes": res["reclaimed_bytes"],
+                }
+            ),
+            duration_ms=elapsed_ms,
+        )
+        return DeleteBackupResponse(**res)
+
+    @app.get(
+        "/ops/cleanup/preview",
+        response_model=CleanupResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def preview_ops_cleanup(
+        days: int = Query(default=7, ge=0, le=365),
+    ) -> CleanupResponse:
+        res = await _state().ops_service.preview_cleanup(days=days)
+        return CleanupResponse(**res)
+
+    @app.post(
+        "/ops/cleanup/apply",
+        response_model=CleanupResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def apply_ops_cleanup(
+        req: CleanupApplyRequest | None = None,
+    ) -> CleanupResponse:
+        st = _state()
+        days = req.days if req is not None else 7
+        t0 = time.monotonic()
+        res = await st.ops_service.apply_cleanup(days=days)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="ops.cleanup_apply",
+            arguments={"days": days},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "count": res["count"],
+                    "reclaimed_bytes": res["reclaimed_bytes"],
+                    "skipped_referenced_uploads": res["skipped_referenced_uploads"],
+                }
+            ),
+            duration_ms=elapsed_ms,
+        )
+        return CleanupResponse(**res)
+
+    @app.post(
+        "/ops/sqlite/checkpoint",
+        response_model=SqliteCheckpointResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def checkpoint_ops_sqlite() -> SqliteCheckpointResponse:
+        st = _state()
+        t0 = time.monotonic()
+        res = await st.ops_service.checkpoint_sqlite()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="ops.sqlite_checkpoint",
+            arguments={},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(res),
+            duration_ms=elapsed_ms,
+        )
+        return SqliteCheckpointResponse(**res)
+
+    @app.get(
+        "/ops/logs/{service}",
+        response_model=ServiceLogsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_ops_logs(
+        service: str,
+        lines: int = Query(default=80),
+    ) -> ServiceLogsResponse:
+        try:
+            res = await _state().ops_service.get_service_logs(service, lines=lines)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ServiceLogsResponse(**res)
+
+    @app.post(
+        "/ops/audit/run",
+        response_model=AuditJobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def run_ops_audit() -> AuditJobResponse:
+        st = _state()
+
+        def _record_audit_outcome(state: AuditJobState) -> None:
+            with suppress(sqlite3.Error):
+                st.db.record_audit_event(
+                    session_id=None,
+                    tool_name="ops.audit_run",
+                    arguments={"job_id": state.job_id},
+                    policy_tier="tier_0_read_only",
+                    decision="auto_allow",
+                    approval_status="auto_allowed",
+                    result_summary=json.dumps(
+                        {
+                            "status": state.status,
+                            "exit_code": state.exit_code,
+                            "job_id": state.job_id,
+                        }
+                    ),
+                    duration_ms=state.duration_ms,
+                )
+
+        try:
+            res = await st.ops_service.start_audit(on_complete=_record_audit_outcome)
+        except AuditAlreadyRunningError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return AuditJobResponse(**res)
+
+    @app.get(
+        "/ops/audit/status",
+        response_model=AuditJobResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_ops_audit_status() -> AuditJobResponse:
+        return AuditJobResponse(**_state().ops_service.get_audit_status())
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
