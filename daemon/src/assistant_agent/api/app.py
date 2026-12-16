@@ -9,11 +9,13 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
-from assistant_agent.mcp import MCPHub, default_server_specs
+from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root
 from assistant_agent.policy import PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 
@@ -74,6 +76,7 @@ def create_app(
     *,
     config: DaemonConfig | None = None,
     repo_root: Path | None = None,
+    static_dir: Path | None = None,
     llm_client: LocalLLMClient | None = None,
     mcp_hub: MCPHub | None = None,
     policy: PolicyEngine | None = None,
@@ -378,5 +381,17 @@ def create_app(
                     )
         except WebSocketDisconnect:
             return
+
+    resolved_root = repo_root if repo_root is not None else find_repo_root()
+    resolved_static_dir = static_dir if static_dir is not None else resolved_root / "web" / "dist"
+    index_file = resolved_static_dir / "index.html"
+    if index_file.is_file():
+        assets_dir = resolved_static_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        async def serve_spa_root() -> FileResponse:
+            return FileResponse(index_file)
 
     return app

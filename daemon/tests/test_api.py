@@ -251,3 +251,51 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
             r2 = ws.receive_json()
             assert r2["type"] == "assistant_message"
             assert "WS commit done." in r2["content"]
+
+
+def test_serves_static_web_ui_when_dist_exists(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "static_ok.db")
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body>assistant-agent-ui</body></html>",
+        encoding="utf-8",
+    )
+    (assets_dir / "bundle.js").write_text("console.log('ok');", encoding="utf-8")
+
+    llm = ScriptedLLM([], reachable=True)
+    app = create_app(
+        config=cfg,
+        static_dir=dist_dir,
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "assistant-agent-ui" in root_resp.text
+
+        asset_resp = client.get("/assets/bundle.js")
+        assert asset_resp.status_code == 200
+        assert "console.log('ok');" in asset_resp.text
+
+        assert client.get("/health").status_code == 200
+        assert client.get("/models").status_code == 200
+
+
+def test_skips_static_mount_cleanly_when_dist_missing(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "static_missing.db")
+    llm = ScriptedLLM([], reachable=True)
+    app = create_app(
+        config=cfg,
+        static_dir=tmp_path / "missing_dist",
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 404
+        assert client.get("/health").status_code == 200
+        assert client.get("/models").status_code == 200

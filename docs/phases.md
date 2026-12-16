@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
-| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.5 complete: Core Daemon, `fedora_sys`, `dev_ops`, Agent Hub, & Local Web UI |
+| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
@@ -139,3 +139,9 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Loopback API & WS Client (`web/src/lib/api.ts`, `web/src/types.ts`):** 1:1 typed wrappers for all daemon REST endpoints and `WS /ws/sessions/{id}`, validating loopback-only base URLs (`127.0.0.1` / `localhost` / `::1`) and surfacing HTTP 503 (`LocalLLMUnavailableError`) cleanly.
 - **Operator Console UI (`web/src/App.tsx`, `components/*`, `styles.css`):** Warm paper/stone/charcoal-gold operator console with Status Bar (daemon, LLM router, MCP server counts, pending approvals), Session Sidebar, Console Timeline (reasoning trace, inline tool cards, Tier 1/2 interactive Approval Cards with `pkexec` callout and dry-run preview), and filterable Audit Log view.
 - **Verification:** `pnpm typecheck`, `pnpm test --run` (7 passed across `api.test.ts` and `App.test.tsx`), and `pnpm build` passed.
+
+### Static Web UI Serving, `systemd --user` Daemon & Phase 2 Closure (Task 2.6)
+
+- **Static SPA Serving (`daemon/src/assistant_agent/api/app.py`):** Serves built `web/dist/` (`GET /` -> `index.html`, `/assets` static mount) after all API and WebSocket routes; skips cleanly when `dist/` is absent.
+- **`systemd --user` Service (`infra/systemd/assistant-agent-daemon.service`, `install-daemon-service.sh`):** Symlinked to `~/.config/systemd/user/assistant-agent-daemon.service`, `KillMode=control-group`, `MemoryHigh=2G`, `MemoryMax=4G`, `PrivateTmp=yes`, `NoNewPrivileges=no` (required for Tier 2 `pkexec`), `After=network.target assistant-agent-llm.service`.
+- **Verification:** `daemon` `ruff` + `pytest -v` (63 passed), `bash -n`, `systemd-analyze --user verify`, `systemctl --user enable --now`, `ss -tlnp | grep 8787` (`127.0.0.1:8787`), `GET /` HTTP 200 `text/html; charset=utf-8`, live `scripts/verify_daemon_e2e.py`, and `systemctl --user stop` -> `stopped cleanly` -> `systemctl --user start` -> `active`.
