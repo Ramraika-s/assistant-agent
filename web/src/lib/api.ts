@@ -1,0 +1,194 @@
+import type {
+  ApprovalResponse,
+  AuditEventResponse,
+  ChatRequest,
+  ChatResponse,
+  CreateSessionRequest,
+  HealthResponse,
+  MessageResponse,
+  ModelProfileSummary,
+  ResolveApprovalRequest,
+  ResolveApprovalResponse,
+  SessionResponse,
+  SessionWsEvent,
+} from "../types";
+
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export function getDefaultDaemonUrl(): string {
+  return import.meta.env.VITE_DAEMON_URL ?? "http://127.0.0.1:8787";
+}
+
+export function validateLoopbackBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid daemon URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Daemon URL must use http or https (got ${parsed.protocol})`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Daemon URL must not contain embedded credentials");
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTNAMES.has(hostname)) {
+    throw new Error(
+      `Non-loopback daemon URL rejected (${rawUrl}): only 127.0.0.1, localhost, or ::1 are permitted`,
+    );
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+export function deriveWsUrl(baseUrl: string, sessionId: string): string {
+  const safeBase = validateLoopbackBaseUrl(baseUrl);
+  const parsed = new URL(safeBase);
+  parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  parsed.pathname = `${parsed.pathname.replace(/\/+$/, "")}/ws/sessions/${encodeURIComponent(sessionId)}`;
+  return parsed.toString();
+}
+
+export class DaemonApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "DaemonApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+
+  get isLlmUnavailable(): boolean {
+    return this.status === 503;
+  }
+}
+
+export class DaemonApiClient {
+  readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(baseUrl: string = getDefaultDaemonUrl(), fetchImpl: typeof fetch = globalThis.fetch) {
+    this.baseUrl = validateLoopbackBaseUrl(baseUrl);
+    this.fetchImpl = fetchImpl;
+  }
+
+  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        const body = (await response.json()) as { detail?: unknown };
+        if (typeof body.detail === "string" && body.detail.trim()) {
+          detail = body.detail;
+        }
+      } catch {
+        const text = await response.text().catch(() => "");
+        if (text.trim()) {
+          detail = text.slice(0, 300);
+        }
+      }
+      throw new DaemonApiError(response.status, detail);
+    }
+
+    return (await response.json()) as T;
+  }
+
+  getHealth(): Promise<HealthResponse> {
+    return this.requestJson<HealthResponse>("/health");
+  }
+
+  getModels(): Promise<ModelProfileSummary[]> {
+    return this.requestJson<ModelProfileSummary[]>("/models");
+  }
+
+  listSessions(limit = 100): Promise<SessionResponse[]> {
+    return this.requestJson<SessionResponse[]>(`/sessions?limit=${limit}`);
+  }
+
+  createSession(payload: CreateSessionRequest): Promise<SessionResponse> {
+    return this.requestJson<SessionResponse>("/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getMessages(sessionId: string): Promise<MessageResponse[]> {
+    return this.requestJson<MessageResponse[]>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages`,
+    );
+  }
+
+  chat(sessionId: string, payload: ChatRequest): Promise<ChatResponse> {
+    return this.requestJson<ChatResponse>(`/sessions/${encodeURIComponent(sessionId)}/chat`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listApprovals(status?: "pending" | "approved" | "denied" | "expired"): Promise<ApprovalResponse[]> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.requestJson<ApprovalResponse[]>(`/approvals${query}`);
+  }
+
+  resolveApproval(
+    approvalId: string,
+    payload: ResolveApprovalRequest,
+  ): Promise<ResolveApprovalResponse> {
+    return this.requestJson<ResolveApprovalResponse>(
+      `/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  listAudit(params?: { sessionId?: string; limit?: number }): Promise<AuditEventResponse[]> {
+    const search = new URLSearchParams();
+    if (params?.sessionId) {
+      search.set("session_id", params.sessionId);
+    }
+    if (params?.limit) {
+      search.set("limit", String(params.limit));
+    }
+    const qs = search.toString();
+    return this.requestJson<AuditEventResponse[]>(`/audit${qs ? `?${qs}` : ""}`);
+  }
+
+  connectSessionWebSocket(
+    sessionId: string,
+    handlers: {
+      onEvent: (event: SessionWsEvent) => void;
+      onOpen?: () => void;
+      onClose?: () => void;
+      onError?: () => void;
+    },
+  ): WebSocket | null {
+    if (typeof WebSocket === "undefined") {
+      return null;
+    }
+    const wsUrl = deriveWsUrl(this.baseUrl, sessionId);
+    const socket = new WebSocket(wsUrl);
+    socket.onopen = () => handlers.onOpen?.();
+    socket.onclose = () => handlers.onClose?.();
+    socket.onerror = () => handlers.onError?.();
+    socket.onmessage = (message) => {
+      try {
+        const parsed = JSON.parse(String(message.data)) as SessionWsEvent;
+        handlers.onEvent(parsed);
+      } catch {
+        handlers.onEvent({ type: "error", detail: "Malformed WebSocket event payload" });
+      }
+    };
+    return socket;
+  }
+}

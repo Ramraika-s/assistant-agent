@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
-| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | In Progress | Tasks 2.1–2.4 complete: Core Agent Hub & FastAPI HTTP/WS API verified E2E |
+| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.5 complete: Core Daemon, `fedora_sys`, `dev_ops`, Agent Hub, & Local Web UI |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
@@ -132,3 +132,10 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Policy-Gated Orchestrator (`daemon/src/assistant_agent/agent/orchestrator.py`):** Bounded ReAct loop (`max_steps=8`) enforcing `PolicyEngine.evaluate`, forcing `dry_run=True` on Tier 1/2 to generate `pending` approvals, and executing `dry_run=False` only after explicit approval resolution.
 - **FastAPI HTTP & WebSocket API (`daemon/src/assistant_agent/api/app.py`, `main.py`):** Bound strictly to `127.0.0.1:8787` with loopback-only CORS regex, exposing `/health`, `/models`, `/sessions`, `/sessions/{id}/messages`, `/sessions/{id}/chat`, `/approvals`, `/approvals/{id}/resolve`, `/audit`, and `WS /ws/sessions/{id}`.
 - **Verification:** `ruff check`, `ruff format --check`, `pytest -v` (61 passed), `py_compile scripts/verify_daemon_e2e.py`, `ss -tlnp | grep 8787` (`127.0.0.1:8787`), live `scripts/verify_daemon_e2e.py` against `assistant-agent-llm.service` (executed `fedora_sys.disk_usage` via `fast` profile and audited in SQLite), and clean shutdown (`pgrep` empty).
+
+### Local Web UI (`web/`, Task 2.5)
+
+- **Package & Build (`web/package.json`, `web/vite.config.ts`, `web/pnpm-lock.yaml`):** TypeScript + React 19 + Vite 6 + Vitest 3 managed with `pnpm`, dev server bound strictly to `127.0.0.1:5173`.
+- **Loopback API & WS Client (`web/src/lib/api.ts`, `web/src/types.ts`):** 1:1 typed wrappers for all daemon REST endpoints and `WS /ws/sessions/{id}`, validating loopback-only base URLs (`127.0.0.1` / `localhost` / `::1`) and surfacing HTTP 503 (`LocalLLMUnavailableError`) cleanly.
+- **Operator Console UI (`web/src/App.tsx`, `components/*`, `styles.css`):** Warm paper/stone/charcoal-gold operator console with Status Bar (daemon, LLM router, MCP server counts, pending approvals), Session Sidebar, Console Timeline (reasoning trace, inline tool cards, Tier 1/2 interactive Approval Cards with `pkexec` callout and dry-run preview), and filterable Audit Log view.
+- **Verification:** `pnpm typecheck`, `pnpm test --run` (7 passed across `api.test.ts` and `App.test.tsx`), and `pnpm build` passed.
