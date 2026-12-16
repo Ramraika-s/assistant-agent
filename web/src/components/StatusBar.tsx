@@ -1,6 +1,12 @@
 import type { HealthResponse } from "../types";
 
-export type ActiveView = "console" | "audit" | "profile" | "system" | "settings";
+export type ActiveView =
+  | "console"
+  | "audit"
+  | "profile"
+  | "system"
+  | "operations"
+  | "settings";
 
 interface StatusBarProps {
   health: HealthResponse | null;
@@ -45,6 +51,11 @@ export function StatusBar({
       </div>
 
       <div className="status-actions">
+        {activeView === "operations" && (
+          <span className="pill pill-mcp" aria-label="Active workspace page">
+            Operations
+          </span>
+        )}
         <span
           className={`pill ${pendingCount > 0 ? "pill-amber" : "pill-neutral"}`}
           aria-label="Pending approvals"

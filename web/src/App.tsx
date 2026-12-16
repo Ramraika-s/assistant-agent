@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AuditLogView } from "./components/AuditLogView";
 import { ConsoleView } from "./components/ConsoleView";
+import { OperationsView } from "./components/OperationsView";
 import { ProfileView } from "./components/ProfileView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
@@ -430,6 +431,7 @@ export function App({ client: injectedClient }: AppProps) {
           />
         )}
         {activeView === "system" && <SystemView client={client} models={models} />}
+        {activeView === "operations" && <OperationsView client={client} />}
         {activeView === "settings" && (
           <SettingsView
             client={client}

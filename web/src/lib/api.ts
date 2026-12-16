@@ -1,10 +1,15 @@
 import type {
   ApprovalResponse,
   AuditEventResponse,
+  AuditJobResponse,
+  BackupListResponse,
   ChatRequest,
   ChatResponse,
+  CleanupResponse,
+  CreateBackupResponse,
   CreateMemoryRequest,
   CreateSessionRequest,
+  DeleteBackupResponse,
   DeleteMemoryResponse,
   DeleteSessionResponse,
   HealthResponse,
@@ -13,11 +18,16 @@ import type {
   MemoryType,
   MessageResponse,
   ModelProfileSummary,
+  OpsDoctorResponse,
+  OpsServiceName,
+  OpsStatusResponse,
   PromptSettingsResponse,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
+  ServiceLogsResponse,
   SessionResponse,
   SessionWsEvent,
+  SqliteCheckpointResponse,
   SummarizeSessionResponse,
   SystemToolsResponse,
   UpdateMemoryRequest,
@@ -25,6 +35,7 @@ import type {
   UploadImageRequest,
   UploadImageResponse,
   UserProfileResponse,
+  VerifyBackupResponse,
   VisionInspectResponse,
 } from "../types";
 
@@ -341,6 +352,80 @@ export class DaemonApiClient {
 
   getSystemTools(): Promise<SystemToolsResponse> {
     return this.requestJson<SystemToolsResponse>("/system/tools");
+  }
+
+  getOpsStatus(): Promise<OpsStatusResponse> {
+    return this.requestJson<OpsStatusResponse>("/ops/status");
+  }
+
+  runDoctor(): Promise<OpsDoctorResponse> {
+    return this.requestJson<OpsDoctorResponse>("/ops/doctor", {
+      method: "POST",
+    });
+  }
+
+  listBackups(): Promise<BackupListResponse> {
+    return this.requestJson<BackupListResponse>("/ops/backups");
+  }
+
+  createBackup(keep = 7): Promise<CreateBackupResponse> {
+    return this.requestJson<CreateBackupResponse>("/ops/backups", {
+      method: "POST",
+      body: JSON.stringify({ keep }),
+    });
+  }
+
+  verifyBackup(backupName: string): Promise<VerifyBackupResponse> {
+    return this.requestJson<VerifyBackupResponse>(
+      `/ops/backups/${encodeURIComponent(backupName)}/verify`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteBackup(backupName: string): Promise<DeleteBackupResponse> {
+    return this.requestJson<DeleteBackupResponse>(
+      `/ops/backups/${encodeURIComponent(backupName)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  previewCleanup(days = 7): Promise<CleanupResponse> {
+    return this.requestJson<CleanupResponse>(
+      `/ops/cleanup/preview?days=${encodeURIComponent(String(days))}`,
+    );
+  }
+
+  applyCleanup(days = 7): Promise<CleanupResponse> {
+    return this.requestJson<CleanupResponse>("/ops/cleanup/apply", {
+      method: "POST",
+      body: JSON.stringify({ days }),
+    });
+  }
+
+  checkpointSqlite(): Promise<SqliteCheckpointResponse> {
+    return this.requestJson<SqliteCheckpointResponse>("/ops/sqlite/checkpoint", {
+      method: "POST",
+    });
+  }
+
+  getServiceLogs(service: OpsServiceName, lines = 80): Promise<ServiceLogsResponse> {
+    return this.requestJson<ServiceLogsResponse>(
+      `/ops/logs/${encodeURIComponent(service)}?lines=${encodeURIComponent(String(lines))}`,
+    );
+  }
+
+  runFullStackAudit(): Promise<AuditJobResponse> {
+    return this.requestJson<AuditJobResponse>("/ops/audit/run", {
+      method: "POST",
+    });
+  }
+
+  getFullStackAuditStatus(): Promise<AuditJobResponse> {
+    return this.requestJson<AuditJobResponse>("/ops/audit/status");
   }
 
   connectSessionWebSocket(

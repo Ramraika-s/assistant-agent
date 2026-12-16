@@ -366,3 +366,158 @@ export interface SystemToolsResponse {
   total_tools: number;
   tier_counts: Record<string, number>;
 }
+
+export type OpsServiceName = "daemon" | "llm" | "searxng" | "krunner" | "tray";
+
+export interface OpsDbStat {
+  exists: boolean;
+  size_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  total_bytes: number;
+}
+
+export interface OpsDirectorySummary {
+  exists: boolean;
+  size_bytes: number;
+  item_count: number;
+  permission_error?: boolean;
+}
+
+export interface OpsBackupsSummary {
+  count: number;
+  latest_backup: string | null;
+  latest_backup_utc: string | null;
+}
+
+export interface OpsDaemonTokenStatus {
+  exists: boolean;
+  mode: string | null;
+}
+
+export interface BackupDbInfo {
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  integrity_check: string | null;
+}
+
+export interface BackupItemResponse {
+  name: string;
+  path: string;
+  created_at_utc: string | null;
+  total_size_bytes: number;
+  databases: BackupDbInfo[];
+  manifest_valid: boolean;
+}
+
+export interface BackupListResponse {
+  ok: boolean;
+  count: number;
+  backups: BackupItemResponse[];
+}
+
+export interface CreateBackupResponse {
+  ok: boolean;
+  backup_dir: string;
+  created_at_utc: string;
+  databases: BackupDbInfo[];
+  kept_backups: string[];
+  pruned_backups: string[];
+}
+
+export interface VerifyBackupResponse {
+  ok: boolean;
+  backup_name: string;
+  backup_dir: string;
+  created_at_utc: string | null;
+  verified_databases: BackupDbInfo[];
+  error: string | null;
+}
+
+export interface DeleteBackupResponse {
+  ok: boolean;
+  deleted: boolean;
+  name: string;
+  reclaimed_bytes: number;
+  remaining_backups: string[];
+}
+
+export interface CleanupItemResponse {
+  category: string;
+  path: string;
+  relative_path: string;
+  size_bytes: number;
+  age_days: number;
+  kind: "file" | "dir";
+  deleted: boolean;
+}
+
+export interface CleanupCategorySummary {
+  count: number;
+  size_bytes: number;
+}
+
+export interface CleanupResponse {
+  ok: boolean;
+  dry_run: boolean;
+  days: number;
+  count: number;
+  reclaimed_bytes: number;
+  items: CleanupItemResponse[];
+  summary_by_category: Record<string, CleanupCategorySummary>;
+  protected_paths: string[];
+  skipped_referenced_uploads: number;
+  db_stats: Record<string, OpsDbStat>;
+}
+
+export interface SqliteCheckpointResponse {
+  ok: boolean;
+  busy: number;
+  log_frames: number;
+  checkpointed_frames: number;
+  wal_bytes_before: number;
+  wal_bytes_after: number;
+}
+
+export interface ServiceLogsResponse {
+  service: string;
+  unit: string;
+  lines: number;
+  log_text: string;
+}
+
+export interface DoctorCheckItem {
+  name: string;
+  status: "pass" | "warn" | "fail";
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export interface OpsDoctorResponse {
+  overall_status: "pass" | "warn" | "fail";
+  timestamp_utc: string;
+  runtime_dir: string;
+  checks: DoctorCheckItem[];
+}
+
+export interface OpsStatusResponse {
+  ok: boolean;
+  runtime_dir: string;
+  databases: Record<string, OpsDbStat>;
+  directories: Record<string, OpsDirectorySummary>;
+  backups_summary: OpsBackupsSummary;
+  backups: BackupItemResponse[];
+  daemon_token: OpsDaemonTokenStatus;
+  audit_running: boolean;
+}
+
+export interface AuditJobResponse {
+  status: "idle" | "running" | "passed" | "failed";
+  job_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  exit_code: number | null;
+  output_lines: string[];
+}

@@ -277,6 +277,15 @@ export function Sidebar({
         </button>
         <button
           type="button"
+          className={activeView === "operations" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "operations" ? "page" : undefined}
+          onClick={() => onChangeView("operations")}
+        >
+          <span>Operations</span>
+          <span className="nav-sublabel">Backups &amp; Health</span>
+        </button>
+        <button
+          type="button"
           className={activeView === "settings" ? "nav-btn active" : "nav-btn"}
           aria-current={activeView === "settings" ? "page" : undefined}
           onClick={() => onChangeView("settings")}

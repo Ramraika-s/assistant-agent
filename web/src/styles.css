@@ -1482,3 +1482,175 @@ body,
     grid-template-columns: 1fr;
   }
 }
+
+/* Task 7.2: Operations & Maintenance Dashboard */
+.ops-storage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 10px;
+}
+
+.ops-metric-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ops-metric-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ops-metric-value {
+  font-size: 18px;
+  font-weight: 700;
+  font-family: var(--mono);
+  color: var(--ink-primary);
+}
+
+.ops-metric-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.ops-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.ops-number-input {
+  width: 88px;
+}
+
+.ops-created-summary {
+  padding: 8px 10px;
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+
+.ops-backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ops-backup-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-backup-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ops-backup-dbs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-warm);
+}
+
+.ops-db-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.ops-protected-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-warm);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+
+.ops-doctor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.ops-doctor-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-resource-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ops-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ops-bar-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--ink-secondary);
+}
+
+.ops-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg-stone);
+  overflow: hidden;
+}
+
+.ops-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-brass);
+}
+
+.ops-console-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px solid #302c26;
+  background: #1c1a17;
+  color: #f1ede6;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

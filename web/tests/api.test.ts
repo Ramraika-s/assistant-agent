@@ -355,4 +355,57 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       "GET /system/tools",
     ]);
   });
+
+  it("supports all 12 /ops/* endpoints with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ops-tok");
+    await client.getOpsStatus();
+    await client.runDoctor();
+    await client.listBackups();
+    await client.createBackup(5);
+    await client.verifyBackup("backup_20261216_103548Z");
+    await client.deleteBackup("backup_20261216_103548Z");
+    await client.previewCleanup(14);
+    await client.applyCleanup(14);
+    await client.checkpointSqlite();
+    await client.getServiceLogs("llm", 100);
+    await client.runFullStackAudit();
+    await client.getFullStackAuditStatus();
+
+    expect(calls.every((c) => c.auth === "Bearer ops-tok")).toBe(true);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`),
+    ).toEqual([
+      "GET /ops/status",
+      "POST /ops/doctor",
+      "GET /ops/backups",
+      "POST /ops/backups",
+      "POST /ops/backups/backup_20261216_103548Z/verify",
+      "DELETE /ops/backups/backup_20261216_103548Z",
+      "GET /ops/cleanup/preview?days=14",
+      "POST /ops/cleanup/apply",
+      "POST /ops/sqlite/checkpoint",
+      "GET /ops/logs/llm?lines=100",
+      "POST /ops/audit/run",
+      "GET /ops/audit/status",
+    ]);
+    expect(calls[3]?.body).toBe(JSON.stringify({ keep: 5 }));
+    expect(calls[7]?.body).toBe(JSON.stringify({ days: 14 }));
+  });
 });

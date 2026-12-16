@@ -220,7 +220,7 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
       if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
       if (url.includes("/approvals")) return jsonResponse([]);
-      if (url.includes("/audit")) return jsonResponse([]);
+      if (url.includes("/audit") && !url.includes("/ops/")) return jsonResponse([]);
       if (url.includes("/messages")) return jsonResponse([]);
       if (url.includes("/sessions")) {
         return jsonResponse([
@@ -341,11 +341,85 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       }
 
       if (url.endsWith("/system/tools")) return jsonResponse(systemTools);
+      if (url.endsWith("/ops/status")) {
+        return jsonResponse({
+          ok: true,
+          runtime_dir: "/tmp/runtime",
+          databases: {
+            "assistant_agent.db": {
+              exists: true,
+              size_bytes: 65536,
+              wal_bytes: 0,
+              shm_bytes: 0,
+              total_bytes: 65536,
+            },
+          },
+          directories: {
+            backups: { exists: true, size_bytes: 65536, item_count: 1 },
+            screenshots: { exists: true, size_bytes: 0, item_count: 0 },
+            uploads: { exists: true, size_bytes: 0, item_count: 0 },
+            "browser-artifacts": { exists: true, size_bytes: 0, item_count: 0 },
+            workspace: { exists: true, size_bytes: 0, item_count: 0 },
+            "browser-profile": { exists: true, size_bytes: 0, item_count: 0 },
+          },
+          backups_summary: { count: 0, latest_backup: null, latest_backup_utc: null },
+          backups: [],
+          daemon_token: { exists: true, mode: "0600" },
+          audit_running: false,
+        });
+      }
+      if (url.endsWith("/ops/backups")) {
+        return jsonResponse({ ok: true, count: 0, backups: [] });
+      }
+      if (url.includes("/ops/cleanup/preview")) {
+        return jsonResponse({
+          ok: true,
+          dry_run: true,
+          days: 7,
+          count: 0,
+          reclaimed_bytes: 0,
+          items: [],
+          summary_by_category: {},
+          protected_paths: ["daemon.token", "searxng"],
+          skipped_referenced_uploads: 0,
+          db_stats: {},
+        });
+      }
+      if (url.endsWith("/ops/audit/status")) {
+        return jsonResponse({
+          status: "idle",
+          job_id: null,
+          started_at: null,
+          finished_at: null,
+          duration_ms: null,
+          exit_code: null,
+          output_lines: [],
+        });
+      }
+      if (url.includes("/ops/logs/")) {
+        return jsonResponse({
+          service: "daemon",
+          unit: "assistant-agent-daemon.service",
+          lines: 50,
+          log_text: "Daemon ready.",
+        });
+      }
       return jsonResponse({}, 404);
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
+
+    // Verify sidebar navigation includes Profile, System, Operations, Settings in order
+    const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
+    const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(navButtons.map((t) => t?.split(/(?=[A-Z])/)[0] ?? t)).toHaveLength(4);
+    expect(navButtons[0]).toContain("Profile");
+    expect(navButtons[1]).toContain("System");
+    expect(navButtons[2]).toContain("Operations");
+    expect(navButtons[3]).toContain("Settings");
 
     // 1. Navigate to Profile page
     await user.click(await screen.findByRole("button", { name: /Profile/i }));
@@ -406,6 +480,11 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     await user.type(screen.getByLabelText("Custom Instructions"), "Be concise.");
     await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
     expect(await screen.findByText("System prompt sections saved.")).toBeInTheDocument();
+
+    // 4. Navigate to Operations page
+    await user.click(screen.getByRole("button", { name: /Operations/i }));
+    expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
 
     // Clicking a session row returns to Console
     await user.click(screen.getByText("Active Work"));
