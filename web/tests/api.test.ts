@@ -877,4 +877,112 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       payload_sha256: "abc123def456",
     });
   });
+
+  it("supports listCustomMcps, createCustomMcp, updateCustomMcp, reloadCustomMcp, and deleteCustomMcp with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      if (url.endsWith("/mcps/custom") && (init?.method ?? "GET") === "GET") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              servers: [],
+              builtin_external: [
+                {
+                  id: "google",
+                  label: "Google Workspace",
+                  configured: false,
+                  connected: false,
+                  tool_count: 0,
+                  credentials_path: "runtime/credentials/google_token.json",
+                  setup_command: "daemon/.venv/bin/python scripts/setup_google_oauth.py",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if ((init?.method ?? "GET") === "DELETE") {
+        return Promise.resolve(
+          new Response(JSON.stringify({ deleted: true, id: "blender" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "blender",
+            label: "Blender MCP",
+            description: "3D scene tools",
+            command: "uvx",
+            args: ["blender-mcp"],
+            cwd: null,
+            env_keys: ["BLENDER_TOKEN"],
+            default_tier: "tier_1_workspace_write",
+            untrusted_output: true,
+            enabled: true,
+            connected: true,
+            tool_count: 4,
+            tools: ["get_scene_info"],
+            last_error: null,
+            updated_at: "2026-12-17T01:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "mcp-tok");
+    const listRes = await client.listCustomMcps();
+    expect(listRes.builtin_external[0]?.id).toBe("google");
+
+    await client.createCustomMcp({
+      id: "blender",
+      label: "Blender MCP",
+      description: "3D scene tools",
+      command: "uvx",
+      args: ["blender-mcp"],
+      env: { BLENDER_TOKEN: "secret-1" },
+      default_tier: "tier_1_workspace_write",
+      untrusted_output: true,
+      enabled: true,
+    });
+    await client.updateCustomMcp("blender", {
+      enabled: false,
+      clear_env_keys: ["OLD_TOKEN"],
+    });
+    await client.reloadCustomMcp("blender");
+    const delRes = await client.deleteCustomMcp("blender");
+    expect(delRes.deleted).toBe(true);
+
+    expect(calls.every((c) => c.auth === "Bearer mcp-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /mcps/custom",
+      "POST /mcps/custom",
+      "PUT /mcps/custom/blender",
+      "POST /mcps/custom/blender/reload",
+      "DELETE /mcps/custom/blender",
+    ]);
+    expect(JSON.parse(calls[1]?.body ?? "{}")).toMatchObject({
+      id: "blender",
+      command: "uvx",
+      args: ["blender-mcp"],
+      env: { BLENDER_TOKEN: "secret-1" },
+      default_tier: "tier_1_workspace_write",
+    });
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({
+      enabled: false,
+      clear_env_keys: ["OLD_TOKEN"],
+    });
+  });
 });

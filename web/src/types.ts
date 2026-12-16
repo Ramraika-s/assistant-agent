@@ -938,3 +938,74 @@ export interface ActivityQueryParams {
   limit?: number;
   offset?: number;
 }
+
+export type CustomMcpDefaultTier =
+  | "tier_0_read_only"
+  | "tier_1_workspace_write"
+  | "tier_3_external_send";
+
+export interface CustomMcpServerItem {
+  id: string;
+  label: string;
+  description: string;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env_keys: string[];
+  default_tier: CustomMcpDefaultTier;
+  untrusted_output: boolean;
+  enabled: boolean;
+  connected: boolean;
+  tool_count: number;
+  tools: string[];
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface BuiltinExternalMcpStatus {
+  id: string;
+  label: string;
+  configured: boolean;
+  connected: boolean;
+  tool_count: number;
+  credentials_path: string;
+  setup_command: string;
+}
+
+export interface CustomMcpListResponse {
+  servers: CustomMcpServerItem[];
+  builtin_external: BuiltinExternalMcpStatus[];
+}
+
+export interface CustomMcpCreatePayload {
+  id: string;
+  label?: string | null;
+  description?: string;
+  command: string;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  default_tier?: CustomMcpDefaultTier;
+  untrusted_output?: boolean;
+  enabled?: boolean;
+}
+
+export interface CustomMcpUpdatePayload {
+  label?: string | null;
+  description?: string | null;
+  command?: string | null;
+  args?: string[] | null;
+  cwd?: string | null;
+  clear_cwd?: boolean;
+  env?: Record<string, string> | null;
+  replace_env?: boolean;
+  clear_env_keys?: string[];
+  default_tier?: CustomMcpDefaultTier | null;
+  untrusted_output?: boolean | null;
+  enabled?: boolean | null;
+}
+
+export interface CustomMcpDeleteResponse {
+  deleted: boolean;
+  id: string;
+}

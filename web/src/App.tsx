@@ -778,7 +778,16 @@ export function App({ client: injectedClient }: AppProps) {
           />
         )}
         {activeView === "skills" && <SkillsView client={client} />}
-        {activeView === "system" && <SystemView client={client} models={models} />}
+        {activeView === "system" && (
+          <SystemView
+            client={client}
+            models={models}
+            onMcpsChanged={() => {
+              void refreshComposerCatalog();
+              void refreshGlobals();
+            }}
+          />
+        )}
         {activeView === "operations" && <OperationsView client={client} />}
         {activeView === "settings" && (
           <SettingsView

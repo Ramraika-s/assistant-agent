@@ -19,6 +19,11 @@ import type {
   CreateMemoryRequest,
   CreateSessionRequest,
   CreateSkillRequest,
+  CustomMcpCreatePayload,
+  CustomMcpDeleteResponse,
+  CustomMcpListResponse,
+  CustomMcpServerItem,
+  CustomMcpUpdatePayload,
   DataDeleteResponse,
   DataFileItemResponse,
   DataFilesListResponse,
@@ -806,6 +811,48 @@ export class DaemonApiClient {
 
   getConnectors(): Promise<ConnectorsResponse> {
     return this.requestJson<ConnectorsResponse>("/connectors");
+  }
+
+  listCustomMcps(): Promise<CustomMcpListResponse> {
+    return this.requestJson<CustomMcpListResponse>("/mcps/custom");
+  }
+
+  createCustomMcp(payload: CustomMcpCreatePayload): Promise<CustomMcpServerItem> {
+    return this.requestJson<CustomMcpServerItem>("/mcps/custom", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateCustomMcp(
+    serverId: string,
+    payload: CustomMcpUpdatePayload,
+  ): Promise<CustomMcpServerItem> {
+    return this.requestJson<CustomMcpServerItem>(
+      `/mcps/custom/${encodeURIComponent(serverId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  reloadCustomMcp(serverId: string): Promise<CustomMcpServerItem> {
+    return this.requestJson<CustomMcpServerItem>(
+      `/mcps/custom/${encodeURIComponent(serverId)}/reload`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteCustomMcp(serverId: string): Promise<CustomMcpDeleteResponse> {
+    return this.requestJson<CustomMcpDeleteResponse>(
+      `/mcps/custom/${encodeURIComponent(serverId)}`,
+      {
+        method: "DELETE",
+      },
+    );
   }
 
   updateSessionPinnedSkills(

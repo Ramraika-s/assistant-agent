@@ -2,14 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { DaemonApiClient } from "../lib/api";
 import type { ModelProfileSummary, SystemToolsResponse } from "../types";
+import { CustomMcpManagerCard } from "./CustomMcpManagerCard";
 import { PolicyBadge } from "./PolicyBadge";
 
 interface SystemViewProps {
   client: DaemonApiClient;
   models: ModelProfileSummary[];
+  onMcpsChanged?: () => void;
 }
 
-export function SystemView({ client, models }: SystemViewProps) {
+export function SystemView({ client, models, onMcpsChanged }: SystemViewProps) {
   const [catalog, setCatalog] = useState<SystemToolsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -133,6 +135,14 @@ export function SystemView({ client, models }: SystemViewProps) {
           ))}
         </div>
       </section>
+
+      <CustomMcpManagerCard
+        client={client}
+        onMcpsChanged={() => {
+          void loadTools();
+          onMcpsChanged?.();
+        }}
+      />
 
       <section className="panel-card" aria-label="Categorized Tools Explorer">
         <div className="panel-header-row">

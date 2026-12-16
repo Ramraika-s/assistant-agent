@@ -2602,3 +2602,203 @@ body,
 .tier3-security-alert {
   font-weight: 600;
 }
+
+/* Task 9.3B: External & Custom MCP Servers Manager */
+.custom-mcp-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.custom-mcp-subheading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.builtin-external-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 10px;
+}
+
+.builtin-external-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.builtin-external-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.builtin-external-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.builtin-external-meta {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  word-break: break-all;
+}
+
+.builtin-external-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-surface);
+}
+
+.custom-mcp-cmd-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-primary);
+  word-break: break-all;
+}
+
+.custom-mcp-form {
+  border: 1px solid var(--border-warm);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-mcp-form .text-input,
+.custom-mcp-form .select-input {
+  min-width: 0;
+  width: 100%;
+}
+
+.custom-mcp-args-textarea {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.custom-mcp-checkboxes {
+  margin-top: 6px;
+}
+
+.custom-mcp-env-box {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.custom-mcp-env-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.custom-mcp-env-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.custom-mcp-env-chips,
+.custom-mcp-tools-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-mcp-clear-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #deb1ae;
+  background: var(--tier2-bg);
+  color: var(--tier2-ink);
+  font-size: 11px;
+}
+
+.custom-mcp-empty {
+  padding: 12px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-warm);
+  background: var(--bg-canvas);
+}
+
+.custom-mcp-empty p {
+  margin: 0;
+}
+
+.custom-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-mcp-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.custom-mcp-card-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.custom-mcp-title-group,
+.custom-mcp-actions,
+.custom-mcp-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-mcp-desc {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.custom-mcp-tools-details {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.custom-mcp-tools-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  margin-bottom: 6px;
+}

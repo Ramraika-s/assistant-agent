@@ -398,6 +398,40 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       }
 
       if (url.endsWith("/system/tools")) return jsonResponse(systemTools);
+      if (url.endsWith("/mcps/custom")) {
+        return jsonResponse({
+          servers: [],
+          builtin_external: [
+            {
+              id: "google",
+              label: "Google Workspace",
+              configured: false,
+              connected: false,
+              tool_count: 0,
+              credentials_path: "runtime/credentials/google_token.json",
+              setup_command: "daemon/.venv/bin/python scripts/setup_google_oauth.py",
+            },
+            {
+              id: "github",
+              label: "GitHub",
+              configured: false,
+              connected: false,
+              tool_count: 0,
+              credentials_path: "runtime/credentials/github_token",
+              setup_command: "daemon/.venv/bin/python scripts/setup_github_auth.py",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
       if (url.endsWith("/skills")) {
         return jsonResponse({
           skills: [],
