@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
@@ -22,6 +33,16 @@ from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
+from .auth import (
+    SECURITY_HEADERS,
+    allowed_origins,
+    extract_bearer_token,
+    inject_token_meta,
+    is_allowed_host,
+    is_allowed_origin,
+    load_or_create_token,
+    verify_token,
+)
 from .schemas import (
     ApprovalResponse,
     AuditEventResponse,
@@ -49,6 +70,7 @@ class AppState:
     mcp_hub: MCPHub
     vision_inspector: VisionInspector
     orchestrator: AgentOrchestrator
+    api_token: str
 
 
 def _to_message_response(msg: MessageRecord) -> MessageResponse:
@@ -87,10 +109,20 @@ def create_app(
     mcp_hub: MCPHub | None = None,
     policy: PolicyEngine | None = None,
     vision_inspector: VisionInspector | None = None,
+    api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
     cfg = config if config is not None else DaemonConfig()
     resolved_root = (repo_root if repo_root is not None else find_repo_root()).resolve(strict=False)
+    if api_token is not None:
+        resolved_token = api_token.strip()
+        if not resolved_token:
+            raise ValueError("api_token must be non-empty")
+    else:
+        token_file = (
+            cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
+        )
+        resolved_token = load_or_create_token(token_file)
     owns_llm = llm_client is None
     owns_hub = mcp_hub is None
     resolved_llm = llm_client if llm_client is not None else LocalLLMClient(cfg.llm_base_url)
@@ -129,6 +161,7 @@ def create_app(
             mcp_hub=resolved_hub,
             vision_inspector=resolved_vision,
             orchestrator=orchestrator,
+            api_token=resolved_token,
         )
         try:
             yield
@@ -144,13 +177,45 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.api_token = resolved_token
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_origins=sorted(allowed_origins(cfg.daemon_port)),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def loopback_security_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if not is_allowed_host(request.headers.get("host"), cfg.daemon_port):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Forbidden Host header"},
+                headers=SECURITY_HEADERS,
+            )
+        if not is_allowed_origin(request.headers.get("origin"), cfg.daemon_port):
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Forbidden Origin header"},
+                headers=SECURITY_HEADERS,
+            )
+        response = await call_next(request)
+        for header_name, header_value in SECURITY_HEADERS.items():
+            response.headers[header_name] = header_value
+        return response
+
+    def require_bearer_auth(request: Request) -> None:
+        token = extract_bearer_token(request.headers.get("authorization"))
+        if not verify_token(token, resolved_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing or invalid bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
     def _state() -> AppState:
         return app.state.daemon
@@ -188,7 +253,12 @@ def create_app(
             for name, profile in st.config.model_profiles.items()
         ]
 
-    @app.post("/sessions", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
+    @app.post(
+        "/sessions",
+        response_model=SessionResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def create_session(req: CreateSessionRequest) -> SessionResponse:
         st = _state()
         profile_name = req.model_profile or st.config.default_profile
@@ -205,7 +275,11 @@ def create_app(
             updated_at=rec.updated_at,
         )
 
-    @app.get("/sessions", response_model=list[SessionResponse])
+    @app.get(
+        "/sessions",
+        response_model=list[SessionResponse],
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def list_sessions(limit: int = Query(default=100, ge=1, le=500)) -> list[SessionResponse]:
         st = _state()
         return [
@@ -219,7 +293,11 @@ def create_app(
             for s in st.db.list_sessions(limit=limit)
         ]
 
-    @app.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])
+    @app.get(
+        "/sessions/{session_id}/messages",
+        response_model=list[MessageResponse],
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def list_session_messages(session_id: str) -> list[MessageResponse]:
         st = _state()
         sessions = {s.id for s in st.db.list_sessions(limit=1000)}
@@ -227,7 +305,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         return [_to_message_response(m) for m in st.db.get_messages(session_id)]
 
-    @app.post("/sessions/{session_id}/chat", response_model=ChatResponse)
+    @app.post(
+        "/sessions/{session_id}/chat",
+        response_model=ChatResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def chat_in_session(session_id: str, req: ChatRequest) -> ChatResponse:
         st = _state()
         try:
@@ -253,7 +335,11 @@ def create_app(
             pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
         )
 
-    @app.get("/approvals", response_model=list[ApprovalResponse])
+    @app.get(
+        "/approvals",
+        response_model=list[ApprovalResponse],
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def list_approvals(
         approval_status: Literal["pending", "approved", "denied", "expired"] | None = Query(
             default=None, alias="status"
@@ -287,7 +373,11 @@ def create_app(
         ).fetchall()
         return [_to_approval_response(st.db._row_to_approval(r)) for r in rows]
 
-    @app.post("/approvals/{approval_id}/resolve", response_model=ResolveApprovalResponse)
+    @app.post(
+        "/approvals/{approval_id}/resolve",
+        response_model=ResolveApprovalResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def resolve_approval(
         approval_id: str,
         req: ResolveApprovalRequest,
@@ -318,7 +408,11 @@ def create_app(
             duration_ms=res.duration_ms,
         )
 
-    @app.get("/audit", response_model=list[AuditEventResponse])
+    @app.get(
+        "/audit",
+        response_model=list[AuditEventResponse],
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def list_audit(
         session_id: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
@@ -344,7 +438,11 @@ def create_app(
             for e in events
         ]
 
-    @app.post("/vision/inspect", response_model=VisionInspectResponse)
+    @app.post(
+        "/vision/inspect",
+        response_model=VisionInspectResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
     async def inspect_vision(req: VisionInspectRequest) -> VisionInspectResponse:
         st = _state()
         prompt = req.prompt if req.prompt is not None else DEFAULT_VISION_PROMPT
@@ -443,6 +541,18 @@ def create_app(
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
+        if not is_allowed_host(
+            websocket.headers.get("host"), cfg.daemon_port
+        ) or not is_allowed_origin(websocket.headers.get("origin"), cfg.daemon_port):
+            await websocket.close(code=4403, reason="Forbidden host or origin")
+            return
+        candidate_token = websocket.query_params.get("token") or extract_bearer_token(
+            websocket.headers.get("authorization")
+        )
+        if not verify_token(candidate_token, resolved_token):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
         st = _state()
         sessions = {s.id for s in st.db.list_sessions(limit=1000)}
         if session_id not in sessions:
@@ -507,7 +617,12 @@ def create_app(
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/", include_in_schema=False)
-        async def serve_spa_root() -> FileResponse:
-            return FileResponse(index_file)
+        async def serve_spa_root() -> HTMLResponse:
+            raw_html = index_file.read_text(encoding="utf-8")
+            injected_html = inject_token_meta(raw_html, resolved_token)
+            return HTMLResponse(
+                content=injected_html,
+                headers={"Cache-Control": "no-store"},
+            )
 
     return app

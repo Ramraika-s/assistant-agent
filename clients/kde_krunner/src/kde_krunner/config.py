@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from pathlib import Path
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,12 +19,18 @@ def _is_loopback_hostname(hostname: str) -> bool:
         return False
 
 
+def default_token_path() -> Path:
+    """Return the default <repo_root>/runtime/daemon.token path."""
+    return Path(__file__).resolve().parents[4] / "runtime" / "daemon.token"
+
+
 class KRunnerConfig(BaseModel):
     """Configuration enforcing strict localhost-only daemon communication."""
 
     model_config = ConfigDict(extra="forbid")
 
     daemon_base_url: str = "http://127.0.0.1:8787"
+    token_path: Path = Field(default_factory=default_token_path)
     request_timeout_seconds: float = Field(default=120.0, gt=0.0, le=300.0)
     max_cached_queries: int = Field(default=64, ge=8, le=512)
 

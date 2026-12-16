@@ -9,7 +9,7 @@
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Complete | Tasks 4.1–4.4 verified; 5 `systemd --user` services active (`llm`, `searxng`, `daemon`, `krunner`, `tray`) |
-| Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
+| Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | In Progress | Task 5.1 verified; localhost bearer auth, Host/Origin rebinding guard & security headers live across daemon, Web UI, KRunner & Tray |
 
 ---
 
@@ -228,3 +228,19 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `clients/kde_tray` `ruff check` + `ruff format --check` + `pytest -v` (6 passed), `bash -n infra/systemd/install-tray-service.sh`, and `systemd-analyze --user verify infra/systemd/assistant-agent-tray.service`.
   - Stage 2: `./infra/systemd/install-tray-service.sh`, `systemctl --user enable --now assistant-agent-tray.service` -> `active (running)`, `busctl --user introspect org.assistantagent.Tray /StatusNotifierItem org.kde.StatusNotifierItem` & `/MenuBar com.canonical.dbusmenu` confirmed (`Status="Active"`, `IconName="utilities-terminal"`, `ToolTip="Daemon: OK | LLM: OK | 6 MCPs | Pending: 0"`), `systemctl --user restart assistant-agent-tray.service` -> `active`, and `systemctl --user is-active` confirmed all 5 services (`llm`, `searxng`, `daemon`, `krunner`, `tray`) `active`.
+
+---
+
+## Phase 5 — Security Hardening, Voice & Reliability
+
+### Localhost Bearer Auth, DNS-Rebinding Protection & Security Headers (Task 5.1)
+
+- **Per-Install Loopback Token (`daemon/src/assistant_agent/config.py`, `api/auth.py`):** Added `token_path: Path = Path("runtime/daemon.token")` to `DaemonConfig` and `load_or_create_token()` generating a 32-byte `secrets.token_urlsafe(32)` token with `0600` file permissions and constant-time `hmac.compare_digest` verification.
+- **DNS-Rebinding Guard, Security Headers & Auth (`daemon/src/assistant_agent/api/app.py`):**
+  - Middleware rejects non-loopback `Host` (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `testserver`) and non-loopback `Origin` (`http://127.0.0.1:8787`, `http://localhost:8787`, `http://127.0.0.1:5173`, `http://localhost:5173`) with HTTP `403`, and sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer` on all HTTP responses.
+  - Enforced `Authorization: Bearer <token>` on all mutating and sensitive read endpoints (`/sessions`, `/sessions/{id}/messages`, `/sessions/{id}/chat`, `/approvals`, `/approvals/{id}/resolve`, `/audit`, `/vision/inspect`) and `?token=<token>` / `Authorization: Bearer <token>` on `WS /ws/sessions/{id}` (closing invalid/missing connections with `4401`, forbidden host/origin with `4403`).
+  - Kept `/health`, `/models`, `/`, and `/assets/*` public; `GET /` injects `<meta name="assistant-token" content="<token>" />` with `Cache-Control: no-store`.
+- **Web UI & KDE Client Token Support (`web/src/lib/api.ts`, `clients/kde_krunner/`, `clients/kde_tray/`):** Web UI reads `meta[name="assistant-token"]` (or `VITE_DAEMON_TOKEN` / constructor override) and attaches `Authorization: Bearer <token>` and `?token=...` on WebSockets; KRunner and Tray clients read `runtime/daemon.token` and send `Authorization: Bearer <token>`.
+- **Verification:**
+  - Stage 1: `daemon` `ruff check` + `ruff format --check` + `pytest -v` (137 passed, including `test_auth.py` and `test_api.py`), `web` `pnpm typecheck && pnpm test --run && pnpm build` (12 passed), `clients/kde_krunner` `ruff` + `pytest -v` (5 passed), `clients/kde_tray` `ruff` + `pytest -v` (6 passed), `py_compile scripts/verify_full_stack_audit.py`.
+  - Stage 2: `systemctl --user restart assistant-agent-daemon.service`, `stat -c "%a %n" runtime/daemon.token` -> `600 runtime/daemon.token`, `systemctl --user restart assistant-agent-krunner.service assistant-agent-tray.service`, all 5 `systemd --user` services `active`, `python3 scripts/verify_full_stack_audit.py` -> `FULL-STACK AUDIT PASSED.` (including `401` on unauthenticated `POST /sessions` & `GET /audit`, `403` on spoofed `Host`/`Origin`, all 6 MCP servers, Vision, and KDE D-Bus), and `busctl --user get-property org.assistantagent.Tray /StatusNotifierItem org.kde.StatusNotifierItem ToolTip` -> `Daemon: OK | LLM: OK | 6 MCPs | Pending: 0`.

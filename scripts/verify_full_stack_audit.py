@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from pathlib import Path
 DAEMON_URL = "http://127.0.0.1:8787"
 TIMEOUT_SECONDS = 300
 DBUS_ADDR = f"unix:path=/run/user/{os.getuid()}/bus"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOKEN_PATH = REPO_ROOT / "runtime" / "daemon.token"
 
 EXPECTED_SERVICES = (
     "assistant-agent-llm.service",
@@ -57,14 +60,32 @@ def _make_solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes
     )
 
 
+def _load_daemon_token() -> str:
+    assert TOKEN_PATH.is_file(), f"Missing daemon token file: {TOKEN_PATH}"
+    mode = stat.S_IMODE(TOKEN_PATH.stat().st_mode)
+    assert mode == 0o600, f"Expected 0600 permissions on {TOKEN_PATH}, got {oct(mode)}"
+    token = TOKEN_PATH.read_text(encoding="utf-8").strip()
+    assert token, f"Empty daemon token in {TOKEN_PATH}"
+    return token
+
+
 def _request_raw(
     method: str,
     path: str,
     payload: dict | None = None,
+    *,
+    token: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     url = f"{DAEMON_URL}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    headers: dict[str, str] = {}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
@@ -84,8 +105,11 @@ def request_json(
     payload: dict | None = None,
     *,
     allow_status: set[int] | None = None,
+    token: str | None = None,
+    authenticated: bool = True,
 ) -> tuple[int, object]:
-    status, _headers, body = _request_raw(method, path, payload)
+    resolved_token = token if token is not None else (_load_daemon_token() if authenticated else None)
+    status, _headers, body = _request_raw(method, path, payload, token=resolved_token)
     text = body.decode("utf-8", errors="replace")
     if allow_status and status in allow_status:
         return status, json.loads(text) if text.strip() else {}
@@ -145,11 +169,22 @@ def check_services_and_sockets() -> None:
 
 
 def check_web_health_and_models() -> None:
+    token = _load_daemon_token()
+
     status, headers, body = _request_raw("GET", "/")
     assert status == 200, f"GET / returned HTTP {status}"
     ctype = headers.get("content-type", "")
     assert "text/html" in ctype, f"Unexpected GET / Content-Type: {ctype!r}"
+    assert "no-store" in headers.get("cache-control", ""), (
+        f"Expected Cache-Control: no-store on GET /, got: {headers.get('cache-control')!r}"
+    )
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert headers.get("x-frame-options") == "DENY"
+    assert headers.get("referrer-policy") == "no-referrer"
     html = body.decode("utf-8", errors="replace")
+    assert f'<meta name="assistant-token" content="{token}"' in html, (
+        "Missing injected assistant-token meta tag in GET / HTML"
+    )
     js_assets = re.findall(r'src="(/assets/[^"]+\.js)"', html)
     assert js_assets, f"No /assets/*.js referenced in index.html: {html[:400]}"
     for asset_path in js_assets:
@@ -158,6 +193,30 @@ def check_web_health_and_models() -> None:
             f"Asset {asset_path} failed: HTTP {a_status}, len={len(a_body)}"
         )
     print(f"[2/4] Web UI assets OK: {', '.join(js_assets)}")
+
+    unauth_post_status, _unauth_post_headers, _ = _request_raw(
+        "POST", "/sessions", {"title": "unauth-check"}
+    )
+    assert unauth_post_status == 401, (
+        f"Expected 401 for unauthenticated POST /sessions, got {unauth_post_status}"
+    )
+    unauth_audit_status, _unauth_audit_headers, _ = _request_raw("GET", "/audit")
+    assert unauth_audit_status == 401, (
+        f"Expected 401 for unauthenticated GET /audit, got {unauth_audit_status}"
+    )
+    bad_host_status, _bad_host_headers, _ = _request_raw(
+        "GET", "/health", extra_headers={"Host": "evil.example.com"}
+    )
+    assert bad_host_status == 403, (
+        f"Expected 403 for spoofed Host header, got {bad_host_status}"
+    )
+    bad_origin_status, _bad_origin_headers, _ = _request_raw(
+        "GET", "/health", extra_headers={"Origin": "https://evil.example.com"}
+    )
+    assert bad_origin_status == 403, (
+        f"Expected 403 for spoofed Origin header, got {bad_origin_status}"
+    )
+    print("[2/4] Auth, Host/Origin guard & security headers OK (401/403 verified)")
 
     status, health = request_json("GET", "/health")
     assert status == 200 and isinstance(health, dict), f"Unexpected /health: {health}"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -24,6 +25,8 @@ from kde_krunner.runner import (
 def test_config_enforces_loopback_only() -> None:
     cfg = KRunnerConfig(daemon_base_url="http://127.0.0.1:8787/")
     assert cfg.daemon_base_url == "http://127.0.0.1:8787"
+    assert cfg.token_path.name == "daemon.token"
+    assert cfg.token_path.parent.name == "runtime"
     assert KRunnerConfig(daemon_base_url="http://localhost:8787").daemon_base_url == (
         "http://localhost:8787"
     )
@@ -41,12 +44,16 @@ def test_config_enforces_loopback_only() -> None:
 
 
 @pytest.mark.anyio
-async def test_daemon_client_ask_and_error_handling() -> None:
-    seen_requests: list[tuple[str, str, dict[str, Any]]] = []
+async def test_daemon_client_ask_and_error_handling(tmp_path: Path) -> None:
+    seen_requests: list[tuple[str, str, dict[str, Any], str | None]] = []
+    token_file = tmp_path / "daemon.token"
+    token_file.write_text("krunner-secret-token\n", encoding="utf-8")
 
     def _ok_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
-        seen_requests.append((request.method, request.url.path, body))
+        seen_requests.append(
+            (request.method, request.url.path, body, request.headers.get("authorization"))
+        )
         if request.url.path == "/sessions":
             return httpx.Response(201, json={"id": "sess_123"})
         if request.url.path == "/sessions/sess_123/chat":
@@ -59,7 +66,7 @@ async def test_daemon_client_ask_and_error_handling() -> None:
             )
         return httpx.Response(404)
 
-    cfg = KRunnerConfig()
+    cfg = KRunnerConfig(token_path=token_file)
     client = DaemonClient(cfg, transport=httpx.MockTransport(_ok_handler))
     try:
         res = await client.ask("check battery", model_profile="fast")
@@ -68,11 +75,17 @@ async def test_daemon_client_ask_and_error_handling() -> None:
 
     assert res["status"] == "completed"
     assert seen_requests == [
-        ("POST", "/sessions", {"title": "KRunner: check battery", "model_profile": "fast"}),
+        (
+            "POST",
+            "/sessions",
+            {"title": "KRunner: check battery", "model_profile": "fast"},
+            "Bearer krunner-secret-token",
+        ),
         (
             "POST",
             "/sessions/sess_123/chat",
             {"content": "check battery", "model_profile": "fast"},
+            "Bearer krunner-secret-token",
         ),
     ]
 

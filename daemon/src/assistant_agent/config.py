@@ -94,6 +94,7 @@ class DaemonConfig(BaseModel):
     daemon_port: int = Field(default=8787, ge=1, le=65535)
     llm_base_url: str = "http://127.0.0.1:8080/v1"
     db_path: Path = Path("runtime/assistant_agent.db")
+    token_path: Path = Path("runtime/daemon.token")
     default_profile: str = "primary"
     model_profiles: dict[str, ModelProfile] = Field(default_factory=default_model_profiles)
 

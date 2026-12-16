@@ -33,11 +33,21 @@ class DaemonClient:
         """Close the underlying httpx AsyncClient."""
         await self._client.aclose()
 
+    def _auth_headers(self) -> dict[str, str]:
+        try:
+            token = self.config.token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return {}
+        if not token:
+            return {}
+        return {"Authorization": f"Bearer {token}"}
+
     async def get_health(self) -> dict[str, Any]:
         """Fetch GET /health with a short timeout."""
         try:
             resp = await self._client.get(
                 "/health",
+                headers=self._auth_headers(),
                 timeout=httpx.Timeout(self.config.health_timeout_seconds),
             )
         except httpx.HTTPError as exc:
@@ -63,6 +73,7 @@ class DaemonClient:
             resp = await self._client.get(
                 "/approvals",
                 params={"status": "pending"},
+                headers=self._auth_headers(),
                 timeout=httpx.Timeout(self.config.health_timeout_seconds),
             )
         except httpx.HTTPError as exc:
@@ -92,6 +103,7 @@ class DaemonClient:
             resp = await self._client.post(
                 f"/approvals/{approval_id}/resolve",
                 json={"decision": decision, "approved_by": "kde_notification"},
+                headers=self._auth_headers(),
                 timeout=httpx.Timeout(self.config.resolve_timeout_seconds),
             )
         except httpx.TimeoutException as exc:

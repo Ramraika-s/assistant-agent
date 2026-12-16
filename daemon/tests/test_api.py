@@ -13,6 +13,9 @@ from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMUnavailableErr
 from assistant_agent.mcp import canonical_to_wire_name
 from assistant_agent.policy import PolicyEngine
 
+TEST_API_TOKEN = "test-daemon-api-token"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_API_TOKEN}"}
+
 
 class ScriptedLLM:
     def __init__(
@@ -152,9 +155,14 @@ def test_http_endpoints_tier0_and_tier1_approval_roundtrip(tmp_path: Path) -> No
         ]
     )
     hub = StubMCPHub()
-    app = create_app(config=cfg, llm_client=llm, mcp_hub=hub)  # type: ignore[arg-type]
+    app = create_app(
+        config=cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=hub,  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
+    )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=AUTH_HEADERS) as client:
         health = client.get("/health")
         assert health.status_code == 200
         hdata = health.json()
@@ -205,9 +213,14 @@ def test_http_endpoints_tier0_and_tier1_approval_roundtrip(tmp_path: Path) -> No
 def test_chat_returns_503_when_local_llm_unreachable(tmp_path: Path) -> None:
     cfg = DaemonConfig(db_path=tmp_path / "down.db")
     llm = ScriptedLLM([LocalLLMUnavailableError("connection refused")], reachable=False)
-    app = create_app(config=cfg, llm_client=llm, mcp_hub=StubMCPHub())  # type: ignore[arg-type]
+    app = create_app(
+        config=cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
+    )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=AUTH_HEADERS) as client:
         assert client.get("/health").json()["llm_reachable"] is False
         sid = client.post("/sessions", json={"title": "Down Test"}).json()["id"]
         resp = client.post(f"/sessions/{sid}/chat", json={"content": "hello"})
@@ -240,11 +253,16 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
             ),
         ]
     )
-    app = create_app(config=cfg, llm_client=llm, mcp_hub=StubMCPHub())  # type: ignore[arg-type]
+    app = create_app(
+        config=cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
+    )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=AUTH_HEADERS) as client:
         sid = client.post("/sessions", json={"title": "WS Test"}).json()["id"]
-        with client.websocket_connect(f"/ws/sessions/{sid}") as ws:
+        with client.websocket_connect(f"/ws/sessions/{sid}?token={TEST_API_TOKEN}") as ws:
             ws.send_json({"type": "chat", "content": "Commit via WS"})
             ev1 = ws.receive_json()
             assert ev1["type"] == "turn_started"
@@ -287,6 +305,7 @@ def test_serves_static_web_ui_when_dist_exists(tmp_path: Path) -> None:
         static_dir=dist_dir,
         llm_client=llm,  # type: ignore[arg-type]
         mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
     )
 
     with TestClient(app) as client:
@@ -310,6 +329,7 @@ def test_skips_static_mount_cleanly_when_dist_missing(tmp_path: Path) -> None:
         static_dir=tmp_path / "missing_dist",
         llm_client=llm,  # type: ignore[arg-type]
         mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
     )
 
     with TestClient(app) as client:
@@ -341,9 +361,10 @@ def test_post_vision_inspect_endpoint_tiers_and_503(tmp_path: Path) -> None:
         policy=policy,
         llm_client=ScriptedLLM([], reachable=True),  # type: ignore[arg-type]
         mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers=AUTH_HEADERS) as client:
         ok_resp = client.post(
             "/vision/inspect",
             json={"path": "runtime/screenshots/ok.png", "prompt": "What color?"},
@@ -369,8 +390,9 @@ def test_post_vision_inspect_endpoint_tiers_and_503(tmp_path: Path) -> None:
         policy=policy,
         llm_client=ScriptedLLM([], reachable=False),  # type: ignore[arg-type]
         mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
     )
-    with TestClient(down_app) as down_client:
+    with TestClient(down_app, headers=AUTH_HEADERS) as down_client:
         resp_503 = down_client.post(
             "/vision/inspect",
             json={"path": "runtime/screenshots/ok.png"},

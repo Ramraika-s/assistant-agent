@@ -19,6 +19,22 @@ export function getDefaultDaemonUrl(): string {
   return import.meta.env.VITE_DAEMON_URL ?? "http://127.0.0.1:8787";
 }
 
+export function getDefaultDaemonToken(): string | null {
+  if (typeof document !== "undefined") {
+    const metaContent = document
+      .querySelector('meta[name="assistant-token"]')
+      ?.getAttribute("content")
+      ?.trim();
+    if (metaContent) {
+      return metaContent;
+    }
+  }
+  const envToken = (
+    (import.meta.env as Record<string, string | undefined>).VITE_DAEMON_TOKEN ?? ""
+  ).trim();
+  return envToken || null;
+}
+
 export function validateLoopbackBaseUrl(rawUrl: string): string {
   let parsed: URL;
   try {
@@ -41,11 +57,15 @@ export function validateLoopbackBaseUrl(rawUrl: string): string {
   return parsed.toString().replace(/\/+$/, "");
 }
 
-export function deriveWsUrl(baseUrl: string, sessionId: string): string {
+export function deriveWsUrl(baseUrl: string, sessionId: string, token?: string | null): string {
   const safeBase = validateLoopbackBaseUrl(baseUrl);
   const parsed = new URL(safeBase);
   parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
   parsed.pathname = `${parsed.pathname.replace(/\/+$/, "")}/ws/sessions/${encodeURIComponent(sessionId)}`;
+  const cleanToken = token?.trim();
+  if (cleanToken) {
+    parsed.search = `?token=${encodeURIComponent(cleanToken)}`;
+  }
   return parsed.toString();
 }
 
@@ -70,11 +90,17 @@ const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init
 export class DaemonApiClient {
   readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly token: string | null;
 
-  constructor(baseUrl: string = getDefaultDaemonUrl(), fetchImpl?: typeof fetch) {
+  constructor(
+    baseUrl: string = getDefaultDaemonUrl(),
+    fetchImpl?: typeof fetch,
+    token?: string | null,
+  ) {
     this.baseUrl = validateLoopbackBaseUrl(baseUrl);
     this.fetchImpl =
       !fetchImpl || fetchImpl === globalThis.fetch ? defaultFetch : fetchImpl;
+    this.token = token === undefined ? getDefaultDaemonToken() : token?.trim() || null;
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -83,6 +109,7 @@ export class DaemonApiClient {
       ...init,
       headers: {
         "Content-Type": "application/json",
+        ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
         ...(init?.headers ?? {}),
       },
     });
@@ -180,7 +207,7 @@ export class DaemonApiClient {
     if (typeof WebSocket === "undefined") {
       return null;
     }
-    const wsUrl = deriveWsUrl(this.baseUrl, sessionId);
+    const wsUrl = deriveWsUrl(this.baseUrl, sessionId, this.token);
     const socket = new WebSocket(wsUrl);
     socket.onopen = () => handlers.onOpen?.();
     socket.onclose = () => handlers.onClose?.();

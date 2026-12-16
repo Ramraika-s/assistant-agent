@@ -33,6 +33,15 @@ class DaemonClient:
         """Close the underlying httpx AsyncClient."""
         await self._client.aclose()
 
+    def _auth_headers(self) -> dict[str, str]:
+        try:
+            token = self.config.token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return {}
+        if not token:
+            return {}
+        return {"Authorization": f"Bearer {token}"}
+
     async def ask(self, prompt: str, model_profile: str = "fast") -> dict[str, Any]:
         """Create a KRunner session and run one chat turn against the local daemon."""
         clean_prompt = prompt.strip()
@@ -44,6 +53,7 @@ class DaemonClient:
             sess_resp = await self._client.post(
                 "/sessions",
                 json={"title": f"KRunner: {short_title}", "model_profile": model_profile},
+                headers=self._auth_headers(),
             )
         except httpx.TimeoutException as exc:
             raise DaemonClientError(
@@ -68,6 +78,7 @@ class DaemonClient:
             chat_resp = await self._client.post(
                 f"/sessions/{session_id}/chat",
                 json={"content": clean_prompt, "model_profile": model_profile},
+                headers=self._auth_headers(),
             )
         except httpx.TimeoutException as exc:
             raise DaemonClientError("Local assistant timed out waiting for response.") from exc

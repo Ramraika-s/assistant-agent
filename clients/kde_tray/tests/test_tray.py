@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -62,6 +63,8 @@ class FakeNotificationBackend:
 def test_tray_config_enforces_loopback_and_poll_bounds() -> None:
     cfg = TrayConfig(daemon_base_url="http://127.0.0.1:8787/", poll_interval_seconds=2.5)
     assert cfg.daemon_base_url == "http://127.0.0.1:8787"
+    assert cfg.token_path.name == "daemon.token"
+    assert cfg.token_path.parent.name == "runtime"
     assert TrayConfig(daemon_base_url="http://localhost:8787").daemon_base_url == (
         "http://localhost:8787"
     )
@@ -81,11 +84,13 @@ def test_tray_config_enforces_loopback_and_poll_bounds() -> None:
 
 
 @pytest.mark.anyio
-async def test_daemon_client_health_pending_and_resolve() -> None:
-    seen: list[tuple[str, str]] = []
+async def test_daemon_client_health_pending_and_resolve(tmp_path: Path) -> None:
+    seen: list[tuple[str, str, str | None]] = []
+    token_file = tmp_path / "daemon.token"
+    token_file.write_text("tray-secret-token\n", encoding="utf-8")
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.method, request.url.path))
+        seen.append((request.method, request.url.path, request.headers.get("authorization")))
         if request.url.path == "/health":
             return httpx.Response(
                 200,
@@ -101,7 +106,8 @@ async def test_daemon_client_health_pending_and_resolve() -> None:
             )
         return httpx.Response(500)
 
-    client = DaemonClient(TrayConfig(), transport=httpx.MockTransport(_handler))
+    cfg = TrayConfig(token_path=token_file)
+    client = DaemonClient(cfg, transport=httpx.MockTransport(_handler))
     try:
         health = await client.get_health()
         assert health["llm_reachable"] is True
@@ -111,6 +117,12 @@ async def test_daemon_client_health_pending_and_resolve() -> None:
         assert resolved["approval"]["status"] == "approved"
     finally:
         await client.aclose()
+
+    assert seen == [
+        ("GET", "/health", "Bearer tray-secret-token"),
+        ("GET", "/approvals", "Bearer tray-secret-token"),
+        ("POST", "/approvals/ap_1/resolve", "Bearer tray-secret-token"),
+    ]
 
     def _err_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
@@ -152,15 +164,18 @@ def test_sni_and_dbusmenu_introspection_and_activate() -> None:
 
 
 @pytest.mark.anyio
-async def test_tray_poll_transitions_notifications_and_dismissal() -> None:
+async def test_tray_poll_transitions_notifications_and_dismissal(tmp_path: Path) -> None:
     state: dict[str, Any] = {
         "online": True,
         "pending": [],
     }
+    token_file = tmp_path / "daemon.token"
+    token_file.write_text("tray-poll-token\n", encoding="utf-8")
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if not state["online"]:
             raise httpx.ConnectError("daemon down", request=request)
+        assert request.headers.get("authorization") == "Bearer tray-poll-token"
         if request.url.path == "/health":
             return httpx.Response(
                 200,
@@ -174,7 +189,7 @@ async def test_tray_poll_transitions_notifications_and_dismissal() -> None:
             return httpx.Response(200, json=state["pending"])
         return httpx.Response(404)
 
-    cfg = TrayConfig()
+    cfg = TrayConfig(token_path=token_file)
     client = DaemonClient(cfg, transport=httpx.MockTransport(_handler))
     backend = FakeNotificationBackend()
     notifications = ApprovalNotificationManager(
