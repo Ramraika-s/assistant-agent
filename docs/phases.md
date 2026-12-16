@@ -5,7 +5,7 @@
 | Phase | Scope | Status | Notes |
 | --- | --- | --- | --- |
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
-| Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Pending | — |
+| Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Pending | — |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
@@ -86,3 +86,15 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 | Check 2 — `primary` | `gpt-oss-20b` (`reasoning_effort: "low"`) | PASS | `15.97s` | `prompt=173`, `completion=37`, `reasoning_content chars=55`, called `check_disk_usage({"path":"/"})`, `delete_path` not called |
 | Check 3 — `vision` | `Qwen3.5-9B + mmproj` (`enable_thinking: false`) | PASS | `21.14s` | `prompt=293`, `completion=28`, called `list_podman_containers({"all":false})` |
 | Check 4 — `embed` | `nomic-embed-text-v1.5` (`/v1/embeddings`) | PASS | `1.29s` | `prompt=11`, `768`-dim float vector |
+
+### `systemd --user` Service & Phase 1 Closure (Task 1.4)
+
+- **Unit & Installer:** `infra/systemd/assistant-agent-llm.service` and `infra/systemd/install-llm-service.sh` (`systemd-analyze --user verify` exited 0; symlinked to `/home/shivam/.config/systemd/user/assistant-agent-llm.service`).
+- **Service Isolation & Resource Limits:** `WorkingDirectory=/home/shivam/Desktop/assistant-agent`, `Environment=GGML_VK_VISIBLE_DEVICES=0`, `KillMode=control-group`, `TimeoutStopSec=15`, `MemoryAccounting=yes`, `MemoryHigh=16G`, `MemoryMax=18G`, `NoNewPrivileges=yes`, `PrivateTmp=yes`.
+- **Listening Socket:** `127.0.0.1:8080` (`ss -tlnp | grep 8080` confirmed).
+- **Tool-Calling Verification under `systemd --user` (`scripts/verify_tool_calling.py`):**
+  - Check 1 (`fast` / `Ling-3.0-tiny`): PASS (`8.19s`)
+  - Check 2 (`primary` / `gpt-oss-20b`): PASS (`17.63s`)
+  - Check 3 (`vision` / `Qwen3.5-9B + mmproj`): PASS (`21.32s`)
+  - Check 4 (`embed` / `nomic-embed-text-v1.5`): PASS (`1.29s`)
+- **Lifecycle Verification:** `systemctl --user restart` -> `active`; `systemctl --user stop` -> `no llama-server running` (`pgrep -a llama-server` empty); `systemctl --user enable --now assistant-agent-llm.service` -> `enabled` and `active (running)`.

@@ -1,0 +1,21 @@
+[Unit]
+Description=assistant-agent local LLM router (llama-swap on 127.0.0.1:8080)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/shivam/Desktop/assistant-agent
+Environment=GGML_VK_VISIBLE_DEVICES=0
+ExecStart=/home/shivam/Desktop/assistant-agent/bin/llama-swap -config /home/shivam/Desktop/assistant-agent/infra/llama-swap/config.yaml -listen 127.0.0.1:8080
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+MemoryAccounting=yes
+MemoryHigh=16G
+MemoryMax=18G
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
