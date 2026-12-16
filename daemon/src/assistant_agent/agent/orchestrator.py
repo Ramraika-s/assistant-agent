@@ -32,7 +32,13 @@ from assistant_agent.skills import (
     SkillRegistry,
     SkillValidationError,
 )
-from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
+from assistant_agent.storage import (
+    ApprovalRecord,
+    ApprovalStatus,
+    Database,
+    MessageRecord,
+)
+from assistant_agent.storage.db import CompactionRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -44,6 +50,14 @@ from assistant_agent.vision.inspector import (
     resolve_vision_image_path,
 )
 
+from .compaction import (
+    CompactionOutcome,
+    ContextUsage,
+    compact_session,
+    compute_context_usage,
+    prune_bulky_tool_outputs,
+    slice_messages_after_compaction,
+)
 from .prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
 
 logger = logging.getLogger(__name__)
@@ -232,6 +246,7 @@ class TurnResult:
     tool_events: tuple[ToolEvent, ...]
     pending_approvals: tuple[ApprovalRecord, ...]
     tool_trace: tuple[dict[str, Any], ...] = ()
+    compaction: CompactionOutcome | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,10 +347,10 @@ class AgentOrchestrator:
         self.max_steps = max_steps
 
     def _get_session(self, session_id: str) -> Any:
-        sessions = {s.id: s for s in self.db.list_sessions(limit=1000)}
-        if session_id not in sessions:
+        session = self.db.get_session(session_id)
+        if session is None:
             raise KeyError(f"Session not found: {session_id!r}")
-        return sessions[session_id]
+        return session
 
     def _compose_system_prompt(self) -> str:
         sections = self.db.get_prompt_sections()
@@ -401,7 +416,9 @@ class AgentOrchestrator:
                     f"References: {refs_line}\n\n{detail.body}"
                 )
             else:
-                blocks.append(f"{header}\nDescription: {detail.summary.description}\n\n{detail.body}")
+                blocks.append(
+                    f"{header}\nDescription: {detail.summary.description}\n\n{detail.body}"
+                )
         return "\n\n".join(blocks)
 
     def _build_openai_messages(
@@ -411,21 +428,38 @@ class AgentOrchestrator:
         turn_memory_context: str = "",
         turn_skills_context: str = "",
     ) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._compose_system_prompt()}
-        ]
-        db_msgs = self.db.get_messages(session_id)
+        system_prompt = self._compose_system_prompt()
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+        latest_compaction = self.db.get_latest_compaction(session_id)
+        if latest_compaction is not None:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"[Earlier Conversation Summary — compacted through "
+                        f"{latest_compaction.compacted_through_message_id}]\n"
+                        f"{latest_compaction.summary_text}"
+                    ),
+                }
+            )
+
+        db_msgs = slice_messages_after_compaction(
+            self.db.get_messages(session_id),
+            latest_compaction,
+        )
         last_user_idx = -1
         for idx, msg in enumerate(db_msgs):
             if msg.role == "user":
                 last_user_idx = idx
 
+        history_entries: list[dict[str, Any]] = []
         for idx, msg in enumerate(db_msgs):
             if msg.role == "assistant":
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
                 if msg.tool_calls_json:
                     entry["tool_calls"] = json.loads(msg.tool_calls_json)
-                messages.append(entry)
+                history_entries.append(entry)
             elif msg.role == "tool":
                 meta = json.loads(msg.tool_calls_json) if msg.tool_calls_json else {}
                 entry = {
@@ -436,15 +470,127 @@ class AgentOrchestrator:
                     entry["tool_call_id"] = meta["tool_call_id"]
                 if isinstance(meta, dict) and meta.get("name"):
                     entry["name"] = meta["name"]
-                messages.append(entry)
+                history_entries.append(entry)
             else:
                 content = msg.content
                 if idx == last_user_idx:
                     prefix_parts = [p for p in (turn_memory_context, turn_skills_context) if p]
                     if prefix_parts:
                         content = "\n\n".join([*prefix_parts, content])
-                messages.append({"role": msg.role, "content": content})
+                history_entries.append({"role": msg.role, "content": content})
+
+        pruned_history, _ = prune_bulky_tool_outputs(
+            history_entries,
+            protected_tail_count=4,
+            max_tool_chars=600,
+        )
+        messages.extend(pruned_history)
         return messages
+
+    def get_session_context(
+        self,
+        session_id: str,
+        *,
+        model_profile: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> tuple[ContextUsage, list[CompactionRecord]]:
+        """Compute live context usage and return chronological compaction records for a session."""
+        session = self._get_session(session_id)
+        profile_name = model_profile or session.model_profile
+        user_profile = self.db.get_user_profile()
+        profile, resolved_effort = self.config.resolve_profile_and_effort(
+            profile_name,
+            reasoning_effort,  # type: ignore[arg-type]
+            user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+        )
+        all_msgs = self.db.get_messages(session_id)
+        compactions = self.db.list_compactions(session_id)
+        sys_chars = len(self._compose_system_prompt())
+        usage = compute_context_usage(
+            session,
+            all_msgs,
+            compactions,
+            profile,
+            reasoning_effort=resolved_effort,
+            system_prompt_chars=sys_chars,
+        )
+        return usage, compactions
+
+    async def compact_session_now(
+        self,
+        session_id: str,
+        *,
+        focus: str | None = None,
+        keep_recent_turns: int = 4,
+        trigger: Literal["manual", "auto"] = "manual",
+        model_profile: str | None = None,
+        reasoning_effort: str | None = None,
+        on_event: EventCallback | None = None,
+    ) -> CompactionOutcome:
+        """Run lossless 2-stage compaction on the active model, audit it, and emit WS event."""
+        session = self._get_session(session_id)
+        profile_name = model_profile or session.model_profile
+        user_profile = self.db.get_user_profile()
+        profile, resolved_effort = self.config.resolve_profile_and_effort(
+            profile_name,
+            reasoning_effort,  # type: ignore[arg-type]
+            user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+        )
+        extra_secrets = self.memory_manager._extra_secrets()
+        sys_chars = len(self._compose_system_prompt())
+        t0 = time.monotonic()
+        outcome = await compact_session(
+            db=self.db,
+            llm_client=self.llm_client,
+            session=session,
+            active_profile=profile,
+            profile_name=profile_name,
+            trigger=trigger,
+            focus=focus,
+            keep_recent_turns=keep_recent_turns,
+            reasoning_effort=resolved_effort,
+            extra_secrets=extra_secrets,
+            system_prompt_chars=sys_chars,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        tool_name = "session.auto_compact" if trigger == "auto" else "session.manual_compact"
+        self.db.record_audit_event(
+            session_id=session_id,
+            tool_name=tool_name,
+            arguments={"focus": focus, "keep_recent_turns": keep_recent_turns, "trigger": trigger},
+            policy_tier="tier_0_read_only",
+            decision="auto_allow",
+            approval_status="auto_allowed",
+            result_summary=json.dumps(
+                {
+                    "compacted": outcome.compacted,
+                    "tokens_before": outcome.tokens_before,
+                    "tokens_after": outcome.tokens_after,
+                    "messages_compacted": outcome.messages_compacted,
+                    "tool_outputs_pruned": outcome.tool_outputs_pruned,
+                }
+            ),
+            duration_ms=elapsed_ms,
+        )
+        await _emit(
+            on_event,
+            "context_compacted",
+            {
+                "session_id": session_id,
+                "compacted": outcome.compacted,
+                "reason": outcome.reason,
+                "trigger": trigger,
+                "tokens_before": outcome.tokens_before,
+                "tokens_after": outcome.tokens_after,
+                "messages_compacted": outcome.messages_compacted,
+                "tool_outputs_pruned": outcome.tool_outputs_pruned,
+                "compaction": asdict(outcome.compaction)
+                if outcome.compaction is not None
+                else None,
+                "context_usage": asdict(outcome.context_usage),
+            },
+        )
+        return outcome
 
     def _append_tool_message(
         self,
@@ -759,6 +905,50 @@ class AgentOrchestrator:
             user_default_reasoning_effort=user_default_effort,
         )
 
+        # Intercept on-demand /compact [focus] command without wasting a normal chat turn
+        stripped_input = user_content.strip()
+        if stripped_input == "/compact" or stripped_input.startswith("/compact "):
+            focus_hint = stripped_input[len("/compact") :].strip() or None
+            outcome = await self.compact_session_now(
+                session_id,
+                focus=focus_hint,
+                trigger="manual",
+                model_profile=profile_name,
+                reasoning_effort=resolved_effort,
+                on_event=on_event,
+            )
+            return TurnResult(
+                session_id=session_id,
+                status="completed",
+                assistant_message=None,
+                tool_events=(),
+                pending_approvals=(),
+                tool_trace=(),
+                compaction=outcome,
+            )
+
+        # Auto-compact before the user turn if context fill >= threshold (75% thinking / 80% std)
+        pre_usage, _ = self.get_session_context(
+            session_id,
+            model_profile=profile_name,
+            reasoning_effort=resolved_effort,
+        )
+        if pre_usage.fill_ratio >= pre_usage.auto_compact_threshold:
+            try:
+                await self.compact_session_now(
+                    session_id,
+                    trigger="auto",
+                    model_profile=profile_name,
+                    reasoning_effort=resolved_effort,
+                    on_event=on_event,
+                )
+            except Exception as exc:  # pragma: no cover - graceful fallback to Stage A pruning
+                logger.warning(
+                    "Auto-compaction failed for session %s; continuing with pruned history: %s",
+                    session_id,
+                    exc,
+                )
+
         clean_attachments = [
             a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()
         ][:4]
@@ -868,6 +1058,19 @@ class AgentOrchestrator:
                 tools=tools_schema or None,
                 reasoning_effort=resolved_effort,
             )
+            raw_prompt_toks = getattr(response, "prompt_tokens", 0) or int(
+                (response.usage or {}).get("prompt_tokens") or 0
+            )
+            raw_comp_toks = getattr(response, "completion_tokens", 0) or int(
+                (response.usage or {}).get("completion_tokens") or 0
+            )
+            if raw_prompt_toks > 0:
+                self.db.update_session_token_usage(
+                    session_id,
+                    raw_prompt_toks,
+                    raw_comp_toks,
+                    profile.context_window,
+                )
 
             if response.reasoning_content and response.reasoning_content.strip():
                 chunk_text = response.reasoning_content.strip()

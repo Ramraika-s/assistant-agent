@@ -13,6 +13,8 @@ import { DaemonApiClient, DaemonApiError } from "./lib/api";
 import type {
   ApprovalResponse,
   AuditEventResponse,
+  CompactionRecord,
+  ContextUsage,
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
@@ -24,6 +26,31 @@ import type {
   UploadImageRequest,
   UserProfileResponse,
 } from "./types";
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+function formatCompactionNotice(res: {
+  compacted: boolean;
+  reason: string;
+  tokens_before: number;
+  tokens_after: number;
+  messages_compacted: number;
+}): string {
+  if (!res.compacted) {
+    return res.reason || "Not enough older history to compact yet.";
+  }
+  const saved = Math.max(0, res.tokens_before - res.tokens_after);
+  return (
+    `Context compacted: ${formatCompactTokens(res.tokens_before)} -> ` +
+    `${formatCompactTokens(res.tokens_after)} tokens ` +
+    `(saved ${formatCompactTokens(saved)}, ${res.messages_compacted} messages condensed)`
+  );
+}
 
 function getModelThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
   if (!model) {
@@ -81,6 +108,10 @@ export function App({ client: injectedClient }: AppProps) {
   const [activeView, setActiveView] = useState<ActiveView>("console");
   const [creatingSession, setCreatingSession] = useState(false);
   const [sending, setSending] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [compactions, setCompactions] = useState<CompactionRecord[]>([]);
+  const [compactionNotice, setCompactionNotice] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
@@ -122,6 +153,22 @@ export function App({ client: injectedClient }: AppProps) {
     }
   }, [client]);
 
+  const loadSessionContext = useCallback(
+    async (sessionId: string, modelProfile?: string, effort?: ThinkingLevel) => {
+      try {
+        const ctx = await client.getSessionContext(sessionId, {
+          modelProfile,
+          reasoningEffort: effort,
+        });
+        setContextUsage(ctx.context_usage);
+        setCompactions(ctx.compactions);
+      } catch {
+        /* ignore context fetch errors when mocked or unavailable */
+      }
+    },
+    [client],
+  );
+
   const loadSessionMessages = useCallback(
     async (sessionId: string) => {
       try {
@@ -141,9 +188,13 @@ export function App({ client: injectedClient }: AppProps) {
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      setContextUsage(null);
+      setCompactions([]);
+      setCompactionNotice(null);
       return;
     }
     void loadSessionMessages(activeSessionId);
+    void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
 
     const socket = client.connectSessionWebSocket(activeSessionId, {
       onOpen: () => setWsReady(true),
@@ -213,6 +264,18 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveReasoning(null);
           setLiveToolTrace([]);
           void loadSessionMessages(activeSessionId);
+          void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
+          void refreshGlobals();
+        } else if (event.type === "context_compacted") {
+          setSending(false);
+          setContextUsage(event.context_usage);
+          if (event.compaction) {
+            const added = event.compaction;
+            setCompactions((prev) =>
+              prev.some((c) => c.id === added.id) ? prev : [...prev, added],
+            );
+          }
+          setCompactionNotice(formatCompactionNotice(event));
           void refreshGlobals();
         } else if (event.type === "approval_resolved") {
           setPendingApprovals((prev) => prev.filter((a) => a.id !== event.approval_id));
@@ -233,7 +296,15 @@ export function App({ client: injectedClient }: AppProps) {
       wsRef.current = null;
       setWsReady(false);
     };
-  }, [activeSessionId, client, loadSessionMessages, refreshGlobals]);
+  }, [
+    activeSessionId,
+    client,
+    loadSessionContext,
+    loadSessionMessages,
+    reasoningEffort,
+    refreshGlobals,
+    selectedProfile,
+  ]);
 
   const handleCreateSession = async () => {
     setCreatingSession(true);
@@ -309,6 +380,37 @@ export function App({ client: injectedClient }: AppProps) {
     [models],
   );
 
+  const handleCompactSession = async () => {
+    if (!activeSessionId || compacting || sending) {
+      return;
+    }
+    setCompacting(true);
+    setDiagnosticError(null);
+    setCompactionNotice(null);
+    try {
+      const res = await client.compactSession(activeSessionId, {
+        model_profile: selectedProfile,
+      });
+      setContextUsage(res.context_usage);
+      if (res.compaction) {
+        const added = res.compaction;
+        setCompactions((prev) =>
+          prev.some((c) => c.id === added.id) ? prev : [...prev, added],
+        );
+      }
+      setCompactionNotice(formatCompactionNotice(res));
+      await refreshGlobals();
+    } catch (err) {
+      if (err instanceof DaemonApiError && err.isLlmUnavailable) {
+        setDiagnosticError(`Local LLM unavailable (HTTP 503): ${err.detail}`);
+      } else {
+        setDiagnosticError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setCompacting(false);
+    }
+  };
+
   const handleSendMessage = async (content: string, attachments: string[] = []) => {
     setDiagnosticError(null);
     setSending(true);
@@ -352,6 +454,16 @@ export function App({ client: injectedClient }: AppProps) {
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       setToolEvents((prev) => [...prev, ...resp.tool_events]);
+      if (resp.compaction) {
+        setContextUsage(resp.compaction.context_usage);
+        if (resp.compaction.compaction) {
+          const added = resp.compaction.compaction;
+          setCompactions((prev) =>
+            prev.some((c) => c.id === added.id) ? prev : [...prev, added],
+          );
+        }
+        setCompactionNotice(formatCompactionNotice(resp.compaction));
+      }
       if (resp.pending_approvals.length > 0) {
         setPendingApprovals((prev) => {
           const existingIds = new Set(prev.map((p) => p.id));
@@ -360,6 +472,7 @@ export function App({ client: injectedClient }: AppProps) {
         });
       }
       await loadSessionMessages(sid);
+      await loadSessionContext(sid, selectedProfile, reasoningEffort);
       await refreshGlobals();
       setSending(false);
     } catch (err) {
@@ -450,6 +563,12 @@ export function App({ client: injectedClient }: AppProps) {
             reasoningEffort={reasoningEffort}
             onChangeReasoningEffort={setReasoningEffort}
             sending={sending}
+            compacting={compacting}
+            contextUsage={contextUsage}
+            compactions={compactions}
+            compactionNotice={compactionNotice}
+            onDismissCompactionNotice={() => setCompactionNotice(null)}
+            onCompactSession={handleCompactSession}
             liveReasoning={liveReasoning}
             liveToolTrace={liveToolTrace}
             diagnosticError={diagnosticError}

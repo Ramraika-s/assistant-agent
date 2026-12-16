@@ -6,6 +6,8 @@ import type {
   ChatRequest,
   ChatResponse,
   CleanupResponse,
+  CompactSessionRequest,
+  CompactSessionResponse,
   CreateBackupResponse,
   CreateMemoryRequest,
   CreateSessionRequest,
@@ -27,6 +29,7 @@ import type {
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ServiceLogsResponse,
+  SessionContextResponse,
   SessionResponse,
   SessionWsEvent,
   SkillDetailResponse,
@@ -238,6 +241,36 @@ export class DaemonApiClient {
   getMessages(sessionId: string): Promise<MessageResponse[]> {
     return this.requestJson<MessageResponse[]>(
       `/sessions/${encodeURIComponent(sessionId)}/messages`,
+    );
+  }
+
+  getSessionContext(
+    sessionId: string,
+    params?: { modelProfile?: string; reasoningEffort?: string },
+  ): Promise<SessionContextResponse> {
+    const search = new URLSearchParams();
+    if (params?.modelProfile) {
+      search.set("model_profile", params.modelProfile);
+    }
+    if (params?.reasoningEffort) {
+      search.set("reasoning_effort", params.reasoningEffort);
+    }
+    const qs = search.toString();
+    return this.requestJson<SessionContextResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/context${qs ? `?${qs}` : ""}`,
+    );
+  }
+
+  compactSession(
+    sessionId: string,
+    payload?: CompactSessionRequest,
+  ): Promise<CompactSessionResponse> {
+    return this.requestJson<CompactSessionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/compact`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
     );
   }
 

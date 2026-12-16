@@ -85,6 +85,10 @@ from .schemas import (
     ChatResponse,
     CleanupApplyRequest,
     CleanupResponse,
+    CompactionRecordResponse,
+    CompactSessionRequest,
+    CompactSessionResponse,
+    ContextUsageResponse,
     CreateBackupRequest,
     CreateBackupResponse,
     CreateMemoryRequest,
@@ -108,6 +112,8 @@ from .schemas import (
     ResolveApprovalRequest,
     ResolveApprovalResponse,
     ServiceLogsResponse,
+    SessionContextResponse,
+    SessionDetailResponse,
     SessionResponse,
     SkillDetailResponse,
     SkillListResponse,
@@ -612,6 +618,93 @@ def create_app(
         return DeleteSessionResponse(deleted=True, session_id=session_id)
 
     @app.get(
+        "/sessions/{session_id}",
+        response_model=SessionDetailResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_detail(session_id: str) -> SessionDetailResponse:
+        st = _state()
+        rec = st.db.get_session(session_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        usage, compactions = st.orchestrator.get_session_context(session_id)
+        return SessionDetailResponse(
+            id=rec.id,
+            title=rec.title,
+            model_profile=rec.model_profile,
+            created_at=rec.created_at,
+            updated_at=rec.updated_at,
+            context_usage=ContextUsageResponse(**asdict(usage)),
+            compactions=[CompactionRecordResponse(**asdict(c)) for c in compactions],
+        )
+
+    @app.get(
+        "/sessions/{session_id}/context",
+        response_model=SessionContextResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_context(
+        session_id: str,
+        model_profile: str | None = Query(default=None),
+        reasoning_effort: str | None = Query(default=None),
+    ) -> SessionContextResponse:
+        st = _state()
+        try:
+            usage, compactions = st.orchestrator.get_session_context(
+                session_id,
+                model_profile=model_profile,
+                reasoning_effort=reasoning_effort,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return SessionContextResponse(
+            session_id=session_id,
+            context_usage=ContextUsageResponse(**asdict(usage)),
+            compactions=[CompactionRecordResponse(**asdict(c)) for c in compactions],
+        )
+
+    @app.post(
+        "/sessions/{session_id}/compact",
+        response_model=CompactSessionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def compact_session_endpoint(
+        session_id: str,
+        req: CompactSessionRequest | None = None,
+    ) -> CompactSessionResponse:
+        st = _state()
+        payload = req if req is not None else CompactSessionRequest()
+        try:
+            outcome = await st.orchestrator.compact_session_now(
+                session_id,
+                focus=payload.focus,
+                keep_recent_turns=payload.keep_recent_turns,
+                trigger="manual",
+                model_profile=payload.model_profile,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CompactSessionResponse(
+            session_id=session_id,
+            compacted=outcome.compacted,
+            reason=outcome.reason,
+            compaction=(
+                CompactionRecordResponse(**asdict(outcome.compaction))
+                if outcome.compaction is not None
+                else None
+            ),
+            context_usage=ContextUsageResponse(**asdict(outcome.context_usage)),
+            tokens_before=outcome.tokens_before,
+            tokens_after=outcome.tokens_after,
+            messages_compacted=outcome.messages_compacted,
+            tool_outputs_pruned=outcome.tool_outputs_pruned,
+        )
+
+    @app.get(
         "/sessions/{session_id}/messages",
         response_model=list[MessageResponse],
         dependencies=[Depends(require_bearer_auth)],
@@ -655,6 +748,25 @@ def create_app(
             tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
             pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
             tool_trace=[ToolTraceItem(**entry) for entry in turn.tool_trace],
+            compaction=(
+                CompactSessionResponse(
+                    session_id=turn.session_id,
+                    compacted=turn.compaction.compacted,
+                    reason=turn.compaction.reason,
+                    compaction=(
+                        CompactionRecordResponse(**asdict(turn.compaction.compaction))
+                        if turn.compaction.compaction is not None
+                        else None
+                    ),
+                    context_usage=ContextUsageResponse(**asdict(turn.compaction.context_usage)),
+                    tokens_before=turn.compaction.tokens_before,
+                    tokens_after=turn.compaction.tokens_after,
+                    messages_compacted=turn.compaction.messages_compacted,
+                    tool_outputs_pruned=turn.compaction.tool_outputs_pruned,
+                )
+                if turn.compaction is not None
+                else None
+            ),
         )
 
     @app.get(

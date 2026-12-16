@@ -39,6 +39,26 @@ class SessionRecord:
     created_at: str
     updated_at: str
     pinned_skills_json: str | None = None
+    last_prompt_tokens: int = 0
+    last_completion_tokens: int = 0
+    last_context_window: int = 32768
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionRecord:
+    """Persisted lossless context compaction checkpoint for a session."""
+
+    id: str
+    session_id: str
+    compacted_through_message_id: str
+    summary_text: str
+    tokens_before: int
+    tokens_after: int
+    messages_compacted: int
+    tool_outputs_pruned: int
+    trigger: str
+    model_profile: str
+    created_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +127,29 @@ CREATE TABLE IF NOT EXISTS sessions (
     title TEXT NOT NULL,
     model_profile TEXT NOT NULL,
     pinned_skills_json TEXT,
+    last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    last_completion_tokens INTEGER NOT NULL DEFAULT 0,
+    last_context_window INTEGER NOT NULL DEFAULT 32768,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS session_compactions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    compacted_through_message_id TEXT NOT NULL,
+    summary_text TEXT NOT NULL,
+    tokens_before INTEGER NOT NULL,
+    tokens_after INTEGER NOT NULL,
+    messages_compacted INTEGER NOT NULL,
+    tool_outputs_pruned INTEGER NOT NULL DEFAULT 0,
+    trigger TEXT NOT NULL,
+    model_profile TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_compactions_session_created
+    ON session_compactions (session_id, created_at);
 
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
@@ -218,6 +258,19 @@ class Database:
         }
         if "pinned_skills_json" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN pinned_skills_json TEXT;")
+        if "last_prompt_tokens" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "last_completion_tokens" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_completion_tokens INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "last_context_window" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_context_window "
+                "INTEGER NOT NULL DEFAULT 32768;"
+            )
         cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(messages);").fetchall()
         }
@@ -253,6 +306,31 @@ class Database:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             pinned_skills_json=row["pinned_skills_json"] if "pinned_skills_json" in keys else None,
+            last_prompt_tokens=(
+                int(row["last_prompt_tokens"] or 0) if "last_prompt_tokens" in keys else 0
+            ),
+            last_completion_tokens=(
+                int(row["last_completion_tokens"] or 0) if "last_completion_tokens" in keys else 0
+            ),
+            last_context_window=(
+                int(row["last_context_window"] or 32768) if "last_context_window" in keys else 32768
+            ),
+        )
+
+    @staticmethod
+    def _row_to_compaction(row: sqlite3.Row) -> CompactionRecord:
+        return CompactionRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            compacted_through_message_id=row["compacted_through_message_id"],
+            summary_text=row["summary_text"],
+            tokens_before=int(row["tokens_before"]),
+            tokens_after=int(row["tokens_after"]),
+            messages_compacted=int(row["messages_compacted"]),
+            tool_outputs_pruned=int(row["tool_outputs_pruned"]),
+            trigger=row["trigger"],
+            model_profile=row["model_profile"],
+            created_at=row["created_at"],
         )
 
     @staticmethod
@@ -332,7 +410,9 @@ class Database:
         """List sessions ordered by most recently updated first."""
         rows = self._conn.execute(
             """
-            SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
+            SELECT id, title, model_profile, pinned_skills_json,
+                   last_prompt_tokens, last_completion_tokens, last_context_window,
+                   created_at, updated_at
             FROM sessions
             ORDER BY updated_at DESC, rowid DESC
             LIMIT ?
@@ -340,6 +420,133 @@ class Database:
             (limit,),
         ).fetchall()
         return [self._row_to_session(row) for row in rows]
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        """Fetch a single session by ID, or return None if missing."""
+        row = self._conn.execute(
+            """
+            SELECT id, title, model_profile, pinned_skills_json,
+                   last_prompt_tokens, last_completion_tokens, last_context_window,
+                   created_at, updated_at
+            FROM sessions
+            WHERE id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        return self._row_to_session(row) if row is not None else None
+
+    def update_session_token_usage(
+        self,
+        session_id: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        context_window: int,
+    ) -> None:
+        """Persist the latest server-reported or compacted context token usage for a session."""
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE sessions
+                SET last_prompt_tokens = ?, last_completion_tokens = ?, last_context_window = ?
+                WHERE id = ?
+                """,
+                (
+                    max(0, int(prompt_tokens)),
+                    max(0, int(completion_tokens)),
+                    max(1024, int(context_window)),
+                    session_id,
+                ),
+            )
+
+    def create_compaction(
+        self,
+        *,
+        session_id: str,
+        compacted_through_message_id: str,
+        summary_text: str,
+        tokens_before: int,
+        tokens_after: int,
+        messages_compacted: int,
+        tool_outputs_pruned: int = 0,
+        trigger: str = "manual",
+        model_profile: str = "primary",
+        compaction_id: str | None = None,
+    ) -> CompactionRecord:
+        """Persist a lossless compaction checkpoint without deleting raw messages."""
+        cid = compaction_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO session_compactions (
+                    id, session_id, compacted_through_message_id, summary_text,
+                    tokens_before, tokens_after, messages_compacted, tool_outputs_pruned,
+                    trigger, model_profile, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    session_id,
+                    compacted_through_message_id,
+                    summary_text,
+                    max(0, int(tokens_before)),
+                    max(0, int(tokens_after)),
+                    max(0, int(messages_compacted)),
+                    max(0, int(tool_outputs_pruned)),
+                    trigger,
+                    model_profile,
+                    now,
+                ),
+            )
+            self._conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return CompactionRecord(
+            id=cid,
+            session_id=session_id,
+            compacted_through_message_id=compacted_through_message_id,
+            summary_text=summary_text,
+            tokens_before=max(0, int(tokens_before)),
+            tokens_after=max(0, int(tokens_after)),
+            messages_compacted=max(0, int(messages_compacted)),
+            tool_outputs_pruned=max(0, int(tool_outputs_pruned)),
+            trigger=trigger,
+            model_profile=model_profile,
+            created_at=now,
+        )
+
+    def list_compactions(self, session_id: str) -> list[CompactionRecord]:
+        """Return all compaction checkpoints for a session in chronological order."""
+        rows = self._conn.execute(
+            """
+            SELECT id, session_id, compacted_through_message_id, summary_text,
+                   tokens_before, tokens_after, messages_compacted, tool_outputs_pruned,
+                   trigger, model_profile, created_at
+            FROM session_compactions
+            WHERE session_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_compaction(row) for row in rows]
+
+    def get_latest_compaction(self, session_id: str) -> CompactionRecord | None:
+        """Return the most recent compaction checkpoint for a session, or None."""
+        row = self._conn.execute(
+            """
+            SELECT id, session_id, compacted_through_message_id, summary_text,
+                   tokens_before, tokens_after, messages_compacted, tool_outputs_pruned,
+                   trigger, model_profile, created_at
+            FROM session_compactions
+            WHERE session_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+        return self._row_to_compaction(row) if row is not None else None
 
     def set_session_pinned_skills(self, session_id: str, slugs: list[str]) -> SessionRecord | None:
         """Update pinned skills JSON for a session, or return None if missing."""
@@ -358,7 +565,9 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
+                SELECT id, title, model_profile, pinned_skills_json,
+                       last_prompt_tokens, last_completion_tokens, last_context_window,
+                       created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -382,7 +591,9 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, pinned_skills_json, created_at, updated_at
+                SELECT id, title, model_profile, pinned_skills_json,
+                       last_prompt_tokens, last_completion_tokens, last_context_window,
+                       created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,

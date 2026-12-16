@@ -454,4 +454,52 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     ]);
     expect(calls[4]?.body).toBe(JSON.stringify({ enabled: false }));
   });
+
+  it("supports getSessionContext and compactSession with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            session_id: "s-1",
+            compacted: true,
+            reason: "Compacted",
+            compaction: null,
+            context_usage: {
+              prompt_tokens: 3400,
+              context_window: 32768,
+              fill_ratio: 0.1038,
+              auto_compact_threshold: 0.8,
+              compaction_count: 1,
+              last_compacted_at: "2026-12-16T23:00:00Z",
+            },
+            compactions: [],
+            tokens_before: 18400,
+            tokens_after: 3100,
+            messages_compacted: 6,
+            tool_outputs_pruned: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ctx-tok");
+    await client.getSessionContext("s-1", { modelProfile: "fast", reasoningEffort: "off" });
+    await client.compactSession("s-1", { focus: "postgres", keep_recent_turns: 4 });
+
+    expect(calls.every((c) => c.auth === "Bearer ctx-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`)).toEqual([
+      "GET /sessions/s-1/context?model_profile=fast&reasoning_effort=off",
+      "POST /sessions/s-1/compact",
+    ]);
+    expect(calls[1]?.body).toBe(JSON.stringify({ focus: "postgres", keep_recent_turns: 4 }));
+  });
 });

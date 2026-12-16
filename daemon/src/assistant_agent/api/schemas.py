@@ -136,6 +136,60 @@ class ApprovalResponse(BaseModel):
     resolved_at: str | None = None
 
 
+class ContextUsageResponse(BaseModel):
+    prompt_tokens: int
+    context_window: int
+    fill_ratio: float
+    auto_compact_threshold: float
+    compaction_count: int
+    last_compacted_at: str | None = None
+
+
+class CompactionRecordResponse(BaseModel):
+    id: str
+    session_id: str
+    compacted_through_message_id: str
+    summary_text: str
+    tokens_before: int
+    tokens_after: int
+    messages_compacted: int
+    tool_outputs_pruned: int
+    trigger: str
+    model_profile: str
+    created_at: str
+
+
+class SessionContextResponse(BaseModel):
+    session_id: str
+    context_usage: ContextUsageResponse
+    compactions: list[CompactionRecordResponse] = Field(default_factory=list)
+
+
+class SessionDetailResponse(SessionResponse):
+    context_usage: ContextUsageResponse
+    compactions: list[CompactionRecordResponse] = Field(default_factory=list)
+
+
+class CompactSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    focus: str | None = Field(default=None, max_length=500)
+    keep_recent_turns: int = Field(default=4, ge=1, le=10)
+    model_profile: str | None = None
+
+
+class CompactSessionResponse(BaseModel):
+    session_id: str
+    compacted: bool
+    reason: str
+    compaction: CompactionRecordResponse | None = None
+    context_usage: ContextUsageResponse
+    tokens_before: int
+    tokens_after: int
+    messages_compacted: int
+    tool_outputs_pruned: int
+
+
 class ChatResponse(BaseModel):
     session_id: str
     status: Literal["completed", "awaiting_approval"]
@@ -143,6 +197,7 @@ class ChatResponse(BaseModel):
     tool_events: list[ToolEventResponse]
     pending_approvals: list[ApprovalResponse]
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    compaction: CompactSessionResponse | None = None
 
 
 class ResolveApprovalRequest(BaseModel):

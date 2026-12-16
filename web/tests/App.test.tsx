@@ -734,4 +734,149 @@ describe("Operator Console App", () => {
     await user.selectOptions(screen.getByLabelText("Active model profile"), "primary");
     expect((screen.getByLabelText("Thinking level") as HTMLSelectElement).value).toBe("medium");
   });
+
+  it("renders live Context Meter, triggers manual Compact, and shows collapsible divider without hiding older messages", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-ctx",
+        title: "Compaction Session",
+        model_profile: "fast",
+        created_at: "2026-12-16T22:00:00Z",
+        updated_at: "2026-12-16T22:00:00Z",
+      },
+    ];
+    const messages: MessageResponse[] = [
+      {
+        id: "m-old-1",
+        session_id: "s-ctx",
+        role: "user",
+        content: "Older user message that must remain visible.",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-16T22:00:01Z",
+      },
+      {
+        id: "m-old-2",
+        session_id: "s-ctx",
+        role: "assistant",
+        content: "Older assistant reply.",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-16T22:00:02Z",
+      },
+      {
+        id: "m-new-1",
+        session_id: "s-ctx",
+        role: "user",
+        content: "Recent follow-up message.",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-16T22:00:03Z",
+      },
+    ];
+
+    let contextState = {
+      session_id: "s-ctx",
+      context_usage: {
+        prompt_tokens: 22000,
+        context_window: 32768,
+        fill_ratio: 0.6714,
+        auto_compact_threshold: 0.8,
+        compaction_count: 0,
+        last_compacted_at: null as string | null,
+      },
+      compactions: [] as Array<{
+        id: string;
+        session_id: string;
+        compacted_through_message_id: string;
+        summary_text: string;
+        tokens_before: number;
+        tokens_after: number;
+        messages_compacted: number;
+        tool_outputs_pruned: number;
+        trigger: string;
+        model_profile: string;
+        created_at: string;
+      }>,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.includes("/sessions/s-ctx/context")) return jsonResponse(contextState);
+      if (url.endsWith("/sessions/s-ctx/compact") && init?.method === "POST") {
+        const comp = {
+          id: "comp-1",
+          session_id: "s-ctx",
+          compacted_through_message_id: "m-old-2",
+          summary_text: "## Goal & Decisions\nPreserved all details.",
+          tokens_before: 22000,
+          tokens_after: 3100,
+          messages_compacted: 2,
+          tool_outputs_pruned: 0,
+          trigger: "manual",
+          model_profile: "fast",
+          created_at: "2026-12-16T22:05:00Z",
+        };
+        contextState = {
+          session_id: "s-ctx",
+          context_usage: {
+            prompt_tokens: 3100,
+            context_window: 32768,
+            fill_ratio: 0.0946,
+            auto_compact_threshold: 0.8,
+            compaction_count: 1,
+            last_compacted_at: comp.created_at,
+          },
+          compactions: [comp],
+        };
+        return jsonResponse({
+          session_id: "s-ctx",
+          compacted: true,
+          reason: "Compacted 2 messages.",
+          compaction: comp,
+          context_usage: contextState.context_usage,
+          tokens_before: 22000,
+          tokens_after: 3100,
+          messages_compacted: 2,
+          tool_outputs_pruned: 0,
+        });
+      }
+      if (url.includes("/sessions/s-ctx/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Compaction Session"));
+
+    // Context meter renders amber warning tone at 67%
+    const meter = await screen.findByLabelText("Context window usage");
+    expect(meter).toHaveTextContent("22k / 32.8k · 67%");
+    expect(meter.className).toContain("context-meter-warn");
+
+    // Click Compact -> meter updates to 9%, notice banner appears, collapsible divider renders
+    await user.click(screen.getByRole("button", { name: "Compact" }));
+    expect(await screen.findByText(/Context compacted: 22\.0k -> 3\.1k tokens/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Context window usage")).toHaveTextContent("3.1k / 32.8k · 9%");
+
+    // Older raw messages remain visible (lossless UI)
+    expect(screen.getByText("Older user message that must remain visible.")).toBeInTheDocument();
+
+    // Collapsible divider is closed by default and expands on click to show handoff summary
+    const dividerBtn = screen.getByRole("button", {
+      name: /Context compacted · 22k -> 3\.1k tokens · manual/i,
+    });
+    expect(dividerBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/Preserved all details\./i)).not.toBeInTheDocument();
+    await user.click(dividerBtn);
+    expect(dividerBtn).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/Preserved all details\./i)).toBeInTheDocument();
+  });
 });

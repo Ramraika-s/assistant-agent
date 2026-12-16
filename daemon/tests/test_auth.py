@@ -114,6 +114,9 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
             == 401
         )
         assert client.get("/sessions/s1/messages").status_code == 401
+        assert client.get("/sessions/s1").status_code == 401
+        assert client.get("/sessions/s1/context").status_code == 401
+        assert client.post("/sessions/s1/compact", json={}).status_code == 401
         assert client.post("/sessions/s1/chat", json={"content": "hi"}).status_code == 401
         assert client.get("/settings/prompts").status_code == 401
         assert (

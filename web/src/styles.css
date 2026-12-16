@@ -1750,3 +1750,100 @@ body,
   font-size: 11px;
   color: var(--ink-muted);
 }
+
+/* Task 8.3: Live Context Meter & Lossless Collapsible Compaction Divider */
+.context-meter-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-warm);
+  white-space: nowrap;
+}
+
+.context-meter-ok {
+  background: var(--tier0-bg);
+  color: var(--tier0-ink);
+  border-color: #bdd6c3;
+}
+
+.context-meter-warn {
+  background: var(--tier1-bg);
+  color: var(--tier1-ink);
+  border-color: #dfd0a8;
+}
+
+.context-meter-danger {
+  background: var(--tier2-bg);
+  color: var(--tier2-ink);
+  border-color: #deb1ae;
+}
+
+.compaction-notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--tier0-bg);
+  color: var(--tier0-ink);
+  border-bottom: 1px solid #bdd6c3;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.compaction-divider-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.compaction-divider-line {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.compaction-divider-line::before,
+.compaction-divider-line::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-warm);
+}
+
+.compaction-divider-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.compaction-divider-pill:hover {
+  background: var(--bg-stone);
+  color: var(--ink-primary);
+}
+
+.compaction-summary-box {
+  padding: 10px 12px;
+  border: 1px dashed var(--border-warm);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.compaction-summary-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}

@@ -114,6 +114,53 @@ export interface ApprovalResponse {
   resolved_at: string | null;
 }
 
+export interface ContextUsage {
+  prompt_tokens: number;
+  context_window: number;
+  fill_ratio: number;
+  auto_compact_threshold: number;
+  compaction_count: number;
+  last_compacted_at: string | null;
+}
+
+export interface CompactionRecord {
+  id: string;
+  session_id: string;
+  compacted_through_message_id: string;
+  summary_text: string;
+  tokens_before: number;
+  tokens_after: number;
+  messages_compacted: number;
+  tool_outputs_pruned: number;
+  trigger: string;
+  model_profile: string;
+  created_at: string;
+}
+
+export interface SessionContextResponse {
+  session_id: string;
+  context_usage: ContextUsage;
+  compactions: CompactionRecord[];
+}
+
+export interface CompactSessionRequest {
+  focus?: string | null;
+  keep_recent_turns?: number;
+  model_profile?: string | null;
+}
+
+export interface CompactSessionResponse {
+  session_id: string;
+  compacted: boolean;
+  reason: string;
+  compaction: CompactionRecord | null;
+  context_usage: ContextUsage;
+  tokens_before: number;
+  tokens_after: number;
+  messages_compacted: number;
+  tool_outputs_pruned: number;
+}
+
 export interface ChatResponse {
   session_id: string;
   status: "completed" | "awaiting_approval";
@@ -121,6 +168,7 @@ export interface ChatResponse {
   tool_events: ToolEventResponse[];
   pending_approvals: ApprovalResponse[];
   tool_trace?: ToolTraceItem[];
+  compaction?: CompactSessionResponse | null;
 }
 
 export interface ResolveApprovalRequest {
@@ -260,6 +308,19 @@ export type SessionWsEvent =
       result_summary?: string | null;
       error_text?: string | null;
       duration_ms?: number | null;
+    }
+  | {
+      type: "context_compacted";
+      session_id: string;
+      compacted: boolean;
+      reason: string;
+      trigger: string;
+      tokens_before: number;
+      tokens_after: number;
+      messages_compacted: number;
+      tool_outputs_pruned: number;
+      compaction: CompactionRecord | null;
+      context_usage: ContextUsage;
     }
   | {
       type: "error";

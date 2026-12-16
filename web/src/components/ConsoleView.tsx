@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useRef,
   useState,
@@ -9,6 +10,8 @@ import {
 
 import type {
   ApprovalResponse,
+  CompactionRecord,
+  ContextUsage,
   MessageResponse,
   ModelProfileSummary,
   ThinkingLevel,
@@ -35,6 +38,12 @@ interface ConsoleViewProps {
   reasoningEffort: ThinkingLevel;
   onChangeReasoningEffort: (effort: ThinkingLevel) => void;
   sending: boolean;
+  compacting?: boolean;
+  contextUsage?: ContextUsage | null;
+  compactions?: CompactionRecord[];
+  compactionNotice?: string | null;
+  onDismissCompactionNotice?: () => void;
+  onCompactSession?: () => Promise<void>;
   liveReasoning: string | null;
   liveToolTrace: ToolTraceItem[];
   diagnosticError: string | null;
@@ -127,6 +136,44 @@ function getThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
   return [];
 }
 
+function formatTokenShort(tokens: number): string {
+  if (tokens >= 1000) {
+    const k = tokens / 1000;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+function CompactionDivider({ compaction }: { compaction: CompactionRecord }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="compaction-divider-wrap">
+      <div className="compaction-divider-line">
+        <button
+          type="button"
+          className="compaction-divider-pill"
+          aria-expanded={open}
+          onClick={() => setOpen((prev) => !prev)}
+        >
+          Context compacted · {formatTokenShort(compaction.tokens_before)} -&gt;{" "}
+          {formatTokenShort(compaction.tokens_after)} tokens · {compaction.trigger}
+        </button>
+      </div>
+      {open && (
+        <div className="compaction-summary-box" role="region" aria-label="Compacted handoff summary">
+          <div className="compaction-summary-meta">
+            {compaction.messages_compacted} messages condensed
+            {compaction.tool_outputs_pruned > 0
+              ? ` · ${compaction.tool_outputs_pruned} bulky tool outputs pruned`
+              : ""}
+          </div>
+          <pre className="mono-preview">{compaction.summary_text}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ConsoleView({
   activeSessionId,
   messages,
@@ -138,6 +185,12 @@ export function ConsoleView({
   reasoningEffort,
   onChangeReasoningEffort,
   sending,
+  compacting = false,
+  contextUsage = null,
+  compactions = [],
+  compactionNotice = null,
+  onDismissCompactionNotice,
+  onCompactSession,
   liveReasoning,
   liveToolTrace,
   diagnosticError,
@@ -166,6 +219,22 @@ export function ConsoleView({
   const hasStructuredToolTrace = messages.some(
     (m) => Array.isArray(m.tool_trace) && m.tool_trace.length > 0,
   );
+  const compactionsByMessageId = new Map<string, CompactionRecord[]>();
+  for (const c of compactions) {
+    const existing = compactionsByMessageId.get(c.compacted_through_message_id);
+    if (existing) {
+      existing.push(c);
+    } else {
+      compactionsByMessageId.set(c.compacted_through_message_id, [c]);
+    }
+  }
+  const fillPct = contextUsage ? Math.round(contextUsage.fill_ratio * 100) : 0;
+  const meterToneClass =
+    fillPct >= 80
+      ? "context-meter-pill context-meter-danger"
+      : fillPct >= 65
+        ? "context-meter-pill context-meter-warn"
+        : "context-meter-pill context-meter-ok";
 
   const uploadBlob = async (blob: Blob, filename: string) => {
     const mime = blob.type;
@@ -262,6 +331,22 @@ export function ConsoleView({
         </div>
       )}
 
+      {compactionNotice && (
+        <div className="compaction-notice-banner" role="status">
+          <span>{compactionNotice}</span>
+          {onDismissCompactionNotice && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              aria-label="Dismiss compaction notice"
+              onClick={onDismissCompactionNotice}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="timeline" aria-label="Conversation timeline">
         {!activeSessionId && messages.length === 0 ? (
           <div className="empty-state">
@@ -298,47 +383,55 @@ export function ConsoleView({
             }
 
             const msgTrace = msg.tool_trace ?? [];
+            const msgCompactions = compactionsByMessageId.get(msg.id) ?? [];
 
             return (
-              <article
-                key={msg.id}
-                className={`msg-card ${msg.role === "user" ? "msg-user" : "msg-assistant"}`}
-              >
-                <div className="msg-header">
-                  <span className="msg-role">
-                    {msg.role === "user" ? "Operator" : "Assistant"}
-                  </span>
-                </div>
-
-                {msg.role === "assistant" && msg.reasoning_content && (
-                  <ThinkingDropdown reasoningContent={msg.reasoning_content} isStreaming={false} />
-                )}
-
-                {msg.role === "assistant" && msgTrace.length > 0 && (
-                  <ToolCallsDropdown toolTrace={msgTrace} />
-                )}
-
-                {msg.content && <div className="msg-body">{msg.content}</div>}
-
-                {msg.role === "user" && msg.attachments && msg.attachments.length > 0 && (
-                  <div className="message-attachments">
-                    {msg.attachments.map((att) => (
-                      <AttachmentThumbnail
-                        key={att}
-                        attachmentPath={att}
-                        onFetchAttachmentPreview={onFetchAttachmentPreview}
-                      />
-                    ))}
+              <Fragment key={msg.id}>
+                <article
+                  className={`msg-card ${msg.role === "user" ? "msg-user" : "msg-assistant"}`}
+                >
+                  <div className="msg-header">
+                    <span className="msg-role">
+                      {msg.role === "user" ? "Operator" : "Assistant"}
+                    </span>
                   </div>
-                )}
 
-                {msg.tool_calls_json && msg.role === "assistant" && !hasStructuredToolTrace && (
-                  <details className="tool-calls-raw">
-                    <summary>Requested tool calls</summary>
-                    <pre className="mono-preview">{msg.tool_calls_json}</pre>
-                  </details>
-                )}
-              </article>
+                  {msg.role === "assistant" && msg.reasoning_content && (
+                    <ThinkingDropdown
+                      reasoningContent={msg.reasoning_content}
+                      isStreaming={false}
+                    />
+                  )}
+
+                  {msg.role === "assistant" && msgTrace.length > 0 && (
+                    <ToolCallsDropdown toolTrace={msgTrace} />
+                  )}
+
+                  {msg.content && <div className="msg-body">{msg.content}</div>}
+
+                  {msg.role === "user" && msg.attachments && msg.attachments.length > 0 && (
+                    <div className="message-attachments">
+                      {msg.attachments.map((att) => (
+                        <AttachmentThumbnail
+                          key={att}
+                          attachmentPath={att}
+                          onFetchAttachmentPreview={onFetchAttachmentPreview}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {msg.tool_calls_json && msg.role === "assistant" && !hasStructuredToolTrace && (
+                    <details className="tool-calls-raw">
+                      <summary>Requested tool calls</summary>
+                      <pre className="mono-preview">{msg.tool_calls_json}</pre>
+                    </details>
+                  )}
+                </article>
+                {msgCompactions.map((comp) => (
+                  <CompactionDivider key={comp.id} compaction={comp} />
+                ))}
+              </Fragment>
             );
           })
         )}
@@ -542,6 +635,23 @@ export function ConsoleView({
                 </select>
               </div>
             )}
+
+            {contextUsage && (
+              <span className={meterToneClass} aria-label="Context window usage">
+                {formatTokenShort(contextUsage.prompt_tokens)} /{" "}
+                {formatTokenShort(contextUsage.context_window)} · {fillPct}%
+              </span>
+            )}
+
+            <button
+              id="console-compact-btn"
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={!activeSessionId || sending || compacting}
+              onClick={() => void onCompactSession?.()}
+            >
+              {compacting ? "Compacting..." : "Compact"}
+            </button>
 
             <button
               type="button"
