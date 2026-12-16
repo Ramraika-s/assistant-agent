@@ -9,7 +9,7 @@
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Complete | Tasks 4.1–4.4 verified; 5 `systemd --user` services active (`llm`, `searxng`, `daemon`, `krunner`, `tray`) |
-| Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | In Progress | Tasks 5.1–5.3 verified; localhost bearer auth, online SQLite backups, Web UI session CRUD, audit export & Vision panel live |
+| Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Complete | Tasks 5.1–5.4 verified; bearer auth, DNS-rebinding guard, online SQLite backups, Web UI polish & `scripts/doctor.py` live |
 
 ---
 
@@ -264,3 +264,11 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `daemon` `ruff check` + `ruff format --check` + `pytest -v` (143 passed), `web` `pnpm typecheck && pnpm test --run && pnpm build` (16 passed across `api.test.ts`, `exportAudit.test.ts`, `App.test.tsx`).
   - Stage 2: `systemctl --user restart assistant-agent-daemon.service` -> `active`, `curl -sS http://127.0.0.1:8787/health` -> `llm_reachable: true` + all 6 MCPs, `curl -s -i http://127.0.0.1:8787/favicon.ico` -> `HTTP/1.1 204 No Content`; live Chrome DevTools verification at `http://127.0.0.1:8787/` confirmed 0 console errors & 0 failed requests on hard reload, unique `id`/`name` on all form controls (5/5 Console, 4/4 Audit Log), new `fast` session creating `kde_wayland.audio_status` audit row (98 -> 99), inline rename to `"Temp Audit Test"` (`PATCH` 200), 2-step delete (`DELETE` 200) preserving all 99 `audit_log` rows, Vision panel `/etc/shadow` returning `403` policy denial + `"Capture & Inspect Screen"` composer prefill, and clean **Export JSON** / **Export CSV** triggers.
+
+### Performance & Idle-Unload Tuning, `scripts/doctor.py` Diagnostics & Phase 5 Closure (Task 5.4)
+
+- **`llama-swap` Idle-Unload Audit (`infra/llama-swap/config.yaml`):** Verified existing TTLs (`primary: 300`, `fast: 300`, `vision: 180`, `embed: 300`, exclusive `llm` swap group) already unload models cleanly on idle (`status.value == "unloaded"` on `127.0.0.1:8080/v1/models`); left untouched.
+- **Single-Command Stack Diagnostic Tool (`scripts/doctor.py`):** Python 3.13 stdlib-only read-only CLI (`--json`, `--runtime-dir`, `--no-dbus`) checking `systemd_services`, `loopback_sockets` (`8080`, `8787`, `8888`), `daemon_health_and_auth` (6 MCPs, `0600` token, `401`/`200`), `llm_router`, `searxng`, `sqlite_and_backups` (read-only `PRAGMA quick_check;` + backup freshness), `host_resources` (`/proc/meminfo` + AMD DRM VRAM/GTT sysfs), and `kde_dbus` (KRunner + Tray).
+- **Verification:**
+  - Stage 1: `py_compile scripts/doctor.py`, `ruff check` + `ruff format --check` on `scripts/doctor.py`, `daemon` `ruff` + `pytest -v` (148 passed, including `test_doctor.py`), and live `python3 scripts/doctor.py` (`overall: PASS`, 8/8 checks).
+  - Stage 2: Per-service `MemoryCurrent` confirmed lean client/daemon footprints (`assistant-agent-daemon.service`: `312.8 MiB`, `assistant-agent-searxng.service`: `80.3 MiB`, `assistant-agent-tray.service`: `27.1 MiB`, `assistant-agent-krunner.service`: `24.0 MiB`, with `assistant-agent-llm.service` at `11230.5 MiB` reclaimable GGUF page cache); `python3 scripts/maintain_runtime.py backup && python3 scripts/maintain_runtime.py verify` PASSED (`backup_20261216_080710Z`, `integrity_check: ok`); and `python3 scripts/doctor.py` exited `0` with `overall: PASS` across all 8 checks (`2 backup(s)`, `RAM 20.84/30.61 GiB free`, `VRAM 452.4/512.0 MiB (card1)`, `KRunner + Tray Active`).
