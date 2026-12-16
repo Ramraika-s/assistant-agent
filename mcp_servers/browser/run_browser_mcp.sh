@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PROFILE_DIR="${REPO_ROOT}/runtime/browser-profile"
 BROWSERS_DIR="${REPO_ROOT}/runtime/playwright-browsers"
+ARTIFACTS_DIR="${REPO_ROOT}/runtime/browser-artifacts"
 CONFIG_FILE="${SCRIPT_DIR}/playwright-mcp.config.json"
 MCP_BIN="${SCRIPT_DIR}/node_modules/.bin/playwright-mcp"
 
@@ -21,6 +22,8 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
 fi
 
 mkdir -p "${PROFILE_DIR}" "${BROWSERS_DIR}"
+mkdir -p -m 0700 "${ARTIFACTS_DIR}"
+chmod 0700 "${ARTIFACTS_DIR}"
 export PLAYWRIGHT_BROWSERS_PATH="${BROWSERS_DIR}"
 
 exec "${MCP_BIN}" --config "${CONFIG_FILE}" "$@"

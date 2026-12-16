@@ -1,4 +1,5 @@
 {
+  "outputDir": "/home/shivam/Desktop/assistant-agent/runtime/browser-artifacts",
   "browser": {
     "browserName": "chromium",
     "userDataDir": "/home/shivam/Desktop/assistant-agent/runtime/browser-profile",

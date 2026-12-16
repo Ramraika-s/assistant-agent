@@ -9,7 +9,7 @@
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Complete | Tasks 4.1–4.4 verified; 5 `systemd --user` services active (`llm`, `searxng`, `daemon`, `krunner`, `tray`) |
-| Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | In Progress | Task 5.1 verified; localhost bearer auth, Host/Origin rebinding guard & security headers live across daemon, Web UI, KRunner & Tray |
+| Phase 5 | Security Hardening, Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | In Progress | Tasks 5.1–5.2 verified; localhost bearer auth, Host/Origin guard, online SQLite backups & runtime hygiene live |
 
 ---
 
@@ -244,3 +244,15 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `daemon` `ruff check` + `ruff format --check` + `pytest -v` (137 passed, including `test_auth.py` and `test_api.py`), `web` `pnpm typecheck && pnpm test --run && pnpm build` (12 passed), `clients/kde_krunner` `ruff` + `pytest -v` (5 passed), `clients/kde_tray` `ruff` + `pytest -v` (6 passed), `py_compile scripts/verify_full_stack_audit.py`.
   - Stage 2: `systemctl --user restart assistant-agent-daemon.service`, `stat -c "%a %n" runtime/daemon.token` -> `600 runtime/daemon.token`, `systemctl --user restart assistant-agent-krunner.service assistant-agent-tray.service`, all 5 `systemd --user` services `active`, `python3 scripts/verify_full_stack_audit.py` -> `FULL-STACK AUDIT PASSED.` (including `401` on unauthenticated `POST /sessions` & `GET /audit`, `403` on spoofed `Host`/`Origin`, all 6 MCP servers, Vision, and KDE D-Bus), and `busctl --user get-property org.assistantagent.Tray /StatusNotifierItem org.kde.StatusNotifierItem ToolTip` -> `Daemon: OK | LLM: OK | 6 MCPs | Pending: 0`.
+
+### SQLite Online Backups, Retention Rotation & Runtime Hygiene (Task 5.2)
+
+- **Playwright Output Pinning (`mcp_servers/browser/playwright-mcp.config.json`, `run_browser_mcp.sh`):** Pinned `"outputDir": "/home/shivam/Desktop/assistant-agent/runtime/browser-artifacts"` (verified against `@playwright/mcp` `config.d.ts`) and added `mkdir -p -m 0700` + `chmod 0700` in `run_browser_mcp.sh` so snapshots never land inside tracked `mcp_servers/browser/`.
+- **On-Demand Runtime Maintenance CLI (`scripts/maintain_runtime.py`):** Python 3.13 stdlib-only CLI supporting `--runtime-dir <path>` and:
+  - `backup [--keep 7]`: Performs online SQLite `VACUUM INTO` backups of present DBs (`assistant_agent.db`, `files_rag.db`) into `runtime/backups/backup_<YYYYMMDD_HHMMSSZ>/` (`0700` dir, `0600` `.db` and `manifest.json`), validates `PRAGMA integrity_check;`, records SHA-256 checksums, and rotates older `backup_*` directories.
+  - `verify [--backup-dir <path>]`: Recomputes SHA-256 checksums (`hmac.compare_digest`), checks sizes against `manifest.json`, and runs `PRAGMA integrity_check;`.
+  - `cleanup [--days 7] [--apply]`: Dry-run by default; prunes only old `screenshots/*.png`, `browser-artifacts/*`, and `workspace/<job_id>/` jobs whose `manifest.json` has `status` in `{"discarded", "restored"}`, preserving `staged`/`applied` jobs and protected runtime paths (`daemon.token`, `searxng/`, `browser-profile/`, `playwright-browsers/`).
+  - `status`: Prints structured JSON summary of DB/WAL sizes, runtime directories, backup count/timestamp, and `daemon.token` permissions.
+- **Verification:**
+  - Stage 1: `py_compile scripts/maintain_runtime.py`, `bash -n mcp_servers/browser/run_browser_mcp.sh`, `ruff check` + `ruff format --check` on `scripts/maintain_runtime.py`, `daemon` `ruff` + `pytest -v` (142 passed, including `test_runtime_maintenance.py`), and live read-only `status` & dry-run `cleanup`.
+  - Stage 2: `python3 scripts/maintain_runtime.py backup` + `verify` PASSED against live WAL DB (`backup_20261216_073750Z`, `integrity_check: ok`, `700` dirs / `600` files), `systemctl --user restart assistant-agent-daemon.service` -> `active`, `stat -c "%a %n" runtime/browser-artifacts` -> `700 runtime/browser-artifacts`, `curl -sS http://127.0.0.1:8787/health` confirmed `llm_reachable: true` and all 6 MCP servers connected, and `python3 scripts/maintain_runtime.py status` confirmed `backups.count: 1` and `daemon_token.mode: "0600"`.
