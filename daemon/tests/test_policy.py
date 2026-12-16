@@ -625,3 +625,97 @@ def test_web_search_valid_calls_auto_allow_and_registered_names() -> None:
         "browser.browser_network_request",
     ):
         assert forbidden not in names
+
+
+@pytest.mark.parametrize(
+    (
+        "tool_name",
+        "expected_tier",
+        "expected_decision",
+        "expected_dry_run",
+        "expected_pkexec",
+        "expected_supports_dry_run",
+    ),
+    [
+        (
+            "kde_wayland.audio_status",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.display_and_session_info",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.desktop_notify",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.clipboard_read",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.clipboard_write",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.screenshot_capture",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.audio_set_control",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+            True,
+        ),
+        (
+            "kde_wayland.power_profile_set",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+            True,
+        ),
+    ],
+)
+def test_aligned_kde_wayland_rules(
+    tool_name: str,
+    expected_tier: PolicyTier,
+    expected_decision: PolicyDecision,
+    expected_dry_run: bool,
+    expected_pkexec: bool,
+    expected_supports_dry_run: bool,
+) -> None:
+    engine = PolicyEngine()
+    assert tool_name in engine.registered_tool_names()
+    ev = engine.evaluate(tool_name, {})
+    assert ev.tier is expected_tier
+    assert ev.decision is expected_decision
+    assert ev.requires_dry_run is expected_dry_run
+    assert ev.requires_pkexec is expected_pkexec
+    assert ev.tool_supports_dry_run is expected_supports_dry_run

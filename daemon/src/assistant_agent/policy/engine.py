@@ -368,6 +368,61 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=True,
         tool_supports_dry_run=False,
     ),
+    # Phase 4: kde_wayland (Tier 0 — Read-Only / Local Display)
+    ToolPolicyRule(
+        tool_name="kde_wayland.audio_status",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Inspect PipeWire default audio sink and source volume and mute state.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.display_and_session_info",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Inspect KDE Wayland session, power profile, battery, and display outputs.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.desktop_notify",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Send a local KDE desktop notification via notify-send.",
+        requires_dry_run=False,
+    ),
+    # Phase 4: kde_wayland (Tier 1 — Local Write / State Change)
+    ToolPolicyRule(
+        tool_name="kde_wayland.clipboard_read",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Read the current Wayland clipboard via wl-paste (approval required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.clipboard_write",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Write text to the Wayland clipboard via wl-copy (approval required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.screenshot_capture",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Capture a Wayland screenshot via KDE Spectacle (approval required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.audio_set_control",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Adjust PipeWire audio volume or mute state via wpctl (approval required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
+    ToolPolicyRule(
+        tool_name="kde_wayland.power_profile_set",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Set the active power profile via powerprofilesctl (approval required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=True,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

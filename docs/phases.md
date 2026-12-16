@@ -8,7 +8,7 @@
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
-| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
+| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | In Progress | Task 4.1 verified (`mcp_servers/kde_wayland`) |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
 
 ---
@@ -186,3 +186,17 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `daemon` `ruff check` + `ruff format --check` + `pytest -v` (118 passed), `py_compile scripts/verify_phase3_e2e.py`, and `systemd-analyze --user verify infra/systemd/assistant-agent-daemon.service`.
   - Stage 2: `systemctl --user daemon-reload && systemctl --user restart assistant-agent-daemon.service` -> `active (running)` with all 5 MCP child processes in cgroup; `ss -tlnp | grep 8787` (`127.0.0.1:8787`); `python3 scripts/verify_phase3_e2e.py` PASSED (`/health` showed `fedora_sys: 8`, `dev_ops: 8`, `web_search: 2`, `files_rag: 8`, `browser: 25`, live `web_search` + audit log passed, `/etc/hosts` paused `awaiting_approval` with metadata-only preview and denied cleanly); `systemctl --user stop` -> `stopped cleanly` -> `systemctl --user start` -> `active`.
+
+---
+
+## Phase 4 — KDE Wayland Native Tools, KRunner & Notifications
+
+### MCP Server: `mcp_servers/kde_wayland` (Task 4.1)
+
+- **Host CLI Preflight (Fedora 45 / KDE Plasma 6):** Confirmed `/usr/bin/wl-paste`, `/usr/bin/wl-copy`, `/usr/bin/wpctl`, `/usr/bin/spectacle`, `/usr/bin/powerprofilesctl`, `/usr/bin/kscreen-doctor`, and `/usr/bin/notify-send`; verified via `QT_QPA_PLATFORM=offscreen spectacle --help` that Plasma 6 `spectacle -d, --delay <delayMsec>` takes **milliseconds** (`delay_seconds * 1000`).
+- **Package & Transport (`mcp_servers/kde_wayland/`):** Standalone Python 3.13+ `uv` package (`mcp==1.30.0` / `FastMCP("kde_wayland")` over stdio, `pydantic>=2.10`, `hatchling` build backend).
+- **Security & Wayland Guards (`validators.py`, `tools.py`):** Zero X11 utilities, zero `shell=True` (positive `_ALLOWED_BINARIES` allowlist), zero-subprocess `dry_run=True` previews for all Tier 1 tools, `wl-copy` executed with `stdout=DEVNULL, stderr=DEVNULL` to avoid Wayland background-fork FD hangs, screenshots saved strictly inside `runtime/screenshots/shot_<YYYYMMDD_HHMMSS>_<shortid>.png` (`0700` dir mode + `Path.resolve()` containment check), and 8,000-char output truncation (`... [truncated]`).
+- **8 Registered Tools & Policy Alignment (`server.py`, `daemon/src/assistant_agent/policy/engine.py`):**
+  - Tier 0 (`AUTO_ALLOW`, `requires_dry_run=False`): `kde_wayland.audio_status`, `kde_wayland.display_and_session_info`, `kde_wayland.desktop_notify`.
+  - Tier 1 (`REQUIRE_APPROVAL`, `requires_dry_run=True`, `tool_supports_dry_run=True`): `kde_wayland.clipboard_read`, `kde_wayland.clipboard_write`, `kde_wayland.screenshot_capture`, `kde_wayland.audio_set_control`, `kde_wayland.power_profile_set`.
+- **Verification:** `mcp_servers/kde_wayland` `ruff check` + `ruff format --check` + `pytest -v` (11 passed: input validation, zero-subprocess `dry_run=True`, mocked `wl-copy` DEVNULL, mocked `wl-paste` empty/truncation, mocked Plasma 6 `spectacle`, mocked `wpctl`/`powerprofilesctl`/`kscreen-doctor`/`notify-send`, live read-only smoke test, and real MCP stdio test) and `daemon` `ruff check` + `ruff format --check` + `pytest -v` (126 passed).
