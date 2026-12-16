@@ -807,3 +807,45 @@ def test_data_vault_tools_are_tier_0_auto_allow(tool_name: str) -> None:
     assert ev.decision is PolicyDecision.AUTO_ALLOW
     assert ev.requires_dry_run is False
     assert ev.requires_pkexec is False
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "google.gmail_send",
+        "google.gmail_send_draft",
+        "google.calendar_create_event",
+        "google.calendar_update_event",
+        "google.calendar_delete_event",
+        "google.drive_share",
+        "google.drive_delete",
+        "github.create_issue",
+        "github.create_comment",
+        "github.create_pr",
+        "github.merge_pr",
+        "custom.send_notification",
+        "social.publish_release",
+    ],
+)
+def test_tier3_external_send_tools_require_kill_switch_and_pin(tool_name: str) -> None:
+    engine_off = PolicyEngine()
+    ev_off = engine_off.evaluate(tool_name, {"to": "alice@example.com"})
+    assert ev_off.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
+    assert ev_off.decision is PolicyDecision.DENY
+    assert ev_off.requires_send_pin is True
+    assert "kill-switch is OFF" in ev_off.reason
+
+    engine_no_pin = PolicyEngine(external_send_state_provider=lambda: (True, False))
+    ev_no_pin = engine_no_pin.evaluate(tool_name, {"to": "alice@example.com"})
+    assert ev_no_pin.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
+    assert ev_no_pin.decision is PolicyDecision.DENY
+    assert ev_no_pin.requires_send_pin is True
+    assert "Send PIN" in ev_no_pin.reason
+
+    engine_ready = PolicyEngine(external_send_state_provider=lambda: (True, True))
+    ev_ready = engine_ready.evaluate(tool_name, {"to": "alice@example.com"})
+    assert ev_ready.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
+    assert ev_ready.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert ev_ready.requires_dry_run is True
+    assert ev_ready.requires_pkexec is False
+    assert ev_ready.requires_send_pin is True

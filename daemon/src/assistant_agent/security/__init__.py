@@ -1,0 +1,43 @@
+"""Tier 3 external-send security: Send PIN, SHA-256 binding, prompt shield, Polkit."""
+
+from .external_auth import (
+    MAX_SEND_PIN_ATTEMPTS,
+    SEND_PIN_LOCKOUT_SECONDS,
+    ApprovalAlreadyConsumedError,
+    ExternalSendDisabledError,
+    ExternalSendSecurityError,
+    InvalidSendPinError,
+    PayloadIntegrityError,
+    PolkitAuthorizationError,
+    SendPinLockedError,
+    build_payload_preview,
+    compute_lockout_status,
+    compute_payload_sha256,
+    hash_send_pin,
+    is_polkit_available,
+    validate_pin_format,
+    verify_polkit_reset_authorization,
+    verify_send_pin,
+    wrap_untrusted_external_content,
+)
+
+__all__ = [
+    "MAX_SEND_PIN_ATTEMPTS",
+    "SEND_PIN_LOCKOUT_SECONDS",
+    "ApprovalAlreadyConsumedError",
+    "ExternalSendDisabledError",
+    "ExternalSendSecurityError",
+    "InvalidSendPinError",
+    "PayloadIntegrityError",
+    "PolkitAuthorizationError",
+    "SendPinLockedError",
+    "build_payload_preview",
+    "compute_lockout_status",
+    "compute_payload_sha256",
+    "hash_send_pin",
+    "is_polkit_available",
+    "validate_pin_format",
+    "verify_polkit_reset_authorization",
+    "verify_send_pin",
+    "wrap_untrusted_external_content",
+]

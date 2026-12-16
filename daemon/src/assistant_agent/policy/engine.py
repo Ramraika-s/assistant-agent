@@ -8,7 +8,7 @@ import ipaddress
 import os
 import pwd
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -22,6 +22,27 @@ class PolicyTier(StrEnum):
     TIER_0_READ_ONLY = "tier_0_read_only"
     TIER_1_LOCAL_WRITE = "tier_1_local_write"
     TIER_2_PRIVILEGED = "tier_2_privileged"
+    TIER_3_EXTERNAL_SEND_WRITE = "tier_3_external_send"
+    TIER_4_FORBIDDEN = "tier_4_forbidden"
+
+
+_INT_TO_POLICY_TIER: dict[int, PolicyTier] = {
+    0: PolicyTier.TIER_0_READ_ONLY,
+    1: PolicyTier.TIER_1_LOCAL_WRITE,
+    2: PolicyTier.TIER_2_PRIVILEGED,
+    3: PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+    4: PolicyTier.TIER_4_FORBIDDEN,
+}
+
+
+def _coerce_policy_tier(tier: PolicyTier | int | str) -> PolicyTier:
+    if isinstance(tier, PolicyTier):
+        return tier
+    if isinstance(tier, int) and not isinstance(tier, bool):
+        if tier in _INT_TO_POLICY_TIER:
+            return _INT_TO_POLICY_TIER[tier]
+        raise ValueError(f"Unsupported numeric policy tier: {tier!r}")
+    return PolicyTier(tier)
 
 
 class PolicyDecision(StrEnum):
@@ -43,6 +64,9 @@ class ToolPolicyRule:
     requires_dry_run: bool = False
     tool_supports_dry_run: bool = True
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier", _coerce_policy_tier(self.tier))
+
 
 @dataclass(frozen=True, slots=True)
 class PolicyEvaluation:
@@ -55,6 +79,7 @@ class PolicyEvaluation:
     requires_dry_run: bool
     requires_pkexec: bool
     tool_supports_dry_run: bool = True
+    requires_send_pin: bool = False
 
 
 DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
@@ -491,7 +516,92 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Read extracted Markdown text or image metadata for a file in the data/ vault.",
         requires_dry_run=False,
     ),
+    # Phase 9: External Send / Write (Tier 3 — Kill-Switch + Approval + SHA-256 + Send PIN)
+    ToolPolicyRule(
+        tool_name="google.gmail_send",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Send an email via Gmail (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.gmail_send_draft",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Send an existing Gmail draft (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.calendar_create_event",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Create a Google Calendar event (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.calendar_update_event",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Update a Google Calendar event (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.calendar_delete_event",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Delete a Google Calendar event (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.drive_share",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Share a Google Drive file (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="google.drive_delete",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Delete a Google Drive file (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.create_issue",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Create a GitHub issue (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.create_comment",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Post a GitHub issue/PR comment (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.create_pr",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Create a GitHub pull request (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.merge_pr",
+        tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+        description="Merge a GitHub pull request (Tier 3 kill-switch + Send PIN required).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
 )
+
+_TIER_3_WILDCARD_RE = re.compile(r"^[a-z0-9_-]+\.(?:send|publish)_[a-z0-9_]+$")
+
+
+def _is_tier3_wildcard_tool(tool_name: str) -> bool:
+    return bool(_TIER_3_WILDCARD_RE.fullmatch(tool_name.strip().lower()))
+
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -920,14 +1030,33 @@ class PolicyEngine:
         *,
         home_dir: Path | None = None,
         repo_root: Path | None = None,
+        external_send_state_provider: Callable[[], tuple[bool, bool]] | None = None,
     ) -> None:
         self._rules: dict[str, ToolPolicyRule] = {rule.tool_name: rule for rule in rules}
         self._home_dir = (home_dir or Path.home()).resolve(strict=False)
         self._repo_root = (repo_root or Path(__file__).resolve().parents[4]).resolve(strict=False)
+        self._external_send_state_provider = external_send_state_provider
+        self._has_custom_external_send_provider = external_send_state_provider is not None
+
+    def set_external_send_state_provider(self, provider: Callable[[], tuple[bool, bool]]) -> None:
+        """Attach a live (external_send_enabled, pin_configured) state provider."""
+        self._external_send_state_provider = provider
+        self._has_custom_external_send_provider = True
 
     def get_rule(self, tool_name: str) -> ToolPolicyRule | None:
-        """Return the registered rule for tool_name, or None if unregistered."""
-        return self._rules.get(tool_name)
+        """Return the registered rule for tool_name (or Tier 3 wildcard), or None."""
+        rule = self._rules.get(tool_name)
+        if rule is not None:
+            return rule
+        if _is_tier3_wildcard_tool(tool_name):
+            return ToolPolicyRule(
+                tool_name=tool_name,
+                tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE,
+                description="External send/publish action gated by Tier 3 policy.",
+                requires_dry_run=True,
+                tool_supports_dry_run=False,
+            )
+        return None
 
     def list_rules(self) -> tuple[ToolPolicyRule, ...]:
         """Return all registered tool rules."""
@@ -937,15 +1066,34 @@ class PolicyEngine:
         """Return the set of canonical tool names registered in this policy engine."""
         return set(self._rules.keys())
 
+    def _resolve_external_send_flags(
+        self,
+        external_send_enabled: bool | None,
+        send_pin_configured: bool | None,
+    ) -> tuple[bool, bool]:
+        if external_send_enabled is not None and send_pin_configured is not None:
+            return bool(external_send_enabled), bool(send_pin_configured)
+        if self._external_send_state_provider is not None:
+            prov_enabled, prov_pin = self._external_send_state_provider()
+            return (
+                bool(external_send_enabled)
+                if external_send_enabled is not None
+                else bool(prov_enabled),
+                bool(send_pin_configured) if send_pin_configured is not None else bool(prov_pin),
+            )
+        return bool(external_send_enabled), bool(send_pin_configured)
+
     def evaluate(
         self,
         tool_name: str,
         arguments: Mapping[str, Any] | None = None,
         *,
         allowlisted_roots: Sequence[Path | str] | None = None,
+        external_send_enabled: bool | None = None,
+        send_pin_configured: bool | None = None,
     ) -> PolicyEvaluation:
         """Deterministically evaluate a tool call against the registry and hard guards."""
-        rule = self._rules.get(tool_name)
+        rule = self.get_rule(tool_name)
         if rule is None:
             return PolicyEvaluation(
                 tool_name=tool_name,
@@ -954,8 +1102,10 @@ class PolicyEngine:
                 reason=f"Tool {tool_name!r} is not registered in policy (fail-closed).",
                 requires_dry_run=False,
                 requires_pkexec=False,
+                requires_send_pin=False,
             )
 
+        is_tier3 = rule.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
         args = arguments if arguments is not None else {}
 
         hard_deny_reason = _check_hard_denies(args)
@@ -967,6 +1117,7 @@ class PolicyEngine:
                 reason=hard_deny_reason,
                 requires_dry_run=False,
                 requires_pkexec=False,
+                requires_send_pin=is_tier3,
             )
 
         if allowlisted_roots is not None:
@@ -979,6 +1130,7 @@ class PolicyEngine:
                     reason=path_deny_reason,
                     requires_dry_run=False,
                     requires_pkexec=False,
+                    requires_send_pin=is_tier3,
                 )
 
         if tool_name == "vision.inspect_image":
@@ -1000,6 +1152,64 @@ class PolicyEngine:
             web_eval = self._evaluate_web_search_policy(tool_name, rule, args)
             if web_eval is not None:
                 return web_eval
+
+        if rule.tier is PolicyTier.TIER_4_FORBIDDEN:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason="Tool is classified as Tier 4 forbidden.",
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+                requires_send_pin=False,
+            )
+
+        if is_tier3:
+            ext_enabled, pin_configured = self._resolve_external_send_flags(
+                external_send_enabled, send_pin_configured
+            )
+            if not ext_enabled:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason=(
+                        "External send/write actions are disabled in Settings "
+                        "(External Send kill-switch is OFF)."
+                    ),
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                    requires_send_pin=True,
+                )
+            if not pin_configured:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason=(
+                        "A 6+ character Send PIN must be configured in Settings before "
+                        "external send/write actions can be requested."
+                    ),
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                    requires_send_pin=True,
+                )
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.REQUIRE_APPROVAL,
+                reason=(
+                    "Tier 3 external send/write requires dry-run preview, explicit user "
+                    "approval, and Send PIN verification."
+                ),
+                requires_dry_run=True,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+                requires_send_pin=True,
+            )
 
         if rule.tier is PolicyTier.TIER_0_READ_ONLY:
             return PolicyEvaluation(

@@ -136,6 +136,10 @@ class ApprovalResponse(BaseModel):
     status: str
     created_at: str
     resolved_at: str | None = None
+    payload_sha256: str = ""
+    payload_preview: dict[str, Any] = Field(default_factory=dict)
+    requires_send_pin: bool = False
+    consumed_at: str | None = None
 
 
 class ContextUsageResponse(BaseModel):
@@ -208,6 +212,38 @@ class ResolveApprovalRequest(BaseModel):
 
     decision: Literal["approved", "denied"]
     approved_by: str = Field(default="user", min_length=1, max_length=64)
+    send_pin: str | None = Field(default=None, max_length=128)
+    payload_sha256: str | None = Field(default=None, max_length=128)
+
+
+class ExternalSendSecurityResponse(BaseModel):
+    external_send_enabled: bool
+    pin_configured: bool
+    pin_updated_at: str | None = None
+    failed_pin_attempts: int
+    is_locked: bool
+    locked_until: str | None = None
+    retry_after_seconds: int
+    polkit_available: bool
+
+
+class ToggleExternalSendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class SetSendPinRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_pin: str = Field(min_length=1, max_length=128)
+    current_pin: str | None = Field(default=None, max_length=128)
+
+
+class PolkitResetSendPinRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_pin: str | None = Field(default=None, max_length=128)
 
 
 class ResolveApprovalResponse(BaseModel):

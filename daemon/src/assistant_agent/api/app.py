@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import csv
@@ -64,6 +65,16 @@ from assistant_agent.memory import (
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState, OpsService
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
+from assistant_agent.security import (
+    MAX_SEND_PIN_ATTEMPTS,
+    SEND_PIN_LOCKOUT_SECONDS,
+    ExternalSendSecurityError,
+    external_auth,
+    hash_send_pin,
+    is_polkit_available,
+    validate_pin_format,
+    verify_send_pin,
+)
 from assistant_agent.skills import (
     SkillAlreadyExistsError,
     SkillDetail,
@@ -76,6 +87,7 @@ from assistant_agent.skills import (
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
 from assistant_agent.storage.db import (
     ActivityRecord,
+    ExternalSendSecurityState,
     SessionAttachmentRecord,
     SessionRecord,
     WorkspaceRepoRecord,
@@ -144,6 +156,7 @@ from .schemas import (
     DeleteWorkspaceAttachmentResponse,
     DeleteWorkspaceRepoResponse,
     DetachSessionRepoResponse,
+    ExternalSendSecurityResponse,
     HealthResponse,
     MemoryItemResponse,
     MemoryListResponse,
@@ -151,6 +164,7 @@ from .schemas import (
     ModelProfileSummary,
     OpsDoctorResponse,
     OpsStatusResponse,
+    PolkitResetSendPinRequest,
     PromptSectionResponse,
     PromptSettingsResponse,
     RenameSessionRequest,
@@ -163,6 +177,7 @@ from .schemas import (
     SessionResponse,
     SessionSkillsResponse,
     SessionWorkspaceResponse,
+    SetSendPinRequest,
     SkillDetailResponse,
     SkillListResponse,
     SkillSummaryResponse,
@@ -172,6 +187,7 @@ from .schemas import (
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
+    ToggleExternalSendRequest,
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
@@ -423,6 +439,20 @@ def _categorize_rule(rule: Any) -> tuple[str, str, bool, str]:
             True,
             "Local Write / Sensitive Read",
         )
+    if rule.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE:
+        return (
+            rule.tier.value,
+            PolicyDecision.REQUIRE_APPROVAL.value,
+            True,
+            "External Send / Write (PIN)",
+        )
+    if rule.tier is PolicyTier.TIER_4_FORBIDDEN:
+        return (
+            rule.tier.value,
+            PolicyDecision.DENY.value,
+            False,
+            "Forbidden",
+        )
     return (
         rule.tier.value,
         PolicyDecision.REQUIRE_APPROVAL_AND_PKEXEC.value,
@@ -455,6 +485,16 @@ def _build_prompt_settings_response(db: Database) -> PromptSettingsResponse:
     )
 
 
+def _parse_payload_preview_json(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _to_approval_response(rec: ApprovalRecord) -> ApprovalResponse:
     return ApprovalResponse(
         id=rec.id,
@@ -467,6 +507,25 @@ def _to_approval_response(rec: ApprovalRecord) -> ApprovalResponse:
         status=rec.status.value,
         created_at=rec.created_at,
         resolved_at=rec.resolved_at,
+        payload_sha256=rec.payload_sha256,
+        payload_preview=_parse_payload_preview_json(rec.payload_preview_json),
+        requires_send_pin=rec.requires_send_pin,
+        consumed_at=rec.consumed_at,
+    )
+
+
+def _to_external_send_security_response(
+    sec: ExternalSendSecurityState,
+) -> ExternalSendSecurityResponse:
+    return ExternalSendSecurityResponse(
+        external_send_enabled=sec.external_send_enabled,
+        pin_configured=sec.pin_configured,
+        pin_updated_at=sec.pin_updated_at,
+        failed_pin_attempts=sec.failed_pin_attempts,
+        is_locked=sec.is_locked,
+        locked_until=sec.locked_until,
+        retry_after_seconds=sec.retry_after_seconds,
+        polkit_available=is_polkit_available(),
     )
 
 
@@ -626,6 +685,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(cfg.db_path)
+        if not getattr(resolved_policy, "_has_custom_external_send_provider", False):
+
+            def _policy_external_send_state() -> tuple[bool, bool]:
+                sec = db.get_external_send_security()
+                return sec.external_send_enabled, sec.pin_configured
+
+            resolved_policy.set_external_send_state_provider(_policy_external_send_state)
         await resolved_hub.start()
         token_file = resolved_token_file
         memory_manager = MemoryManager(
@@ -1056,28 +1122,8 @@ def create_app(
         if approval_status == ApprovalStatus.PENDING.value:
             records = st.db.list_pending_approvals(session_id=session_id)
             return [_to_approval_response(r) for r in records]
-
-        clauses: list[str] = []
-        params: list[Any] = []
-        if approval_status is not None:
-            clauses.append("status = ?")
-            params.append(approval_status)
-        if session_id is not None:
-            clauses.append("session_id = ?")
-            params.append(session_id)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = st.db.connection.execute(
-            f"""
-            SELECT id, audit_id, session_id, tool_name, arguments_json,
-                   policy_tier, dry_run_preview, status, created_at, resolved_at
-            FROM approvals
-            {where_sql}
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 200
-            """,
-            params,
-        ).fetchall()
-        return [_to_approval_response(st.db._row_to_approval(r)) for r in rows]
+        records = st.db.list_approvals(status=approval_status, session_id=session_id, limit=200)
+        return [_to_approval_response(r) for r in records]
 
     @app.post(
         "/approvals/{approval_id}/resolve",
@@ -1087,16 +1133,27 @@ def create_app(
     async def resolve_approval(
         approval_id: str,
         req: ResolveApprovalRequest,
-    ) -> ResolveApprovalResponse:
+    ) -> Response | ResolveApprovalResponse:
         st = _state()
         try:
             res = await st.orchestrator.resolve_approval(
                 approval_id,
                 req.decision,
                 approved_by=req.approved_by,
+                send_pin=req.send_pin,
+                expected_payload_sha256=req.payload_sha256,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ExternalSendSecurityError as exc:
+            headers: dict[str, str] | None = None
+            if exc.status_code == 429 and "retry_after_seconds" in exc.extra:
+                headers = {"Retry-After": str(exc.extra["retry_after_seconds"])}
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail, "code": exc.code, **exc.extra},
+                headers=headers,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except LocalLLMUnavailableError as exc:
@@ -1514,6 +1571,182 @@ def create_app(
             usage=result.get("usage") or {},
             message=result.get("message"),
         )
+
+    @app.get(
+        "/security/external-send",
+        response_model=ExternalSendSecurityResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_external_send_security() -> ExternalSendSecurityResponse:
+        return _to_external_send_security_response(_state().db.get_external_send_security())
+
+    @app.put(
+        "/security/external-send/toggle",
+        response_model=ExternalSendSecurityResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def toggle_external_send(req: ToggleExternalSendRequest) -> ExternalSendSecurityResponse:
+        st = _state()
+        t0 = time.monotonic()
+        updated = st.db.set_external_send_enabled(req.enabled)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="security.external_send_toggle",
+            arguments={"enabled": req.enabled},
+            policy_tier="tier_2_privileged",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"external_send_enabled": updated.external_send_enabled}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_external_send_security_response(updated)
+
+    @app.post(
+        "/security/send-pin",
+        response_model=ExternalSendSecurityResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def set_or_change_send_pin(
+        req: SetSendPinRequest,
+    ) -> Response | ExternalSendSecurityResponse:
+        st = _state()
+        sec = st.db.get_external_send_security()
+        stored_hash = st.db.get_send_pin_hash()
+
+        if sec.pin_configured and stored_hash is not None:
+            if sec.is_locked:
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content={
+                        "detail": (
+                            f"Send PIN verification is locked for {sec.retry_after_seconds}s."
+                        ),
+                        "code": "send_pin_locked",
+                        "retry_after_seconds": sec.retry_after_seconds,
+                    },
+                    headers={"Retry-After": str(sec.retry_after_seconds)},
+                )
+
+            current_pin = req.current_pin or ""
+            if not current_pin or not verify_send_pin(current_pin, stored_hash):
+                updated_sec = st.db.record_failed_pin_attempt(
+                    max_attempts=MAX_SEND_PIN_ATTEMPTS,
+                    lockout_seconds=SEND_PIN_LOCKOUT_SECONDS,
+                )
+                st.db.record_audit_event(
+                    session_id=None,
+                    tool_name="security.send_pin_change_failed",
+                    arguments={"failed_attempts": updated_sec.failed_pin_attempts},
+                    policy_tier="tier_2_privileged",
+                    decision="deny",
+                    approval_status="denied",
+                    error_text="Current Send PIN verification failed",
+                    event_scope="system_ops",
+                    action_type="system",
+                )
+                if updated_sec.is_locked:
+                    return JSONResponse(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        content={
+                            "detail": (
+                                "Too many failed Send PIN attempts. Locked for "
+                                f"{updated_sec.retry_after_seconds}s."
+                            ),
+                            "code": "send_pin_locked",
+                            "retry_after_seconds": updated_sec.retry_after_seconds,
+                        },
+                        headers={"Retry-After": str(updated_sec.retry_after_seconds)},
+                    )
+                remaining = max(0, MAX_SEND_PIN_ATTEMPTS - updated_sec.failed_pin_attempts)
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={
+                        "detail": (f"Invalid current Send PIN ({remaining} attempt(s) remaining)."),
+                        "code": "invalid_send_pin",
+                        "remaining_attempts": remaining,
+                    },
+                )
+
+            audit_tool = "security.send_pin_changed"
+        else:
+            audit_tool = "security.send_pin_set"
+
+        try:
+            validate_pin_format(req.new_pin)
+            new_hash = hash_send_pin(req.new_pin)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        updated = st.db.set_send_pin_hash(new_hash)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name=audit_tool,
+            arguments={"pin_configured": True},
+            policy_tier="tier_2_privileged",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"pin_configured": True}),
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_external_send_security_response(updated)
+
+    @app.post(
+        "/security/send-pin/reset-polkit",
+        response_model=ExternalSendSecurityResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_send_pin_via_polkit(
+        req: PolkitResetSendPinRequest | None = None,
+    ) -> Response | ExternalSendSecurityResponse:
+        st = _state()
+        new_pin = req.new_pin if req is not None else None
+        if new_pin is not None:
+            try:
+                validate_pin_format(new_pin)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        authorized, reason = await asyncio.to_thread(
+            external_auth.verify_polkit_reset_authorization
+        )
+        if not authorized:
+            st.db.record_audit_event(
+                session_id=None,
+                tool_name="security.send_pin_polkit_reset_denied",
+                arguments={"reason": reason},
+                policy_tier="tier_2_privileged",
+                decision="deny",
+                approval_status="denied",
+                error_text=reason,
+                event_scope="system_ops",
+                action_type="system",
+            )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": reason, "code": "polkit_auth_failed"},
+            )
+
+        new_hash = hash_send_pin(new_pin) if new_pin is not None else None
+        updated = st.db.set_send_pin_hash(new_hash)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="security.send_pin_polkit_reset",
+            arguments={"mode": "replaced" if new_hash is not None else "cleared"},
+            policy_tier="tier_2_privileged",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="polkit",
+            result_summary=json.dumps({"pin_configured": updated.pin_configured}),
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_external_send_security_response(updated)
 
     @app.get(
         "/settings/prompts",
@@ -2747,17 +2980,27 @@ def create_app(
                     approval_id = data.get("approval_id")
                     decision = data.get("decision")
                     approved_by = data.get("approved_by", "user")
+                    raw_send_pin = data.get("send_pin")
+                    raw_payload_sha256 = data.get("payload_sha256")
                     if not isinstance(approval_id, str) or decision not in {"approved", "denied"}:
                         await _send_event(
                             "error",
                             {"detail": "resolve_approval requires approval_id and decision"},
                         )
                         continue
+                    if raw_send_pin is not None and not isinstance(raw_send_pin, str):
+                        await _send_event("error", {"detail": "send_pin must be a string"})
+                        continue
+                    if raw_payload_sha256 is not None and not isinstance(raw_payload_sha256, str):
+                        await _send_event("error", {"detail": "payload_sha256 must be a string"})
+                        continue
                     try:
                         await st.orchestrator.resolve_approval(
                             approval_id,
                             decision,
                             approved_by=str(approved_by),
+                            send_pin=raw_send_pin,
+                            expected_payload_sha256=raw_payload_sha256,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:

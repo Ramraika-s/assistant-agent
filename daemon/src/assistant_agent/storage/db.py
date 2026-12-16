@@ -18,6 +18,7 @@ from assistant_agent.agent.activity import (
     sanitize_target_resource,
 )
 from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
+from assistant_agent.security.external_auth import compute_lockout_status
 
 
 class ApprovalStatus(StrEnum):
@@ -204,6 +205,24 @@ class ApprovalRecord:
     status: ApprovalStatus
     created_at: str
     resolved_at: str | None
+    payload_sha256: str = ""
+    payload_preview_json: str = "{}"
+    requires_send_pin: bool = False
+    consumed_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalSendSecurityState:
+    """Persisted Tier 3 external-send security state (never exposes PIN hash)."""
+
+    external_send_enabled: bool
+    pin_configured: bool
+    pin_updated_at: str | None
+    failed_pin_attempts: int
+    is_locked: bool
+    locked_until: str | None
+    retry_after_seconds: int
+    updated_at: str
 
 
 def _utc_now_iso() -> str:
@@ -300,11 +319,25 @@ CREATE TABLE IF NOT EXISTS approvals (
     dry_run_preview TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
     created_at TEXT NOT NULL,
-    resolved_at TEXT
+    resolved_at TEXT,
+    payload_sha256 TEXT NOT NULL DEFAULT '',
+    payload_preview_json TEXT NOT NULL DEFAULT '{}',
+    requires_send_pin INTEGER NOT NULL DEFAULT 0,
+    consumed_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status_created
     ON approvals (status, created_at);
+
+CREATE TABLE IF NOT EXISTS security_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    external_send_enabled INTEGER NOT NULL DEFAULT 0,
+    send_pin_hash TEXT,
+    send_pin_updated_at TEXT,
+    failed_pin_attempts INTEGER NOT NULL DEFAULT 0,
+    pin_locked_until TEXT,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -484,6 +517,33 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_audit_log_action_created "
             "ON audit_log (action_type, created_at);"
         )
+        approval_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(approvals);").fetchall()
+        }
+        if "payload_sha256" not in approval_cols:
+            self._conn.execute(
+                "ALTER TABLE approvals ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT '';"
+            )
+        if "payload_preview_json" not in approval_cols:
+            self._conn.execute(
+                "ALTER TABLE approvals ADD COLUMN payload_preview_json TEXT NOT NULL DEFAULT '{}';"
+            )
+        if "requires_send_pin" not in approval_cols:
+            self._conn.execute(
+                "ALTER TABLE approvals ADD COLUMN requires_send_pin INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "consumed_at" not in approval_cols:
+            self._conn.execute("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO security_settings (
+                    id, external_send_enabled, failed_pin_attempts, updated_at
+                )
+                VALUES (1, 0, 0, ?)
+                """,
+                (_utc_now_iso(),),
+            )
         self._backfill_legacy_activity_rows()
 
     @property
@@ -575,8 +635,15 @@ class Database:
             model_profile=row["model_profile"] if "model_profile" in keys else "",
         )
 
+    _APPROVAL_COLUMNS: str = (
+        "id, audit_id, session_id, tool_name, arguments_json, policy_tier, "
+        "dry_run_preview, status, created_at, resolved_at, payload_sha256, "
+        "payload_preview_json, requires_send_pin, consumed_at"
+    )
+
     @staticmethod
     def _row_to_approval(row: sqlite3.Row) -> ApprovalRecord:
+        keys = row.keys()
         return ApprovalRecord(
             id=row["id"],
             audit_id=row["audit_id"],
@@ -588,6 +655,14 @@ class Database:
             status=ApprovalStatus(row["status"]),
             created_at=row["created_at"],
             resolved_at=row["resolved_at"],
+            payload_sha256=str(row["payload_sha256"] or "") if "payload_sha256" in keys else "",
+            payload_preview_json=(
+                str(row["payload_preview_json"] or "{}") if "payload_preview_json" in keys else "{}"
+            ),
+            requires_send_pin=(
+                bool(row["requires_send_pin"]) if "requires_send_pin" in keys else False
+            ),
+            consumed_at=row["consumed_at"] if "consumed_at" in keys else None,
         )
 
     def create_session(
@@ -1484,19 +1559,24 @@ class Database:
         session_id: str | None = None,
         dry_run_preview: str | None = None,
         approval_id: str | None = None,
+        payload_sha256: str = "",
+        payload_preview: Mapping[str, Any] | str | None = None,
+        requires_send_pin: bool = False,
     ) -> ApprovalRecord:
         """Create a pending approval record and mark the linked audit entry pending."""
         apid = approval_id or str(uuid.uuid4())
         args_json = _serialize_json_arg(arguments)
+        preview_json = _serialize_json_arg(payload_preview) if payload_preview is not None else "{}"
         now = _utc_now_iso()
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO approvals (
                     id, audit_id, session_id, tool_name, arguments_json,
-                    policy_tier, dry_run_preview, status, created_at, resolved_at
+                    policy_tier, dry_run_preview, status, created_at, resolved_at,
+                    payload_sha256, payload_preview_json, requires_send_pin, consumed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
                 """,
                 (
                     apid,
@@ -1508,6 +1588,9 @@ class Database:
                     dry_run_preview,
                     ApprovalStatus.PENDING.value,
                     now,
+                    payload_sha256,
+                    preview_json,
+                    1 if requires_send_pin else 0,
                 ),
             )
             self._conn.execute(
@@ -1525,7 +1608,29 @@ class Database:
             status=ApprovalStatus.PENDING,
             created_at=now,
             resolved_at=None,
+            payload_sha256=payload_sha256,
+            payload_preview_json=preview_json,
+            requires_send_pin=bool(requires_send_pin),
+            consumed_at=None,
         )
+
+    def get_approval(self, approval_id: str) -> ApprovalRecord | None:
+        """Fetch a single approval record by ID, or return None if missing."""
+        row = self._conn.execute(
+            f"SELECT {self._APPROVAL_COLUMNS} FROM approvals WHERE id = ?",
+            (approval_id,),
+        ).fetchone()
+        return self._row_to_approval(row) if row is not None else None
+
+    def mark_approval_consumed(self, approval_id: str) -> bool:
+        """Atomically mark an approval consumed once (returns True only on first claim)."""
+        now = _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE approvals SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+                (now, approval_id),
+            )
+        return cur.rowcount == 1
 
     def resolve_approval(
         self,
@@ -1555,8 +1660,12 @@ class Database:
                     "cannot be resolved"
                 )
             self._conn.execute(
-                "UPDATE approvals SET status = ?, resolved_at = ? WHERE id = ?",
-                (target_status.value, now, approval_id),
+                """
+                UPDATE approvals
+                SET status = ?, resolved_at = ?, consumed_at = COALESCE(consumed_at, ?)
+                WHERE id = ?
+                """,
+                (target_status.value, now, now, approval_id),
             )
             self._conn.execute(
                 """
@@ -1567,12 +1676,7 @@ class Database:
                 (target_status.value, resolved_by, existing["audit_id"]),
             )
             row = self._conn.execute(
-                """
-                SELECT id, audit_id, session_id, tool_name, arguments_json,
-                       policy_tier, dry_run_preview, status, created_at, resolved_at
-                FROM approvals
-                WHERE id = ?
-                """,
+                f"SELECT {self._APPROVAL_COLUMNS} FROM approvals WHERE id = ?",
                 (approval_id,),
             ).fetchone()
         assert row is not None
@@ -1586,9 +1690,8 @@ class Database:
         """List all pending approvals in chronological order."""
         if session_id is not None:
             rows = self._conn.execute(
-                """
-                SELECT id, audit_id, session_id, tool_name, arguments_json,
-                       policy_tier, dry_run_preview, status, created_at, resolved_at
+                f"""
+                SELECT {self._APPROVAL_COLUMNS}
                 FROM approvals
                 WHERE status = ? AND session_id = ?
                 ORDER BY created_at ASC, rowid ASC
@@ -1597,9 +1700,8 @@ class Database:
             ).fetchall()
         else:
             rows = self._conn.execute(
-                """
-                SELECT id, audit_id, session_id, tool_name, arguments_json,
-                       policy_tier, dry_run_preview, status, created_at, resolved_at
+                f"""
+                SELECT {self._APPROVAL_COLUMNS}
                 FROM approvals
                 WHERE status = ?
                 ORDER BY created_at ASC, rowid ASC
@@ -1607,6 +1709,181 @@ class Database:
                 (ApprovalStatus.PENDING.value,),
             ).fetchall()
         return [self._row_to_approval(row) for row in rows]
+
+    def list_approvals(
+        self,
+        *,
+        status: ApprovalStatus | str | None = None,
+        session_id: str | None = None,
+        limit: int = 200,
+    ) -> list[ApprovalRecord]:
+        """List approvals with optional status and session_id filters, newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(ApprovalStatus(status).value)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._conn.execute(
+            f"""
+            SELECT {self._APPROVAL_COLUMNS}
+            FROM approvals
+            {where_sql}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        ).fetchall()
+        return [self._row_to_approval(row) for row in rows]
+
+    def _ensure_security_settings_row(self) -> sqlite3.Row:
+        row = self._conn.execute(
+            """
+            SELECT id, external_send_enabled, send_pin_hash, send_pin_updated_at,
+                   failed_pin_attempts, pin_locked_until, updated_at
+            FROM security_settings
+            WHERE id = 1
+            """
+        ).fetchone()
+        if row is not None:
+            return row
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO security_settings (
+                    id, external_send_enabled, failed_pin_attempts, updated_at
+                )
+                VALUES (1, 0, 0, ?)
+                """,
+                (now,),
+            )
+        refreshed = self._conn.execute(
+            """
+            SELECT id, external_send_enabled, send_pin_hash, send_pin_updated_at,
+                   failed_pin_attempts, pin_locked_until, updated_at
+            FROM security_settings
+            WHERE id = 1
+            """
+        ).fetchone()
+        assert refreshed is not None
+        return refreshed
+
+    @staticmethod
+    def _row_to_external_send_security(row: sqlite3.Row) -> ExternalSendSecurityState:
+        is_locked, retry_after = compute_lockout_status(row["pin_locked_until"])
+        pin_hash = row["send_pin_hash"]
+        return ExternalSendSecurityState(
+            external_send_enabled=bool(row["external_send_enabled"]),
+            pin_configured=isinstance(pin_hash, str) and bool(pin_hash.strip()),
+            pin_updated_at=row["send_pin_updated_at"],
+            failed_pin_attempts=int(row["failed_pin_attempts"] or 0),
+            is_locked=is_locked,
+            locked_until=row["pin_locked_until"] if is_locked else None,
+            retry_after_seconds=retry_after,
+            updated_at=row["updated_at"],
+        )
+
+    def get_external_send_security(self) -> ExternalSendSecurityState:
+        """Return current Tier 3 external-send kill-switch and PIN lockout status."""
+        row = self._ensure_security_settings_row()
+        return self._row_to_external_send_security(row)
+
+    def get_send_pin_hash(self) -> str | None:
+        """Return the stored salted scrypt hash for internal PIN verification only."""
+        row = self._ensure_security_settings_row()
+        raw = row["send_pin_hash"]
+        return raw if isinstance(raw, str) and raw.strip() else None
+
+    def set_external_send_enabled(self, enabled: bool) -> ExternalSendSecurityState:
+        """Persist the global Tier 3 External Send kill-switch state."""
+        self._ensure_security_settings_row()
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE security_settings
+                SET external_send_enabled = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (1 if enabled else 0, now),
+            )
+        return self.get_external_send_security()
+
+    def set_send_pin_hash(self, pin_hash: str | None) -> ExternalSendSecurityState:
+        """Set or clear the scrypt Send PIN hash and reset failed attempts/lockout."""
+        self._ensure_security_settings_row()
+        now = _utc_now_iso()
+        pin_updated = now if pin_hash is not None else None
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE security_settings
+                SET send_pin_hash = ?,
+                    send_pin_updated_at = ?,
+                    failed_pin_attempts = 0,
+                    pin_locked_until = NULL,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (pin_hash, pin_updated, now),
+            )
+        return self.get_external_send_security()
+
+    def record_failed_pin_attempt(
+        self,
+        *,
+        max_attempts: int = 5,
+        lockout_seconds: int = 300,
+    ) -> ExternalSendSecurityState:
+        """Increment consecutive failed Send PIN attempts and enforce timed lockout."""
+        row = self._ensure_security_settings_row()
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        currently_locked, _ = compute_lockout_status(row["pin_locked_until"], now=now_dt)
+        if currently_locked:
+            return self._row_to_external_send_security(row)
+
+        # If a previous lockout expired, start a fresh attempt window from 0.
+        base_attempts = (
+            0 if row["pin_locked_until"] is not None else int(row["failed_pin_attempts"] or 0)
+        )
+        new_attempts = base_attempts + 1
+        new_locked_until: str | None = None
+        if new_attempts >= max_attempts:
+            new_locked_until = (now_dt + timedelta(seconds=lockout_seconds)).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE security_settings
+                SET failed_pin_attempts = ?,
+                    pin_locked_until = ?,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (new_attempts, new_locked_until, now_iso),
+            )
+        return self.get_external_send_security()
+
+    def reset_failed_pin_attempts(self) -> ExternalSendSecurityState:
+        """Reset consecutive failed Send PIN attempts and clear any lockout."""
+        self._ensure_security_settings_row()
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE security_settings
+                SET failed_pin_attempts = 0,
+                    pin_locked_until = NULL,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (now,),
+            )
+        return self.get_external_send_security()
 
     DEFAULT_USER_PROFILE: dict[str, Any] = {
         "display_name": "",

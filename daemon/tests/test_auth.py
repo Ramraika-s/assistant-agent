@@ -215,6 +215,12 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
             client.patch("/sessions/s1/skills", json={"pinned_skills": ["fedora-ops"]}).status_code
             == 401
         )
+        assert client.get("/security/external-send").status_code == 401
+        assert (
+            client.put("/security/external-send/toggle", json={"enabled": True}).status_code == 401
+        )
+        assert client.post("/security/send-pin", json={"new_pin": "secret123"}).status_code == 401
+        assert client.post("/security/send-pin/reset-polkit", json={}).status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

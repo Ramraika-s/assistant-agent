@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import inspect
 import json
 import logging
@@ -31,7 +32,19 @@ from assistant_agent.memory import (
     MemorySecretRejectedError,
     MemoryValidationError,
 )
-from assistant_agent.policy import PolicyDecision, PolicyEngine
+from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyTier
+from assistant_agent.security import (
+    MAX_SEND_PIN_ATTEMPTS,
+    SEND_PIN_LOCKOUT_SECONDS,
+    ApprovalAlreadyConsumedError,
+    ExternalSendDisabledError,
+    InvalidSendPinError,
+    PayloadIntegrityError,
+    SendPinLockedError,
+    build_payload_preview,
+    compute_payload_sha256,
+    verify_send_pin,
+)
 from assistant_agent.skills import (
     SkillDisabledError,
     SkillNotFoundError,
@@ -458,6 +471,17 @@ class AgentOrchestrator:
         self._summarizing_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.max_steps = max_steps
+
+    def _evaluate_policy(self, canonical_name: str, args: dict[str, Any]) -> PolicyEvaluation:
+        if not getattr(self.policy, "_has_custom_external_send_provider", False):
+            sec = self.db.get_external_send_security()
+            return self.policy.evaluate(
+                canonical_name,
+                args,
+                external_send_enabled=sec.external_send_enabled,
+                send_pin_configured=sec.pin_configured,
+            )
+        return self.policy.evaluate(canonical_name, args)
 
     def _get_session(self, session_id: str) -> Any:
         session = self.db.get_session(session_id)
@@ -1580,7 +1604,7 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
-                evaluation = self.policy.evaluate(canonical_name, args)
+                evaluation = self._evaluate_policy(canonical_name, args)
                 tier_label = (
                     evaluation.tier.value if evaluation.tier is not None else "unregistered"
                 )
@@ -1745,7 +1769,21 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
-                # Tier 1 / Tier 2: obtain deterministic preview
+                # Tier 1 / Tier 2 / Tier 3: obtain deterministic preview
+                is_tier3 = bool(
+                    evaluation.requires_send_pin
+                    or evaluation.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
+                )
+                payload_sha256 = compute_payload_sha256(canonical_name, args) if is_tier3 else ""
+                payload_preview: dict[str, Any] | None = (
+                    build_payload_preview(
+                        canonical_name,
+                        args,
+                        extra_secrets=self.memory_manager._extra_secrets(),
+                    )
+                    if is_tier3
+                    else None
+                )
                 if evaluation.tool_supports_dry_run:
                     dry_run_args = {**args, "dry_run": True}
                     try:
@@ -1753,21 +1791,27 @@ class AgentOrchestrator:
                     except Exception as exc:
                         dry_run_preview = json.dumps({"ok": False, "preview_error": str(exc)})
                 else:
-                    dry_run_preview = json.dumps(
-                        {
-                            "ok": True,
-                            "dry_run": True,
-                            "external_preview": True,
-                            "tool_name": canonical_name,
-                            "arguments": args,
-                            "reason": evaluation.reason,
-                            "message": (
+                    preview_doc: dict[str, Any] = {
+                        "ok": True,
+                        "dry_run": True,
+                        "external_preview": True,
+                        "tool_name": canonical_name,
+                        "arguments": args,
+                        "reason": evaluation.reason,
+                        "message": (
+                            "External send/write requires explicit user approval, SHA-256 "
+                            "payload binding, and Send PIN verification."
+                            if is_tier3
+                            else (
                                 "External tool does not support dry-run; "
                                 "it will execute with these exact arguments only after approval."
-                            ),
-                        },
-                        indent=2,
-                    )
+                            )
+                        ),
+                    }
+                    if is_tier3 and payload_preview is not None:
+                        preview_doc["payload_preview"] = payload_preview
+                        preview_doc["payload_sha256"] = payload_sha256
+                    dry_run_preview = json.dumps(preview_doc, indent=2)
 
                 audit = self.db.record_audit_event(
                     session_id=session_id,
@@ -1789,6 +1833,9 @@ class AgentOrchestrator:
                     arguments=args,
                     policy_tier=tier_label,
                     dry_run_preview=dry_run_preview,
+                    payload_sha256=payload_sha256,
+                    payload_preview=payload_preview,
+                    requires_send_pin=is_tier3,
                 )
                 self._append_tool_message(
                     session_id,
@@ -1799,6 +1846,8 @@ class AgentOrchestrator:
                             "ok": True,
                             "status": "awaiting_approval",
                             "approval_id": approval.id,
+                            "requires_send_pin": approval.requires_send_pin,
+                            "payload_sha256": approval.payload_sha256,
                             "dry_run_preview": dry_run_preview,
                         }
                     ),
@@ -1841,6 +1890,9 @@ class AgentOrchestrator:
                         "tool_name": approval.tool_name,
                         "policy_tier": approval.policy_tier,
                         "dry_run_preview": approval.dry_run_preview,
+                        "payload_sha256": approval.payload_sha256,
+                        "payload_preview": payload_preview or {},
+                        "requires_send_pin": approval.requires_send_pin,
                     },
                 )
 
@@ -1885,18 +1937,139 @@ class AgentOrchestrator:
         )
 
     def _get_approval_record(self, approval_id: str) -> ApprovalRecord:
-        row = self.db.connection.execute(
-            """
-            SELECT id, audit_id, session_id, tool_name, arguments_json,
-                   policy_tier, dry_run_preview, status, created_at, resolved_at
-            FROM approvals
-            WHERE id = ?
-            """,
-            (approval_id,),
-        ).fetchone()
-        if row is None:
+        rec = self.db.get_approval(approval_id)
+        if rec is None:
             raise KeyError(f"Approval not found: {approval_id!r}")
-        return self.db._row_to_approval(row)
+        return rec
+
+    def _verify_tier3_approval_guards(
+        self,
+        existing: ApprovalRecord,
+        args: dict[str, Any],
+        *,
+        send_pin: str | None,
+        expected_payload_sha256: str | None,
+    ) -> None:
+        # Layer 1: Kill-Switch Re-Check
+        sec = self.db.get_external_send_security()
+        if not sec.external_send_enabled:
+            self.db.record_audit_event(
+                session_id=existing.session_id,
+                tool_name="security.external_send_blocked",
+                arguments={"approval_id": existing.id, "target_tool": existing.tool_name},
+                policy_tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text="External Send kill-switch is OFF",
+                event_scope="system_ops",
+                action_type="system",
+            )
+            raise ExternalSendDisabledError(
+                "External send/write actions are disabled in Settings "
+                "(External Send kill-switch is OFF)."
+            )
+
+        # Layer 3: Canonical SHA-256 Payload Binding Check
+        recomputed = compute_payload_sha256(existing.tool_name, args)
+        stored_sha = existing.payload_sha256 or ""
+        stored_ok = bool(stored_sha) and hmac.compare_digest(recomputed, stored_sha)
+        client_ok = (
+            True
+            if expected_payload_sha256 is None
+            else hmac.compare_digest(expected_payload_sha256, stored_sha)
+        )
+        if not (stored_ok and client_ok):
+            self.db.record_audit_event(
+                session_id=existing.session_id,
+                tool_name="security.payload_integrity_failed",
+                arguments={
+                    "approval_id": existing.id,
+                    "target_tool": existing.tool_name,
+                    "stored_sha_present": bool(stored_sha),
+                    "client_sha_provided": expected_payload_sha256 is not None,
+                },
+                policy_tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text="Canonical payload SHA-256 integrity mismatch",
+                event_scope="system_ops",
+                action_type="system",
+            )
+            raise PayloadIntegrityError(
+                "Approval payload SHA-256 integrity check failed; execution blocked."
+            )
+
+        # Layer 4: Send PIN Verification + Attempt Lockout
+        if sec.is_locked:
+            self.db.record_audit_event(
+                session_id=existing.session_id,
+                tool_name="security.send_pin_locked",
+                arguments={
+                    "approval_id": existing.id,
+                    "target_tool": existing.tool_name,
+                    "retry_after_seconds": sec.retry_after_seconds,
+                },
+                policy_tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text="Send PIN verification is locked",
+                event_scope="system_ops",
+                action_type="system",
+            )
+            raise SendPinLockedError(
+                f"Send PIN verification is locked for {sec.retry_after_seconds}s.",
+                retry_after_seconds=sec.retry_after_seconds,
+            )
+
+        stored_hash = self.db.get_send_pin_hash()
+        if not sec.pin_configured or not stored_hash:
+            raise InvalidSendPinError(
+                "A 6+ character Send PIN must be configured in Settings before approving "
+                "external sends.",
+                code="send_pin_not_configured",
+            )
+
+        if not isinstance(send_pin, str) or not send_pin:
+            remaining = max(0, MAX_SEND_PIN_ATTEMPTS - sec.failed_pin_attempts)
+            raise InvalidSendPinError(
+                "Send PIN is required to approve external send/write actions.",
+                code="send_pin_required",
+                remaining_attempts=remaining,
+            )
+
+        if not verify_send_pin(send_pin, stored_hash):
+            updated_sec = self.db.record_failed_pin_attempt(
+                max_attempts=MAX_SEND_PIN_ATTEMPTS,
+                lockout_seconds=SEND_PIN_LOCKOUT_SECONDS,
+            )
+            self.db.record_audit_event(
+                session_id=existing.session_id,
+                tool_name="security.send_pin_failed",
+                arguments={
+                    "approval_id": existing.id,
+                    "target_tool": existing.tool_name,
+                    "failed_attempts": updated_sec.failed_pin_attempts,
+                },
+                policy_tier=PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text="Invalid Send PIN",
+                event_scope="system_ops",
+                action_type="system",
+            )
+            if updated_sec.is_locked:
+                raise SendPinLockedError(
+                    f"Too many failed Send PIN attempts. Locked for "
+                    f"{updated_sec.retry_after_seconds}s.",
+                    retry_after_seconds=updated_sec.retry_after_seconds,
+                )
+            remaining = max(0, MAX_SEND_PIN_ATTEMPTS - updated_sec.failed_pin_attempts)
+            raise InvalidSendPinError(
+                f"Invalid Send PIN ({remaining} attempt(s) remaining).",
+                remaining_attempts=remaining,
+            )
+
+        self.db.reset_failed_pin_attempts()
 
     async def resolve_approval(
         self,
@@ -1904,10 +2077,17 @@ class AgentOrchestrator:
         decision: Literal["approved", "denied"],
         *,
         approved_by: str = "user",
+        send_pin: str | None = None,
+        expected_payload_sha256: str | None = None,
         on_event: EventCallback | None = None,
     ) -> ApprovalResolutionResult:
         """Resolve a pending approval and execute with dry_run=False if approved."""
         existing = self._get_approval_record(approval_id)
+        # Layer 2: Single-Use Replay Guard
+        if existing.consumed_at is not None:
+            raise ApprovalAlreadyConsumedError(
+                f"Approval {approval_id!r} has already been consumed; replay rejected."
+            )
         if existing.status is not ApprovalStatus.PENDING:
             raise ValueError(
                 f"Approval {approval_id!r} is already {existing.status.value!r}; cannot be resolved"
@@ -1937,8 +2117,22 @@ class AgentOrchestrator:
             return ApprovalResolutionResult(approval=resolved, assistant_message=None)
 
         args = json.loads(existing.arguments_json)
-        evaluation = self.policy.evaluate(existing.tool_name, args)
+        is_tier3 = bool(
+            existing.requires_send_pin
+            or existing.policy_tier == PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value
+        )
+        if is_tier3:
+            self._verify_tier3_approval_guards(
+                existing,
+                args,
+                send_pin=send_pin,
+                expected_payload_sha256=expected_payload_sha256,
+            )
+
+        evaluation = self._evaluate_policy(existing.tool_name, args)
         if evaluation.decision is PolicyDecision.DENY:
+            if is_tier3 and evaluation.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE:
+                raise ExternalSendDisabledError(evaluation.reason)
             resolved = self.db.resolve_approval(
                 approval_id,
                 ApprovalStatus.DENIED,
@@ -1946,6 +2140,12 @@ class AgentOrchestrator:
             )
             self.db.update_audit_result(existing.audit_id, error_text=evaluation.reason)
             raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
+
+        # Atomically claim single-use consumption BEFORE tool execution.
+        if not self.db.mark_approval_consumed(approval_id):
+            raise ApprovalAlreadyConsumedError(
+                f"Approval {approval_id!r} has already been consumed; replay rejected."
+            )
 
         exec_args = {**args, "dry_run": False} if evaluation.tool_supports_dry_run else dict(args)
         t0 = time.perf_counter()
