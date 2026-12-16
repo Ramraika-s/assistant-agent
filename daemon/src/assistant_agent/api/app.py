@@ -1,0 +1,382 @@
+"""FastAPI application and WebSocket endpoints for assistant-agent daemon."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+
+from assistant_agent.agent import AgentOrchestrator
+from assistant_agent.config import DaemonConfig
+from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
+from assistant_agent.mcp import MCPHub, default_server_specs
+from assistant_agent.policy import PolicyEngine
+from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
+
+from .schemas import (
+    ApprovalResponse,
+    AuditEventResponse,
+    ChatRequest,
+    ChatResponse,
+    CreateSessionRequest,
+    HealthResponse,
+    MessageResponse,
+    ModelProfileSummary,
+    ResolveApprovalRequest,
+    ResolveApprovalResponse,
+    SessionResponse,
+    ToolEventResponse,
+)
+
+
+@dataclass(slots=True)
+class AppState:
+    config: DaemonConfig
+    db: Database
+    policy: PolicyEngine
+    llm_client: LocalLLMClient
+    mcp_hub: MCPHub
+    orchestrator: AgentOrchestrator
+
+
+def _to_message_response(msg: MessageRecord) -> MessageResponse:
+    return MessageResponse(
+        id=msg.id,
+        session_id=msg.session_id,
+        role=msg.role,
+        content=msg.content,
+        reasoning_content=msg.reasoning_content,
+        tool_calls_json=msg.tool_calls_json,
+        created_at=msg.created_at,
+    )
+
+
+def _to_approval_response(rec: ApprovalRecord) -> ApprovalResponse:
+    return ApprovalResponse(
+        id=rec.id,
+        audit_id=rec.audit_id,
+        session_id=rec.session_id,
+        tool_name=rec.tool_name,
+        arguments_json=rec.arguments_json,
+        policy_tier=rec.policy_tier,
+        dry_run_preview=rec.dry_run_preview,
+        status=rec.status.value,
+        created_at=rec.created_at,
+        resolved_at=rec.resolved_at,
+    )
+
+
+def create_app(
+    *,
+    config: DaemonConfig | None = None,
+    repo_root: Path | None = None,
+    llm_client: LocalLLMClient | None = None,
+    mcp_hub: MCPHub | None = None,
+    policy: PolicyEngine | None = None,
+) -> FastAPI:
+    """Create the FastAPI daemon app with injected or default local components."""
+    cfg = config if config is not None else DaemonConfig()
+    owns_llm = llm_client is None
+    owns_hub = mcp_hub is None
+    resolved_llm = llm_client if llm_client is not None else LocalLLMClient(cfg.llm_base_url)
+    resolved_hub = (
+        mcp_hub if mcp_hub is not None else MCPHub(default_server_specs(repo_root=repo_root))
+    )
+    resolved_policy = policy if policy is not None else PolicyEngine()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        db = Database(cfg.db_path)
+        await resolved_hub.start()
+        orchestrator = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=resolved_policy,
+            llm_client=resolved_llm,
+            mcp_hub=resolved_hub,
+        )
+        app.state.daemon = AppState(
+            config=cfg,
+            db=db,
+            policy=resolved_policy,
+            llm_client=resolved_llm,
+            mcp_hub=resolved_hub,
+            orchestrator=orchestrator,
+        )
+        try:
+            yield
+        finally:
+            if owns_hub:
+                await resolved_hub.stop()
+            if owns_llm:
+                await resolved_llm.aclose()
+            db.close()
+
+    app = FastAPI(
+        title="assistant-agent daemon",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _state() -> AppState:
+        return app.state.daemon
+
+    @app.get("/health", response_model=HealthResponse)
+    async def get_health() -> HealthResponse:
+        st = _state()
+        llm_ok = await st.llm_client.health_check()
+        return HealthResponse(
+            status="ok",
+            daemon_host=st.config.daemon_host,
+            daemon_port=st.config.daemon_port,
+            db_path=str(st.config.db_path),
+            llm_base_url=st.config.llm_base_url,
+            llm_reachable=llm_ok,
+            mcp_servers=st.mcp_hub.list_connected_servers(),
+        )
+
+    @app.get("/models", response_model=list[ModelProfileSummary])
+    async def get_models() -> list[ModelProfileSummary]:
+        st = _state()
+        return [
+            ModelProfileSummary(
+                name=name,
+                model=profile.model,
+                temperature=profile.temperature,
+                top_p=profile.top_p,
+                top_k=profile.top_k,
+                min_p=profile.min_p,
+                repeat_penalty=profile.repeat_penalty,
+                presence_penalty=profile.presence_penalty,
+                reasoning_effort=profile.reasoning_effort,
+                enable_thinking=profile.enable_thinking,
+            )
+            for name, profile in st.config.model_profiles.items()
+        ]
+
+    @app.post("/sessions", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
+    async def create_session(req: CreateSessionRequest) -> SessionResponse:
+        st = _state()
+        profile_name = req.model_profile or st.config.default_profile
+        try:
+            st.config.get_profile(profile_name)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rec = st.db.create_session(title=req.title, model_profile=profile_name)
+        return SessionResponse(
+            id=rec.id,
+            title=rec.title,
+            model_profile=rec.model_profile,
+            created_at=rec.created_at,
+            updated_at=rec.updated_at,
+        )
+
+    @app.get("/sessions", response_model=list[SessionResponse])
+    async def list_sessions(limit: int = Query(default=100, ge=1, le=500)) -> list[SessionResponse]:
+        st = _state()
+        return [
+            SessionResponse(
+                id=s.id,
+                title=s.title,
+                model_profile=s.model_profile,
+                created_at=s.created_at,
+                updated_at=s.updated_at,
+            )
+            for s in st.db.list_sessions(limit=limit)
+        ]
+
+    @app.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])
+    async def list_session_messages(session_id: str) -> list[MessageResponse]:
+        st = _state()
+        sessions = {s.id for s in st.db.list_sessions(limit=1000)}
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        return [_to_message_response(m) for m in st.db.get_messages(session_id)]
+
+    @app.post("/sessions/{session_id}/chat", response_model=ChatResponse)
+    async def chat_in_session(session_id: str, req: ChatRequest) -> ChatResponse:
+        st = _state()
+        try:
+            turn = await st.orchestrator.run_turn(
+                session_id,
+                req.content,
+                model_profile=req.model_profile,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return ChatResponse(
+            session_id=turn.session_id,
+            status=turn.status,
+            assistant_message=(
+                _to_message_response(turn.assistant_message)
+                if turn.assistant_message is not None
+                else None
+            ),
+            tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
+            pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
+        )
+
+    @app.get("/approvals", response_model=list[ApprovalResponse])
+    async def list_approvals(
+        approval_status: Literal["pending", "approved", "denied", "expired"] | None = Query(
+            default=None, alias="status"
+        ),
+        session_id: str | None = Query(default=None),
+    ) -> list[ApprovalResponse]:
+        st = _state()
+        if approval_status == ApprovalStatus.PENDING.value:
+            records = st.db.list_pending_approvals(session_id=session_id)
+            return [_to_approval_response(r) for r in records]
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if approval_status is not None:
+            clauses.append("status = ?")
+            params.append(approval_status)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = st.db.connection.execute(
+            f"""
+            SELECT id, audit_id, session_id, tool_name, arguments_json,
+                   policy_tier, dry_run_preview, status, created_at, resolved_at
+            FROM approvals
+            {where_sql}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 200
+            """,
+            params,
+        ).fetchall()
+        return [_to_approval_response(st.db._row_to_approval(r)) for r in rows]
+
+    @app.post("/approvals/{approval_id}/resolve", response_model=ResolveApprovalResponse)
+    async def resolve_approval(
+        approval_id: str,
+        req: ResolveApprovalRequest,
+    ) -> ResolveApprovalResponse:
+        st = _state()
+        try:
+            res = await st.orchestrator.resolve_approval(
+                approval_id,
+                req.decision,
+                approved_by=req.approved_by,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return ResolveApprovalResponse(
+            approval=_to_approval_response(res.approval),
+            assistant_message=(
+                _to_message_response(res.assistant_message)
+                if res.assistant_message is not None
+                else None
+            ),
+            result_summary=res.result_summary,
+            error_text=res.error_text,
+            duration_ms=res.duration_ms,
+        )
+
+    @app.get("/audit", response_model=list[AuditEventResponse])
+    async def list_audit(
+        session_id: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> list[AuditEventResponse]:
+        st = _state()
+        events = st.db.list_audit_events(session_id=session_id, limit=limit)
+        return [
+            AuditEventResponse(
+                id=e.id,
+                session_id=e.session_id,
+                tool_name=e.tool_name,
+                arguments_json=e.arguments_json,
+                policy_tier=e.policy_tier,
+                decision=e.decision,
+                dry_run_preview=e.dry_run_preview,
+                approval_status=e.approval_status,
+                approved_by=e.approved_by,
+                result_summary=e.result_summary,
+                error_text=e.error_text,
+                duration_ms=e.duration_ms,
+                created_at=e.created_at,
+            )
+            for e in events
+        ]
+
+    @app.websocket("/ws/sessions/{session_id}")
+    async def session_websocket(websocket: WebSocket, session_id: str) -> None:
+        st = _state()
+        sessions = {s.id for s in st.db.list_sessions(limit=1000)}
+        if session_id not in sessions:
+            await websocket.close(code=4404, reason=f"Session not found: {session_id!r}")
+            return
+
+        await websocket.accept()
+
+        async def _send_event(event_type: str, payload: dict[str, Any]) -> None:
+            await websocket.send_json({"type": event_type, **payload})
+
+        try:
+            while True:
+                data = await websocket.receive_json()
+                msg_type = data.get("type")
+                if msg_type == "chat":
+                    content = data.get("content")
+                    if not isinstance(content, str) or not content.strip():
+                        await _send_event("error", {"detail": "content must be non-empty"})
+                        continue
+                    model_profile = data.get("model_profile")
+                    try:
+                        await st.orchestrator.run_turn(
+                            session_id,
+                            content,
+                            model_profile=model_profile,
+                            on_event=_send_event,
+                        )
+                    except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
+                        await _send_event("error", {"detail": str(exc)})
+                elif msg_type == "resolve_approval":
+                    approval_id = data.get("approval_id")
+                    decision = data.get("decision")
+                    approved_by = data.get("approved_by", "user")
+                    if not isinstance(approval_id, str) or decision not in {"approved", "denied"}:
+                        await _send_event(
+                            "error",
+                            {"detail": "resolve_approval requires approval_id and decision"},
+                        )
+                        continue
+                    try:
+                        await st.orchestrator.resolve_approval(
+                            approval_id,
+                            decision,
+                            approved_by=str(approved_by),
+                            on_event=_send_event,
+                        )
+                    except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
+                        await _send_event("error", {"detail": str(exc)})
+                else:
+                    await _send_event(
+                        "error", {"detail": f"Unsupported message type: {msg_type!r}"}
+                    )
+        except WebSocketDisconnect:
+            return
+
+    return app

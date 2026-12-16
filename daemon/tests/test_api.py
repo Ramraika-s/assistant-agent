@@ -1,0 +1,253 @@
+"""Hermetic FastAPI HTTP & WebSocket API tests using TestClient and tmp_path."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from assistant_agent.api import create_app
+from assistant_agent.config import DaemonConfig, ModelProfile
+from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMUnavailableError
+from assistant_agent.mcp import canonical_to_wire_name
+
+
+class ScriptedLLM:
+    def __init__(
+        self,
+        responses: list[LLMResponse | Exception],
+        *,
+        reachable: bool = True,
+    ) -> None:
+        self._responses = list(responses)
+        self.reachable = reachable
+
+    async def health_check(self) -> bool:
+        return self.reachable
+
+    async def chat_completion(
+        self,
+        profile: ModelProfile,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 2048,
+    ) -> LLMResponse:
+        if not self._responses:
+            raise AssertionError("ScriptedLLM has no remaining responses")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class StubMCPHub:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def list_connected_servers(self) -> dict[str, int]:
+        return {"fedora_sys": 8, "dev_ops": 8}
+
+    def list_openai_tools(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": canonical_to_wire_name("fedora_sys.disk_usage"),
+                    "description": "Inspect disk usage.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": canonical_to_wire_name("dev_ops.git_commit"),
+                    "description": "Commit repo changes.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+
+    async def call_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
+        self.calls.append((canonical_name, dict(arguments)))
+        if canonical_name == "fedora_sys.disk_usage":
+            return '{"ok": true, "free_gib": 99.1}'
+        if canonical_name == "dev_ops.git_commit":
+            if arguments.get("dry_run"):
+                return '{"ok": true, "dry_run": true, "command_preview": "git commit"}'
+            return '{"ok": true, "dry_run": false}'
+        return '{"ok": true}'
+
+
+def test_http_endpoints_tier0_and_tier1_approval_roundtrip(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "api.db")
+    llm = ScriptedLLM(
+        [
+            # Turn 1: Tier 0 disk_usage
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="c1",
+                        name="fedora_sys__disk_usage",
+                        arguments_raw='{"path": "/"}',
+                    ),
+                ),
+                model="fast",
+                usage={},
+            ),
+            LLMResponse(
+                content="99.1 GiB free on /.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="fast",
+                usage={},
+            ),
+            # Turn 2: Tier 1 git_commit -> approval -> follow-up summary
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="c2",
+                        name="dev_ops__git_commit",
+                        arguments_raw='{"repo_path": "/tmp/r", "message": "init"}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Committed after approval.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    hub = StubMCPHub()
+    app = create_app(config=cfg, llm_client=llm, mcp_hub=hub)  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        hdata = health.json()
+        assert hdata["llm_reachable"] is True
+        assert hdata["mcp_servers"] == {"fedora_sys": 8, "dev_ops": 8}
+
+        models = client.get("/models")
+        assert models.status_code == 200
+        assert {m["name"] for m in models.json()} == {"primary", "primary_deep", "fast", "vision"}
+
+        sess_resp = client.post("/sessions", json={"title": "API Test", "model_profile": "fast"})
+        assert sess_resp.status_code == 201
+        sid = sess_resp.json()["id"]
+
+        assert len(client.get("/sessions").json()) == 1
+
+        chat1 = client.post(f"/sessions/{sid}/chat", json={"content": "Check disk"})
+        assert chat1.status_code == 200
+        assert chat1.json()["status"] == "completed"
+        assert "99.1 GiB" in chat1.json()["assistant_message"]["content"]
+
+        chat2 = client.post(
+            f"/sessions/{sid}/chat",
+            json={"content": "Commit", "model_profile": "primary"},
+        )
+        assert chat2.status_code == 200
+        assert chat2.json()["status"] == "awaiting_approval"
+        ap_id = chat2.json()["pending_approvals"][0]["id"]
+
+        pending = client.get("/approvals?status=pending").json()
+        assert [p["id"] for p in pending] == [ap_id]
+
+        resolved = client.post(
+            f"/approvals/{ap_id}/resolve",
+            json={"decision": "approved", "approved_by": "web-ui"},
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["approval"]["status"] == "approved"
+        assert "Committed" in resolved.json()["assistant_message"]["content"]
+
+        msgs = client.get(f"/sessions/{sid}/messages").json()
+        assert len(msgs) >= 4
+
+        audits = client.get(f"/audit?session_id={sid}&limit=50").json()
+        assert len(audits) == 2
+
+
+def test_chat_returns_503_when_local_llm_unreachable(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "down.db")
+    llm = ScriptedLLM([LocalLLMUnavailableError("connection refused")], reachable=False)
+    app = create_app(config=cfg, llm_client=llm, mcp_hub=StubMCPHub())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        assert client.get("/health").json()["llm_reachable"] is False
+        sid = client.post("/sessions", json={"title": "Down Test"}).json()["id"]
+        resp = client.post(f"/sessions/{sid}/chat", json={"content": "hello"})
+        assert resp.status_code == 503
+
+
+def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "ws.db")
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="ws_c1",
+                        name="dev_ops__git_commit",
+                        arguments_raw='{"repo_path": "/tmp/r", "message": "ws"}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="WS commit done.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    app = create_app(config=cfg, llm_client=llm, mcp_hub=StubMCPHub())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        sid = client.post("/sessions", json={"title": "WS Test"}).json()["id"]
+        with client.websocket_connect(f"/ws/sessions/{sid}") as ws:
+            ws.send_json({"type": "chat", "content": "Commit via WS"})
+            ev1 = ws.receive_json()
+            assert ev1["type"] == "turn_started"
+            ev2 = ws.receive_json()
+            assert ev2["type"] == "tool_event"
+            ev3 = ws.receive_json()
+            assert ev3["type"] == "approval_required"
+            ap_id = ev3["approval_id"]
+
+            ws.send_json(
+                {
+                    "type": "resolve_approval",
+                    "approval_id": ap_id,
+                    "decision": "approved",
+                    "approved_by": "ws-user",
+                }
+            )
+            r1 = ws.receive_json()
+            assert r1["type"] == "approval_resolved"
+            assert r1["status"] == "approved"
+            r2 = ws.receive_json()
+            assert r2["type"] == "assistant_message"
+            assert "WS commit done." in r2["content"]

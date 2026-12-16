@@ -5,7 +5,14 @@ description = "Local-first AI agent daemon for Fedora Linux and KDE Plasma (Wayl
 requires-python = ">=3.13"
 dependencies = [
     "pydantic>=2.10",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.28",
+    "mcp>=1.6,<2",
 ]
+
+[project.scripts]
+assistant-daemon = "assistant_agent.main:run"
 
 [dependency-groups]
 dev = [

@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
-| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | In Progress | Tasks 2.1–2.3 complete: daemon foundation + `fedora_sys` & `dev_ops` MCP servers |
+| Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | In Progress | Tasks 2.1–2.4 complete: Core Agent Hub & FastAPI HTTP/WS API verified E2E |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
@@ -124,3 +124,11 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Security & Validation (`validators.py`, `tools.py`):** Zero `shell=True`, zero `sudo`/`--privileged`/`--network=host`/`--pid=host`/`--ipc=host`/`0.0.0.0`, 8,000-char output truncation (`... [truncated]`), strict `Path.resolve()` + git worktree checks, relative-only git pathspecs (no `-f` or `-A`), strict container/image regexes, and hardened `podman_sandbox_run` (`--network=none`, `--read-only`, `--tmpfs`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `:ro,Z` SELinux bind label).
 - **8 Registered Tools (`server.py`):** Tier 0 (`git_status`, `git_diff`, `git_log`, `podman_ps`, `podman_logs`), Tier 1 (`git_commit`, `podman_container_action`, `podman_sandbox_run` with `dry_run=True` default), aligned 1:1 with `dev_ops.*` rules in `daemon/src/assistant_agent/policy/engine.py`.
 - **Verification:** `ruff check`, `ruff format --check`, `pytest -v` (unit + mocked `subprocess.run` + isolated `tmp_path` git repo + live `podman_ps` smoke test + end-to-end MCP stdio JSON-RPC test), and `daemon` test suite passed.
+
+### Core Agent Hub & FastAPI HTTP/WS API (Task 2.4)
+
+- **Local LLM Client (`daemon/src/assistant_agent/llm/client.py`):** `LocalLLMClient` (`httpx.AsyncClient`) targeting strictly `config.llm_base_url` (`http://127.0.0.1:8080/v1`), mapping `ModelProfile` presets to Phase 1 verified payloads and raising `LocalLLMUnavailableError` with zero silent cloud fallbacks.
+- **MCP Stdio Hub (`daemon/src/assistant_agent/mcp/hub.py`):** `AsyncExitStack`-managed stdio `ClientSession` hub for `fedora_sys` and `dev_ops` with `server__tool` <-> `server.tool` wire/canonical bijection.
+- **Policy-Gated Orchestrator (`daemon/src/assistant_agent/agent/orchestrator.py`):** Bounded ReAct loop (`max_steps=8`) enforcing `PolicyEngine.evaluate`, forcing `dry_run=True` on Tier 1/2 to generate `pending` approvals, and executing `dry_run=False` only after explicit approval resolution.
+- **FastAPI HTTP & WebSocket API (`daemon/src/assistant_agent/api/app.py`, `main.py`):** Bound strictly to `127.0.0.1:8787` with loopback-only CORS regex, exposing `/health`, `/models`, `/sessions`, `/sessions/{id}/messages`, `/sessions/{id}/chat`, `/approvals`, `/approvals/{id}/resolve`, `/audit`, and `WS /ws/sessions/{id}`.
+- **Verification:** `ruff check`, `ruff format --check`, `pytest -v` (61 passed), `py_compile scripts/verify_daemon_e2e.py`, `ss -tlnp | grep 8787` (`127.0.0.1:8787`), live `scripts/verify_daemon_e2e.py` against `assistant-agent-llm.service` (executed `fedora_sys.disk_usage` via `fast` profile and audited in SQLite), and clean shutdown (`pgrep` empty).
