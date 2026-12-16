@@ -892,13 +892,39 @@ def test_files_rag_hard_denies_runtime_credentials_directory(tmp_path: Path) -> 
     creds_dir.mkdir(parents=True)
     token_file = creds_dir / "google_token.json"
     token_file.write_text("{}", encoding="utf-8")
+    gh_token_file = creds_dir / "github_token"
+    gh_token_file.write_text("ghp_dummy", encoding="utf-8")
 
     engine = PolicyEngine(home_dir=tmp_path, repo_root=repo)
     for tool_name, arg_key, target in (
         ("files_rag.read_file", "path", str(token_file)),
+        ("files_rag.read_file", "path", str(gh_token_file)),
         ("files_rag.list_directory", "path", str(creds_dir)),
         ("files_rag.search_files", "directory", str(creds_dir)),
     ):
         ev = engine.evaluate(tool_name, {arg_key: target})
         assert ev.decision is PolicyDecision.DENY
         assert "credentials" in ev.reason.lower()
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "github.list_repos",
+        "github.list_issues",
+        "github.get_issue",
+        "github.list_prs",
+        "github.get_pr_diff",
+        "github.get_ci_runs",
+        "github.search_issues_and_prs",
+    ],
+)
+def test_github_read_tools_are_tier_0_auto_allow(tool_name: str) -> None:
+    engine = PolicyEngine()
+    assert tool_name in engine.registered_tool_names()
+    ev = engine.evaluate(tool_name, {"owner": "octocat", "repo": "hello-world"})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False
+    assert ev.requires_send_pin is False

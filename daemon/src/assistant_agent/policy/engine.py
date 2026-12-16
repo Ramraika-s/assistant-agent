@@ -554,6 +554,49 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=True,
         tool_supports_dry_run=True,
     ),
+    # Phase 9: GitHub (Opt-in — Tier 0 Read-Only; Tier 3 External Write defined below)
+    ToolPolicyRule(
+        tool_name="github.list_repos",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List GitHub repositories with untrusted content wrapped.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.list_issues",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List GitHub repository issues (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.get_issue",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read a GitHub issue and comments (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.list_prs",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List GitHub repository pull requests (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.get_pr_diff",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Fetch GitHub PR metadata and unified diff (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.get_ci_runs",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List GitHub Actions CI workflow runs (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="github.search_issues_and_prs",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Search GitHub issues and pull requests (untrusted content wrapped).",
+        requires_dry_run=False,
+    ),
     # Phase 9: External Send / Write (Tier 3 — Kill-Switch + Approval + SHA-256 + Send PIN)
     ToolPolicyRule(
         tool_name="google.gmail_send",

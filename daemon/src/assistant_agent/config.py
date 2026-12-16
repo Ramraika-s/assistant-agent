@@ -167,6 +167,8 @@ class DaemonConfig(BaseModel):
     uploads_dir: Path = Path("runtime/uploads")
     google_credentials_dir: Path = Path("runtime/credentials")
     google_mcp_enabled: bool = False
+    github_credentials_dir: Path = Path("runtime/credentials")
+    github_mcp_enabled: bool = False
     skills_dir: Path = Path("skills")
     data_dir: Path = Path("data")
     default_profile: str = "primary"

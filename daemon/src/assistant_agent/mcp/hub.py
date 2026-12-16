@@ -75,6 +75,8 @@ def default_server_specs(
     *,
     google_credentials_dir: Path | str | None = None,
     google_mcp_enabled: bool = False,
+    github_credentials_dir: Path | str | None = None,
+    github_mcp_enabled: bool = False,
 ) -> tuple[MCPServerSpec, ...]:
     """Return the default local stdio MCP server specs plus opt-in connectors."""
     root = repo_root if repo_root is not None else find_repo_root()
@@ -134,6 +136,26 @@ def default_server_specs(
                 cwd=root,
                 inherit_env=True,
                 extra_env=(("GOOGLE_CREDENTIALS_DIR", str(creds_dir)),),
+            )
+        )
+
+    raw_github_creds = (
+        Path(github_credentials_dir)
+        if github_credentials_dir is not None
+        else Path("runtime/credentials")
+    )
+    github_creds_dir = (
+        raw_github_creds if raw_github_creds.is_absolute() else (root / raw_github_creds)
+    ).resolve(strict=False)
+    if github_mcp_enabled or (github_creds_dir / "github_token").is_file():
+        specs.append(
+            MCPServerSpec(
+                name="github",
+                command=str(root / "daemon" / ".venv" / "bin" / "python"),
+                args=("-m", "mcp_servers.github_mcp.server"),
+                cwd=root,
+                inherit_env=True,
+                extra_env=(("GITHUB_CREDENTIALS_DIR", str(github_creds_dir)),),
             )
         )
 
