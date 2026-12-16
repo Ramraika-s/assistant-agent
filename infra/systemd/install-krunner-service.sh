@@ -16,8 +16,21 @@ SYSTEMD_XDG_CONFIG_HOME="$(systemctl --user show-environment 2>/dev/null | sed -
 SYSTEMD_XDG_DATA_HOME="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^XDG_DATA_HOME=//p' | head -n 1 || true)"
 
 USER_HOME="${SYSTEMD_HOME:-${HOME}}"
-CONFIG_HOME="${SYSTEMD_XDG_CONFIG_HOME:-${XDG_CONFIG_HOME:-${USER_HOME}/.config}}"
-DATA_HOME="${SYSTEMD_XDG_DATA_HOME:-${XDG_DATA_HOME:-${USER_HOME}/.local/share}}"
+if [[ -n "${SYSTEMD_XDG_CONFIG_HOME}" ]]; then
+    CONFIG_HOME="${SYSTEMD_XDG_CONFIG_HOME}"
+elif [[ -n "${SYSTEMD_HOME}" ]]; then
+    CONFIG_HOME="${SYSTEMD_HOME}/.config"
+else
+    CONFIG_HOME="${XDG_CONFIG_HOME:-${USER_HOME}/.config}"
+fi
+
+if [[ -n "${SYSTEMD_XDG_DATA_HOME}" ]]; then
+    DATA_HOME="${SYSTEMD_XDG_DATA_HOME}"
+elif [[ -n "${SYSTEMD_HOME}" ]]; then
+    DATA_HOME="${SYSTEMD_HOME}/.local/share"
+else
+    DATA_HOME="${XDG_DATA_HOME:-${USER_HOME}/.local/share}"
+fi
 
 TARGET_UNIT_DIR="${CONFIG_HOME}/systemd/user"
 TARGET_UNIT="${TARGET_UNIT_DIR}/${UNIT_NAME}"

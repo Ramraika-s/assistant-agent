@@ -8,7 +8,7 @@
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
 | Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Complete | Tasks 3.1–3.4 verified; 5 MCP servers active inside `assistant-agent-daemon.service` on `127.0.0.1:8787` |
-| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | In Progress | Tasks 4.1–4.2 verified (`mcp-kde-wayland` + local vision pipeline active in daemon) |
+| Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | In Progress | Tasks 4.1–4.3 verified (`mcp-kde-wayland` + local vision + `assistant-agent-krunner.service`) |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
 
 ---
@@ -209,3 +209,12 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Verification:**
   - Stage 1: `daemon` `ruff check` + `ruff format --check` + `pytest -v` (133 passed, including `test_vision.py`, `test_policy.py`, `test_orchestrator.py`, and `test_api.py`), `py_compile scripts/verify_phase4_vision_e2e.py`.
   - Stage 2: `systemctl --user restart assistant-agent-daemon.service` -> `active (running)` with all 6 MCP child processes in cgroup; `ss -tlnp | grep 8787` (`127.0.0.1:8787`); `python3 scripts/verify_phase4_vision_e2e.py` PASSED (`/health` showed `fedora_sys: 8`, `dev_ops: 8`, `web_search: 2`, `files_rag: 8`, `browser: 25`, `kde_wayland: 8`; `POST /vision/inspect` on synthetic red PNG returned `model_profile=vision` `"red"`; `kde_wayland.audio_status` executed & audited; `kde_wayland.clipboard_read` paused `awaiting_approval` with metadata-only preview and denied cleanly); `systemctl --user stop` -> `stopped cleanly` -> `systemctl --user start` -> `active`.
+
+### KDE Plasma 6 KRunner D-Bus Runner (`clients/kde_krunner/`, Task 4.3)
+
+- **Package & Loopback Client (`clients/kde_krunner/`):** Standalone Python 3.13+ `uv` package (`dbus-fast==5.2.0`, `httpx>=0.28`, `pydantic>=2.10`, `hatchling`) exposing `assistant-krunner = "kde_krunner.main:run"`, with `KRunnerConfig` enforcing loopback-only `daemon_base_url` (`http://127.0.0.1:8787`) and `DaemonClient.ask()` creating sessions and running `/sessions/{id}/chat`.
+- **Plasma 6 `org.kde.krunner1` Service (`runner.py`, `main.py`):** Exports `org.assistantagent.KRunner` at `/KRunner` with pure keystroke `Match()` (`"ai"` / `"ai <prompt>"`, zero HTTP calls), `Actions()` (`open-console`, `run-primary`), and non-blocking `Run()` using `xdg-open` and `notify-send --` (`shell=False`, 400-char truncation).
+- **Plugin & `systemd --user` Unit (`plasma-runner-assistant-agent.desktop`, `infra/systemd/assistant-agent-krunner.service`, `install-krunner-service.sh`):** Uses `X-Plasma-API=DBus2` verified against `libKF6Runner.so.6`, symlinked into `~/.local/share/krunner/dbusplugins/` and `~/.config/systemd/user/`.
+- **Verification:**
+  - Stage 1: `clients/kde_krunner` `ruff check` + `ruff format --check` + `pytest -v` (5 passed), `bash -n infra/systemd/install-krunner-service.sh`, and `systemd-analyze --user verify infra/systemd/assistant-agent-krunner.service`.
+  - Stage 2: `./infra/systemd/install-krunner-service.sh`, `systemctl --user enable --now assistant-agent-krunner.service` -> `active (running)`, `busctl --user introspect org.assistantagent.KRunner /KRunner org.kde.krunner1` confirmed `.Actions`, `.Match`, `.Run`, `busctl --user call ... Match s "ai check battery"` returned `ask:7ec210d17f28` (`fast` + `run-primary`/`open-console` actions) and `open-console` with zero LLM calls, and `systemctl --user restart` -> `active`.
