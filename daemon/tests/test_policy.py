@@ -202,3 +202,79 @@ def test_aligned_fedora_sys_rules(
     assert ev.decision is expected_decision
     assert ev.requires_dry_run is expected_dry_run
     assert ev.requires_pkexec is expected_pkexec
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected_tier", "expected_decision", "expected_dry_run", "expected_pkexec"),
+    [
+        (
+            "dev_ops.git_status",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "dev_ops.git_diff",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "dev_ops.git_log",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "dev_ops.podman_ps",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "dev_ops.podman_logs",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "dev_ops.git_commit",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+        ),
+        (
+            "dev_ops.podman_container_action",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+        ),
+        (
+            "dev_ops.podman_sandbox_run",
+            PolicyTier.TIER_1_LOCAL_WRITE,
+            PolicyDecision.REQUIRE_APPROVAL,
+            True,
+            False,
+        ),
+    ],
+)
+def test_aligned_dev_ops_rules(
+    tool_name: str,
+    expected_tier: PolicyTier,
+    expected_decision: PolicyDecision,
+    expected_dry_run: bool,
+    expected_pkexec: bool,
+) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, {})
+    assert ev.tier is expected_tier
+    assert ev.decision is expected_decision
+    assert ev.requires_dry_run is expected_dry_run
+    assert ev.requires_pkexec is expected_pkexec

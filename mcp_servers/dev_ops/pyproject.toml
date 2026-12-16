@@ -1,0 +1,37 @@
+[project]
+name = "mcp-dev-ops"
+version = "0.1.0"
+description = "Isolated MCP tool server for git and rootless Podman operations"
+requires-python = ">=3.13"
+dependencies = [
+    "mcp>=1.6,<2",
+    "pydantic>=2.10",
+]
+
+[project.scripts]
+mcp-dev-ops = "mcp_dev_ops.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_dev_ops"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

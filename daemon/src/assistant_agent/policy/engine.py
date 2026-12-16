@@ -121,27 +121,21 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=True,
     ),
     ToolPolicyRule(
-        tool_name="dev_ops.git_stage",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Stage local repository changes in git.",
-        requires_dry_run=True,
-    ),
-    ToolPolicyRule(
         tool_name="dev_ops.git_commit",
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Create a local git commit.",
+        description="Stage optional relative paths and create a local git commit.",
         requires_dry_run=True,
     ),
     ToolPolicyRule(
-        tool_name="dev_ops.git_checkout_branch",
+        tool_name="dev_ops.podman_container_action",
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Switch or create a local git branch.",
+        description="Start, stop, or restart a rootless Podman container.",
         requires_dry_run=True,
     ),
     ToolPolicyRule(
-        tool_name="dev_ops.podman_start_stop",
+        tool_name="dev_ops.podman_sandbox_run",
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Start or stop a rootless Podman container.",
+        description="Run a command inside a hardened, network-isolated rootless Podman container.",
         requires_dry_run=True,
     ),
     # Phase 2: fedora_sys (Tier 2 — Privileged / Destructive)
