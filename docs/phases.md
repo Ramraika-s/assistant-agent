@@ -7,7 +7,7 @@
 | Phase 0 | Repo bootstrap (`AGENTS.md`, `.gitignore`, `docs/`) | In Progress | Task 0.1 (Repository Bootstrap) |
 | Phase 1 | Source-built Vulkan + Zen 4 LTO `llama.cpp` + `llama-swap` + `systemd --user` + 780M benchmark | Complete | Tasks 1.1–1.4 verified; `assistant-agent-llm.service` enabled on `127.0.0.1:8080` |
 | Phase 2 | Core Daemon + Policy Gatekeeper + SQLite Audit + `mcp-fedora-sys` + `mcp-dev` + Local Web UI | Complete | Tasks 2.1–2.6 verified; `assistant-agent-daemon.service` active on `127.0.0.1:8787` |
-| Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | Pending | — |
+| Phase 3 | Playwright MCP (isolated profile) + SearXNG (rootless Podman) + `mcp-files-rag` | In Progress | Task 3.1 verified; `assistant-agent-searxng.service` active on `127.0.0.1:8888` |
 | Phase 4 | `mcp-kde-wayland` + KRunner D-Bus + Approve/Deny notifications + Tray + `systemd --user` timers | Pending | — |
 | Phase 5 | Push-to-talk Voice (`PipeWire` + `whisper.cpp` + `Kokoro`/`Piper`) + optional ROCm benchmark | Pending | — |
 
@@ -145,3 +145,18 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
 - **Static SPA Serving (`daemon/src/assistant_agent/api/app.py`):** Serves built `web/dist/` (`GET /` -> `index.html`, `/assets` static mount) after all API and WebSocket routes; skips cleanly when `dist/` is absent.
 - **`systemd --user` Service (`infra/systemd/assistant-agent-daemon.service`, `install-daemon-service.sh`):** Symlinked to `~/.config/systemd/user/assistant-agent-daemon.service`, `KillMode=control-group`, `MemoryHigh=2G`, `MemoryMax=4G`, `PrivateTmp=yes`, `NoNewPrivileges=no` (required for Tier 2 `pkexec`), `After=network.target assistant-agent-llm.service`.
 - **Verification:** `daemon` `ruff` + `pytest -v` (63 passed), `bash -n`, `systemd-analyze --user verify`, `systemctl --user enable --now`, `ss -tlnp | grep 8787` (`127.0.0.1:8787`), `GET /` HTTP 200 `text/html; charset=utf-8`, live `scripts/verify_daemon_e2e.py`, and `systemctl --user stop` -> `stopped cleanly` -> `systemctl --user start` -> `active`.
+
+---
+
+## Phase 3 — Web Search, Isolated Browser & Local RAG
+
+### Rootless Podman SearXNG & `mcp_servers/web_search` (Task 3.1)
+
+- **Rootless Podman Quadlet (`infra/podman/`):** `assistant-agent-searxng.container` (`docker.io/searxng/searxng:latest`, `PublishPort=127.0.0.1:8888:8080`, SELinux `:Z` bind mount `runtime/searxng:/etc/searxng:Z`, `DropCapability=ALL` + `AddCapability=CHOWN SETGID SETUID`, `Memory=512m`), `searxng/settings.yml.template` (`formats: [html, json]`, `limiter: false`), and `install-searxng-quadlet.sh` (generates 64-hex-char secret into gitignored `runtime/searxng/settings.yml` and symlinks into `~/.config/containers/systemd/`).
+- **MCP Server (`mcp_servers/web_search/`):** Standalone Python 3.13+ `uv` package (`mcp==1.30.0` / `FastMCP("web_search")` over stdio, `httpx`, `beautifulsoup4`, `pydantic`).
+  - `dlp.py`: `validate_outbound_text` (blocks >300 chars, local paths `/home/`, `/root/`, `/etc/`, `/var/`, `~/`, `file://`, current username in path/credential context, private keys, API keys/tokens, emails, credit-card-like sequences, and credential assignments before any network call), `validate_public_url` (blocks non-`http(s)`, embedded credentials, local hostnames, DNS resolving to loopback/private/link-local/reserved/multicast/unspecified IPs, and DLP payloads in URL path/query/fragment), and `validate_searxng_base_url` (strictly loopback).
+  - `tools.py`: `web_search` (local SearXNG JSON query, fails loudly if unreachable) and `fetch_page` (SSRF-guarded with per-hop `httpx` request hook blocking redirect-to-loopback, BeautifulSoup `<script>`/`<style>`/`<noscript>` stripping, and clean truncation).
+- **Policy Alignment (`daemon/src/assistant_agent/policy/engine.py`):** Registered `web_search.web_search` and `web_search.fetch_page` as `PolicyTier.TIER_0_READ_ONLY` (`AUTO_ALLOW`, `requires_dry_run=False`).
+- **Verification:**
+  - Stage 1: `bash -n infra/podman/install-searxng-quadlet.sh`, `mcp_servers/web_search` `ruff check` + `ruff format --check` + `pytest -v` (47 passed, including DLP, SSRF, redirect-to-loopback, mocked SearXNG/`fetch_page`, and real MCP stdio tests), and `daemon` `ruff check` + `ruff format --check` + `pytest -v` (65 passed).
+  - Stage 2: `./infra/podman/install-searxng-quadlet.sh` + `podman pull docker.io/searxng/searxng:latest` + `systemctl --user start assistant-agent-searxng.service` -> `active (running)`; `ss -tlnp | grep 8888` confirmed `127.0.0.1:8888`; live `mcp_web_search.tools.web_search('Fedora Linux dnf5', max_results=3)` returned HTTP 200 (`ok: true`, `count: 3`).
