@@ -1,0 +1,24 @@
+[Unit]
+Description=assistant-agent Local SearXNG Metasearch (Rootless Podman, loopback-only)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/searxng/searxng:latest
+ContainerName=assistant-agent-searxng
+# Strictly loopback-bound; never bind to 0.0.0.0 on the host
+PublishPort=127.0.0.1:8888:8080
+# SELinux enforcing :Z label; runtime/searxng/ stays gitignored
+Volume=/home/shivam/Desktop/assistant-agent/runtime/searxng:/etc/searxng:Z
+# Drop all Linux capabilities, keeping only the minimal set needed by the
+# SearXNG image entrypoint (chown + su-exec privilege drop to the searxng user)
+DropCapability=ALL
+AddCapability=CHOWN SETGID SETUID
+Memory=512m
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

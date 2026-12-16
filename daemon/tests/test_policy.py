@@ -278,3 +278,37 @@ def test_aligned_dev_ops_rules(
     assert ev.decision is expected_decision
     assert ev.requires_dry_run is expected_dry_run
     assert ev.requires_pkexec is expected_pkexec
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "expected_tier", "expected_decision", "expected_dry_run", "expected_pkexec"),
+    [
+        (
+            "web_search.web_search",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+        (
+            "web_search.fetch_page",
+            PolicyTier.TIER_0_READ_ONLY,
+            PolicyDecision.AUTO_ALLOW,
+            False,
+            False,
+        ),
+    ],
+)
+def test_aligned_web_search_rules(
+    tool_name: str,
+    expected_tier: PolicyTier,
+    expected_decision: PolicyDecision,
+    expected_dry_run: bool,
+    expected_pkexec: bool,
+) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, {})
+    assert ev.tier is expected_tier
+    assert ev.decision is expected_decision
+    assert ev.requires_dry_run is expected_dry_run
+    assert ev.requires_pkexec is expected_pkexec

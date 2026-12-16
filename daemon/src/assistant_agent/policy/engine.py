@@ -151,6 +151,19 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Install or upgrade system packages via dnf5 and pkexec.",
         requires_dry_run=True,
     ),
+    # Phase 3: web_search (Tier 0 — Read-Only)
+    ToolPolicyRule(
+        tool_name="web_search.web_search",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Search the web via local loopback SearXNG with DLP egress guard.",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="web_search.fetch_page",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Fetch a public web page with SSRF/DLP guards and extract readable text.",
+        requires_dry_run=False,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
