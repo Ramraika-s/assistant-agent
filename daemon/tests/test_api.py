@@ -11,6 +11,7 @@ from assistant_agent.api import create_app
 from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMUnavailableError
 from assistant_agent.mcp import canonical_to_wire_name
+from assistant_agent.policy import PolicyEngine
 
 
 class ScriptedLLM:
@@ -40,6 +41,22 @@ class ScriptedLLM:
         if isinstance(item, Exception):
             raise item
         return item
+
+    async def vision_completion(
+        self,
+        *,
+        prompt: str,
+        image_data_uri: str,
+        profile: ModelProfile | None = None,
+        max_tokens: int = 512,
+    ) -> dict[str, Any]:
+        if not self.reachable:
+            raise LocalLLMUnavailableError("vision llm unreachable")
+        return {
+            "content": "Solid red PNG image.",
+            "model": "vision",
+            "usage": {"total_tokens": 18},
+        }
 
 
 class StubMCPHub:
@@ -299,3 +316,63 @@ def test_skips_static_mount_cleanly_when_dist_missing(tmp_path: Path) -> None:
         assert client.get("/").status_code == 404
         assert client.get("/health").status_code == 200
         assert client.get("/models").status_code == 200
+
+
+def test_post_vision_inspect_endpoint_tiers_and_503(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    shots = repo / "runtime" / "screenshots"
+    projects = home / "Projects"
+    shots.mkdir(parents=True)
+    projects.mkdir(parents=True)
+
+    shot_png = shots / "ok.png"
+    shot_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    elevated_png = projects / "pic.png"
+    elevated_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x11" * 16)
+    txt_file = shots / "bad.txt"
+    txt_file.write_text("nope", encoding="utf-8")
+
+    cfg = DaemonConfig(db_path=tmp_path / "vision_api.db")
+    policy = PolicyEngine(home_dir=home, repo_root=repo)
+    app = create_app(
+        config=cfg,
+        repo_root=repo,
+        policy=policy,
+        llm_client=ScriptedLLM([], reachable=True),  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+    )
+
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/vision/inspect",
+            json={"path": "runtime/screenshots/ok.png", "prompt": "What color?"},
+        )
+        assert ok_resp.status_code == 200
+        ok_data = ok_resp.json()
+        assert ok_data["status"] == "completed"
+        assert ok_data["model_profile"] == "vision"
+        assert ok_data["analysis"] == "Solid red PNG image."
+
+        el_resp = client.post("/vision/inspect", json={"path": str(elevated_png)})
+        assert el_resp.status_code == 200
+        el_data = el_resp.json()
+        assert el_data["status"] == "approval_required"
+        assert el_data["analysis"] is None
+
+        deny_resp = client.post("/vision/inspect", json={"path": str(txt_file)})
+        assert deny_resp.status_code == 403
+
+    down_app = create_app(
+        config=DaemonConfig(db_path=tmp_path / "vision_down.db"),
+        repo_root=repo,
+        policy=policy,
+        llm_client=ScriptedLLM([], reachable=False),  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+    )
+    with TestClient(down_app) as down_client:
+        resp_503 = down_client.post(
+            "/vision/inspect",
+            json={"path": "runtime/screenshots/ok.png"},
+        )
+        assert resp_503.status_code == 503

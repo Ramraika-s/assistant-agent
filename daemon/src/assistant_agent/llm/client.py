@@ -7,7 +7,9 @@ from typing import Any
 
 import httpx
 
-from assistant_agent.config import ModelProfile
+from assistant_agent.config import ModelProfile, default_model_profiles
+
+VISION_TIMEOUT_SECONDS = 180.0
 
 
 class LocalLLMUnavailableError(RuntimeError):
@@ -157,3 +159,67 @@ class LocalLLMClient:
             model=data.get("model"),
             usage=data.get("usage") or {},
         )
+
+    async def vision_completion(
+        self,
+        *,
+        prompt: str,
+        image_data_uri: str,
+        profile: ModelProfile | None = None,
+        max_tokens: int = 512,
+    ) -> dict[str, Any]:
+        """Execute a multimodal vision completion against local inference only."""
+        resolved_profile = profile if profile is not None else default_model_profiles()["vision"]
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}},
+                ],
+            }
+        ]
+        payload = self.build_payload(
+            resolved_profile,
+            messages,
+            tools=None,
+            max_tokens=max_tokens,
+        )
+        try:
+            resp = await self._client.post(
+                "/chat/completions",
+                json=payload,
+                timeout=httpx.Timeout(VISION_TIMEOUT_SECONDS),
+            )
+        except httpx.TimeoutException as exc:
+            raise LocalLLMUnavailableError(
+                f"Local vision LLM request timed out at {self.base_url}/chat/completions: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LocalLLMUnavailableError(
+                f"Local vision LLM unreachable at {self.base_url}/chat/completions: {exc}"
+            ) from exc
+
+        if resp.status_code != 200:
+            body_preview = resp.text[:400]
+            raise LocalLLMUnavailableError(
+                f"Local vision LLM returned HTTP {resp.status_code} from "
+                f"{self.base_url}/chat/completions: {body_preview}"
+            )
+
+        try:
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise ValueError("Missing choices in vision LLM response")
+            msg = choices[0].get("message") or {}
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LocalLLMUnavailableError(
+                f"Invalid JSON response from local vision LLM: {exc}"
+            ) from exc
+
+        return {
+            "content": msg.get("content") or "",
+            "model": data.get("model") or resolved_profile.model,
+            "usage": data.get("usage") or {},
+        }

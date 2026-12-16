@@ -423,6 +423,17 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=True,
         tool_supports_dry_run=True,
     ),
+    # Phase 4: vision (Tier 0 for runtime/screenshots & common folders; Tier 1 elsewhere)
+    ToolPolicyRule(
+        tool_name="vision.inspect_image",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description=(
+            "Inspect a local image with the local vision model "
+            "(auto-allow runtime/screenshots and common folders; Tier 1 approval elsewhere)."
+        ),
+        requires_dry_run=False,
+        tool_supports_dry_run=True,
+    ),
 )
 
 _HARD_DENY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -609,6 +620,7 @@ _FILES_RAG_PATH_KEYS = {
     "files_rag.write_or_edit_file": "path",
     "files_rag.organize_directory": "directory",
 }
+_VISION_ALLOWED_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
 def _resolve_for_policy(raw_path: str, home_dir: Path) -> Path:
@@ -912,6 +924,11 @@ class PolicyEngine:
                     requires_pkexec=False,
                 )
 
+        if tool_name == "vision.inspect_image":
+            vision_eval = self._evaluate_vision_policy(tool_name, rule, args)
+            if vision_eval is not None:
+                return vision_eval
+
         if tool_name in _FILES_RAG_PATH_KEYS:
             path_eval = self._evaluate_files_rag_path(tool_name, rule, args)
             if path_eval is not None:
@@ -1170,3 +1187,92 @@ class PolicyEngine:
                 return _deny(ssrf_reason.replace("Browser URL", "web_search URL"))
 
         return None
+
+    def _evaluate_vision_policy(
+        self,
+        tool_name: str,
+        rule: ToolPolicyRule,
+        args: Mapping[str, Any],
+    ) -> PolicyEvaluation | None:
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason="Missing or invalid 'path' argument for vision.inspect_image.",
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+            )
+
+        cleaned = raw_path.strip()
+        if cleaned == "~" or cleaned.startswith("~/"):
+            rel = cleaned[2:] if cleaned.startswith("~/") else ""
+            candidate = self._home_dir / rel if rel else self._home_dir
+        else:
+            p = Path(cleaned).expanduser()
+            candidate = p if p.is_absolute() else (self._repo_root / p)
+        resolved = candidate.resolve(strict=False)
+
+        level, reason, _ = _classify_files_rag_path(
+            str(resolved),
+            home_dir=self._home_dir,
+            repo_root=self._repo_root,
+        )
+        if level is _PathSensitivity.HARD_DENY:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=reason,
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+            )
+
+        if resolved.suffix.lower() not in _VISION_ALLOWED_EXTENSIONS:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=rule.tier,
+                decision=PolicyDecision.DENY,
+                reason=(
+                    f"Unsupported image extension {resolved.suffix!r} for vision.inspect_image "
+                    "(allowed: .png, .jpg, .jpeg, .webp)."
+                ),
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+            )
+
+        screenshots_dir = (self._repo_root / "runtime" / "screenshots").resolve(strict=False)
+        if resolved.is_relative_to(screenshots_dir) and resolved != screenshots_dir:
+            rel_parts = resolved.relative_to(screenshots_dir).parts
+            lower_name = resolved.name.lower()
+            is_sensitive = any(part.startswith(".") for part in rel_parts) or any(
+                fnmatch.fnmatch(lower_name, pat) for pat in _SENSITIVE_NAME_PATTERNS
+            )
+            if not is_sensitive:
+                return None
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=PolicyTier.TIER_1_LOCAL_WRITE,
+                decision=PolicyDecision.REQUIRE_APPROVAL,
+                reason="Sensitive or hidden image filename inside runtime/screenshots.",
+                requires_dry_run=True,
+                requires_pkexec=False,
+                tool_supports_dry_run=True,
+            )
+
+        if level is _PathSensitivity.TIER_0_COMMON:
+            return None
+
+        return PolicyEvaluation(
+            tool_name=tool_name,
+            tier=PolicyTier.TIER_1_LOCAL_WRITE,
+            decision=PolicyDecision.REQUIRE_APPROVAL,
+            reason=f"Elevated image path requires explicit approval: {reason}",
+            requires_dry_run=True,
+            requires_pkexec=False,
+            tool_supports_dry_run=True,
+        )

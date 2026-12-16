@@ -719,3 +719,52 @@ def test_aligned_kde_wayland_rules(
     assert ev.requires_dry_run is expected_dry_run
     assert ev.requires_pkexec is expected_pkexec
     assert ev.tool_supports_dry_run is expected_supports_dry_run
+
+
+def test_vision_inspect_image_policy_tiers_and_denies(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    shots = repo / "runtime" / "screenshots"
+    desktop = home / "Desktop"
+    other = home / "Projects"
+    shots.mkdir(parents=True)
+    desktop.mkdir(parents=True)
+    other.mkdir(parents=True)
+
+    shot_png = shots / "shot.png"
+    shot_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    desk_png = desktop / "img.png"
+    desk_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    other_png = other / "pic.png"
+    other_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    secret_png = desktop / "secret_key.png"
+    secret_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    shadow_link = shots / "shadow.png"
+    shadow_link.symlink_to("/etc/shadow")
+
+    engine = PolicyEngine(home_dir=home, repo_root=repo)
+    assert "vision.inspect_image" in engine.registered_tool_names()
+
+    # Tier 0: runtime/screenshots/ (relative & absolute) and ~/Desktop/img.png
+    for ok_path in ("runtime/screenshots/shot.png", str(shot_png), str(desk_png)):
+        ev_ok = engine.evaluate("vision.inspect_image", {"path": ok_path})
+        assert ev_ok.tier is PolicyTier.TIER_0_READ_ONLY
+        assert ev_ok.decision is PolicyDecision.AUTO_ALLOW
+        assert ev_ok.requires_dry_run is False
+
+    # Tier 1: elevated path or sensitive filename
+    for elevated in (other_png, secret_png):
+        ev_el = engine.evaluate("vision.inspect_image", {"path": str(elevated)})
+        assert ev_el.tier is PolicyTier.TIER_1_LOCAL_WRITE
+        assert ev_el.decision is PolicyDecision.REQUIRE_APPROVAL
+        assert ev_el.requires_dry_run is True
+        assert ev_el.tool_supports_dry_run is True
+
+    # DENY: non-image extensions, .env, symlink to /etc/shadow
+    for denied in (
+        str(desktop / "notes.txt"),
+        str(desktop / ".env"),
+        str(shadow_link),
+    ):
+        ev_deny = engine.evaluate("vision.inspect_image", {"path": denied})
+        assert ev_deny.decision is PolicyDecision.DENY

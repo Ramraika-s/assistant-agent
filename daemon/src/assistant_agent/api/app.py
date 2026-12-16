@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,8 +18,9 @@ from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient, LocalLLMUnavailableError
 from assistant_agent.mcp import MCPHub, default_server_specs, find_repo_root
-from assistant_agent.policy import PolicyEngine
+from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
+from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
 from .schemas import (
     ApprovalResponse,
@@ -32,6 +35,8 @@ from .schemas import (
     ResolveApprovalResponse,
     SessionResponse,
     ToolEventResponse,
+    VisionInspectRequest,
+    VisionInspectResponse,
 )
 
 
@@ -42,6 +47,7 @@ class AppState:
     policy: PolicyEngine
     llm_client: LocalLLMClient
     mcp_hub: MCPHub
+    vision_inspector: VisionInspector
     orchestrator: AgentOrchestrator
 
 
@@ -80,16 +86,28 @@ def create_app(
     llm_client: LocalLLMClient | None = None,
     mcp_hub: MCPHub | None = None,
     policy: PolicyEngine | None = None,
+    vision_inspector: VisionInspector | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
     cfg = config if config is not None else DaemonConfig()
+    resolved_root = (repo_root if repo_root is not None else find_repo_root()).resolve(strict=False)
     owns_llm = llm_client is None
     owns_hub = mcp_hub is None
     resolved_llm = llm_client if llm_client is not None else LocalLLMClient(cfg.llm_base_url)
     resolved_hub = (
-        mcp_hub if mcp_hub is not None else MCPHub(default_server_specs(repo_root=repo_root))
+        mcp_hub if mcp_hub is not None else MCPHub(default_server_specs(repo_root=resolved_root))
     )
-    resolved_policy = policy if policy is not None else PolicyEngine()
+    resolved_policy = policy if policy is not None else PolicyEngine(repo_root=resolved_root)
+    resolved_vision = (
+        vision_inspector
+        if vision_inspector is not None
+        else VisionInspector(
+            llm_client=resolved_llm,
+            config=cfg,
+            repo_root=resolved_policy._repo_root,
+            home_dir=resolved_policy._home_dir,
+        )
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -101,6 +119,7 @@ def create_app(
             policy=resolved_policy,
             llm_client=resolved_llm,
             mcp_hub=resolved_hub,
+            vision_inspector=resolved_vision,
         )
         app.state.daemon = AppState(
             config=cfg,
@@ -108,6 +127,7 @@ def create_app(
             policy=resolved_policy,
             llm_client=resolved_llm,
             mcp_hub=resolved_hub,
+            vision_inspector=resolved_vision,
             orchestrator=orchestrator,
         )
         try:
@@ -324,6 +344,103 @@ def create_app(
             for e in events
         ]
 
+    @app.post("/vision/inspect", response_model=VisionInspectResponse)
+    async def inspect_vision(req: VisionInspectRequest) -> VisionInspectResponse:
+        st = _state()
+        prompt = req.prompt if req.prompt is not None else DEFAULT_VISION_PROMPT
+        args = {"path": req.path, "prompt": prompt}
+        evaluation = st.policy.evaluate("vision.inspect_image", args)
+        tier_label = evaluation.tier.value if evaluation.tier is not None else "unregistered"
+
+        if evaluation.decision is PolicyDecision.DENY:
+            st.db.record_audit_event(
+                session_id=None,
+                tool_name="vision.inspect_image",
+                arguments=args,
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                approval_status="denied",
+                error_text=evaluation.reason,
+            )
+            raise HTTPException(status_code=403, detail=evaluation.reason)
+
+        if evaluation.decision is PolicyDecision.REQUIRE_APPROVAL:
+            try:
+                preview = await st.vision_inspector.inspect_image(
+                    path=req.path,
+                    prompt=prompt,
+                    dry_run=True,
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            st.db.record_audit_event(
+                session_id=None,
+                tool_name="vision.inspect_image",
+                arguments=args,
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                dry_run_preview=json.dumps(preview),
+                approval_status=ApprovalStatus.PENDING.value,
+            )
+            return VisionInspectResponse(
+                ok=True,
+                status="approval_required",
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                path=preview["path"],
+                mime_type=preview["mime_type"],
+                size_bytes=preview["size_bytes"],
+                message=preview.get("message"),
+            )
+
+        audit = st.db.record_audit_event(
+            session_id=None,
+            tool_name="vision.inspect_image",
+            arguments=args,
+            policy_tier=tier_label,
+            decision=evaluation.decision.value,
+            approval_status="auto_allowed",
+        )
+        t0 = time.monotonic()
+        try:
+            result = await st.vision_inspector.inspect_image(
+                path=req.path,
+                prompt=prompt,
+                dry_run=req.dry_run,
+            )
+        except FileNotFoundError as exc:
+            st.db.update_audit_result(audit.id, error_text=str(exc))
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            st.db.update_audit_result(audit.id, error_text=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            st.db.update_audit_result(audit.id, error_text=str(exc))
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.update_audit_result(
+            audit.id,
+            result_summary=json.dumps(result)[:1000],
+            duration_ms=elapsed_ms,
+        )
+        return VisionInspectResponse(
+            ok=True,
+            status="preview" if req.dry_run else "completed",
+            policy_tier=tier_label,
+            decision=evaluation.decision.value,
+            path=result["path"],
+            mime_type=result["mime_type"],
+            size_bytes=result["size_bytes"],
+            model_profile=result.get("model_profile"),
+            analysis=result.get("analysis"),
+            usage=result.get("usage") or {},
+            message=result.get("message"),
+        )
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         st = _state()
@@ -382,7 +499,6 @@ def create_app(
         except WebSocketDisconnect:
             return
 
-    resolved_root = repo_root if repo_root is not None else find_repo_root()
     resolved_static_dir = static_dir if static_dir is not None else resolved_root / "web" / "dist"
     index_file = resolved_static_dir / "index.html"
     if index_file.is_file():

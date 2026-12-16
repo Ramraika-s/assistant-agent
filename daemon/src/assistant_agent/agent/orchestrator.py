@@ -14,15 +14,43 @@ from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMClient
 from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
 from assistant_agent.policy import PolicyDecision, PolicyEngine
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus, Database, MessageRecord
+from assistant_agent.vision import DEFAULT_VISION_PROMPT, VisionInspector
 
 SYSTEM_PROMPT = (
     "You are assistant-agent, a local-first AI assistant running on Fedora Linux 45 "
-    "and KDE Plasma (Wayland). You have 5 local tool suites: fedora_sys, dev_ops, "
-    "web_search, files_rag, and browser. Prefer read-only inspection tools first before "
-    "proposing any local writes, browser interactions, or privileged actions. Never send "
-    "personal files, local paths, or secrets over web_search or browser. Never fabricate "
-    "command outputs; report tool results and errors honestly and concisely."
+    "and KDE Plasma (Wayland). You have 6 local MCP tool suites (fedora_sys, dev_ops, "
+    "web_search, files_rag, browser, kde_wayland) plus vision__inspect_image for analyzing "
+    "local screenshots and images with the local vision model. Prefer read-only inspection "
+    "tools first before proposing any local writes, browser interactions, clipboard/screenshot "
+    "actions, or privileged actions. Never send personal files, local paths, or secrets over "
+    "web_search or browser. Never fabricate command outputs; report tool results and errors "
+    "honestly and concisely."
 )
+
+VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "vision__inspect_image",
+        "description": (
+            "Inspect a local PNG, JPEG, or WEBP image (such as a captured screenshot) "
+            "using the local multimodal vision model."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the local image file (.png, .jpg, .jpeg, .webp).",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Optional question or instruction for analyzing the image.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
@@ -113,6 +141,7 @@ class AgentOrchestrator:
         policy: PolicyEngine,
         llm_client: LocalLLMClient,
         mcp_hub: MCPHub,
+        vision_inspector: VisionInspector | None = None,
         max_steps: int = 8,
     ) -> None:
         self.config = config
@@ -120,6 +149,16 @@ class AgentOrchestrator:
         self.policy = policy
         self.llm_client = llm_client
         self.mcp_hub = mcp_hub
+        self.vision_inspector = (
+            vision_inspector
+            if vision_inspector is not None
+            else VisionInspector(
+                llm_client=llm_client,
+                config=config,
+                repo_root=policy._repo_root,
+                home_dir=policy._home_dir,
+            )
+        )
         self.max_steps = max_steps
 
     def _get_session(self, session_id: str) -> Any:
@@ -174,20 +213,41 @@ class AgentOrchestrator:
         allowed_names = self.policy.registered_tool_names()
         sig = inspect.signature(self.mcp_hub.list_openai_tools)
         if "allowed_canonical_names" in sig.parameters:
-            return self.mcp_hub.list_openai_tools(allowed_canonical_names=allowed_names)
-        raw_tools = self.mcp_hub.list_openai_tools()
-        filtered: list[dict[str, Any]] = []
-        for item in raw_tools:
-            wire_name = (item.get("function") or {}).get("name")
-            if not isinstance(wire_name, str):
-                continue
-            try:
-                canonical = wire_to_canonical_name(wire_name)
-            except ValueError:
-                continue
-            if canonical in allowed_names:
-                filtered.append(item)
+            filtered = list(self.mcp_hub.list_openai_tools(allowed_canonical_names=allowed_names))
+        else:
+            raw_tools = self.mcp_hub.list_openai_tools()
+            filtered = []
+            for item in raw_tools:
+                wire_name = (item.get("function") or {}).get("name")
+                if not isinstance(wire_name, str):
+                    continue
+                try:
+                    canonical = wire_to_canonical_name(wire_name)
+                except ValueError:
+                    continue
+                if canonical in allowed_names:
+                    filtered.append(item)
+        if "vision.inspect_image" in allowed_names:
+            existing_names = {(item.get("function") or {}).get("name") for item in filtered}
+            if "vision__inspect_image" not in existing_names:
+                filtered.append(VISION_INSPECT_TOOL_SCHEMA)
         return filtered
+
+    async def _execute_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
+        if canonical_name == "vision.inspect_image":
+            raw_prompt = arguments.get("prompt")
+            prompt = (
+                raw_prompt
+                if isinstance(raw_prompt, str) and raw_prompt.strip()
+                else DEFAULT_VISION_PROMPT
+            )
+            result = await self.vision_inspector.inspect_image(
+                path=str(arguments.get("path", "")),
+                prompt=prompt,
+                dry_run=bool(arguments.get("dry_run", False)),
+            )
+            return json.dumps(result)
+        return await self.mcp_hub.call_tool(canonical_name, arguments)
 
     async def run_turn(
         self,
@@ -339,7 +399,7 @@ class AgentOrchestrator:
                     )
                     t0 = time.monotonic()
                     try:
-                        tool_output = await self.mcp_hub.call_tool(canonical_name, args)
+                        tool_output = await self._execute_tool(canonical_name, args)
                         elapsed_ms = int((time.monotonic() - t0) * 1000)
                         summary = _truncate_summary(tool_output)
                         self.db.update_audit_result(
@@ -393,7 +453,7 @@ class AgentOrchestrator:
                 if evaluation.tool_supports_dry_run:
                     dry_run_args = {**args, "dry_run": True}
                     try:
-                        dry_run_preview = await self.mcp_hub.call_tool(canonical_name, dry_run_args)
+                        dry_run_preview = await self._execute_tool(canonical_name, dry_run_args)
                     except Exception as exc:
                         dry_run_preview = json.dumps({"ok": False, "preview_error": str(exc)})
                 else:
@@ -567,7 +627,7 @@ class AgentOrchestrator:
         result_summary: str | None = None
         error_text: str | None = None
         try:
-            tool_output = await self.mcp_hub.call_tool(existing.tool_name, exec_args)
+            tool_output = await self._execute_tool(existing.tool_name, exec_args)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             result_summary = _truncate_summary(tool_output)
         except Exception as exc:

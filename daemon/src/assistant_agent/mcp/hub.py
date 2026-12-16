@@ -104,6 +104,13 @@ def default_server_specs(repo_root: Path | None = None) -> tuple[MCPServerSpec, 
             cwd=root / "mcp_servers" / "browser",
             inherit_env=True,
         ),
+        MCPServerSpec(
+            name="kde_wayland",
+            command=str(root / "mcp_servers" / "kde_wayland" / ".venv" / "bin" / "python"),
+            args=("-m", "mcp_kde_wayland.server"),
+            cwd=root / "mcp_servers" / "kde_wayland",
+            inherit_env=True,
+        ),
     )
 
 

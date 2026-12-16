@@ -22,6 +22,7 @@ class FakeLLMClient:
     def __init__(self, responses: list[LLMResponse]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
+        self.vision_calls: list[dict[str, Any]] = []
 
     async def health_check(self) -> bool:
         return True
@@ -38,6 +39,21 @@ class FakeLLMClient:
         if not self._responses:
             raise AssertionError("FakeLLMClient ran out of scripted responses")
         return self._responses.pop(0)
+
+    async def vision_completion(
+        self,
+        *,
+        prompt: str,
+        image_data_uri: str,
+        profile: ModelProfile | None = None,
+        max_tokens: int = 512,
+    ) -> dict[str, Any]:
+        self.vision_calls.append({"prompt": prompt, "image_data_uri": image_data_uri})
+        return {
+            "content": "The screenshot shows a red status banner.",
+            "model": "vision",
+            "usage": {"total_tokens": 25},
+        }
 
 
 class FakeMCPHub:
@@ -471,3 +487,98 @@ async def test_elevated_files_rag_read_forces_dry_run_preview_then_executes(tmp_
             "files_rag.read_file",
             {"path": "/var/log/boot.log", "dry_run": False},
         )
+
+
+@pytest.mark.anyio
+async def test_vision_inspect_tier0_and_tier1_orchestrator_flow(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    shots = repo / "runtime" / "screenshots"
+    projects = home / "Projects"
+    shots.mkdir(parents=True)
+    projects.mkdir(parents=True)
+
+    shot_png = shots / "shot.png"
+    shot_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    elevated_png = projects / "pic.png"
+    elevated_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x11" * 16)
+
+    cfg = DaemonConfig(db_path=tmp_path / "vision_orch.db")
+    llm = FakeLLMClient(
+        [
+            # Turn 1: Tier 0 runtime/screenshots/shot.png
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="v1",
+                        name="vision__inspect_image",
+                        arguments_raw=json.dumps({"path": str(shot_png), "prompt": "Describe"}),
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="The screenshot shows a red status banner.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+            # Turn 2: Tier 1 elevated Projects/pic.png -> pause -> approve
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="v2",
+                        name="vision__inspect_image",
+                        arguments_raw=json.dumps({"path": str(elevated_png), "dry_run": False}),
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+            LLMResponse(
+                content="Elevated image analyzed after approval.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    hub = FakeMCPHub()
+    policy = PolicyEngine(home_dir=home, repo_root=repo)
+
+    with Database(cfg.db_path) as db:
+        session = db.create_session("Vision orch test")
+        orch = AgentOrchestrator(
+            config=cfg,
+            db=db,
+            policy=policy,
+            llm_client=llm,  # type: ignore[arg-type]
+            mcp_hub=hub,  # type: ignore[arg-type]
+        )
+
+        turn1 = await orch.run_turn(session.id, "Analyze the screenshot")
+        assert turn1.status == "completed"
+        assert len(llm.vision_calls) == 1
+        assert "vision__inspect_image" in [t["function"]["name"] for t in llm.calls[0]["tools"]]
+        assert db.list_audit_events(session_id=session.id)[0].tool_name == "vision.inspect_image"
+
+        turn2 = await orch.run_turn(session.id, "Analyze elevated pic.png")
+        assert turn2.status == "awaiting_approval"
+        assert len(llm.vision_calls) == 1  # dry_run=True did NOT invoke vision_completion
+        ap = turn2.pending_approvals[0]
+        preview = json.loads(ap.dry_run_preview)
+        assert preview["dry_run"] is True
+        assert preview["mime_type"] == "image/png"
+
+        resolved = await orch.resolve_approval(ap.id, "approved", approved_by="tester")
+        assert resolved.approval.status == ApprovalStatus.APPROVED
+        assert len(llm.vision_calls) == 2
+        assert resolved.assistant_message is not None
+        assert "approval" in resolved.assistant_message.content.lower()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -123,3 +123,25 @@ class AuditEventResponse(BaseModel):
     error_text: str | None = None
     duration_ms: int | None = None
     created_at: str
+
+
+class VisionInspectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=4096)
+    prompt: str | None = Field(default=None, min_length=1, max_length=2000)
+    dry_run: bool = False
+
+
+class VisionInspectResponse(BaseModel):
+    ok: bool
+    status: Literal["completed", "approval_required", "preview"]
+    policy_tier: str
+    decision: str
+    path: str
+    mime_type: str
+    size_bytes: int
+    model_profile: str | None = None
+    analysis: str | None = None
+    usage: dict[str, Any] = Field(default_factory=dict)
+    message: str | None = None
