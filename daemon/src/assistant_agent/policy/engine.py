@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import ipaddress
 import os
+import pwd
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 
 class PolicyTier(StrEnum):
@@ -37,6 +41,7 @@ class ToolPolicyRule:
     tier: PolicyTier
     description: str
     requires_dry_run: bool = False
+    tool_supports_dry_run: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +54,7 @@ class PolicyEvaluation:
     reason: str
     requires_dry_run: bool
     requires_pkexec: bool
+    tool_supports_dry_run: bool = True
 
 
 DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
@@ -213,6 +219,154 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
         description="Discard an unapplied staged workspace job or restore original backup.",
         requires_dry_run=True,
+    ),
+    # Phase 3: browser (Playwright MCP — Tier 0 Read/Observe, Tier 1 Interactive)
+    ToolPolicyRule(
+        tool_name="browser.browser_navigate",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Navigate the isolated browser to a public http(s) URL.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_navigate_back",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Navigate back to the previous page in browser history.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_snapshot",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Capture accessibility snapshot of the active browser page.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_find",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Find elements in the active page accessibility snapshot.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_tabs",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List browser tabs (mutating tab actions escalate to Tier 1).",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_wait_for",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Wait for text or time in the active browser page.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_console_messages",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Read browser console messages.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_network_requests",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Inspect browser network requests.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_take_screenshot",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Take a screenshot of the active browser page.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_close",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Close the active browser page.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_resize",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Resize the browser viewport.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_emulate_media",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Emulate media features in the browser.",
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_click",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Click an element in the browser (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_type",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Type text into a browser element (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_fill_form",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Fill multiple browser form fields (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_press_key",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Press a keyboard key in the browser (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_select_option",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Select a dropdown option in the browser (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_hover",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Hover over a browser element (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_drag",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Drag and drop between browser elements (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_drop",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Drop onto a browser element (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.browser_handle_dialog",
+        tier=PolicyTier.TIER_1_LOCAL_WRITE,
+        description="Accept or dismiss a browser dialog (requires explicit user approval).",
+        requires_dry_run=True,
+        tool_supports_dry_run=False,
     ),
 )
 
@@ -501,6 +655,136 @@ def _classify_files_rag_path(
     )
 
 
+_BROWSER_LOCAL_PATH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"file://", re.IGNORECASE), "file:// URI"),
+    (re.compile(r"(?:^|[\s'\"(=:])/home/"), "/home/ local path"),
+    (re.compile(r"(?:^|[\s'\"(=:])/root/"), "/root/ local path"),
+    (re.compile(r"(?:^|[\s'\"(=:])/etc/"), "/etc/ local path"),
+    (re.compile(r"(?:^|[\s'\"(=:])/var/"), "/var/ local path"),
+    (re.compile(r"(?:^|[\s'\"(=:])~/"), "~/ home path"),
+    (re.compile(r"(?:^|[\s'\"(=:])[A-Za-z]:\\"), "Windows drive path"),
+)
+
+_BROWSER_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"), "private key header"),
+    (
+        re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,})"),
+        "API key or GitHub token",
+    ),
+    (
+        re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,})"),
+        "GitHub/GitLab personal access token",
+    ),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key ID"),
+    (re.compile(r"\bBearer\s+\S+"), "Bearer authorization token"),
+    (
+        re.compile(r"authorization\s*:\s*bearer\s+\S+", re.IGNORECASE),
+        "Authorization Bearer header",
+    ),
+    (
+        re.compile(
+            r"\b(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key)"
+            r"\s*[:=]\s*\S+",
+            re.IGNORECASE,
+        ),
+        "credential assignment",
+    ),
+)
+
+_BROWSER_LOCAL_HOSTNAMES = frozenset({"localhost", "ip6-localhost", "ip6-loopback"})
+_BROWSER_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_GENERIC_USERNAMES = frozenset({"home", "root", "user", "nobody"})
+
+
+def _browser_usernames(home_dir: Path) -> set[str]:
+    candidates: list[str] = [home_dir.name]
+    with contextlib.suppress(OSError):
+        candidates.append(os.getlogin())
+    with contextlib.suppress(KeyError):
+        candidates.append(pwd.getpwuid(os.getuid()).pw_name)
+    env_user = os.environ.get("USER")
+    if env_user:
+        candidates.append(env_user)
+    return {
+        c.strip()
+        for c in candidates
+        if len(c.strip()) >= 3 and c.strip().lower() not in _GENERIC_USERNAMES
+    }
+
+
+def _check_browser_dlp_text(text: str, *, usernames: set[str]) -> str | None:
+    variants = [text]
+    if "%" in text:
+        decoded = unquote(text)
+        if decoded != text:
+            variants.append(decoded)
+
+    for candidate in variants:
+        for pattern, label in _BROWSER_LOCAL_PATH_PATTERNS:
+            if pattern.search(candidate):
+                return f"Browser input blocked by DLP guard: {label}."
+        for username in usernames:
+            escaped = re.escape(username)
+            user_ctx_re = re.compile(
+                rf"(?:/{escaped}/|\\{escaped}\\|\b~{escaped}\b|\b{escaped}@"
+                rf"|\b(?:user|username|login)\s*[:=]\s*{escaped}\b)",
+                re.IGNORECASE,
+            )
+            if user_ctx_re.search(candidate):
+                return (
+                    "Browser input blocked by DLP guard: "
+                    "local username in path or credential context."
+                )
+        for pattern, label in _BROWSER_SECRET_PATTERNS:
+            if pattern.search(candidate):
+                return f"Browser input blocked by DLP guard: {label}."
+    return None
+
+
+def _check_browser_url_ssrf(url: str) -> str | None:
+    cleaned = url.strip()
+    if not cleaned:
+        return "Browser URL cannot be empty."
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return "Browser URL contains invalid whitespace or control characters."
+
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return f"Browser URL blocked by SSRF guard: scheme {parsed.scheme!r} is not http/https."
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return "Browser URL blocked by SSRF guard: embedded credentials are forbidden."
+
+    hostname = parsed.hostname
+    if not hostname:
+        return "Browser URL blocked by SSRF guard: missing hostname."
+
+    lower_host = hostname.lower().rstrip(".")
+    if lower_host in _BROWSER_LOCAL_HOSTNAMES or lower_host.endswith(_BROWSER_LOCAL_SUFFIXES):
+        return f"Browser URL blocked by SSRF guard: local hostname {hostname!r} is forbidden."
+
+    try:
+        ip = ipaddress.ip_address(lower_host)
+    except ValueError:
+        return None
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return f"Browser URL blocked by SSRF guard: non-public IP {hostname!r} is forbidden."
+
+    return None
+
+
 class PolicyEngine:
     """Pure, deterministic policy gatekeeper that evaluates tool calls before execution."""
 
@@ -572,6 +856,11 @@ class PolicyEngine:
             if path_eval is not None:
                 return path_eval
 
+        if tool_name.startswith("browser."):
+            browser_eval = self._evaluate_browser_policy(tool_name, rule, args)
+            if browser_eval is not None:
+                return browser_eval
+
         if rule.tier is PolicyTier.TIER_0_READ_ONLY:
             return PolicyEvaluation(
                 tool_name=tool_name,
@@ -580,6 +869,7 @@ class PolicyEngine:
                 reason="Tier 0 read-only tool auto-allowed.",
                 requires_dry_run=rule.requires_dry_run,
                 requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
             )
 
         if rule.tier is PolicyTier.TIER_1_LOCAL_WRITE:
@@ -590,6 +880,7 @@ class PolicyEngine:
                 reason="Tier 1 local write requires dry-run preview and explicit user approval.",
                 requires_dry_run=True,
                 requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
             )
 
         return PolicyEvaluation(
@@ -599,6 +890,7 @@ class PolicyEngine:
             reason="Tier 2 privileged operation requires explicit user approval and pkexec.",
             requires_dry_run=rule.requires_dry_run,
             requires_pkexec=True,
+            tool_supports_dry_run=rule.tool_supports_dry_run,
         )
 
     def _evaluate_files_rag_path(
@@ -684,5 +976,79 @@ class PolicyEngine:
                                     requires_dry_run=False,
                                     requires_pkexec=False,
                                 )
+
+        return None
+
+    def _evaluate_browser_policy(
+        self,
+        tool_name: str,
+        rule: ToolPolicyRule,
+        args: Mapping[str, Any],
+    ) -> PolicyEvaluation | None:
+        usernames = _browser_usernames(self._home_dir)
+        for text, _ in _iter_argument_strings(args):
+            dlp_reason = _check_browser_dlp_text(text, usernames=usernames)
+            if dlp_reason is not None:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason=dlp_reason,
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                )
+
+        if tool_name == "browser.browser_navigate":
+            url_val = args.get("url")
+            if not isinstance(url_val, str) or not url_val.strip():
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason="browser.browser_navigate requires a non-empty 'url' argument.",
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                )
+            ssrf_reason = _check_browser_url_ssrf(url_val)
+            if ssrf_reason is not None:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason=ssrf_reason,
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                )
+        elif "url" in args and isinstance(args["url"], str):
+            ssrf_reason = _check_browser_url_ssrf(args["url"])
+            if ssrf_reason is not None:
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=rule.tier,
+                    decision=PolicyDecision.DENY,
+                    reason=ssrf_reason,
+                    requires_dry_run=False,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                )
+
+        if tool_name == "browser.browser_tabs":
+            action = args.get("action")
+            if action != "list":
+                return PolicyEvaluation(
+                    tool_name=tool_name,
+                    tier=PolicyTier.TIER_1_LOCAL_WRITE,
+                    decision=PolicyDecision.REQUIRE_APPROVAL,
+                    reason=(
+                        "Mutating browser tab action requires explicit user approval "
+                        f"(action={action!r})."
+                    ),
+                    requires_dry_run=True,
+                    requires_pkexec=False,
+                    tool_supports_dry_run=rule.tool_supports_dry_run,
+                )
 
         return None

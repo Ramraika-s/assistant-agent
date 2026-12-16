@@ -1,0 +1,12 @@
+{
+  "browser": {
+    "browserName": "chromium",
+    "userDataDir": "/home/shivam/Desktop/assistant-agent/runtime/browser-profile",
+    "launchOptions": {
+      "headless": false,
+      "args": [
+        "--ozone-platform-hint=auto"
+      ]
+    }
+  }
+}

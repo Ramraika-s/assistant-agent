@@ -444,3 +444,118 @@ def test_files_rag_rag_and_write_policy_rules(tmp_path: Path) -> None:
     assert ev_restore.tier is PolicyTier.TIER_1_LOCAL_WRITE
     assert ev_restore.decision is PolicyDecision.REQUIRE_APPROVAL
     assert ev_restore.requires_dry_run is True
+
+
+def test_browser_tier0_and_tier1_rules() -> None:
+    engine = PolicyEngine()
+
+    ev_nav = engine.evaluate("browser.browser_navigate", {"url": "https://example.com"})
+    assert ev_nav.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev_nav.decision is PolicyDecision.AUTO_ALLOW
+    assert ev_nav.requires_dry_run is False
+    assert ev_nav.tool_supports_dry_run is False
+
+    ev_snap = engine.evaluate("browser.browser_snapshot", {})
+    assert ev_snap.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev_snap.decision is PolicyDecision.AUTO_ALLOW
+    assert ev_snap.tool_supports_dry_run is False
+
+    ev_tabs_list = engine.evaluate("browser.browser_tabs", {"action": "list"})
+    assert ev_tabs_list.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev_tabs_list.decision is PolicyDecision.AUTO_ALLOW
+
+    for mutating_tab in ({"action": "new"}, {"action": "close"}, {}):
+        ev_tab = engine.evaluate("browser.browser_tabs", mutating_tab)
+        assert ev_tab.tier is PolicyTier.TIER_1_LOCAL_WRITE
+        assert ev_tab.decision is PolicyDecision.REQUIRE_APPROVAL
+        assert ev_tab.requires_dry_run is True
+        assert ev_tab.tool_supports_dry_run is False
+
+    for tool_name, args in (
+        ("browser.browser_click", {"element": "Submit", "ref": "e1"}),
+        ("browser.browser_type", {"element": "Search", "ref": "e2", "text": "fedora 45"}),
+        ("browser.browser_fill_form", {"fields": [{"name": "q", "value": "podman"}]}),
+        ("browser.browser_press_key", {"key": "Enter"}),
+        ("browser.browser_select_option", {"element": "OS", "ref": "e3", "values": ["Linux"]}),
+    ):
+        ev = engine.evaluate(tool_name, args)
+        assert ev.tier is PolicyTier.TIER_1_LOCAL_WRITE
+        assert ev.decision is PolicyDecision.REQUIRE_APPROVAL
+        assert ev.requires_dry_run is True
+        assert ev.requires_pkexec is False
+        assert ev.tool_supports_dry_run is False
+
+
+@pytest.mark.parametrize(
+    "forbidden_tool",
+    [
+        "browser.browser_evaluate",
+        "browser.browser_run_code",
+        "browser.browser_run_code_unsafe",
+        "browser.browser_file_upload",
+        "browser.browser_install",
+        "browser.browser_network_request",
+    ],
+)
+def test_browser_unregistered_tools_fail_closed(forbidden_tool: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(forbidden_tool, {})
+    assert ev.decision is PolicyDecision.DENY
+    assert ev.tier is None
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "http://127.0.0.1:8787/health",
+        "http://localhost:8080/v1/models",
+        "http://[::1]:8888/",
+        "http://192.168.1.1/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://router.local/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "chrome://settings",
+        "about:blank",
+        "https://user:pass@example.com/",
+    ],
+)
+def test_browser_ssrf_blocks_local_and_unsafe_urls(bad_url: str) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate("browser.browser_navigate", {"url": bad_url})
+    assert ev.decision is PolicyDecision.DENY
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args"),
+    [
+        ("browser.browser_navigate", {"url": "https://example.com/?path=/home/shivam/secret.txt"}),
+        (
+            "browser.browser_type",
+            {"element": "Box", "ref": "e1", "text": "/home/shivam/secret.txt"},
+        ),
+        ("browser.browser_type", {"element": "Box", "ref": "e1", "text": "~/.ssh/id_rsa"}),
+        ("browser.browser_type", {"element": "Box", "ref": "e1", "text": "ghp_1234567890abcdef"}),
+        ("browser.browser_type", {"element": "Box", "ref": "e1", "text": "sk-proj1234567890"}),
+        (
+            "browser.browser_type",
+            {"element": "Box", "ref": "e1", "text": "Bearer eyJhbGciOiJIUzI1"},
+        ),
+        (
+            "browser.browser_type",
+            {"element": "Box", "ref": "e1", "text": "-----BEGIN OPENSSH PRIVATE KEY-----"},
+        ),
+        (
+            "browser.browser_fill_form",
+            {"fields": [{"name": "note", "value": "password=secret123"}]},
+        ),
+    ],
+)
+def test_browser_dlp_blocks_personal_data_egress(tool_name: str, args: dict[str, object]) -> None:
+    engine = PolicyEngine()
+    ev = engine.evaluate(tool_name, args)
+    assert ev.decision is PolicyDecision.DENY
