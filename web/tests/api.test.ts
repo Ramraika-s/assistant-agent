@@ -25,3 +25,79 @@ describe("DaemonApiClient loopback invariants", () => {
     }
   });
 });
+
+describe("DaemonApiClient fetch receiver binding", () => {
+  it("invokes custom fetchImpl without DaemonApiClient as this", async () => {
+    let calls = 0;
+    const payload = {
+      status: "ok",
+      daemon_host: "127.0.0.1",
+      daemon_port: 8787,
+      db_path: "runtime/assistant_agent.db",
+      llm_base_url: "http://127.0.0.1:8080",
+      llm_reachable: true,
+      mcp_servers: {},
+    };
+
+    let client!: DaemonApiClient;
+    function strictFetch(
+      this: unknown,
+      _input: RequestInfo | URL,
+      _init?: RequestInit,
+    ): Promise<Response> {
+      calls += 1;
+      if (this === client) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      expect(this).not.toBe(client);
+      return Promise.resolve(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }
+
+    client = new DaemonApiClient("http://127.0.0.1:8787", strictFetch);
+    const health = await client.getHealth();
+    expect(health.status).toBe("ok");
+    expect(calls).toBe(1);
+  });
+
+  it("binds default globalThis.fetch to globalThis", async () => {
+    const origFetch = globalThis.fetch;
+    const payload = {
+      status: "ok",
+      daemon_host: "127.0.0.1",
+      daemon_port: 8787,
+      db_path: "runtime/assistant_agent.db",
+      llm_base_url: "http://127.0.0.1:8080",
+      llm_reachable: true,
+      mcp_servers: {},
+    };
+
+    globalThis.fetch = function (
+      this: unknown,
+      _input: RequestInfo | URL,
+      _init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    } as typeof fetch;
+
+    try {
+      const client = new DaemonApiClient("http://127.0.0.1:8787");
+      const health = await client.getHealth();
+      expect(health.status).toBe("ok");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});

@@ -65,17 +65,21 @@ export class DaemonApiError extends Error {
   }
 }
 
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
 export class DaemonApiClient {
   readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(baseUrl: string = getDefaultDaemonUrl(), fetchImpl: typeof fetch = globalThis.fetch) {
+  constructor(baseUrl: string = getDefaultDaemonUrl(), fetchImpl?: typeof fetch) {
     this.baseUrl = validateLoopbackBaseUrl(baseUrl);
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl =
+      !fetchImpl || fetchImpl === globalThis.fetch ? defaultFetch : fetchImpl;
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const fetchFn = this.fetchImpl;
+    const response = await fetchFn(`${this.baseUrl}${path}`, {
       ...init,
       headers: {
         "Content-Type": "application/json",
