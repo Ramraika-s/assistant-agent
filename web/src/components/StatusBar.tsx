@@ -1,6 +1,6 @@
 import type { HealthResponse } from "../types";
 
-export type ActiveView = "console" | "audit";
+export type ActiveView = "console" | "audit" | "profile" | "system" | "settings";
 
 interface StatusBarProps {
   health: HealthResponse | null;

@@ -292,4 +292,67 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     });
     expect(res.path).toBe("runtime/uploads/00000000-0000-0000-0000-000000000001.png");
   });
+
+  it("supports getProfile, updateProfile, prompts, memories, summarizeSession, and getSystemTools", async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            display_name: "Shivam",
+            preferred_model: "primary",
+            default_reasoning_effort: "medium",
+            auto_episodic_summary: true,
+            memory_enabled: true,
+            sections: [],
+            composed_preview: "prompt",
+            memories: [],
+            counts_by_type: {},
+            total: 0,
+            servers: [],
+            total_tools: 0,
+            tier_counts: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "p6-tok");
+    await client.getProfile();
+    await client.updateProfile({ display_name: "Shivam", memory_enabled: false });
+    await client.getPromptSettings();
+    await client.updatePromptSettings({ custom_instructions: "Use tables." });
+    await client.resetPromptSettings("custom_instructions");
+    await client.listMemories({ memory_type: "semantic", q: "fedora" });
+    await client.createMemory({
+      memory_type: "semantic",
+      content: "Fedora 45 workstation",
+      tags: ["fedora"],
+      importance: 4,
+    });
+    await client.updateMemory("m1", { importance: 5 });
+    await client.deleteMemory("m1");
+    await client.summarizeSession("s1");
+    await client.getSystemTools();
+
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`)).toEqual([
+      "GET /profile",
+      "PUT /profile",
+      "GET /settings/prompts",
+      "PUT /settings/prompts",
+      "POST /settings/prompts/reset",
+      "GET /memories?memory_type=semantic&q=fedora",
+      "POST /memories",
+      "PATCH /memories/m1",
+      "DELETE /memories/m1",
+      "POST /sessions/s1/summarize",
+      "GET /system/tools",
+    ]);
+  });
 });

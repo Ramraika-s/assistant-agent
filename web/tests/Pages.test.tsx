@@ -1,0 +1,414 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { App } from "../src/App";
+import { DaemonApiClient } from "../src/lib/api";
+import type {
+  HealthResponse,
+  MemoryItemResponse,
+  ModelProfileSummary,
+  PromptSettingsResponse,
+  SystemToolsResponse,
+  UserProfileResponse,
+} from "../src/types";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const SAMPLE_HEALTH: HealthResponse = {
+  status: "ok",
+  daemon_host: "127.0.0.1",
+  daemon_port: 8787,
+  db_path: "runtime/assistant_agent.db",
+  llm_base_url: "http://127.0.0.1:8080/v1",
+  llm_reachable: true,
+  mcp_servers: { fedora_sys: 9, dev_ops: 8 },
+};
+
+const SAMPLE_MODELS: ModelProfileSummary[] = [
+  {
+    name: "primary",
+    model: "primary",
+    temperature: 1.0,
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 0.0,
+    reasoning_effort: "low",
+    enable_thinking: null,
+    display_name: "GPT-OSS",
+    parameter_size: "20B",
+    short_label: "GPT-OSS (20B)",
+    supports_reasoning_effort: true,
+    reasoning_efforts: ["low", "medium", "high"],
+    default_reasoning_effort: "medium",
+    supports_vision: false,
+    supports_tools: true,
+    hidden_in_selector: false,
+  },
+  {
+    name: "fast",
+    model: "fast",
+    temperature: 1.0,
+    top_p: 0.95,
+    top_k: 20,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 0.0,
+    reasoning_effort: null,
+    enable_thinking: false,
+    display_name: "Ling 3.0 Tiny",
+    parameter_size: "7.9B",
+    short_label: "Ling 3.0 Tiny (7.9B)",
+    supports_reasoning_effort: false,
+    reasoning_efforts: [],
+    default_reasoning_effort: null,
+    supports_vision: false,
+    supports_tools: true,
+    hidden_in_selector: false,
+  },
+];
+
+function assertUniqueFormIdsAndNames(container: HTMLElement) {
+  const controls = Array.from(container.querySelectorAll("input, select, textarea"));
+  const ids = controls.map((el) => el.getAttribute("id"));
+  expect(controls.length).toBeGreaterThan(0);
+  for (const el of controls) {
+    expect(el.getAttribute("id")).toBeTruthy();
+    expect(el.getAttribute("name")).toBeTruthy();
+  }
+  expect(new Set(ids).size).toBe(ids.length);
+}
+
+describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", undefined);
+  });
+
+  it("navigates between Profile, System, Settings, and Console; manages memories, security prompt lock, and tools catalog", async () => {
+    const user = userEvent.setup();
+
+    let profile: UserProfileResponse = {
+      display_name: "Shivam",
+      preferred_model: "primary",
+      default_reasoning_effort: "medium",
+      auto_episodic_summary: true,
+      memory_enabled: true,
+    };
+
+    let memories: MemoryItemResponse[] = [
+      {
+        id: "mem-1",
+        memory_type: "semantic",
+        content: "Workstation runs Fedora 45 with KDE Plasma 6.",
+        tags: ["fedora", "kde"],
+        source: "user",
+        session_id: null,
+        importance: 4,
+        has_embedding: true,
+        created_at: "2026-12-16T10:00:00Z",
+        updated_at: "2026-12-16T10:00:00Z",
+        last_accessed_at: null,
+        score: null,
+        retrieval_mode: null,
+      },
+    ];
+
+    let promptState: PromptSettingsResponse = {
+      sections: [
+        {
+          key: "persona",
+          title: "Persona & Style",
+          description: "Assistant identity",
+          content: "Default persona.",
+          default_content: "Default persona.",
+          warn_on_edit: false,
+          is_customized: false,
+        },
+        {
+          key: "tool_guidance",
+          title: "Tool Usage & Live Truth",
+          description: "Tool guidance",
+          content: "Default tool guidance.",
+          default_content: "Default tool guidance.",
+          warn_on_edit: false,
+          is_customized: false,
+        },
+        {
+          key: "security_guardrails",
+          title: "Security & Policy Guardrails",
+          description: "Policy honesty",
+          content: "Default security guardrails.",
+          default_content: "Default security guardrails.",
+          warn_on_edit: true,
+          is_customized: false,
+        },
+        {
+          key: "custom_instructions",
+          title: "Custom Instructions",
+          description: "User custom rules",
+          content: "",
+          default_content: "",
+          warn_on_edit: false,
+          is_customized: false,
+        },
+      ],
+      composed_preview: "Default persona.\n\nDefault tool guidance.\n\nDefault security guardrails.",
+    };
+
+    const systemTools: SystemToolsResponse = {
+      total_tools: 3,
+      tier_counts: { tier_0_read_only: 2, tier_1_local_write: 1 },
+      servers: [
+        {
+          server: "fedora_sys",
+          tool_count: 2,
+          tools: [
+            {
+              canonical_name: "fedora_sys.get_current_time",
+              short_name: "get_current_time",
+              server: "fedora_sys",
+              description: "Return current local date and time.",
+              tier: "tier_0_read_only",
+              decision: "auto_allow",
+              requires_dry_run: false,
+              category: "Read-Only",
+              parameters_summary: "none",
+            },
+            {
+              canonical_name: "fedora_sys.systemd_user_action",
+              short_name: "systemd_user_action",
+              server: "fedora_sys",
+              description: "Control a user systemd unit.",
+              tier: "tier_1_local_write",
+              decision: "require_approval",
+              requires_dry_run: true,
+              category: "Local Write / Sensitive Read",
+              parameters_summary: "unit*: string, action*: string",
+            },
+          ],
+        },
+        {
+          server: "memory",
+          tool_count: 1,
+          tools: [
+            {
+              canonical_name: "memory.search",
+              short_name: "search",
+              server: "memory",
+              description: "Hybrid search local memories.",
+              tier: "tier_0_read_only",
+              decision: "auto_allow",
+              requires_dry_run: false,
+              category: "Read-Only",
+              parameters_summary: "query*: string",
+            },
+          ],
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      if (url.includes("/messages")) return jsonResponse([]);
+      if (url.includes("/sessions")) {
+        return jsonResponse([
+          {
+            id: "s-1",
+            title: "Active Work",
+            model_profile: "primary",
+            created_at: "2026-12-16T10:00:00Z",
+            updated_at: "2026-12-16T10:00:00Z",
+          },
+        ]);
+      }
+
+      if (url.endsWith("/profile") && method === "GET") return jsonResponse(profile);
+      if (url.endsWith("/profile") && method === "PUT") {
+        const patch = JSON.parse(String(init?.body)) as Partial<UserProfileResponse>;
+        profile = { ...profile, ...patch };
+        return jsonResponse(profile);
+      }
+
+      if (url.includes("/memories") && method === "GET") {
+        const parsedUrl = new URL(url);
+        const typeFilter = parsedUrl.searchParams.get("memory_type");
+        const q = parsedUrl.searchParams.get("q");
+        const counts: Record<string, number> = {
+          core: 0,
+          semantic: 0,
+          procedural: 0,
+          episodic: 0,
+        };
+        for (const m of memories) counts[m.memory_type] = (counts[m.memory_type] ?? 0) + 1;
+        let filtered = memories;
+        if (typeFilter) filtered = filtered.filter((m) => m.memory_type === typeFilter);
+        if (q) {
+          filtered = filtered
+            .filter((m) => m.content.toLowerCase().includes(q.toLowerCase()))
+            .map((m) => ({ ...m, retrieval_mode: "hybrid", score: 0.88 }));
+        }
+        return jsonResponse({
+          memories: filtered,
+          counts_by_type: counts,
+          total: memories.length,
+        });
+      }
+      if (url.endsWith("/memories") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as {
+          memory_type: MemoryItemResponse["memory_type"];
+          content: string;
+          tags: string[];
+          importance: number;
+        };
+        if (body.content.includes("sk-")) {
+          return jsonResponse({ detail: "Memory rejected by DLP guard: API key" }, 422);
+        }
+        const created: MemoryItemResponse = {
+          id: `mem-${memories.length + 1}`,
+          memory_type: body.memory_type,
+          content: body.content,
+          tags: body.tags,
+          source: "user",
+          session_id: null,
+          importance: body.importance,
+          has_embedding: true,
+          created_at: "2026-12-16T10:05:00Z",
+          updated_at: "2026-12-16T10:05:00Z",
+          last_accessed_at: null,
+          score: null,
+          retrieval_mode: null,
+        };
+        memories = [...memories, created];
+        return jsonResponse(created, 201);
+      }
+      if (url.includes("/memories/") && method === "PATCH") {
+        const id = url.split("/").pop() ?? "";
+        const patch = JSON.parse(String(init?.body)) as Partial<MemoryItemResponse>;
+        memories = memories.map((m) => (m.id === id ? { ...m, ...patch } : m));
+        return jsonResponse(memories.find((m) => m.id === id));
+      }
+      if (url.includes("/memories/") && method === "DELETE") {
+        const id = url.split("/").pop() ?? "";
+        memories = memories.filter((m) => m.id !== id);
+        return jsonResponse({ deleted: true, memory_id: id });
+      }
+
+      if (url.endsWith("/settings/prompts") && method === "GET") return jsonResponse(promptState);
+      if (url.endsWith("/settings/prompts") && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as { sections: Record<string, string> };
+        promptState = {
+          sections: promptState.sections.map((s) =>
+            s.key in body.sections
+              ? {
+                  ...s,
+                  content: body.sections[s.key],
+                  is_customized: body.sections[s.key] !== s.default_content,
+                }
+              : s,
+          ),
+          composed_preview: Object.values({
+            ...Object.fromEntries(promptState.sections.map((s) => [s.key, s.content])),
+            ...body.sections,
+          })
+            .filter(Boolean)
+            .join("\n\n"),
+        };
+        return jsonResponse(promptState);
+      }
+      if (url.endsWith("/settings/prompts/reset") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { section: string | null };
+        promptState = {
+          ...promptState,
+          sections: promptState.sections.map((s) =>
+            body.section === null || body.section === s.key
+              ? { ...s, content: s.default_content, is_customized: false }
+              : s,
+          ),
+        };
+        return jsonResponse(promptState);
+      }
+
+      if (url.endsWith("/system/tools")) return jsonResponse(systemTools);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    const { container } = render(<App client={client} />);
+
+    // 1. Navigate to Profile page
+    await user.click(await screen.findByRole("button", { name: /Profile/i }));
+    expect(await screen.findByRole("heading", { name: /Profile & Local Memory/i })).toBeInTheDocument();
+    expect(screen.getByText("Workstation runs Fedora 45 with KDE Plasma 6.")).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    // Save display name
+    const nameInput = screen.getByLabelText("Display Name");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Alex");
+    await user.click(screen.getByRole("button", { name: "Save Profile" }));
+    expect(await screen.findByText("Profile saved.")).toBeInTheDocument();
+
+    // Open Add Memory form: test DLP 422 error then valid save
+    await user.click(screen.getByRole("button", { name: "+ Add Memory" }));
+    await user.type(screen.getByLabelText(/Content/i), "Secret sk-1234567890abcdef");
+    await user.click(screen.getByRole("button", { name: "Save Memory" }));
+    expect(await screen.findByText(/DLP guard/i)).toBeInTheDocument();
+
+    await user.clear(screen.getByLabelText(/Content/i));
+    await user.type(screen.getByLabelText(/Content/i), "Always use uv for Python on Fedora 45.");
+    await user.click(screen.getByRole("button", { name: "Save Memory" }));
+    expect(await screen.findByText("Always use uv for Python on Fedora 45.")).toBeInTheDocument();
+
+    // 2-step delete on mem-1
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    await user.click(deleteButtons[0]);
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText("Workstation runs Fedora 45 with KDE Plasma 6."),
+      ).not.toBeInTheDocument();
+    });
+
+    // 2. Navigate to System page & filter tools
+    await user.click(screen.getByRole("button", { name: /System/i }));
+    expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
+    expect(screen.getByText("fedora_sys.get_current_time")).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    await user.selectOptions(screen.getByLabelText("Filter by tier"), "tier_1_local_write");
+    expect(screen.queryByText("fedora_sys.get_current_time")).not.toBeInTheDocument();
+    expect(screen.getByText("fedora_sys.systemd_user_action")).toBeInTheDocument();
+
+    // 3. Navigate to Settings page & verify 4 prompt boxes + Security Guardrails lock
+    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    expect(await screen.findByLabelText("Persona & Style")).toBeInTheDocument();
+    expect(screen.getByLabelText("Tool Usage & Live Truth")).toBeInTheDocument();
+    expect(screen.getByLabelText("Custom Instructions")).toBeInTheDocument();
+    const secBox = screen.getByLabelText("Security & Policy Guardrails") as HTMLTextAreaElement;
+    expect(secBox).toBeDisabled();
+    assertUniqueFormIdsAndNames(container);
+
+    // Unlock security guardrails, edit custom instructions, save
+    await user.click(screen.getByRole("button", { name: /I understand — Unlock Security Guardrails/i }));
+    expect(secBox).not.toBeDisabled();
+    await user.type(screen.getByLabelText("Custom Instructions"), "Be concise.");
+    await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
+    expect(await screen.findByText("System prompt sections saved.")).toBeInTheDocument();
+
+    // Clicking a session row returns to Console
+    await user.click(screen.getByText("Active Work"));
+    expect(await screen.findByPlaceholderText(/Ask about systemd/i)).toBeInTheDocument();
+  });
+});

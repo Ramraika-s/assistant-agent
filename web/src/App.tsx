@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AuditLogView } from "./components/AuditLogView";
 import { ConsoleView } from "./components/ConsoleView";
+import { ProfileView } from "./components/ProfileView";
+import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar, type ActiveView } from "./components/StatusBar";
+import { SystemView } from "./components/SystemView";
 import { DaemonApiClient, DaemonApiError } from "./lib/api";
 import type {
   ApprovalResponse,
@@ -17,6 +20,7 @@ import type {
   ToolEventResponse,
   ToolTraceItem,
   UploadImageRequest,
+  UserProfileResponse,
 } from "./types";
 
 interface AppProps {
@@ -32,6 +36,8 @@ export function App({ client: injectedClient }: AppProps) {
   const [models, setModels] = useState<ModelProfileSummary[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("medium");
+  const [userProfile, setUserProfile] = useState<UserProfileResponse | null>(null);
+  const profileInitializedRef = useRef(false);
   const [sessions, setSessions] = useState<SessionResponse[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
@@ -49,12 +55,13 @@ export function App({ client: injectedClient }: AppProps) {
 
   const refreshGlobals = useCallback(async () => {
     try {
-      const [h, m, s, approvals, audits] = await Promise.all([
+      const [h, m, s, approvals, audits, prof] = await Promise.all([
         client.getHealth(),
         client.getModels(),
         client.listSessions(),
         client.listApprovals("pending"),
         client.listAudit({ limit: 100 }),
+        client.getProfile().catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
@@ -62,6 +69,14 @@ export function App({ client: injectedClient }: AppProps) {
       setSessions(s);
       setPendingApprovals(approvals);
       setAuditEvents(audits);
+      if (prof) {
+        setUserProfile(prof);
+        if (!profileInitializedRef.current) {
+          profileInitializedRef.current = true;
+          setSelectedProfile(prof.preferred_model);
+          setReasoningEffort(prof.default_reasoning_effort);
+        }
+      }
       if (!h.llm_reachable) {
         setDiagnosticError(
           `Local LLM router at ${h.llm_base_url} is unreachable. Verify assistant-agent-llm.service.`,
@@ -197,6 +212,7 @@ export function App({ client: injectedClient }: AppProps) {
       });
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
+      setActiveView("console");
       setMessages([]);
       setToolEvents([]);
     } catch (err) {
@@ -359,11 +375,15 @@ export function App({ client: injectedClient }: AppProps) {
         <Sidebar
           sessions={sessions}
           activeSessionId={activeSessionId}
+          activeView={activeView}
+          onChangeView={setActiveView}
+          userDisplayName={userProfile?.display_name}
           models={models}
           selectedProfile={selectedProfile}
           onSelectProfile={setSelectedProfile}
           onSelectSession={(sid) => {
             setActiveSessionId(sid);
+            setActiveView("console");
             setToolEvents([]);
           }}
           onCreateSession={() => void handleCreateSession()}
@@ -372,7 +392,7 @@ export function App({ client: injectedClient }: AppProps) {
           creatingSession={creatingSession}
         />
 
-        {activeView === "console" ? (
+        {activeView === "console" && (
           <ConsoleView
             activeSessionId={activeSessionId}
             messages={messages}
@@ -393,10 +413,33 @@ export function App({ client: injectedClient }: AppProps) {
             onUploadImage={handleUploadImage}
             onFetchAttachmentPreview={handleFetchAttachmentPreview}
           />
-        ) : (
+        )}
+        {activeView === "audit" && (
           <AuditLogView
             events={auditEvents}
             onRefresh={() => void refreshGlobals()}
+          />
+        )}
+        {activeView === "profile" && (
+          <ProfileView
+            client={client}
+            userProfile={userProfile}
+            activeSessionId={activeSessionId}
+            onProfileUpdated={(updated) => setUserProfile(updated)}
+            onOpenSettings={() => setActiveView("settings")}
+          />
+        )}
+        {activeView === "system" && <SystemView client={client} models={models} />}
+        {activeView === "settings" && (
+          <SettingsView
+            client={client}
+            models={models}
+            userProfile={userProfile}
+            onProfileUpdated={(updated) => {
+              setUserProfile(updated);
+              setSelectedProfile(updated.preferred_model);
+              setReasoningEffort(updated.default_reasoning_effort);
+            }}
           />
         )}
       </div>

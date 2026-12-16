@@ -259,3 +259,110 @@ export type SessionWsEvent =
       type: "error";
       detail: string;
     };
+
+export type MemoryType = "core" | "semantic" | "episodic" | "procedural";
+
+export interface UserProfileResponse {
+  display_name: string;
+  preferred_model: string;
+  default_reasoning_effort: ReasoningEffort;
+  auto_episodic_summary: boolean;
+  memory_enabled: boolean;
+}
+
+export interface UpdateUserProfileRequest {
+  display_name?: string;
+  preferred_model?: string;
+  default_reasoning_effort?: ReasoningEffort;
+  auto_episodic_summary?: boolean;
+  memory_enabled?: boolean;
+}
+
+export interface PromptSectionResponse {
+  key: string;
+  title: string;
+  description: string;
+  content: string;
+  default_content: string;
+  warn_on_edit: boolean;
+  is_customized: boolean;
+}
+
+export interface PromptSettingsResponse {
+  sections: PromptSectionResponse[];
+  composed_preview: string;
+}
+
+export interface ResetPromptSettingsRequest {
+  section?: string | null;
+}
+
+export interface MemoryItemResponse {
+  id: string;
+  memory_type: MemoryType;
+  content: string;
+  tags: string[];
+  source: string;
+  session_id: string | null;
+  importance: number;
+  has_embedding: boolean;
+  created_at: string;
+  updated_at: string;
+  last_accessed_at: string | null;
+  score: number | null;
+  retrieval_mode: string | null;
+}
+
+export interface MemoryListResponse {
+  memories: MemoryItemResponse[];
+  counts_by_type: Record<string, number>;
+  total: number;
+}
+
+export interface CreateMemoryRequest {
+  memory_type: MemoryType;
+  content: string;
+  tags: string[];
+  importance: number;
+}
+
+export interface UpdateMemoryRequest {
+  memory_type?: MemoryType;
+  content?: string;
+  tags?: string[];
+  importance?: number;
+}
+
+export interface DeleteMemoryResponse {
+  deleted: boolean;
+  memory_id: string;
+}
+
+export interface SummarizeSessionResponse {
+  session_id: string;
+  memory: MemoryItemResponse;
+}
+
+export interface SystemToolItem {
+  canonical_name: string;
+  short_name: string;
+  server: string;
+  description: string;
+  tier: string;
+  decision: string;
+  requires_dry_run: boolean;
+  category: string;
+  parameters_summary: string;
+}
+
+export interface SystemToolServerGroup {
+  server: string;
+  tool_count: number;
+  tools: SystemToolItem[];
+}
+
+export interface SystemToolsResponse {
+  servers: SystemToolServerGroup[];
+  total_tools: number;
+  tier_counts: Record<string, number>;
+}

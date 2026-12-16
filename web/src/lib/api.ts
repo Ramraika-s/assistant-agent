@@ -3,17 +3,28 @@ import type {
   AuditEventResponse,
   ChatRequest,
   ChatResponse,
+  CreateMemoryRequest,
   CreateSessionRequest,
+  DeleteMemoryResponse,
   DeleteSessionResponse,
   HealthResponse,
+  MemoryItemResponse,
+  MemoryListResponse,
+  MemoryType,
   MessageResponse,
   ModelProfileSummary,
+  PromptSettingsResponse,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   SessionResponse,
   SessionWsEvent,
+  SummarizeSessionResponse,
+  SystemToolsResponse,
+  UpdateMemoryRequest,
+  UpdateUserProfileRequest,
   UploadImageRequest,
   UploadImageResponse,
+  UserProfileResponse,
   VisionInspectResponse,
 } from "../types";
 
@@ -249,6 +260,87 @@ export class DaemonApiClient {
     }
     const qs = search.toString();
     return this.requestJson<AuditEventResponse[]>(`/audit${qs ? `?${qs}` : ""}`);
+  }
+
+  getProfile(): Promise<UserProfileResponse> {
+    return this.requestJson<UserProfileResponse>("/profile");
+  }
+
+  updateProfile(patch: UpdateUserProfileRequest): Promise<UserProfileResponse> {
+    return this.requestJson<UserProfileResponse>("/profile", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  getPromptSettings(): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts");
+  }
+
+  updatePromptSettings(sections: Record<string, string>): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts", {
+      method: "PUT",
+      body: JSON.stringify({ sections }),
+    });
+  }
+
+  resetPromptSettings(section?: string | null): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts/reset", {
+      method: "POST",
+      body: JSON.stringify({ section: section ?? null }),
+    });
+  }
+
+  listMemories(params?: {
+    memory_type?: MemoryType | "";
+    q?: string;
+    limit?: number;
+  }): Promise<MemoryListResponse> {
+    const search = new URLSearchParams();
+    if (params?.memory_type) {
+      search.set("memory_type", params.memory_type);
+    }
+    if (params?.q && params.q.trim()) {
+      search.set("q", params.q.trim());
+    }
+    if (params?.limit) {
+      search.set("limit", String(params.limit));
+    }
+    const qs = search.toString();
+    return this.requestJson<MemoryListResponse>(`/memories${qs ? `?${qs}` : ""}`);
+  }
+
+  createMemory(payload: CreateMemoryRequest): Promise<MemoryItemResponse> {
+    return this.requestJson<MemoryItemResponse>("/memories", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateMemory(memoryId: string, patch: UpdateMemoryRequest): Promise<MemoryItemResponse> {
+    return this.requestJson<MemoryItemResponse>(`/memories/${encodeURIComponent(memoryId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  deleteMemory(memoryId: string): Promise<DeleteMemoryResponse> {
+    return this.requestJson<DeleteMemoryResponse>(`/memories/${encodeURIComponent(memoryId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  summarizeSession(sessionId: string): Promise<SummarizeSessionResponse> {
+    return this.requestJson<SummarizeSessionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/summarize`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  getSystemTools(): Promise<SystemToolsResponse> {
+    return this.requestJson<SystemToolsResponse>("/system/tools");
   }
 
   connectSessionWebSocket(

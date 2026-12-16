@@ -1,10 +1,14 @@
 import { useState, type KeyboardEvent } from "react";
 
 import type { ModelProfileSummary, SessionResponse } from "../types";
+import type { ActiveView } from "./StatusBar";
 
 interface SidebarProps {
   sessions: SessionResponse[];
   activeSessionId: string | null;
+  activeView: ActiveView;
+  onChangeView: (view: ActiveView) => void;
+  userDisplayName?: string;
   models: ModelProfileSummary[];
   selectedProfile: string;
   onSelectProfile: (profile: string) => void;
@@ -18,6 +22,9 @@ interface SidebarProps {
 export function Sidebar({
   sessions,
   activeSessionId,
+  activeView,
+  onChangeView,
+  userDisplayName,
   models,
   selectedProfile,
   onSelectProfile,
@@ -243,6 +250,41 @@ export function Sidebar({
           </ul>
         )}
       </div>
+
+      <nav className="sidebar-nav" aria-label="Workspace pages">
+        <div className="field-label">Workspace</div>
+        <button
+          type="button"
+          className={activeView === "profile" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "profile" ? "page" : undefined}
+          onClick={() => onChangeView("profile")}
+        >
+          <span>Profile</span>
+          {userDisplayName && userDisplayName.trim() ? (
+            <span className="nav-sublabel">{userDisplayName.trim()}</span>
+          ) : (
+            <span className="nav-sublabel">Memory</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={activeView === "system" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "system" ? "page" : undefined}
+          onClick={() => onChangeView("system")}
+        >
+          <span>System</span>
+          <span className="nav-sublabel">Tools &amp; Models</span>
+        </button>
+        <button
+          type="button"
+          className={activeView === "settings" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "settings" ? "page" : undefined}
+          onClick={() => onChangeView("settings")}
+        >
+          <span>Settings</span>
+          <span className="nav-sublabel">Prompts &amp; Defaults</span>
+        </button>
+      </nav>
     </aside>
   );
 }
