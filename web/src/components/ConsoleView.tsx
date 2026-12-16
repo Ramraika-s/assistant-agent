@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 
+import { DaemonApiError } from "../lib/api";
 import type {
   ApprovalResponse,
   CloneWorkspaceRepoRequest,
@@ -17,6 +18,7 @@ import type {
   ContextUsage,
   MessageResponse,
   ModelProfileSummary,
+  PayloadPreview,
   SkillSummaryResponse,
   SlashCommandItem,
   ThinkingLevel,
@@ -66,7 +68,11 @@ interface ConsoleViewProps {
     attachments?: string[],
     options?: { activeSkills?: string[]; connectors?: string[] },
   ) => Promise<void>;
-  onResolveApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
+  onResolveApproval: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    options?: { send_pin?: string; payload_sha256?: string },
+  ) => Promise<void>;
   onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
   onFetchAttachmentPreview: (urlOrPath: string) => Promise<string>;
@@ -184,6 +190,244 @@ function formatSizeShort(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function formatPreviewValue(val: unknown): string {
+  if (val === null || val === undefined) {
+    return "";
+  }
+  if (typeof val === "string") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join(", ");
+  }
+  if (typeof val === "object") {
+    return JSON.stringify(val, null, 2);
+  }
+  return String(val);
+}
+
+function extractPayloadSummary(approval: ApprovalResponse): {
+  summaryFields: Record<string, unknown>;
+  fullSha256: string;
+  shortFingerprint: string;
+} {
+  const preview = approval.payload_preview as Partial<PayloadPreview> | Record<string, unknown> | null | undefined;
+  let summaryFields: Record<string, unknown> = {};
+  let fullSha256 = approval.payload_sha256 ?? "";
+  let shortFingerprint = "";
+
+  if (preview && typeof preview === "object") {
+    if ("payload_sha256" in preview && typeof preview.payload_sha256 === "string" && !fullSha256) {
+      fullSha256 = preview.payload_sha256;
+    }
+    if ("short_fingerprint" in preview && typeof preview.short_fingerprint === "string") {
+      shortFingerprint = preview.short_fingerprint;
+    }
+    if (
+      "summary_fields" in preview &&
+      preview.summary_fields &&
+      typeof preview.summary_fields === "object" &&
+      !Array.isArray(preview.summary_fields)
+    ) {
+      summaryFields = preview.summary_fields as Record<string, unknown>;
+    } else {
+      const ignored = new Set(["tool_name", "payload_sha256", "short_fingerprint"]);
+      for (const [key, val] of Object.entries(preview)) {
+        if (!ignored.has(key)) {
+          summaryFields[key] = val;
+        }
+      }
+    }
+  }
+
+  if (!shortFingerprint && fullSha256) {
+    shortFingerprint = fullSha256.slice(0, 12);
+  }
+
+  return { summaryFields, fullSha256, shortFingerprint };
+}
+
+function Tier3ApprovalCard({
+  approval,
+  onResolve,
+}: {
+  approval: ApprovalResponse;
+  onResolve: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    options?: { send_pin?: string; payload_sha256?: string },
+  ) => Promise<void>;
+}) {
+  const [sendPin, setSendPin] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [shaExpanded, setShaExpanded] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const { summaryFields, fullSha256, shortFingerprint } = extractPayloadSummary(approval);
+  const summaryEntries = Object.entries(summaryFields);
+  const pinValid = sendPin.length >= 6 && Boolean(sendPin.trim());
+
+  const handleApproveAndSend = async () => {
+    if (submitting || !pinValid) {
+      return;
+    }
+    const pinToSend = sendPin;
+    setSendPin("");
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      await onResolve(approval.id, "approved", {
+        send_pin: pinToSend,
+        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
+      });
+    } catch (err) {
+      if (err instanceof DaemonApiError) {
+        if (err.status === 403 && err.code === "invalid_send_pin") {
+          const attemptsNote =
+            err.remaining_attempts !== null && !err.detail.toLowerCase().includes("attempt")
+              ? ` (${err.remaining_attempts} attempt(s) remaining)`
+              : "";
+          setErrorMsg(`${err.detail}${attemptsNote}`);
+        } else if (err.status === 429 || err.code === "send_pin_locked") {
+          const retryNote =
+            err.retry_after_seconds !== null && !err.detail.includes(`${err.retry_after_seconds}`)
+              ? ` Retry in ${err.retry_after_seconds}s.`
+              : "";
+          setErrorMsg(`${err.detail}${retryNote}`);
+        } else {
+          setErrorMsg(err.detail);
+        }
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleReject = async () => {
+    if (submitting) {
+      return;
+    }
+    setSendPin("");
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      await onResolve(approval.id, "denied", {
+        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section
+      className="approval-card approval-tier3"
+      aria-label={`Pending Tier 3 external send approval for ${approval.tool_name}`}
+    >
+      <div className="approval-header">
+        <div className="approval-title-group">
+          <span className="approval-kicker approval-kicker-tier3">External Send Authorization</span>
+          <code className="tool-name">{approval.tool_name}</code>
+        </div>
+        <span className="badge badge-tier3">Tier 3 · External Send / Write</span>
+      </div>
+
+      <div className="tier3-fingerprint-bar">
+        <span className="sha-fingerprint-pill">
+          SHA-256 Fingerprint: <code>{shortFingerprint || "unavailable"}</code>
+        </span>
+        {fullSha256 && (
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            aria-expanded={shaExpanded}
+            onClick={() => setShaExpanded((prev) => !prev)}
+          >
+            {shaExpanded ? "Hide Full SHA-256" : "Inspect Full SHA-256"}
+          </button>
+        )}
+      </div>
+
+      {shaExpanded && fullSha256 && (
+        <pre className="mono-preview sha-full-pre" aria-label="Full SHA-256 payload digest">
+          {fullSha256}
+        </pre>
+      )}
+
+      <div className="tier3-preview-section">
+        <div className="preview-label">Outbound Payload Preview (Verify Every Field)</div>
+        {summaryEntries.length > 0 ? (
+          <dl className="payload-preview-grid">
+            {summaryEntries.map(([field, value]) => (
+              <div key={field} className="payload-preview-row">
+                <dt className="payload-preview-key">{field}</dt>
+                <dd className="payload-preview-val">{formatPreviewValue(value)}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : (
+          <p className="muted-note">
+            No structured outbound summary fields; inspect raw preview below.
+          </p>
+        )}
+
+        <details className="tier3-raw-preview">
+          <summary>Raw Dry-Run Preview &amp; Arguments</summary>
+          <pre className="mono-preview">
+            {approval.dry_run_preview ?? approval.arguments_json}
+          </pre>
+        </details>
+      </div>
+
+      <div className="tier3-pin-auth-box">
+        <label className="field-label" htmlFor={`approval-send-pin-${approval.id}`}>
+          Step-Up Send PIN
+        </label>
+        <input
+          id={`approval-send-pin-${approval.id}`}
+          name={`approval_send_pin_${approval.id}`}
+          type="password"
+          autoComplete="off"
+          className="text-input tier3-pin-input"
+          placeholder="Enter 6+ char Send PIN to authorize"
+          value={sendPin}
+          onChange={(e) => setSendPin(e.target.value)}
+          disabled={submitting}
+        />
+      </div>
+
+      {errorMsg && (
+        <div className="status-banner status-err tier3-security-alert" role="alert">
+          {errorMsg}
+        </div>
+      )}
+
+      <div className="approval-actions">
+        <button
+          type="button"
+          className="btn-approve"
+          disabled={submitting || !pinValid}
+          onClick={() => void handleApproveAndSend()}
+        >
+          {submitting ? "Verifying & Sending..." : "Approve & Send"}
+        </button>
+        <button
+          type="button"
+          className="btn-deny"
+          disabled={submitting}
+          onClick={() => void handleReject()}
+        >
+          Reject
+        </button>
+      </div>
+    </section>
+  );
 }
 
 function CompactionDivider({ compaction }: { compaction: CompactionRecord }) {
@@ -882,13 +1126,21 @@ export function ConsoleView({
           </section>
         )}
 
-        {pendingApprovals.map((approval) => (
-          <ApprovalCard
-            key={approval.id}
-            approval={approval}
-            onResolve={onResolveApproval}
-          />
-        ))}
+        {pendingApprovals.map((approval) =>
+          approval.requires_send_pin || approval.policy_tier === "tier_3_external_send" ? (
+            <Tier3ApprovalCard
+              key={approval.id}
+              approval={approval}
+              onResolve={onResolveApproval}
+            />
+          ) : (
+            <ApprovalCard
+              key={approval.id}
+              approval={approval}
+              onResolve={onResolveApproval}
+            />
+          ),
+        )}
       </div>
 
       {visionOpen && (

@@ -289,9 +289,8 @@ export function App({ client: injectedClient }: AppProps) {
         } else if (event.type === "tool_event") {
           setToolEvents((prev) => [...prev, event]);
         } else if (event.type === "approval_required") {
-          setPendingApprovals((prev) => [
-            ...prev,
-            {
+          setPendingApprovals((prev) => {
+            const nextApproval: ApprovalResponse = {
               id: event.approval_id,
               audit_id: event.audit_id,
               session_id: event.session_id,
@@ -302,8 +301,15 @@ export function App({ client: injectedClient }: AppProps) {
               status: "pending",
               created_at: new Date().toISOString(),
               resolved_at: null,
-            },
-          ]);
+              payload_sha256: event.payload_sha256,
+              payload_preview: event.payload_preview ?? null,
+              requires_send_pin: event.requires_send_pin,
+            };
+            if (prev.some((a) => a.id === event.approval_id)) {
+              return prev.map((a) => (a.id === event.approval_id ? nextApproval : a));
+            }
+            return [...prev, nextApproval];
+          });
           setSending(false);
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
@@ -632,12 +638,17 @@ export function App({ client: injectedClient }: AppProps) {
   const handleResolveApproval = async (
     approvalId: string,
     decision: "approved" | "denied",
+    options?: { send_pin?: string; payload_sha256?: string },
   ) => {
     setDiagnosticError(null);
     try {
       await client.resolveApproval(approvalId, {
         decision,
         approved_by: "web-ui",
+        ...(options?.send_pin !== undefined ? { send_pin: options.send_pin } : {}),
+        ...(options?.payload_sha256 !== undefined
+          ? { payload_sha256: options.payload_sha256 }
+          : {}),
       });
       setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
       if (activeSessionId) {
@@ -647,6 +658,8 @@ export function App({ client: injectedClient }: AppProps) {
     } catch (err) {
       if (err instanceof DaemonApiError && err.isLlmUnavailable) {
         setDiagnosticError(`Local LLM unavailable (HTTP 503): ${err.detail}`);
+      } else if (options !== undefined) {
+        throw err;
       } else {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }

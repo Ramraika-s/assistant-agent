@@ -104,6 +104,13 @@ export interface ToolEventResponse {
   duration_ms: number | null;
 }
 
+export interface PayloadPreview {
+  tool_name: string;
+  summary_fields: Record<string, unknown>;
+  payload_sha256: string;
+  short_fingerprint: string;
+}
+
 export interface ApprovalResponse {
   id: string;
   audit_id: string;
@@ -115,7 +122,13 @@ export interface ApprovalResponse {
   status: string;
   created_at: string;
   resolved_at: string | null;
+  payload_sha256?: string;
+  payload_preview?: PayloadPreview | Record<string, unknown> | null;
+  requires_send_pin?: boolean;
+  consumed_at?: string | null;
 }
+
+export type ApprovalItem = ApprovalResponse;
 
 export interface ContextUsage {
   prompt_tokens: number;
@@ -178,6 +191,21 @@ export interface ChatResponse {
 export interface ResolveApprovalRequest {
   decision: "approved" | "denied";
   approved_by?: string;
+  send_pin?: string;
+  payload_sha256?: string;
+}
+
+export type ResolveApprovalPayload = ResolveApprovalRequest;
+
+export interface ExternalSendSecurityStatus {
+  external_send_enabled: boolean;
+  pin_configured: boolean;
+  pin_updated_at: string | null;
+  failed_pin_attempts: number;
+  is_locked: boolean;
+  locked_until: string | null;
+  retry_after_seconds: number;
+  polkit_available: boolean;
 }
 
 export interface ResolveApprovalResponse {
@@ -295,6 +323,9 @@ export type SessionWsEvent =
       tool_name: string;
       policy_tier: string;
       dry_run_preview: string | null;
+      payload_sha256?: string;
+      payload_preview?: PayloadPreview | Record<string, unknown> | null;
+      requires_send_pin?: boolean;
     }
   | {
       type: "assistant_message";

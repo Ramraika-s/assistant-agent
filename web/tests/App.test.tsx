@@ -936,4 +936,99 @@ describe("Operator Console App", () => {
     expect(dividerBtn).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/Preserved all details\./i)).toBeInTheDocument();
   });
+
+  it("renders Tier 3 approval card in App, retries after 403 wrong PIN, and succeeds with send_pin + payload_sha256", async () => {
+    const user = userEvent.setup();
+    let isResolved = false;
+    const resolveBodies: Array<Record<string, unknown>> = [];
+    const pendingTier3: ApprovalResponse = {
+      id: "ap-t3-app",
+      audit_id: "aud-t3-app",
+      session_id: null,
+      tool_name: "github.create_comment",
+      arguments_json: '{"repo":"octo/app","body":"LGTM"}',
+      policy_tier: "tier_3_external_send",
+      dry_run_preview: '{"repo":"octo/app","body":"LGTM"}',
+      status: "pending",
+      created_at: "2026-12-17T01:00:00Z",
+      resolved_at: null,
+      payload_sha256: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+      payload_preview: {
+        tool_name: "github.create_comment",
+        summary_fields: { repo: "octo/app", body_preview: "LGTM" },
+        payload_sha256: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        short_fingerprint: "abcdef123456",
+      },
+      requires_send_pin: true,
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/approvals/ap-t3-app/resolve") && init?.method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        resolveBodies.push(body);
+        if (body.send_pin === "badpin") {
+          return jsonResponse(
+            {
+              detail: "Invalid Send PIN (4 attempt(s) remaining).",
+              code: "invalid_send_pin",
+              remaining_attempts: 4,
+            },
+            403,
+          );
+        }
+        isResolved = true;
+        return jsonResponse({
+          approval: { ...pendingTier3, status: "approved", resolved_at: "2026-12-17T01:01:00Z" },
+          assistant_message: null,
+          result_summary: "Posted comment",
+          error_text: null,
+          duration_ms: 150,
+        });
+      }
+      if (url.includes("/approvals")) return jsonResponse(isResolved ? [] : [pendingTier3]);
+      if (url.includes("/sessions")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    expect(await screen.findByText("Tier 3 · External Send / Write")).toBeInTheDocument();
+    expect(screen.getByText("abcdef123456")).toBeInTheDocument();
+    expect(screen.getByText("octo/app")).toBeInTheDocument();
+
+    const pinInput = screen.getByLabelText("Step-Up Send PIN");
+    await user.type(pinInput, "badpin");
+    await user.click(screen.getByRole("button", { name: "Approve & Send" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Invalid Send PIN \(4 attempt\(s\) remaining\)\./i,
+    );
+    expect(screen.getByText("Tier 3 · External Send / Write")).toBeInTheDocument();
+
+    await user.type(pinInput, "goodpin");
+    await user.click(screen.getByRole("button", { name: "Approve & Send" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("Tier 3 · External Send / Write")).not.toBeInTheDocument();
+    });
+    expect(resolveBodies).toEqual([
+      {
+        decision: "approved",
+        approved_by: "web-ui",
+        send_pin: "badpin",
+        payload_sha256: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+      },
+      {
+        decision: "approved",
+        approved_by: "web-ui",
+        send_pin: "goodpin",
+        payload_sha256: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+      },
+    ]);
+  });
 });

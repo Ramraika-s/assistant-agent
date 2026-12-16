@@ -729,4 +729,152 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       "DELETE /activity?older_than_days=30&scope=all",
     ]);
   });
+
+  it("supports external send security APIs, resolveApproval with send_pin/payload_sha256, and structured DaemonApiError fields", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+
+      if (url.endsWith("/approvals/ap-err/resolve")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              detail: "Invalid Send PIN (4 attempt(s) remaining).",
+              code: "invalid_send_pin",
+              remaining_attempts: 4,
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+
+      if (url.endsWith("/approvals/ap-lock/resolve")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              detail: "Send PIN verification is locked for 300s.",
+              code: "send_pin_locked",
+              retry_after_seconds: 300,
+            }),
+            { status: 429, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+
+      if (url.endsWith("/approvals/ap-tier3/resolve")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              approval: {
+                id: "ap-tier3",
+                audit_id: "aud-3",
+                session_id: "s-1",
+                tool_name: "google.gmail_send",
+                arguments_json: "{}",
+                policy_tier: "tier_3_external_send",
+                dry_run_preview: null,
+                status: "approved",
+                created_at: "2026-12-17T00:00:00Z",
+                resolved_at: "2026-12-17T00:01:00Z",
+              },
+              assistant_message: null,
+              result_summary: "Sent",
+              error_text: null,
+              duration_ms: 120,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            external_send_enabled: false,
+            pin_configured: true,
+            pin_updated_at: "2026-12-17T00:00:00Z",
+            failed_pin_attempts: 0,
+            is_locked: false,
+            locked_until: null,
+            retry_after_seconds: 0,
+            polkit_available: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "t3-tok");
+    const status = await client.getExternalSendSecurity();
+    expect(status.polkit_available).toBe(true);
+
+    await client.toggleExternalSend(true);
+    await client.updateSendPin({ new_pin: "alpha99", current_pin: "oldpin1" });
+    await client.resetSendPinPolkit({ new_pin: "reset77" });
+    await client.resetSendPinPolkit();
+    await client.resolveApproval("ap-tier3", {
+      decision: "approved",
+      approved_by: "web-ui",
+      send_pin: "alpha99",
+      payload_sha256: "abc123def456",
+    });
+
+    await expect(
+      client.resolveApproval("ap-err", {
+        decision: "approved",
+        approved_by: "web-ui",
+        send_pin: "wrong1",
+      }),
+    ).rejects.toMatchObject({
+      name: "DaemonApiError",
+      status: 403,
+      code: "invalid_send_pin",
+      remaining_attempts: 4,
+    } satisfies Partial<DaemonApiError>);
+
+    await expect(
+      client.resolveApproval("ap-lock", {
+        decision: "approved",
+        approved_by: "web-ui",
+        send_pin: "wrong2",
+      }),
+    ).rejects.toMatchObject({
+      name: "DaemonApiError",
+      status: 429,
+      code: "send_pin_locked",
+      retry_after_seconds: 300,
+    } satisfies Partial<DaemonApiError>);
+
+    expect(calls.every((c) => c.auth === "Bearer t3-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /security/external-send",
+      "PUT /security/external-send/toggle",
+      "POST /security/send-pin",
+      "POST /security/send-pin/reset-polkit",
+      "POST /security/send-pin/reset-polkit",
+      "POST /approvals/ap-tier3/resolve",
+      "POST /approvals/ap-err/resolve",
+      "POST /approvals/ap-lock/resolve",
+    ]);
+    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({ enabled: true });
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({
+      new_pin: "alpha99",
+      current_pin: "oldpin1",
+    });
+    expect(JSON.parse(calls[3]?.body ?? "{}")).toEqual({ new_pin: "reset77" });
+    expect(JSON.parse(calls[4]?.body ?? "{}")).toEqual({});
+    expect(JSON.parse(calls[5]?.body ?? "{}")).toEqual({
+      decision: "approved",
+      approved_by: "web-ui",
+      send_pin: "alpha99",
+      payload_sha256: "abc123def456",
+    });
+  });
 });

@@ -351,6 +351,18 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       }
 
       if (url.endsWith("/settings/prompts") && method === "GET") return jsonResponse(promptState);
+      if (url.endsWith("/security/external-send") && method === "GET") {
+        return jsonResponse({
+          external_send_enabled: false,
+          pin_configured: false,
+          pin_updated_at: null,
+          failed_pin_attempts: 0,
+          is_locked: false,
+          locked_until: null,
+          retry_after_seconds: 0,
+          polkit_available: true,
+        });
+      }
       if (url.endsWith("/settings/prompts") && method === "PUT") {
         const body = JSON.parse(String(init?.body)) as { sections: Record<string, string> };
         promptState = {

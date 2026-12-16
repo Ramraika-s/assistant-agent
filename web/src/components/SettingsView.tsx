@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { DaemonApiClient } from "../lib/api";
 import type {
+  ExternalSendSecurityStatus,
   ModelProfileSummary,
   PromptSectionResponse,
   ReasoningEffort,
@@ -46,6 +47,26 @@ export function SettingsView({
   const [promptNotice, setPromptNotice] = useState<string | null>(null);
   const [promptError, setPromptError] = useState<string | null>(null);
 
+  const [securityState, setSecurityState] = useState<ExternalSendSecurityStatus | null>(null);
+  const [loadingSecurity, setLoadingSecurity] = useState(false);
+  const [togglingExternalSend, setTogglingExternalSend] = useState(false);
+  const [securityNotice, setSecurityNotice] = useState<string | null>(null);
+  const [securityError, setSecurityError] = useState<string | null>(null);
+
+  const [currentSendPin, setCurrentSendPin] = useState("");
+  const [newSendPin, setNewSendPin] = useState("");
+  const [confirmSendPin, setConfirmSendPin] = useState("");
+  const [savingSendPin, setSavingSendPin] = useState(false);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  const [polkitConfirmOpen, setPolkitConfirmOpen] = useState(false);
+  const [polkitNewPin, setPolkitNewPin] = useState("");
+  const [polkitConfirmPin, setPolkitConfirmPin] = useState("");
+  const [polkitBusy, setPolkitBusy] = useState(false);
+  const [polkitNotice, setPolkitNotice] = useState<string | null>(null);
+  const [polkitError, setPolkitError] = useState<string | null>(null);
+
   useEffect(() => {
     if (userProfile) {
       setPreferredModel(userProfile.preferred_model);
@@ -84,6 +105,150 @@ export function SettingsView({
   useEffect(() => {
     void loadPrompts();
   }, [loadPrompts]);
+
+  const loadExternalSendSecurity = useCallback(async () => {
+    setLoadingSecurity(true);
+    setSecurityError(null);
+    try {
+      const res = await client.getExternalSendSecurity();
+      setSecurityState(res);
+    } catch (err) {
+      setSecurityError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSecurity(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void loadExternalSendSecurity();
+  }, [loadExternalSendSecurity]);
+
+  const handleToggleExternalSend = async (enabled: boolean) => {
+    setTogglingExternalSend(true);
+    setSecurityNotice(null);
+    setSecurityError(null);
+    try {
+      const updated = await client.toggleExternalSend(enabled);
+      setSecurityState(updated);
+      setSecurityNotice(
+        updated.external_send_enabled
+          ? "External sends enabled (Tier 3 approvals + Send PIN still required per send)."
+          : "External sends disabled (safe default restored).",
+      );
+    } catch (err) {
+      setSecurityError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingExternalSend(false);
+    }
+  };
+
+  const handleUpdateSendPin = async (event: FormEvent) => {
+    event.preventDefault();
+    setPinNotice(null);
+    setPinError(null);
+
+    const isConfigured = Boolean(securityState?.pin_configured);
+    if (isConfigured && !currentSendPin) {
+      setPinError("Current Send PIN is required.");
+      return;
+    }
+    if (!newSendPin.trim() || newSendPin.length < 6) {
+      setPinError("Send PIN must be at least 6 non-whitespace characters.");
+      return;
+    }
+    if (newSendPin.length > 128) {
+      setPinError("Send PIN must be at most 128 characters.");
+      return;
+    }
+    if (newSendPin !== confirmSendPin) {
+      setPinError("New Send PIN and confirmation do not match.");
+      return;
+    }
+
+    const submittedCurrent = isConfigured ? currentSendPin : undefined;
+    const submittedNew = newSendPin;
+    setCurrentSendPin("");
+    setNewSendPin("");
+    setConfirmSendPin("");
+
+    setSavingSendPin(true);
+    try {
+      const updated = await client.updateSendPin({
+        new_pin: submittedNew,
+        ...(submittedCurrent !== undefined ? { current_pin: submittedCurrent } : {}),
+      });
+      setSecurityState(updated);
+      setPinNotice(isConfigured ? "Send PIN updated." : "Send PIN configured.");
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : String(err));
+      void client
+        .getExternalSendSecurity()
+        .then((refreshed) => setSecurityState(refreshed))
+        .catch(() => {});
+    } finally {
+      setSavingSendPin(false);
+    }
+  };
+
+  const validatePolkitReplacementPin = (): string | null => {
+    if (!polkitNewPin && !polkitConfirmPin) {
+      return null;
+    }
+    if (!polkitNewPin.trim() || polkitNewPin.length < 6) {
+      return "Replacement Send PIN must be at least 6 non-whitespace characters (or leave blank to clear).";
+    }
+    if (polkitNewPin.length > 128) {
+      return "Replacement Send PIN must be at most 128 characters.";
+    }
+    if (polkitNewPin !== polkitConfirmPin) {
+      return "Replacement Send PIN and confirmation do not match.";
+    }
+    return null;
+  };
+
+  const handleRequestPolkitReset = () => {
+    setPolkitNotice(null);
+    setPolkitError(null);
+    const validationErr = validatePolkitReplacementPin();
+    if (validationErr) {
+      setPolkitError(validationErr);
+      return;
+    }
+    setPolkitConfirmOpen(true);
+  };
+
+  const handleConfirmPolkitReset = async () => {
+    setPolkitNotice(null);
+    setPolkitError(null);
+    const validationErr = validatePolkitReplacementPin();
+    if (validationErr) {
+      setPolkitError(validationErr);
+      setPolkitConfirmOpen(false);
+      return;
+    }
+
+    const replacement = polkitNewPin ? polkitNewPin : undefined;
+    setPolkitNewPin("");
+    setPolkitConfirmPin("");
+    setPolkitBusy(true);
+    try {
+      const updated = await client.resetSendPinPolkit(
+        replacement ? { new_pin: replacement } : undefined,
+      );
+      setSecurityState(updated);
+      setPolkitConfirmOpen(false);
+      setPolkitNotice(
+        replacement
+          ? "Send PIN reset via OS Polkit authorization."
+          : "Send PIN cleared and lockout reset via OS Polkit authorization.",
+      );
+    } catch (err) {
+      setPolkitError(err instanceof Error ? err.message : String(err));
+      setPolkitConfirmOpen(false);
+    } finally {
+      setPolkitBusy(false);
+    }
+  };
 
   const handleSaveDefaults = async (event: FormEvent) => {
     event.preventDefault();
@@ -255,6 +420,289 @@ export function SettingsView({
           <div className="status-banner status-err" role="alert">
             {defaultsError}
           </div>
+        )}
+      </section>
+
+      <section className="panel-card external-send-security-card" aria-label="External Send and Write Security">
+        <div className="panel-header-row">
+          <h2 className="panel-title">External Send &amp; Write Security (Tier 3)</h2>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            disabled={loadingSecurity}
+            onClick={() => void loadExternalSendSecurity()}
+          >
+            {loadingSecurity ? "Refreshing..." : "Refresh Security Status"}
+          </button>
+        </div>
+
+        {securityState ? (
+          <>
+            <div className="security-status-strip">
+              <span
+                className={`pill ${securityState.external_send_enabled ? "pill-ok" : "pill-warn"}`}
+              >
+                {securityState.external_send_enabled
+                  ? "External Sends: ENABLED"
+                  : "External Sends: DISABLED (Safe Default)"}
+              </span>
+              <span className={`pill ${securityState.pin_configured ? "pill-ok" : "pill-warn"}`}>
+                {securityState.pin_configured
+                  ? `Send PIN: Configured${
+                      securityState.pin_updated_at
+                        ? ` (updated ${securityState.pin_updated_at})`
+                        : ""
+                    }`
+                  : "Send PIN: Not Set"}
+              </span>
+              <span
+                className={`pill ${securityState.polkit_available ? "pill-ok" : "pill-err"}`}
+              >
+                {securityState.polkit_available
+                  ? "OS Polkit Reset: Available"
+                  : "OS Polkit Reset: Unavailable"}
+              </span>
+            </div>
+
+            {securityState.is_locked && (
+              <div className="status-banner status-err" role="alert">
+                <strong>Send PIN Locked:</strong> Too many failed attempts. Retry in{" "}
+                {securityState.retry_after_seconds}s
+                {securityState.locked_until ? ` (until ${securityState.locked_until})` : ""}.
+              </div>
+            )}
+
+            <div className="security-killswitch-box">
+              <label className="checkbox-row" htmlFor="settings-external-send-toggle">
+                <input
+                  id="settings-external-send-toggle"
+                  name="external_send_enabled"
+                  type="checkbox"
+                  checked={securityState.external_send_enabled}
+                  disabled={togglingExternalSend}
+                  onChange={(e) => void handleToggleExternalSend(e.target.checked)}
+                />
+                <span>
+                  <strong>Enable Tier 3 External Sends &amp; Writes</strong>
+                </span>
+              </label>
+              <p className="security-explain-note">
+                Read-only and draft actions remain governed by Tier 0/1; turning this OFF blocks
+                all Tier 3 external sends/writes immediately.
+              </p>
+            </div>
+
+            {securityNotice && (
+              <div className="status-banner status-ok" role="status">
+                {securityNotice}
+              </div>
+            )}
+            {securityError && (
+              <div className="status-banner status-err" role="alert">
+                {securityError}
+              </div>
+            )}
+
+            <form
+              className="security-pin-form"
+              noValidate
+              onSubmit={(e) => void handleUpdateSendPin(e)}
+            >
+              <h3 className="security-subheading">
+                {securityState.pin_configured
+                  ? "Change Send PIN"
+                  : "Set 6+ Character Send PIN"}
+              </h3>
+
+              <div className="security-pin-grid">
+                {securityState.pin_configured && (
+                  <div className="form-field">
+                    <label className="field-label" htmlFor="settings-current-send-pin">
+                      Current Send PIN
+                    </label>
+                    <input
+                      id="settings-current-send-pin"
+                      name="current_send_pin"
+                      type="password"
+                      autoComplete="current-password"
+                      className="text-input"
+                      placeholder="Enter current Send PIN"
+                      value={currentSendPin}
+                      onChange={(e) => setCurrentSendPin(e.target.value)}
+                      disabled={savingSendPin || securityState.is_locked}
+                    />
+                  </div>
+                )}
+
+                <div className="form-field">
+                  <label className="field-label" htmlFor="settings-new-send-pin">
+                    New Send PIN (6+ chars)
+                  </label>
+                  <input
+                    id="settings-new-send-pin"
+                    name="new_send_pin"
+                    type="password"
+                    autoComplete="new-password"
+                    className="text-input"
+                    placeholder="At least 6 characters"
+                    value={newSendPin}
+                    onChange={(e) => setNewSendPin(e.target.value)}
+                    disabled={savingSendPin || (securityState.pin_configured && securityState.is_locked)}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="field-label" htmlFor="settings-confirm-send-pin">
+                    Confirm New Send PIN
+                  </label>
+                  <input
+                    id="settings-confirm-send-pin"
+                    name="confirm_send_pin"
+                    type="password"
+                    autoComplete="new-password"
+                    className="text-input"
+                    placeholder="Re-enter new Send PIN"
+                    value={confirmSendPin}
+                    onChange={(e) => setConfirmSendPin(e.target.value)}
+                    disabled={savingSendPin || (securityState.pin_configured && securityState.is_locked)}
+                  />
+                </div>
+              </div>
+
+              <div className="form-actions">
+                <button
+                  type="submit"
+                  className="btn-primary"
+                  disabled={savingSendPin || (securityState.pin_configured && securityState.is_locked)}
+                >
+                  {savingSendPin
+                    ? "Saving PIN..."
+                    : securityState.pin_configured
+                      ? "Update Send PIN"
+                      : "Set Send PIN"}
+                </button>
+              </div>
+
+              {pinNotice && (
+                <div className="status-banner status-ok" role="status">
+                  {pinNotice}
+                </div>
+              )}
+              {pinError && (
+                <div className="status-banner status-err" role="alert">
+                  {pinError}
+                </div>
+              )}
+            </form>
+
+            <div className="security-polkit-box">
+              <h3 className="security-subheading">Forgot PIN? Reset via OS Polkit (pkexec)</h3>
+              <p className="security-explain-note">
+                Authorize with your Fedora user password via OS Polkit to clear a forgotten PIN
+                and unlock any lockout, or optionally set a replacement 6+ character PIN.
+              </p>
+
+              <div className="security-pin-grid">
+                <div className="form-field">
+                  <label className="field-label" htmlFor="settings-polkit-new-pin">
+                    Optional Replacement PIN
+                  </label>
+                  <input
+                    id="settings-polkit-new-pin"
+                    name="polkit_new_pin"
+                    type="password"
+                    autoComplete="new-password"
+                    className="text-input"
+                    placeholder="Leave blank to clear PIN"
+                    value={polkitNewPin}
+                    onChange={(e) => setPolkitNewPin(e.target.value)}
+                    disabled={polkitBusy || !securityState.polkit_available}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="field-label" htmlFor="settings-polkit-confirm-pin">
+                    Confirm Replacement PIN
+                  </label>
+                  <input
+                    id="settings-polkit-confirm-pin"
+                    name="polkit_confirm_pin"
+                    type="password"
+                    autoComplete="new-password"
+                    className="text-input"
+                    placeholder="Repeat replacement PIN"
+                    value={polkitConfirmPin}
+                    onChange={(e) => setPolkitConfirmPin(e.target.value)}
+                    disabled={polkitBusy || !securityState.polkit_available}
+                  />
+                </div>
+              </div>
+
+              <div className="form-actions">
+                {polkitConfirmOpen ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-deny"
+                      disabled={polkitBusy || !securityState.polkit_available}
+                      onClick={() => void handleConfirmPolkitReset()}
+                    >
+                      {polkitBusy
+                        ? "Waiting for OS Polkit authentication prompt..."
+                        : "Confirm Polkit Reset"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={polkitBusy}
+                      onClick={() => setPolkitConfirmOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={polkitBusy || !securityState.polkit_available}
+                    onClick={handleRequestPolkitReset}
+                  >
+                    {polkitBusy
+                      ? "Waiting for OS Polkit authentication prompt..."
+                      : "Reset PIN via OS Password (pkexec)"}
+                  </button>
+                )}
+              </div>
+
+              {!securityState.polkit_available && (
+                <p className="muted-note">
+                  <code>pkexec</code> is unavailable on this host; OS Polkit reset is disabled.
+                </p>
+              )}
+
+              {polkitBusy && (
+                <div className="status-banner" role="status">
+                  Waiting for OS Polkit authentication prompt...
+                </div>
+              )}
+              {polkitNotice && (
+                <div className="status-banner status-ok" role="status">
+                  {polkitNotice}
+                </div>
+              )}
+              {polkitError && (
+                <div className="status-banner status-err" role="alert">
+                  {polkitError}
+                </div>
+              )}
+            </div>
+          </>
+        ) : securityError ? (
+          <div className="status-banner status-err" role="alert">
+            {securityError}
+          </div>
+        ) : (
+          <p className="muted-note">Loading external send security state...</p>
         )}
       </section>
 

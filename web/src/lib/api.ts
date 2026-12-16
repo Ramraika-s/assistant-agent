@@ -31,6 +31,7 @@ import type {
   DeleteWorkspaceAttachmentResponse,
   DeleteWorkspaceRepoResponse,
   DetachSessionRepoResponse,
+  ExternalSendSecurityStatus,
   HealthResponse,
   MemoryItemResponse,
   MemoryListResponse,
@@ -128,13 +129,25 @@ export class DaemonApiError extends Error {
   readonly status: number;
   readonly detail: string;
   readonly code: string | null;
+  readonly remaining_attempts: number | null;
+  readonly retry_after_seconds: number | null;
 
-  constructor(status: number, detail: string, code: string | null = null) {
+  constructor(
+    status: number,
+    detail: string,
+    code: string | null = null,
+    options?: {
+      remaining_attempts?: number | null;
+      retry_after_seconds?: number | null;
+    },
+  ) {
     super(detail);
     this.name = "DaemonApiError";
     this.status = status;
     this.detail = detail;
     this.code = code;
+    this.remaining_attempts = options?.remaining_attempts ?? null;
+    this.retry_after_seconds = options?.retry_after_seconds ?? null;
   }
 
   get isLlmUnavailable(): boolean {
@@ -163,13 +176,40 @@ export class DaemonApiClient {
   private async parseErrorResponse(response: Response): Promise<DaemonApiError> {
     let detail = `HTTP ${response.status}`;
     let code: string | null = null;
+    let remainingAttempts: number | null = null;
+    let retryAfterSeconds: number | null = null;
     try {
-      const body = (await response.json()) as { detail?: unknown; code?: unknown };
+      const body = (await response.json()) as {
+        detail?: unknown;
+        code?: unknown;
+        remaining_attempts?: unknown;
+        retry_after_seconds?: unknown;
+      };
       if (typeof body.detail === "string" && body.detail.trim()) {
         detail = body.detail;
+      } else if (Array.isArray(body.detail) && body.detail.length > 0) {
+        const msgs = body.detail
+          .map((item) =>
+            item && typeof item === "object" && "msg" in item && typeof item.msg === "string"
+              ? item.msg
+              : "",
+          )
+          .filter(Boolean);
+        if (msgs.length > 0) {
+          detail = msgs.join("; ");
+        }
       }
       if (typeof body.code === "string" && body.code.trim()) {
         code = body.code;
+      }
+      if (typeof body.remaining_attempts === "number" && Number.isFinite(body.remaining_attempts)) {
+        remainingAttempts = body.remaining_attempts;
+      }
+      if (
+        typeof body.retry_after_seconds === "number" &&
+        Number.isFinite(body.retry_after_seconds)
+      ) {
+        retryAfterSeconds = body.retry_after_seconds;
       }
     } catch {
       const text = await response.text().catch(() => "");
@@ -177,7 +217,10 @@ export class DaemonApiClient {
         detail = text.slice(0, 300);
       }
     }
-    return new DaemonApiError(response.status, detail, code);
+    return new DaemonApiError(response.status, detail, code, {
+      remaining_attempts: remainingAttempts,
+      retry_after_seconds: retryAfterSeconds,
+    });
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -338,13 +381,52 @@ export class DaemonApiClient {
     approvalId: string,
     payload: ResolveApprovalRequest,
   ): Promise<ResolveApprovalResponse> {
+    const body: ResolveApprovalRequest = {
+      decision: payload.decision,
+      ...(payload.approved_by !== undefined ? { approved_by: payload.approved_by } : {}),
+      ...(payload.send_pin !== undefined ? { send_pin: payload.send_pin } : {}),
+      ...(payload.payload_sha256 !== undefined ? { payload_sha256: payload.payload_sha256 } : {}),
+    };
     return this.requestJson<ResolveApprovalResponse>(
       `/approvals/${encodeURIComponent(approvalId)}/resolve`,
       {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       },
     );
+  }
+
+  getExternalSendSecurity(): Promise<ExternalSendSecurityStatus> {
+    return this.requestJson<ExternalSendSecurityStatus>("/security/external-send");
+  }
+
+  toggleExternalSend(enabled: boolean): Promise<ExternalSendSecurityStatus> {
+    return this.requestJson<ExternalSendSecurityStatus>("/security/external-send/toggle", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  updateSendPin(payload: {
+    new_pin: string;
+    current_pin?: string;
+  }): Promise<ExternalSendSecurityStatus> {
+    const body: { new_pin: string; current_pin?: string } = {
+      new_pin: payload.new_pin,
+      ...(payload.current_pin !== undefined ? { current_pin: payload.current_pin } : {}),
+    };
+    return this.requestJson<ExternalSendSecurityStatus>("/security/send-pin", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  resetSendPinPolkit(payload?: { new_pin?: string }): Promise<ExternalSendSecurityStatus> {
+    const body = payload?.new_pin ? { new_pin: payload.new_pin } : {};
+    return this.requestJson<ExternalSendSecurityStatus>("/security/send-pin/reset-polkit", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
 
   listAudit(params?: { sessionId?: string; limit?: number }): Promise<AuditEventResponse[]> {
