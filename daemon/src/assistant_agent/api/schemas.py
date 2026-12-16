@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -35,6 +35,25 @@ class CreateSessionRequest(BaseModel):
 
     title: str = Field(min_length=1, max_length=200)
     model_profile: str | None = None
+
+
+class RenameSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=120)
+
+    @field_validator("title")
+    @classmethod
+    def _strip_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title must not be empty or whitespace-only")
+        return cleaned
+
+
+class DeleteSessionResponse(BaseModel):
+    deleted: bool
+    session_id: str
 
 
 class SessionResponse(BaseModel):

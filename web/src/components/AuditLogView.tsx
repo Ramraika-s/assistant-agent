@@ -1,5 +1,11 @@
 import { Fragment, useMemo, useState } from "react";
 
+import {
+  formatAuditCsv,
+  formatAuditJson,
+  makeAuditExportFilename,
+  triggerFileDownload,
+} from "../lib/exportAudit";
 import type { AuditEventResponse } from "../types";
 import { PolicyBadge } from "./PolicyBadge";
 
@@ -43,6 +49,8 @@ export function AuditLogView({ events, onRefresh }: AuditLogViewProps) {
     <main className="audit-main">
       <div className="audit-toolbar">
         <input
+          id="audit-search-input"
+          name="audit_search"
           type="search"
           className="text-input"
           placeholder="Search tool name, arguments, output..."
@@ -52,6 +60,8 @@ export function AuditLogView({ events, onRefresh }: AuditLogViewProps) {
         />
 
         <select
+          id="audit-tier-filter"
+          name="audit_tier"
           className="select-input select-compact"
           aria-label="Filter by policy tier"
           value={tierFilter}
@@ -64,6 +74,8 @@ export function AuditLogView({ events, onRefresh }: AuditLogViewProps) {
         </select>
 
         <select
+          id="audit-decision-filter"
+          name="audit_decision"
           className="select-input select-compact"
           aria-label="Filter by decision"
           value={decisionFilter}
@@ -79,6 +91,35 @@ export function AuditLogView({ events, onRefresh }: AuditLogViewProps) {
         <button type="button" className="btn-ghost" onClick={onRefresh}>
           Reload
         </button>
+
+        <div className="audit-export-group">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() =>
+              triggerFileDownload(
+                formatAuditJson(filtered),
+                makeAuditExportFilename("json"),
+                "application/json",
+              )
+            }
+          >
+            Export JSON
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() =>
+              triggerFileDownload(
+                formatAuditCsv(filtered),
+                makeAuditExportFilename("csv"),
+                "text/csv;charset=utf-8",
+              )
+            }
+          >
+            Export CSV
+          </button>
+        </div>
       </div>
 
       <div className="audit-table-wrap">

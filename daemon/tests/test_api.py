@@ -398,3 +398,95 @@ def test_post_vision_inspect_endpoint_tiers_and_503(tmp_path: Path) -> None:
             json={"path": "runtime/screenshots/ok.png"},
         )
         assert resp_503.status_code == 503
+
+
+def test_session_rename_delete_preserves_audit_log_and_favicon(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "sess_crud.db")
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="c1",
+                        name="fedora_sys__disk_usage",
+                        arguments_raw='{"path": "/"}',
+                    ),
+                ),
+                model="fast",
+                usage={},
+            ),
+            LLMResponse(
+                content="Disk ok.",
+                reasoning_content=None,
+                tool_calls=(),
+                model="fast",
+                usage={},
+            ),
+            LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="c2",
+                        name="dev_ops__git_commit",
+                        arguments_raw='{"repo_path": "/tmp/r", "message": "x"}',
+                    ),
+                ),
+                model="primary",
+                usage={},
+            ),
+        ]
+    )
+    app = create_app(
+        config=cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        mcp_hub=StubMCPHub(),  # type: ignore[arg-type]
+        api_token=TEST_API_TOKEN,
+    )
+
+    with TestClient(app, headers=AUTH_HEADERS) as client:
+        assert client.get("/favicon.ico").status_code == 204
+
+        created = client.post(
+            "/sessions",
+            json={"title": "Original Title", "model_profile": "fast"},
+        )
+        sid = created.json()["id"]
+
+        # Rename validation & happy path
+        assert client.patch(f"/sessions/{sid}", json={"title": ""}).status_code == 422
+        assert client.patch(f"/sessions/{sid}", json={"title": "   "}).status_code == 422
+        assert client.patch(f"/sessions/{sid}", json={"title": "x" * 121}).status_code == 422
+        assert client.patch("/sessions/missing", json={"title": "Nope"}).status_code == 404
+
+        renamed = client.patch(f"/sessions/{sid}", json={"title": "  Renamed Session  "})
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "Renamed Session"
+
+        # Generate audit rows + a pending approval on the session
+        assert client.post(f"/sessions/{sid}/chat", json={"content": "disk"}).status_code == 200
+        chat2 = client.post(
+            f"/sessions/{sid}/chat", json={"content": "commit", "model_profile": "primary"}
+        )
+        assert chat2.status_code == 200
+        assert chat2.json()["status"] == "awaiting_approval"
+        assert len(client.get("/approvals?status=pending").json()) == 1
+
+        audits_before = client.get("/audit").json()
+        audit_ids_before = [a["id"] for a in audits_before]
+        assert len(audit_ids_before) == 2
+
+        # Delete session: removes session, messages, and pending approval; preserves audit_log!
+        deleted = client.delete(f"/sessions/{sid}")
+        assert deleted.status_code == 200
+        assert deleted.json() == {"deleted": True, "session_id": sid}
+
+        assert client.get(f"/sessions/{sid}/messages").status_code == 404
+        assert client.delete(f"/sessions/{sid}").status_code == 404
+        assert client.get("/approvals?status=pending").json() == []
+
+        audits_after = client.get("/audit").json()
+        assert [a["id"] for a in audits_after] == audit_ids_before
+        assert all(a["session_id"] is None for a in audits_after)

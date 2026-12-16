@@ -4,6 +4,7 @@ import type {
   ChatRequest,
   ChatResponse,
   CreateSessionRequest,
+  DeleteSessionResponse,
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
@@ -11,6 +12,7 @@ import type {
   ResolveApprovalResponse,
   SessionResponse,
   SessionWsEvent,
+  VisionInspectResponse,
 } from "../types";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -149,6 +151,33 @@ export class DaemonApiClient {
     return this.requestJson<SessionResponse>("/sessions", {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  }
+
+  renameSession(sessionId: string, title: string): Promise<SessionResponse> {
+    return this.requestJson<SessionResponse>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+  }
+
+  deleteSession(sessionId: string): Promise<DeleteSessionResponse> {
+    return this.requestJson<DeleteSessionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  inspectVision(path: string, prompt?: string): Promise<VisionInspectResponse> {
+    const cleanPrompt = prompt?.trim();
+    return this.requestJson<VisionInspectResponse>("/vision/inspect", {
+      method: "POST",
+      body: JSON.stringify({
+        path,
+        ...(cleanPrompt ? { prompt: cleanPrompt } : {}),
+      }),
     });
   }
 

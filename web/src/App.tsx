@@ -86,6 +86,7 @@ export function App({ client: injectedClient }: AppProps) {
 
   useEffect(() => {
     if (!activeSessionId) {
+      setMessages([]);
       return;
     }
     void loadSessionMessages(activeSessionId);
@@ -154,6 +155,42 @@ export function App({ client: injectedClient }: AppProps) {
     } finally {
       setCreatingSession(false);
     }
+  };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    setDiagnosticError(null);
+    try {
+      const updated = await client.renameSession(sessionId, title);
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    setDiagnosticError(null);
+    try {
+      await client.deleteSession(sessionId);
+      const remaining = sessions.filter((s) => s.id !== sessionId);
+      setSessions(remaining);
+      setPendingApprovals((prev) => prev.filter((a) => a.session_id !== sessionId));
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(remaining[0]?.id ?? null);
+        setMessages([]);
+        setToolEvents([]);
+      }
+      void refreshGlobals();
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
+  const handleInspectVision = async (path: string, prompt?: string) => {
+    const resp = await client.inspectVision(path, prompt);
+    void refreshGlobals();
+    return resp;
   };
 
   const handleSendMessage = async (content: string) => {
@@ -261,6 +298,8 @@ export function App({ client: injectedClient }: AppProps) {
             setToolEvents([]);
           }}
           onCreateSession={() => void handleCreateSession()}
+          onRenameSession={handleRenameSession}
+          onDeleteSession={handleDeleteSession}
           creatingSession={creatingSession}
         />
 
@@ -277,6 +316,7 @@ export function App({ client: injectedClient }: AppProps) {
             diagnosticError={diagnosticError}
             onSendMessage={handleSendMessage}
             onResolveApproval={handleResolveApproval}
+            onInspectVision={handleInspectVision}
           />
         ) : (
           <AuditLogView

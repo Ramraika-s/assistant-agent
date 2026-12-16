@@ -283,6 +283,46 @@ class Database:
         ).fetchall()
         return [self._row_to_session(row) for row in rows]
 
+    def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
+        """Update a session's title and updated_at timestamp, or return None if missing."""
+        now = _utc_now_iso()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE sessions
+                SET title = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (title, now, session_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT id, title, model_profile, created_at, updated_at
+                FROM sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        return self._row_to_session(row) if row is not None else None
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete a session, its messages, and pending approvals while keeping audit_log."""
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if existing is None:
+                return False
+            self._conn.execute(
+                "DELETE FROM approvals WHERE session_id = ? AND status = ?",
+                (session_id, ApprovalStatus.PENDING.value),
+            )
+            self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        return True
+
     def add_message(
         self,
         session_id: str,

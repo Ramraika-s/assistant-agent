@@ -190,4 +190,82 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("supports renameSession, deleteSession, and inspectVision with Bearer auth", async () => {
+    const requests: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      requests.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      if (String(input).endsWith("/vision/inspect")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              status: "completed",
+              policy_tier: "tier_0_read_only",
+              decision: "auto_allow",
+              path: "runtime/screenshots/shot.png",
+              mime_type: "image/png",
+              size_bytes: 128,
+              model_profile: "vision",
+              analysis: "Solid blue image.",
+              usage: {},
+              message: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "s-1",
+            title: "Renamed",
+            model_profile: "fast",
+            created_at: "2026-12-16T00:00:00Z",
+            updated_at: "2026-12-16T00:01:00Z",
+            deleted: true,
+            session_id: "s-1",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "api-tok");
+    const renamed = await client.renameSession("s-1", "Renamed");
+    expect(renamed.title).toBe("Renamed");
+
+    const deleted = await client.deleteSession("s-1");
+    expect(deleted.deleted).toBe(true);
+
+    const vision = await client.inspectVision("runtime/screenshots/shot.png", "What color?");
+    expect(vision.analysis).toBe("Solid blue image.");
+
+    expect(requests).toEqual([
+      {
+        url: "http://127.0.0.1:8787/sessions/s-1",
+        method: "PATCH",
+        auth: "Bearer api-tok",
+        body: JSON.stringify({ title: "Renamed" }),
+      },
+      {
+        url: "http://127.0.0.1:8787/sessions/s-1",
+        method: "DELETE",
+        auth: "Bearer api-tok",
+        body: "",
+      },
+      {
+        url: "http://127.0.0.1:8787/vision/inspect",
+        method: "POST",
+        auth: "Bearer api-tok",
+        body: JSON.stringify({ path: "runtime/screenshots/shot.png", prompt: "What color?" }),
+      },
+    ]);
+  });
 });

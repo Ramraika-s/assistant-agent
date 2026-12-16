@@ -49,9 +49,11 @@ from .schemas import (
     ChatRequest,
     ChatResponse,
     CreateSessionRequest,
+    DeleteSessionResponse,
     HealthResponse,
     MessageResponse,
     ModelProfileSummary,
+    RenameSessionRequest,
     ResolveApprovalRequest,
     ResolveApprovalResponse,
     SessionResponse,
@@ -292,6 +294,36 @@ def create_app(
             )
             for s in st.db.list_sessions(limit=limit)
         ]
+
+    @app.patch(
+        "/sessions/{session_id}",
+        response_model=SessionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def rename_session(session_id: str, req: RenameSessionRequest) -> SessionResponse:
+        st = _state()
+        updated = st.db.rename_session(session_id, req.title)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        return SessionResponse(
+            id=updated.id,
+            title=updated.title,
+            model_profile=updated.model_profile,
+            created_at=updated.created_at,
+            updated_at=updated.updated_at,
+        )
+
+    @app.delete(
+        "/sessions/{session_id}",
+        response_model=DeleteSessionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_session(session_id: str) -> DeleteSessionResponse:
+        st = _state()
+        deleted = st.db.delete_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        return DeleteSessionResponse(deleted=True, session_id=session_id)
 
     @app.get(
         "/sessions/{session_id}/messages",
@@ -608,6 +640,10 @@ def create_app(
                     )
         except WebSocketDisconnect:
             return
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     resolved_static_dir = static_dir if static_dir is not None else resolved_root / "web" / "dist"
     index_file = resolved_static_dir / "index.html"

@@ -5,9 +5,11 @@ import type {
   MessageResponse,
   ModelProfileSummary,
   ToolEventResponse,
+  VisionInspectResponse,
 } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
 import { PolicyBadge } from "./PolicyBadge";
+import { VisionInspectPanel } from "./VisionInspectPanel";
 
 interface ConsoleViewProps {
   activeSessionId: string | null;
@@ -21,6 +23,7 @@ interface ConsoleViewProps {
   diagnosticError: string | null;
   onSendMessage: (content: string) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
+  onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
 }
 
 export function ConsoleView({
@@ -35,8 +38,10 @@ export function ConsoleView({
   diagnosticError,
   onSendMessage,
   onResolveApproval,
+  onInspectVision,
 }: ConsoleViewProps) {
   const [draft, setDraft] = useState("");
+  const [visionOpen, setVisionOpen] = useState(false);
 
   const submitDraft = async () => {
     const trimmed = draft.trim();
@@ -146,6 +151,14 @@ export function ConsoleView({
         ))}
       </div>
 
+      {visionOpen && (
+        <VisionInspectPanel
+          onInspectVision={onInspectVision}
+          onPrefillComposer={(text) => setDraft(text)}
+          onClose={() => setVisionOpen(false)}
+        />
+      )}
+
       <form
         className="composer"
         onSubmit={(e) => {
@@ -153,7 +166,12 @@ export function ConsoleView({
           void submitDraft();
         }}
       >
+        <label className="sr-only" htmlFor="chat-composer-input">
+          Message
+        </label>
         <textarea
+          id="chat-composer-input"
+          name="chat_message"
           className="composer-input"
           rows={2}
           placeholder="Ask about systemd, journald, dnf5, disk usage, git, or rootless Podman... (Enter to send, Shift+Enter for newline)"
@@ -169,6 +187,7 @@ export function ConsoleView({
             </label>
             <select
               id="composer-profile-select"
+              name="composer_model_profile"
               className="select-input select-compact"
               value={selectedProfile}
               onChange={(e) => onSelectProfile(e.target.value)}
@@ -184,6 +203,14 @@ export function ConsoleView({
                 ))
               )}
             </select>
+            <button
+              type="button"
+              className={visionOpen ? "btn-ghost btn-xs active-toggle" : "btn-ghost btn-xs"}
+              aria-expanded={visionOpen}
+              onClick={() => setVisionOpen((prev) => !prev)}
+            >
+              Inspect Image
+            </button>
             {sending && <span className="streaming-note">Running local turn...</span>}
           </div>
           <button type="submit" className="btn-primary" disabled={sending || !draft.trim()}>

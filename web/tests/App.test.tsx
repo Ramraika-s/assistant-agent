@@ -337,4 +337,147 @@ describe("Operator Console App", () => {
     expect(screen.getByText("fedora_sys.disk_usage")).toBeInTheDocument();
     expect(screen.queryByText("dev_ops.git_commit")).not.toBeInTheDocument();
   });
+
+  it("supports inline session rename, 2-step delete, Vision panel, and unique form id/name attributes", async () => {
+    const user = userEvent.setup();
+    let sessions: SessionResponse[] = [
+      {
+        id: "s-1",
+        title: "First Session",
+        model_profile: "fast",
+        created_at: "2026-12-16T04:00:00Z",
+        updated_at: "2026-12-16T04:00:00Z",
+      },
+      {
+        id: "s-2",
+        title: "Second Session",
+        model_profile: "primary",
+        created_at: "2026-12-16T04:01:00Z",
+        updated_at: "2026-12-16T04:01:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/sessions/s-1") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as { title: string };
+        sessions = sessions.map((s) => (s.id === "s-1" ? { ...s, title: body.title } : s));
+        return jsonResponse(sessions[0]);
+      }
+      if (url.endsWith("/sessions/s-1") && method === "DELETE") {
+        sessions = sessions.filter((s) => s.id !== "s-1");
+        return jsonResponse({ deleted: true, session_id: "s-1" });
+      }
+      if (url.includes("/messages")) return jsonResponse([]);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      if (url.endsWith("/vision/inspect") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { path: string };
+        if (body.path === "/etc/shadow") {
+          return jsonResponse({ detail: "Hard-denied path" }, 403);
+        }
+        if (body.path.includes("Desktop")) {
+          return jsonResponse({
+            ok: true,
+            status: "approval_required",
+            policy_tier: "tier_1_local_write",
+            decision: "require_approval",
+            path: body.path,
+            mime_type: "image/png",
+            size_bytes: 512,
+            model_profile: null,
+            analysis: null,
+            usage: {},
+            message: "Elevated path requires approval.",
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          status: "completed",
+          policy_tier: "tier_0_read_only",
+          decision: "auto_allow",
+          path: body.path,
+          mime_type: "image/png",
+          size_bytes: 256,
+          model_profile: "vision",
+          analysis: "Blue test rectangle.",
+          usage: {},
+          message: null,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    const { container } = render(<App client={client} />);
+
+    await user.click(await screen.findByText("First Session"));
+
+    // Rename inline + Escape cancel first
+    await user.click(screen.getByRole("button", { name: "Rename First Session" }));
+    const renameInput = screen.getByLabelText("Rename session First Session");
+    expect(renameInput).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Rename session First Session")).not.toBeInTheDocument();
+
+    // Open Vision panel and check form id/name uniqueness while rename input is also open
+    await user.click(screen.getByRole("button", { name: "Inspect Image" }));
+    await user.click(screen.getByRole("button", { name: "Rename First Session" }));
+
+    const controls = Array.from(container.querySelectorAll("input, select, textarea"));
+    const ids = controls.map((el) => el.getAttribute("id"));
+    expect(controls.length).toBeGreaterThanOrEqual(5);
+    for (const el of controls) {
+      expect(el.getAttribute("id")).toBeTruthy();
+      expect(el.getAttribute("name")).toBeTruthy();
+    }
+    expect(new Set(ids).size).toBe(ids.length);
+
+    // Save renamed title
+    await user.clear(screen.getByLabelText("Rename session First Session"));
+    await user.type(screen.getByLabelText("Rename session First Session"), "Renamed One{Enter}");
+    expect(await screen.findByText("Renamed One")).toBeInTheDocument();
+
+    // 2-step delete active session -> switches cleanly to Second Session
+    await user.click(screen.getByRole("button", { name: "Delete Renamed One" }));
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Renamed One")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Second Session")).toBeInTheDocument();
+
+    // Vision panel: completed, approval_required, 403, and Capture & Inspect Screen prefill
+    await user.type(screen.getByLabelText("Local Image Path"), "runtime/screenshots/shot.png");
+    await user.click(screen.getByRole("button", { name: "Run Local Vision" }));
+    expect(await screen.findByText("Blue test rectangle.")).toBeInTheDocument();
+
+    await user.clear(screen.getByLabelText("Local Image Path"));
+    await user.type(screen.getByLabelText("Local Image Path"), "~/Desktop/pic.png");
+    await user.click(screen.getByRole("button", { name: "Run Local Vision" }));
+    expect(await screen.findByText(/Approval Required/i)).toBeInTheDocument();
+
+    await user.clear(screen.getByLabelText("Local Image Path"));
+    await user.type(screen.getByLabelText("Local Image Path"), "/etc/shadow");
+    await user.click(screen.getByRole("button", { name: "Run Local Vision" }));
+    expect(await screen.findByText(/Policy denied \(HTTP 403\)/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Capture & Inspect Screen/i }));
+    expect(screen.getByPlaceholderText(/Ask about systemd/i)).toHaveValue(
+      "Take an active window screenshot and inspect it with the local vision model.",
+    );
+
+    // Audit Log form controls also have unique id & name
+    await user.click(screen.getByRole("tab", { name: "Audit Log" }));
+    const auditControls = Array.from(container.querySelectorAll("input, select, textarea"));
+    const auditIds = auditControls.map((el) => el.getAttribute("id"));
+    for (const el of auditControls) {
+      expect(el.getAttribute("id")).toBeTruthy();
+      expect(el.getAttribute("name")).toBeTruthy();
+    }
+    expect(new Set(auditIds).size).toBe(auditIds.length);
+  });
 });

@@ -97,9 +97,14 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         # Public probes remain accessible without auth.
         assert client.get("/health").status_code == 200
         assert client.get("/models").status_code == 200
+        fav = client.get("/favicon.ico")
+        assert fav.status_code == 204
+        assert fav.headers["x-content-type-options"] == "nosniff"
 
         # Unauthenticated protected endpoints return 401.
         assert client.post("/sessions", json={"title": "unauth"}).status_code == 401
+        assert client.patch("/sessions/s1", json={"title": "unauth"}).status_code == 401
+        assert client.delete("/sessions/s1").status_code == 401
         assert client.get("/sessions").status_code == 401
         assert client.get("/approvals").status_code == 401
         assert client.get("/audit").status_code == 401

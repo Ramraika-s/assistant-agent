@@ -28,6 +28,15 @@ export interface CreateSessionRequest {
   model_profile?: string | null;
 }
 
+export interface RenameSessionRequest {
+  title: string;
+}
+
+export interface DeleteSessionResponse {
+  deleted: boolean;
+  session_id: string;
+}
+
 export interface SessionResponse {
   id: string;
   title: string;
@@ -110,6 +119,26 @@ export interface AuditEventResponse {
   error_text: string | null;
   duration_ms: number | null;
   created_at: string;
+}
+
+export interface VisionInspectRequest {
+  path: string;
+  prompt?: string | null;
+  dry_run?: boolean;
+}
+
+export interface VisionInspectResponse {
+  ok: boolean;
+  status: "completed" | "approval_required" | "preview";
+  policy_tier: string;
+  decision: string;
+  path: string;
+  mime_type: string;
+  size_bytes: number;
+  model_profile: string | null;
+  analysis: string | null;
+  usage: Record<string, unknown>;
+  message: string | null;
 }
 
 export type SessionWsEvent =

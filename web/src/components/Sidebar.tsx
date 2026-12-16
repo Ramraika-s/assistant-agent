@@ -1,3 +1,5 @@
+import { useState, type KeyboardEvent } from "react";
+
 import type { ModelProfileSummary, SessionResponse } from "../types";
 
 interface SidebarProps {
@@ -8,6 +10,8 @@ interface SidebarProps {
   onSelectProfile: (profile: string) => void;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
+  onRenameSession: (sessionId: string, title: string) => Promise<void>;
+  onDeleteSession: (sessionId: string) => Promise<void>;
   creatingSession: boolean;
 }
 
@@ -19,8 +23,64 @@ export function Sidebar({
   onSelectProfile,
   onSelectSession,
   onCreateSession,
+  onRenameSession,
+  onDeleteSession,
   creatingSession,
 }: SidebarProps) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [busySessionId, setBusySessionId] = useState<string | null>(null);
+
+  const startRename = (session: SessionResponse) => {
+    setConfirmDeleteId(null);
+    setEditingId(session.id);
+    setEditTitle(session.title);
+  };
+
+  const cancelRename = () => {
+    setEditingId(null);
+    setEditTitle("");
+  };
+
+  const submitRename = async (sessionId: string) => {
+    const trimmed = editTitle.trim();
+    if (!trimmed || busySessionId) {
+      return;
+    }
+    setBusySessionId(sessionId);
+    try {
+      await onRenameSession(sessionId, trimmed);
+      setEditingId(null);
+      setEditTitle("");
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
+  const handleRenameKeyDown = (event: KeyboardEvent<HTMLInputElement>, sessionId: string) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelRename();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      void submitRename(sessionId);
+    }
+  };
+
+  const confirmDelete = async (sessionId: string) => {
+    if (busySessionId) {
+      return;
+    }
+    setBusySessionId(sessionId);
+    try {
+      await onDeleteSession(sessionId);
+      setConfirmDeleteId(null);
+    } finally {
+      setBusySessionId(null);
+    }
+  };
+
   return (
     <aside className="sidebar">
       <div className="sidebar-section">
@@ -40,6 +100,7 @@ export function Sidebar({
         </label>
         <select
           id="sidebar-model-select"
+          name="sidebar_model_profile"
           className="select-input"
           value={selectedProfile}
           onChange={(e) => onSelectProfile(e.target.value)}
@@ -63,20 +124,121 @@ export function Sidebar({
           <p className="muted-note">No sessions yet.</p>
         ) : (
           <ul className="session-list">
-            {sessions.map((session) => (
-              <li key={session.id}>
-                <button
-                  type="button"
+            {sessions.map((session) => {
+              const isEditing = editingId === session.id;
+              const isConfirmingDelete = confirmDeleteId === session.id;
+              const isBusy = busySessionId === session.id;
+
+              return (
+                <li
+                  key={session.id}
                   className={
-                    session.id === activeSessionId ? "session-item active" : "session-item"
+                    session.id === activeSessionId ? "session-row active" : "session-row"
                   }
-                  onClick={() => onSelectSession(session.id)}
                 >
-                  <span className="session-title">{session.title}</span>
-                  <span className="session-meta">{session.model_profile}</span>
-                </button>
-              </li>
-            ))}
+                  {isEditing ? (
+                    <form
+                      className="session-rename-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void submitRename(session.id);
+                      }}
+                    >
+                      <label
+                        className="sr-only"
+                        htmlFor={`session-rename-input-${session.id}`}
+                      >
+                        Rename session {session.title}
+                      </label>
+                      <input
+                        id={`session-rename-input-${session.id}`}
+                        name="session_title"
+                        type="text"
+                        className="session-rename-input"
+                        maxLength={120}
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        onKeyDown={(e) => handleRenameKeyDown(e, session.id)}
+                        disabled={isBusy}
+                        autoFocus
+                      />
+                      <div className="session-inline-actions">
+                        <button
+                          type="submit"
+                          className="btn-ghost btn-xs"
+                          disabled={isBusy || !editTitle.trim()}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={cancelRename}
+                          disabled={isBusy}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="session-item"
+                        onClick={() => onSelectSession(session.id)}
+                      >
+                        <span className="session-title">{session.title}</span>
+                        <span className="session-meta">{session.model_profile}</span>
+                      </button>
+
+                      {isConfirmingDelete ? (
+                        <div className="session-confirm-row">
+                          <span className="session-confirm-label">Delete?</span>
+                          <button
+                            type="button"
+                            className="btn-deny btn-xs"
+                            disabled={isBusy}
+                            onClick={() => void confirmDelete(session.id)}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="session-actions">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            aria-label={`Rename ${session.title}`}
+                            onClick={() => startRename(session)}
+                          >
+                            Rename
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            aria-label={`Delete ${session.title}`}
+                            onClick={() => {
+                              setEditingId(null);
+                              setConfirmDeleteId(session.id);
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
