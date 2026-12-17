@@ -1043,3 +1043,70 @@ class DeleteGoogleAccountResponse(BaseModel):
     account_id: str
     revoked: bool
     connected: bool
+
+
+class GitHubAccountResponse(BaseModel):
+    id: str
+    name: str
+    username: str
+    display_name: str | None = None
+    token_type: Literal["pat_fine_grained", "pat_classic", "gh_cli", "oauth", "unknown"]
+    scopes: list[str] = Field(default_factory=list)
+    is_default: bool
+    enabled: bool
+    allow_writes: bool
+    health: Literal["active", "needs_reauth", "error"]
+    last_error: str | None = None
+    last_checked_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class GitHubMcpStatusResponse(BaseModel):
+    connected: bool
+    tool_count: int
+    gh_cli_available: bool
+    accounts: list[GitHubAccountResponse] = Field(default_factory=list)
+
+
+class CreateGitHubAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    name: str = Field(default="", max_length=64)
+    token: str = Field(min_length=1, max_length=512)
+
+
+class ImportGitHubGhAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    name: str = Field(default="", max_length=64)
+
+
+class UpdateGitHubAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    is_default: bool | None = None
+    enabled: bool | None = None
+    allow_writes: bool | None = None
+
+
+class SwapGitHubTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str | None = Field(default=None, max_length=512)
+    from_gh: bool = False
+
+
+class TestGitHubAccountResponse(BaseModel):
+    ok: bool
+    message: str
+    account: GitHubAccountResponse
+
+
+class DeleteGitHubAccountResponse(BaseModel):
+    deleted: bool
+    account_id: str
+    connected: bool

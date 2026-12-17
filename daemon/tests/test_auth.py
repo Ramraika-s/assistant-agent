@@ -248,6 +248,33 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         )
         assert client.post("/mcps/google/accounts/personal/test").status_code == 401
         assert client.delete("/mcps/google/accounts/personal").status_code == 401
+        assert client.get("/mcps/github").status_code == 401
+        assert (
+            client.post(
+                "/mcps/github/accounts",
+                json={"id": "personal", "name": "Personal", "token": "ghp_dummy123456"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/mcps/github/accounts/import-gh",
+                json={"id": "personal", "name": "Personal"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.patch("/mcps/github/accounts/personal", json={"name": "Work"}).status_code == 401
+        )
+        assert (
+            client.post(
+                "/mcps/github/accounts/personal/token",
+                json={"token": "ghp_rotated123456"},
+            ).status_code
+            == 401
+        )
+        assert client.post("/mcps/github/accounts/personal/test").status_code == 401
+        assert client.delete("/mcps/github/accounts/personal").status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

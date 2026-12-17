@@ -562,7 +562,13 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         requires_dry_run=True,
         tool_supports_dry_run=True,
     ),
-    # Phase 9: GitHub (Opt-in — Tier 0 Read-Only; Tier 3 External Write defined below)
+    # Phase 9 / 10: GitHub (Opt-in — Tier 0 Read-Only; Tier 3 External Write defined below)
+    ToolPolicyRule(
+        tool_name="github.list_accounts",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List enabled GitHub accounts (metadata only, zero secrets).",
+        requires_dry_run=False,
+    ),
     ToolPolicyRule(
         tool_name="github.list_repos",
         tier=PolicyTier.TIER_0_READ_ONLY,

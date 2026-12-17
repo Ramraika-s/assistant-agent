@@ -383,6 +383,16 @@ def _redact_audit_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
     return value
 
 
+_GITHUB_WRITE_TOOLS = frozenset(
+    {
+        "github.create_issue",
+        "github.create_comment",
+        "github.create_pr",
+        "github.merge_pr",
+    }
+)
+
+
 def _google_service_for_tool(canonical_name: str) -> str | None:
     if not canonical_name.startswith("google."):
         return None
@@ -514,6 +524,12 @@ class AgentOrchestrator:
             return raw.resolve(strict=False)
         return (self.policy._repo_root / raw).resolve(strict=False)
 
+    def _github_credentials_dir(self) -> Path:
+        raw = Path(self.config.github_credentials_dir)
+        if raw.is_absolute():
+            return raw.resolve(strict=False)
+        return (self.policy._repo_root / raw).resolve(strict=False)
+
     def _precheck_google_write_account(
         self,
         canonical_name: str,
@@ -552,6 +568,57 @@ class AgentOrchestrator:
         resolved_label = acct.display_label()
         bound_args = {**args, "account": resolved_label}
         return bound_args, resolved_label, None
+
+    def _precheck_github_write_account(
+        self,
+        canonical_name: str,
+        args: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None, str | None]:
+        """Pre-validate multi-account GitHub external write before approval creation/execution.
+
+        Returns (bound_args, resolved_display_label, denial_reason).
+        """
+        if canonical_name not in _GITHUB_WRITE_TOOLS:
+            return args, None, None
+        creds_dir = self._github_credentials_dir()
+        repo_root_str = str(self.policy._repo_root)
+        if repo_root_str not in sys.path:
+            sys.path.insert(0, repo_root_str)
+        from mcp_servers.github_mcp.accounts import (
+            GitHubAccountError,
+            accounts_registry_path,
+            resolve_account,
+        )
+
+        if not accounts_registry_path(creds_dir).is_file():
+            return args, None, None
+
+        try:
+            acct = resolve_account(
+                creds_dir,
+                account_selector=str(args.get("account") or ""),
+                is_write=True,
+            )
+        except GitHubAccountError as exc:
+            return args, None, str(exc)
+
+        resolved_label = acct.display_label()
+        bound_args = {**args, "account": resolved_label}
+        return bound_args, resolved_label, None
+
+    def _precheck_external_write_account(
+        self,
+        canonical_name: str,
+        args: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None, str | None, str | None]:
+        """Dispatch multi-account write pre-checks for Google Workspace and GitHub."""
+        if canonical_name.startswith("google."):
+            bound, label, err = self._precheck_google_write_account(canonical_name, args)
+            return bound, label, err, "Google"
+        if canonical_name in _GITHUB_WRITE_TOOLS:
+            bound, label, err = self._precheck_github_write_account(canonical_name, args)
+            return bound, label, err, "GitHub"
+        return args, None, None, None
 
     def _evaluate_policy(self, canonical_name: str, args: dict[str, Any]) -> PolicyEvaluation:
         if not getattr(self.policy, "_has_custom_external_send_provider", False):
@@ -1882,12 +1949,12 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
-                # Pre-check Google account write/pause/service guards BEFORE creating approval
-                bound_args, resolved_google_account, google_guard_err = (
-                    self._precheck_google_write_account(canonical_name, args)
+                # Pre-check Google/GitHub account write guards BEFORE creating approval
+                bound_args, resolved_external_account, account_guard_err, _ = (
+                    self._precheck_external_write_account(canonical_name, args)
                 )
-                if google_guard_err is not None:
-                    safe_reason = redact_secrets(google_guard_err, extra_secrets=extra_secrets)
+                if account_guard_err is not None:
+                    safe_reason = redact_secrets(account_guard_err, extra_secrets=extra_secrets)
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
@@ -1956,9 +2023,9 @@ class AgentOrchestrator:
                         canonical_name,
                         bound_args,
                         extra_secrets=extra_secrets,
-                        resolved_account=resolved_google_account,
+                        resolved_account=resolved_external_account,
                     )
-                    if (is_tier3 or resolved_google_account is not None)
+                    if (is_tier3 or resolved_external_account is not None)
                     else None
                 )
                 if evaluation.tool_supports_dry_run:
@@ -2328,15 +2395,20 @@ class AgentOrchestrator:
             self.db.update_audit_result(existing.audit_id, error_text=evaluation.reason)
             raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
 
-        _, _, google_guard_err = self._precheck_google_write_account(existing.tool_name, args)
-        if google_guard_err is not None:
+        _, _, account_guard_err, guard_provider = self._precheck_external_write_account(
+            existing.tool_name, args
+        )
+        if account_guard_err is not None:
             resolved = self.db.resolve_approval(
                 approval_id,
                 ApprovalStatus.DENIED,
                 resolved_by="policy",
             )
-            self.db.update_audit_result(existing.audit_id, error_text=google_guard_err)
-            raise ValueError(f"Google account guard denied approved execution: {google_guard_err}")
+            self.db.update_audit_result(existing.audit_id, error_text=account_guard_err)
+            raise ValueError(
+                f"{guard_provider or 'External'} account guard denied approved execution: "
+                f"{account_guard_err}"
+            )
 
         # Atomically claim single-use consumption BEFORE tool execution.
         if not self.db.mark_approval_consumed(approval_id):

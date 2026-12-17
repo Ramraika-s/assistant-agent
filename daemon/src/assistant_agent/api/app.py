@@ -64,6 +64,15 @@ from assistant_agent.mcp.custom_registry import (
     CustomMcpServerRecord,
     CustomMcpValidationError,
 )
+from assistant_agent.mcp.github_auth import (
+    GitHubAccountAlreadyExistsError,
+    GitHubAccountManager,
+    GitHubAuthNotFoundError,
+    GitHubAuthValidationError,
+    GitHubCliUnavailableError,
+    GitHubTokenVerificationError,
+    gh_cli_available,
+)
 from assistant_agent.mcp.google_oauth import (
     GoogleOAuthConfigError,
     GoogleOAuthManager,
@@ -71,9 +80,12 @@ from assistant_agent.mcp.google_oauth import (
     GoogleOAuthValidationError,
 )
 from assistant_agent.mcp.hub import (
+    build_github_server_spec,
     build_google_server_spec,
     custom_server_record_to_spec,
+    has_enabled_github_accounts,
     has_enabled_google_accounts,
+    resolve_github_credentials_dir,
     resolve_google_credentials_dir,
 )
 from assistant_agent.memory import (
@@ -160,6 +172,7 @@ from .schemas import (
     CreateBackupRequest,
     CreateBackupResponse,
     CreateCustomMcpRequest,
+    CreateGitHubAccountRequest,
     CreateMemoryRequest,
     CreateSessionRequest,
     CreateSkillRequest,
@@ -175,6 +188,7 @@ from .schemas import (
     DeleteActivityEntryResponse,
     DeleteBackupResponse,
     DeleteCustomMcpResponse,
+    DeleteGitHubAccountResponse,
     DeleteGoogleAccountResponse,
     DeleteGoogleClientSecretResponse,
     DeleteMemoryResponse,
@@ -184,10 +198,13 @@ from .schemas import (
     DeleteWorkspaceRepoResponse,
     DetachSessionRepoResponse,
     ExternalSendSecurityResponse,
+    GitHubAccountResponse,
+    GitHubMcpStatusResponse,
     GoogleAccountResponse,
     GoogleMcpStatusResponse,
     GoogleOAuthStatusResponse,
     HealthResponse,
+    ImportGitHubGhAccountRequest,
     MemoryItemResponse,
     MemoryListResponse,
     MessageResponse,
@@ -216,15 +233,18 @@ from .schemas import (
     StartGoogleOAuthRequest,
     StartGoogleOAuthResponse,
     SummarizeSessionResponse,
+    SwapGitHubTokenRequest,
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
+    TestGitHubAccountResponse,
     TestGoogleAccountResponse,
     ToggleExternalSendRequest,
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
     UpdateCustomMcpRequest,
+    UpdateGitHubAccountRequest,
     UpdateGoogleAccountRequest,
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
@@ -259,10 +279,12 @@ class AppState:
     connector_registry: ConnectorRegistry
     custom_mcp_registry: CustomMcpRegistry
     google_oauth: GoogleOAuthManager
+    github_auth: GitHubAccountManager
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
     sync_google_mcp: Callable[[], Awaitable[None]] | None = None
+    sync_github_mcp: Callable[[], Awaitable[None]] | None = None
 
 
 def _display_repo_rel_path(path: Path, repo_root: Path) -> str:
@@ -325,6 +347,22 @@ def _to_google_account_response(acct: Any) -> GoogleAccountResponse:
     return GoogleAccountResponse(**acct.to_public_dict())
 
 
+def _load_github_accounts_safe(github_dir: Path, repo_root: Path) -> list[Any]:
+    repo_str = str(repo_root)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    from mcp_servers.github_mcp.accounts import GitHubAccountError, load_accounts
+
+    try:
+        return load_accounts(github_dir)
+    except GitHubAccountError:
+        return []
+
+
+def _to_github_account_response(acct: Any) -> GitHubAccountResponse:
+    return GitHubAccountResponse(**acct.to_public_dict())
+
+
 def _build_builtin_external_statuses(
     cfg: DaemonConfig,
     repo_root: Path,
@@ -344,11 +382,18 @@ def _build_builtin_external_statuses(
         repo_root,
     )
 
-    raw_github_dir = Path(cfg.github_credentials_dir)
-    github_dir = (
-        raw_github_dir if raw_github_dir.is_absolute() else (repo_root / raw_github_dir)
-    ).resolve(strict=False)
+    github_dir = resolve_github_credentials_dir(repo_root, cfg.github_credentials_dir)
+    github_accounts_file = github_dir / "github_accounts.json"
     github_token = github_dir / "github_token"
+    github_accounts = (
+        _load_github_accounts_safe(github_dir, repo_root) if github_accounts_file.is_file() else []
+    )
+    github_account_count = len(github_accounts)
+    github_configured = github_account_count > 0 or github_token.is_file()
+    github_creds_display = _display_repo_rel_path(
+        github_accounts_file if github_accounts_file.is_file() else github_token,
+        repo_root,
+    )
 
     return [
         BuiltinExternalMcpStatusResponse(
@@ -364,11 +409,11 @@ def _build_builtin_external_statuses(
         BuiltinExternalMcpStatusResponse(
             id="github",
             label="GitHub",
-            configured=github_token.is_file(),
+            configured=github_configured,
             connected="github" in connected_map,
             tool_count=int(connected_map.get("github", 0)),
-            account_count=1 if github_token.is_file() else 0,
-            credentials_path=_display_repo_rel_path(github_token, repo_root),
+            account_count=github_account_count,
+            credentials_path=github_creds_display,
             setup_command="daemon/.venv/bin/python scripts/setup_github_auth.py",
         ),
     ]
@@ -824,6 +869,7 @@ def create_app(
     connector_registry: ConnectorRegistry | None = None,
     custom_mcp_registry: CustomMcpRegistry | None = None,
     google_oauth_manager: GoogleOAuthManager | None = None,
+    github_auth_manager: GitHubAccountManager | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -879,10 +925,7 @@ def create_app(
         cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
     ).resolve(strict=False)
     google_creds_dir = resolve_google_credentials_dir(resolved_root, cfg.google_credentials_dir)
-    raw_gh_dir = Path(cfg.github_credentials_dir)
-    github_creds_dir = (
-        raw_gh_dir if raw_gh_dir.is_absolute() else (resolved_root / raw_gh_dir)
-    ).resolve(strict=False)
+    github_creds_dir = resolve_github_credentials_dir(resolved_root, cfg.github_credentials_dir)
     resolved_skills = (
         skill_registry
         if skill_registry is not None
@@ -998,6 +1041,44 @@ def create_app(
         if google_oauth_manager is not None and google_oauth_manager._sync_callback is None:
             google_oauth_manager._sync_callback = sync_google_mcp
 
+        async def sync_github_mcp() -> None:
+            should_connect = bool(cfg.github_mcp_enabled) or has_enabled_github_accounts(
+                github_creds_dir
+            )
+            connected_map = resolved_hub.list_connected_servers()
+            is_connected = "github" in connected_map
+            if should_connect:
+                if not is_connected:
+                    connect_fn = getattr(resolved_hub, "connect_spec", None)
+                    if callable(connect_fn):
+                        await connect_fn(
+                            build_github_server_spec(
+                                resolved_root,
+                                github_credentials_dir=github_creds_dir,
+                            )
+                        )
+            else:
+                status_fn = getattr(resolved_hub, "get_server_runtime_status", None)
+                has_status = callable(status_fn) and status_fn("github") is not None
+                if is_connected or has_status:
+                    disconnect_fn = getattr(resolved_hub, "disconnect_server", None)
+                    if callable(disconnect_fn):
+                        try:
+                            await disconnect_fn("github", clear_status=True)
+                        except TypeError:
+                            await disconnect_fn("github")
+
+        resolved_github_auth = (
+            github_auth_manager
+            if github_auth_manager is not None
+            else GitHubAccountManager(
+                credentials_dir=github_creds_dir,
+                sync_callback=sync_github_mcp,
+            )
+        )
+        if github_auth_manager is not None and github_auth_manager._sync_callback is None:
+            github_auth_manager._sync_callback = sync_github_mcp
+
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -1012,6 +1093,7 @@ def create_app(
             custom_mcp_registry=resolved_custom_registry,
         )
         app.state.sync_google_mcp = sync_google_mcp
+        app.state.sync_github_mcp = sync_github_mcp
         app.state.daemon = AppState(
             config=cfg,
             db=db,
@@ -1026,10 +1108,12 @@ def create_app(
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
             google_oauth=resolved_google_oauth,
+            github_auth=resolved_github_auth,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
             sync_google_mcp=sync_google_mcp,
+            sync_github_mcp=sync_github_mcp,
         )
         try:
             yield
@@ -2622,6 +2706,298 @@ def create_app(
             deleted=True,
             account_id=removed.id,
             revoked=revoked,
+            connected=connected,
+        )
+
+    def _build_github_status_response(st: AppState) -> GitHubMcpStatusResponse:
+        connected_map = st.mcp_hub.list_connected_servers()
+        accounts = _load_github_accounts_safe(st.github_auth.credentials_dir, resolved_root)
+        return GitHubMcpStatusResponse(
+            connected="github" in connected_map,
+            tool_count=int(connected_map.get("github", 0)),
+            gh_cli_available=gh_cli_available(),
+            accounts=[_to_github_account_response(acct) for acct in accounts],
+        )
+
+    @app.get(
+        "/mcps/github",
+        response_model=GitHubMcpStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_github_mcp_status() -> GitHubMcpStatusResponse:
+        return _build_github_status_response(_state())
+
+    @app.post(
+        "/mcps/github/accounts",
+        response_model=GitHubAccountResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_github_account(req: CreateGitHubAccountRequest) -> GitHubAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            acct = await st.github_auth.connect_pat(
+                account_id=req.id,
+                name=req.name,
+                token=req.token,
+            )
+        except GitHubAccountAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GitHubAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except GitHubTokenVerificationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="github.account_created",
+            arguments={
+                "account_id": acct.id,
+                "name": acct.name,
+                "username": acct.username,
+                "token_type": acct.token_type,
+            },
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "id": acct.id,
+                    "username": acct.username,
+                    "is_default": acct.is_default,
+                    "allow_writes": acct.allow_writes,
+                    "token_type": acct.token_type,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_github_account_response(acct)
+
+    @app.post(
+        "/mcps/github/accounts/import-gh",
+        response_model=GitHubAccountResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def import_github_account_from_gh(
+        req: ImportGitHubGhAccountRequest,
+    ) -> GitHubAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            acct = await st.github_auth.import_from_gh_cli(
+                account_id=req.id,
+                name=req.name,
+            )
+        except GitHubAccountAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except GitHubCliUnavailableError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except GitHubTokenVerificationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="github.account_imported_gh",
+            arguments={
+                "account_id": acct.id,
+                "name": acct.name,
+                "username": acct.username,
+            },
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "id": acct.id,
+                    "username": acct.username,
+                    "is_default": acct.is_default,
+                    "allow_writes": acct.allow_writes,
+                    "token_type": acct.token_type,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_github_account_response(acct)
+
+    @app.patch(
+        "/mcps/github/accounts/{account_id}",
+        response_model=GitHubAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_github_account(
+        account_id: str,
+        req: UpdateGitHubAccountRequest,
+    ) -> GitHubAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        if str(resolved_root) not in sys.path:
+            sys.path.insert(0, str(resolved_root))
+        from mcp_servers.github_mcp.accounts import (
+            GitHubAccountNotFoundError,
+            GitHubAccountValidationError,
+            update_account,
+        )
+
+        try:
+            updated = update_account(
+                st.github_auth.credentials_dir,
+                account_id,
+                name=req.name,
+                is_default=req.is_default,
+                enabled=req.enabled,
+                allow_writes=req.allow_writes,
+            )
+        except GitHubAccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubAccountValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if st.sync_github_mcp is not None:
+            await st.sync_github_mcp()
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        safe_changes = {k: v for k, v in req.model_dump(exclude_none=True).items()}
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="github.account_updated",
+            arguments={"account_id": updated.id, **safe_changes},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "id": updated.id,
+                    "enabled": updated.enabled,
+                    "is_default": updated.is_default,
+                    "allow_writes": updated.allow_writes,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_github_account_response(updated)
+
+    @app.post(
+        "/mcps/github/accounts/{account_id}/token",
+        response_model=GitHubAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def swap_github_account_token(
+        account_id: str,
+        req: SwapGitHubTokenRequest,
+    ) -> GitHubAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            updated = await st.github_auth.swap_token(
+                account_id,
+                token=req.token,
+                from_gh=req.from_gh,
+            )
+        except GitHubAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubCliUnavailableError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except GitHubTokenVerificationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="github.account_token_swapped",
+            arguments={"account_id": updated.id, "from_gh": req.from_gh},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "id": updated.id,
+                    "username": updated.username,
+                    "token_type": updated.token_type,
+                    "health": updated.health,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_github_account_response(updated)
+
+    @app.post(
+        "/mcps/github/accounts/{account_id}/test",
+        response_model=TestGitHubAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def test_github_account(account_id: str) -> TestGitHubAccountResponse:
+        st = _state()
+        try:
+            ok, message, updated = await st.github_auth.test_account(account_id)
+        except GitHubAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return TestGitHubAccountResponse(
+            ok=ok,
+            message=message,
+            account=_to_github_account_response(updated),
+        )
+
+    @app.delete(
+        "/mcps/github/accounts/{account_id}",
+        response_model=DeleteGitHubAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_github_account(account_id: str) -> DeleteGitHubAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            removed = await st.github_auth.delete_account(account_id)
+        except GitHubAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GitHubAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        connected = "github" in st.mcp_hub.list_connected_servers()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="github.account_deleted",
+            arguments={"account_id": removed.id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "deleted": True,
+                    "account_id": removed.id,
+                    "connected": connected,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return DeleteGitHubAccountResponse(
+            deleted=True,
+            account_id=removed.id,
             connected=connected,
         )
 

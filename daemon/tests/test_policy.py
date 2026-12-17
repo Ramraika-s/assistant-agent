@@ -916,6 +916,7 @@ def test_files_rag_hard_denies_runtime_credentials_directory(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     "tool_name",
     [
+        "github.list_accounts",
         "github.list_repos",
         "github.list_issues",
         "github.get_issue",

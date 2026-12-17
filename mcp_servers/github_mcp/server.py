@@ -1,4 +1,4 @@
-"""FastMCP stdio server exposing opt-in GitHub tools."""
+"""FastMCP stdio server exposing opt-in multi-account GitHub tools."""
 
 from __future__ import annotations
 
@@ -22,9 +22,23 @@ def get_client() -> GitHubClient:
 
 
 @mcp.tool()
-def list_repos(owner: str = "", max_results: int = 15) -> dict[str, Any]:
-    """List repositories for the authenticated user or owner with untrusted content wrapped."""
-    return get_client().list_repos(owner=owner, max_results=max_results)
+def list_accounts() -> dict[str, Any]:
+    """List enabled GitHub accounts (id, name, username, default, read-only, scopes)."""
+    return get_client().list_accounts()
+
+
+@mcp.tool()
+def list_repos(
+    owner: str = "",
+    max_results: int = 15,
+    account: str = "",
+) -> dict[str, Any]:
+    """List repositories for default, specific, or 'all' enabled GitHub accounts."""
+    return get_client().list_repos(
+        owner=owner,
+        max_results=max_results,
+        account=account,
+    )
 
 
 @mcp.tool()
@@ -33,13 +47,15 @@ def list_issues(
     repo: str,
     state: str = "open",
     max_results: int = 15,
+    account: str = "",
 ) -> dict[str, Any]:
-    """List repository issues with untrusted titles and bodies wrapped."""
+    """List repository issues for default, specific, or 'all' enabled accounts."""
     return get_client().list_issues(
         owner=owner,
         repo=repo,
         state=state,
         max_results=max_results,
+        account=account,
     )
 
 
@@ -49,6 +65,7 @@ def get_issue(
     repo: str,
     issue_number: int,
     include_comments: bool = True,
+    account: str = "",
 ) -> dict[str, Any]:
     """Read a GitHub issue and optional comments with untrusted content wrapped."""
     return get_client().get_issue(
@@ -56,6 +73,7 @@ def get_issue(
         repo=repo,
         issue_number=issue_number,
         include_comments=include_comments,
+        account=account,
     )
 
 
@@ -65,13 +83,15 @@ def list_prs(
     repo: str,
     state: str = "open",
     max_results: int = 15,
+    account: str = "",
 ) -> dict[str, Any]:
-    """List repository pull requests with untrusted titles and bodies wrapped."""
+    """List repository pull requests for default, specific, or 'all' enabled accounts."""
     return get_client().list_prs(
         owner=owner,
         repo=repo,
         state=state,
         max_results=max_results,
+        account=account,
     )
 
 
@@ -81,6 +101,7 @@ def get_pr_diff(
     repo: str,
     pr_number: int,
     max_chars: int = 15000,
+    account: str = "",
 ) -> dict[str, Any]:
     """Fetch PR metadata and bounded unified diff with untrusted content wrapped."""
     return get_client().get_pr_diff(
@@ -88,6 +109,7 @@ def get_pr_diff(
         repo=repo,
         pr_number=pr_number,
         max_chars=max_chars,
+        account=account,
     )
 
 
@@ -97,20 +119,30 @@ def get_ci_runs(
     repo: str,
     branch: str = "",
     max_results: int = 10,
+    account: str = "",
 ) -> dict[str, Any]:
-    """List GitHub Actions workflow runs and status/conclusion with untrusted titles wrapped."""
+    """List GitHub Actions workflow runs for default, specific, or 'all' enabled accounts."""
     return get_client().get_ci_runs(
         owner=owner,
         repo=repo,
         branch=branch,
         max_results=max_results,
+        account=account,
     )
 
 
 @mcp.tool()
-def search_issues_and_prs(query: str, max_results: int = 10) -> dict[str, Any]:
-    """Search GitHub issues and pull requests with untrusted content wrapped."""
-    return get_client().search_issues_and_prs(query=query, max_results=max_results)
+def search_issues_and_prs(
+    query: str,
+    max_results: int = 10,
+    account: str = "",
+) -> dict[str, Any]:
+    """Search GitHub issues and PRs for default, specific, or 'all' enabled accounts."""
+    return get_client().search_issues_and_prs(
+        query=query,
+        max_results=max_results,
+        account=account,
+    )
 
 
 @mcp.tool()
@@ -121,8 +153,9 @@ def create_issue(
     body: str = "",
     labels: list[str] | None = None,
     dry_run: bool = False,
+    account: str = "",
 ) -> dict[str, Any]:
-    """Create a GitHub issue (Tier 3 external write; supports dry_run=True preview)."""
+    """Create a GitHub issue (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_issue(
         owner=owner,
         repo=repo,
@@ -130,6 +163,7 @@ def create_issue(
         body=body,
         labels=labels,
         dry_run=dry_run,
+        account=account,
     )
 
 
@@ -140,14 +174,16 @@ def create_comment(
     issue_number: int,
     body: str,
     dry_run: bool = False,
+    account: str = "",
 ) -> dict[str, Any]:
-    """Post a comment on a GitHub issue or PR (Tier 3 external write; supports dry_run=True)."""
+    """Post a comment on a GitHub issue or PR (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_comment(
         owner=owner,
         repo=repo,
         issue_number=issue_number,
         body=body,
         dry_run=dry_run,
+        account=account,
     )
 
 
@@ -161,8 +197,9 @@ def create_pr(
     body: str = "",
     draft: bool = False,
     dry_run: bool = False,
+    account: str = "",
 ) -> dict[str, Any]:
-    """Create a GitHub pull request (Tier 3 external write; supports dry_run=True preview)."""
+    """Create a GitHub pull request (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_pr(
         owner=owner,
         repo=repo,
@@ -172,6 +209,7 @@ def create_pr(
         body=body,
         draft=draft,
         dry_run=dry_run,
+        account=account,
     )
 
 
@@ -183,8 +221,9 @@ def merge_pr(
     merge_method: str = "squash",
     commit_title: str = "",
     dry_run: bool = False,
+    account: str = "",
 ) -> dict[str, Any]:
-    """Merge a GitHub pull request (Tier 3 external write; supports dry_run=True preview)."""
+    """Merge a GitHub pull request (Tier 3 external write; requires allow_writes=True)."""
     return get_client().merge_pr(
         owner=owner,
         repo=repo,
@@ -192,6 +231,7 @@ def merge_pr(
         merge_method=merge_method,
         commit_title=commit_title,
         dry_run=dry_run,
+        account=account,
     )
 
 

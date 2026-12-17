@@ -181,6 +181,55 @@ def build_google_server_spec(
     )
 
 
+def resolve_github_credentials_dir(
+    repo_root: Path | None = None,
+    github_credentials_dir: Path | str | None = None,
+) -> Path:
+    """Resolve the GitHub credentials directory against repo_root."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    raw_creds = (
+        Path(github_credentials_dir)
+        if github_credentials_dir is not None
+        else Path("runtime/credentials")
+    )
+    return (raw_creds if raw_creds.is_absolute() else (root / raw_creds)).resolve(strict=False)
+
+
+def has_enabled_github_accounts(credentials_dir: Path) -> bool:
+    """Return True if github_accounts.json exists and has >= 1 enabled account."""
+    accounts_path = credentials_dir / "github_accounts.json"
+    if not accounts_path.is_file():
+        return False
+    try:
+        raw = json.loads(accounts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, list):
+        return False
+    return any(isinstance(item, dict) and bool(item.get("enabled", True)) for item in accounts)
+
+
+def build_github_server_spec(
+    repo_root: Path | None = None,
+    *,
+    github_credentials_dir: Path | str | None = None,
+) -> MCPServerSpec:
+    """Build the stdio MCPServerSpec for the multi-account GitHub server."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    creds_dir = resolve_github_credentials_dir(root, github_credentials_dir)
+    return MCPServerSpec(
+        name="github",
+        command=str(root / "daemon" / ".venv" / "bin" / "python"),
+        args=("-m", "mcp_servers.github_mcp.server"),
+        cwd=root,
+        inherit_env=True,
+        extra_env=(("GITHUB_CREDENTIALS_DIR", str(creds_dir)),),
+    )
+
+
 def default_server_specs(
     repo_root: Path | None = None,
     *,
@@ -236,25 +285,9 @@ def default_server_specs(
     if google_mcp_enabled or has_enabled_google_accounts(creds_dir):
         specs.append(build_google_server_spec(root, google_credentials_dir=creds_dir))
 
-    raw_github_creds = (
-        Path(github_credentials_dir)
-        if github_credentials_dir is not None
-        else Path("runtime/credentials")
-    )
-    github_creds_dir = (
-        raw_github_creds if raw_github_creds.is_absolute() else (root / raw_github_creds)
-    ).resolve(strict=False)
-    if github_mcp_enabled or (github_creds_dir / "github_token").is_file():
-        specs.append(
-            MCPServerSpec(
-                name="github",
-                command=str(root / "daemon" / ".venv" / "bin" / "python"),
-                args=("-m", "mcp_servers.github_mcp.server"),
-                cwd=root,
-                inherit_env=True,
-                extra_env=(("GITHUB_CREDENTIALS_DIR", str(github_creds_dir)),),
-            )
-        )
+    github_creds_dir = resolve_github_credentials_dir(root, github_credentials_dir)
+    if github_mcp_enabled or has_enabled_github_accounts(github_creds_dir):
+        specs.append(build_github_server_spec(root, github_credentials_dir=github_creds_dir))
 
     return tuple(specs)
 
@@ -272,7 +305,7 @@ class MCPHub:
             tuple(server_specs) if server_specs is not None else default_server_specs()
         )
         self._builtin_names: frozenset[str] = frozenset(
-            spec.name for spec in self._specs if spec.name != "google"
+            spec.name for spec in self._specs if spec.name not in {"google", "github"}
         )
         self._custom_registry = custom_registry
         self._exit_stack: AsyncExitStack | None = None
@@ -508,7 +541,7 @@ class MCPHub:
         dynamic_specs: list[MCPServerSpec] = []
         try:
             for spec in self._specs:
-                if spec.name == "google":
+                if spec.name in {"google", "github"}:
                     dynamic_specs.append(spec)
                     continue
                 env = dict(os.environ) if spec.inherit_env else None
