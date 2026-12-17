@@ -248,6 +248,7 @@ def build_payload_preview(
     arguments: Mapping[str, Any],
     *,
     extra_secrets: Sequence[str] = (),
+    resolved_account: str | None = None,
 ) -> dict[str, Any]:
     """Build a structured, DLP-scrubbed preview with canonical SHA-256 fingerprint."""
     payload_sha256 = compute_payload_sha256(tool_name, arguments)
@@ -258,6 +259,11 @@ def build_payload_preview(
             summary_fields[out_key] = _scrub_preview_value(
                 arguments[arg_key], extra_secrets=extra_secrets
             )
+
+    if resolved_account and resolved_account.strip():
+        summary_fields["account"] = redact_secrets(
+            resolved_account.strip(), extra_secrets=extra_secrets
+        )
 
     for body_key in _PREVIEW_BODY_KEYS:
         raw_body = arguments.get(body_key)

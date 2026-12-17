@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from assistant_agent.memory.dlp import contains_runtime_secret
+
 
 class PolicyTier(StrEnum):
     """Deterministic risk tiers defined in AGENTS.md."""
@@ -516,7 +518,13 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Read extracted Markdown text or image metadata for a file in the data/ vault.",
         requires_dry_run=False,
     ),
-    # Phase 9: Google Workspace (Opt-in — Tier 0 Read-Only, Tier 1 Draft, Tier 3 External)
+    # Phase 9 / 10: Google Workspace (Opt-in — Tier 0 Read-Only, Tier 1 Draft, Tier 3 External)
+    ToolPolicyRule(
+        tool_name="google.list_accounts",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="List enabled Google Workspace accounts (metadata only, zero secrets).",
+        requires_dry_run=False,
+    ),
     ToolPolicyRule(
         tool_name="google.gmail_list",
         tier=PolicyTier.TIER_0_READ_ONLY,
@@ -769,6 +777,86 @@ def _iter_argument_strings(
         yield (value, bool(parent_key and _is_path_key(parent_key)))
 
 
+_CREDENTIAL_GUARD_PREFIXES: tuple[str, ...] = (
+    "dev_ops.",
+    "fedora_sys.",
+    "files_rag.",
+    "web_search.",
+    "browser.",
+)
+_CREDENTIAL_ARTIFACT_SUBSTRINGS: tuple[str, ...] = (
+    "runtime/credentials",
+    "google_token",
+    "github_token",
+    "google_client_secret",
+    "google_accounts.json",
+    "github_accounts.json",
+    "custom_mcps.json",
+    "daemon.token",
+)
+
+
+def _check_credential_exfiltration_guard(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    home_dir: Path,
+    repo_root: Path,
+) -> str | None:
+    """Return a Tier 4 denial reason if arguments reference credential files or runtime secrets."""
+    if not tool_name.startswith(_CREDENTIAL_GUARD_PREFIXES):
+        return None
+
+    runtime_dir = (repo_root / "runtime").resolve(strict=False)
+    credentials_dir = (runtime_dir / "credentials").resolve(strict=False)
+    custom_mcps_file = (runtime_dir / "custom_mcps.json").resolve(strict=False)
+    daemon_token_file = (runtime_dir / "daemon.token").resolve(strict=False)
+
+    for text, is_path_candidate in _iter_argument_strings(arguments):
+        if not text:
+            continue
+        variants = [text]
+        if "%" in text:
+            decoded = unquote(text)
+            if decoded != text:
+                variants.append(decoded)
+
+        for candidate in variants:
+            normalized = candidate.replace("\\", "/").lower()
+            for marker in _CREDENTIAL_ARTIFACT_SUBSTRINGS:
+                if marker in normalized:
+                    return (
+                        "Blocked by Tier 4 credential-exfiltration guard: access or "
+                        f"reference to protected credentials artifact ({marker}) is forbidden."
+                    )
+            if contains_runtime_secret(candidate):
+                return (
+                    "Blocked by Tier 4 credential-exfiltration guard: "
+                    "tool arguments contain a registered runtime secret or credential."
+                )
+
+        if is_path_candidate and text.strip():
+            for base_candidate in (
+                _resolve_for_policy(text, home_dir),
+                (repo_root / text.strip()).resolve(strict=False)
+                if not Path(text.strip()).expanduser().is_absolute()
+                else None,
+            ):
+                if base_candidate is None:
+                    continue
+                if base_candidate in (
+                    credentials_dir,
+                    custom_mcps_file,
+                    daemon_token_file,
+                ) or base_candidate.is_relative_to(credentials_dir):
+                    return (
+                        "Blocked by Tier 4 credential-exfiltration guard: "
+                        "resolved path targets protected runtime credentials."
+                    )
+
+    return None
+
+
 def _check_hard_denies(arguments: Mapping[str, Any]) -> str | None:
     """Return a denial reason if any argument violates a hard invariant, else None."""
     for text, _ in _iter_argument_strings(arguments):
@@ -941,6 +1029,15 @@ def _classify_files_rag_path(
         return (
             _PathSensitivity.HARD_DENY,
             "Hard-denied project runtime custom MCP config (may contain env credentials).",
+            resolved,
+        )
+    daemon_token_file = runtime_dir / "daemon.token"
+    if resolved == daemon_token_file or (
+        resolved.parent == runtime_dir and resolved.name.startswith("daemon.token")
+    ):
+        return (
+            _PathSensitivity.HARD_DENY,
+            "Hard-denied project runtime daemon bearer token credentials file.",
             resolved,
         )
 
@@ -1327,6 +1424,24 @@ class PolicyEngine:
                 requires_dry_run=False,
                 requires_pkexec=False,
                 requires_send_pin=is_tier3,
+            )
+
+        exfil_deny_reason = _check_credential_exfiltration_guard(
+            tool_name,
+            args,
+            home_dir=self._home_dir,
+            repo_root=self._repo_root,
+        )
+        if exfil_deny_reason is not None:
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=PolicyTier.TIER_4_FORBIDDEN,
+                decision=PolicyDecision.DENY,
+                reason=exfil_deny_reason,
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=rule.tool_supports_dry_run,
+                requires_send_pin=False,
             )
 
         if allowlisted_roots is not None:

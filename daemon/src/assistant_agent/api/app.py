@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -63,14 +64,25 @@ from assistant_agent.mcp.custom_registry import (
     CustomMcpServerRecord,
     CustomMcpValidationError,
 )
-from assistant_agent.mcp.hub import custom_server_record_to_spec
+from assistant_agent.mcp.google_oauth import (
+    GoogleOAuthConfigError,
+    GoogleOAuthManager,
+    GoogleOAuthNotFoundError,
+    GoogleOAuthValidationError,
+)
+from assistant_agent.mcp.hub import (
+    build_google_server_spec,
+    custom_server_record_to_spec,
+    has_enabled_google_accounts,
+    resolve_google_credentials_dir,
+)
 from assistant_agent.memory import (
     MemoryManager,
     MemoryRecord,
     MemorySecretRejectedError,
     MemoryValidationError,
 )
-from assistant_agent.memory.dlp import redact_secrets
+from assistant_agent.memory.dlp import redact_secrets, sync_credentials_dir_secrets
 from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState, OpsService
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyTier
 from assistant_agent.security import (
@@ -163,6 +175,8 @@ from .schemas import (
     DeleteActivityEntryResponse,
     DeleteBackupResponse,
     DeleteCustomMcpResponse,
+    DeleteGoogleAccountResponse,
+    DeleteGoogleClientSecretResponse,
     DeleteMemoryResponse,
     DeleteSessionResponse,
     DeleteSkillResponse,
@@ -170,6 +184,9 @@ from .schemas import (
     DeleteWorkspaceRepoResponse,
     DetachSessionRepoResponse,
     ExternalSendSecurityResponse,
+    GoogleAccountResponse,
+    GoogleMcpStatusResponse,
+    GoogleOAuthStatusResponse,
     HealthResponse,
     MemoryItemResponse,
     MemoryListResponse,
@@ -196,15 +213,19 @@ from .schemas import (
     SkillSummaryResponse,
     SlashCommandResponse,
     SqliteCheckpointResponse,
+    StartGoogleOAuthRequest,
+    StartGoogleOAuthResponse,
     SummarizeSessionResponse,
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
+    TestGoogleAccountResponse,
     ToggleExternalSendRequest,
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
     UpdateCustomMcpRequest,
+    UpdateGoogleAccountRequest,
     UpdateMemoryRequest,
     UpdatePromptSettingsRequest,
     UpdateSessionSkillsRequest,
@@ -237,9 +258,11 @@ class AppState:
     workspace_assets: WorkspaceAssetsService
     connector_registry: ConnectorRegistry
     custom_mcp_registry: CustomMcpRegistry
+    google_oauth: GoogleOAuthManager
     orchestrator: AgentOrchestrator
     ops_service: OpsService
     api_token: str
+    sync_google_mcp: Callable[[], Awaitable[None]] | None = None
 
 
 def _display_repo_rel_path(path: Path, repo_root: Path) -> str:
@@ -286,17 +309,40 @@ def _to_custom_mcp_response(
     )
 
 
+def _load_google_accounts_safe(google_dir: Path, repo_root: Path) -> list[Any]:
+    repo_str = str(repo_root)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    from mcp_servers.google_workspace.accounts import GoogleAccountError, load_accounts
+
+    try:
+        return load_accounts(google_dir)
+    except GoogleAccountError:
+        return []
+
+
+def _to_google_account_response(acct: Any) -> GoogleAccountResponse:
+    return GoogleAccountResponse(**acct.to_public_dict())
+
+
 def _build_builtin_external_statuses(
     cfg: DaemonConfig,
     repo_root: Path,
     mcp_hub: Any,
 ) -> list[BuiltinExternalMcpStatusResponse]:
     connected_map = mcp_hub.list_connected_servers()
-    raw_google_dir = Path(cfg.google_credentials_dir)
-    google_dir = (
-        raw_google_dir if raw_google_dir.is_absolute() else (repo_root / raw_google_dir)
-    ).resolve(strict=False)
+    google_dir = resolve_google_credentials_dir(repo_root, cfg.google_credentials_dir)
+    google_accounts_file = google_dir / "google_accounts.json"
     google_token = google_dir / "google_token.json"
+    google_accounts = (
+        _load_google_accounts_safe(google_dir, repo_root) if google_accounts_file.is_file() else []
+    )
+    google_account_count = len(google_accounts)
+    google_configured = google_account_count > 0 or google_token.is_file()
+    google_creds_display = _display_repo_rel_path(
+        google_accounts_file if google_accounts_file.is_file() else google_token,
+        repo_root,
+    )
 
     raw_github_dir = Path(cfg.github_credentials_dir)
     github_dir = (
@@ -308,10 +354,11 @@ def _build_builtin_external_statuses(
         BuiltinExternalMcpStatusResponse(
             id="google",
             label="Google Workspace",
-            configured=google_token.is_file(),
+            configured=google_configured,
             connected="google" in connected_map,
             tool_count=int(connected_map.get("google", 0)),
-            credentials_path=_display_repo_rel_path(google_token, repo_root),
+            account_count=google_account_count,
+            credentials_path=google_creds_display,
             setup_command="daemon/.venv/bin/python scripts/setup_google_oauth.py",
         ),
         BuiltinExternalMcpStatusResponse(
@@ -320,6 +367,7 @@ def _build_builtin_external_statuses(
             configured=github_token.is_file(),
             connected="github" in connected_map,
             tool_count=int(connected_map.get("github", 0)),
+            account_count=1 if github_token.is_file() else 0,
             credentials_path=_display_repo_rel_path(github_token, repo_root),
             setup_command="daemon/.venv/bin/python scripts/setup_github_auth.py",
         ),
@@ -775,6 +823,7 @@ def create_app(
     workspace_assets: WorkspaceAssetsService | None = None,
     connector_registry: ConnectorRegistry | None = None,
     custom_mcp_registry: CustomMcpRegistry | None = None,
+    google_oauth_manager: GoogleOAuthManager | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -828,6 +877,11 @@ def create_app(
     ).resolve(strict=False)
     resolved_token_file = (
         cfg.token_path if cfg.token_path.is_absolute() else (resolved_root / cfg.token_path)
+    ).resolve(strict=False)
+    google_creds_dir = resolve_google_credentials_dir(resolved_root, cfg.google_credentials_dir)
+    raw_gh_dir = Path(cfg.github_credentials_dir)
+    github_creds_dir = (
+        raw_gh_dir if raw_gh_dir.is_absolute() else (resolved_root / raw_gh_dir)
     ).resolve(strict=False)
     resolved_skills = (
         skill_registry
@@ -902,6 +956,48 @@ def create_app(
                 extra_secrets_provider=memory_manager._extra_secrets,
             )
         )
+        sync_credentials_dir_secrets(google_creds_dir, token_path=resolved_token_file)
+        if github_creds_dir != google_creds_dir:
+            sync_credentials_dir_secrets(github_creds_dir)
+
+        async def sync_google_mcp() -> None:
+            should_connect = bool(cfg.google_mcp_enabled) or has_enabled_google_accounts(
+                google_creds_dir
+            )
+            connected_map = resolved_hub.list_connected_servers()
+            is_connected = "google" in connected_map
+            if should_connect:
+                if not is_connected:
+                    connect_fn = getattr(resolved_hub, "connect_spec", None)
+                    if callable(connect_fn):
+                        await connect_fn(
+                            build_google_server_spec(
+                                resolved_root,
+                                google_credentials_dir=google_creds_dir,
+                            )
+                        )
+            else:
+                status_fn = getattr(resolved_hub, "get_server_runtime_status", None)
+                has_status = callable(status_fn) and status_fn("google") is not None
+                if is_connected or has_status:
+                    disconnect_fn = getattr(resolved_hub, "disconnect_server", None)
+                    if callable(disconnect_fn):
+                        try:
+                            await disconnect_fn("google", clear_status=True)
+                        except TypeError:
+                            await disconnect_fn("google")
+
+        resolved_google_oauth = (
+            google_oauth_manager
+            if google_oauth_manager is not None
+            else GoogleOAuthManager(
+                credentials_dir=google_creds_dir,
+                sync_callback=sync_google_mcp,
+            )
+        )
+        if google_oauth_manager is not None and google_oauth_manager._sync_callback is None:
+            google_oauth_manager._sync_callback = sync_google_mcp
+
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -915,6 +1011,7 @@ def create_app(
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
         )
+        app.state.sync_google_mcp = sync_google_mcp
         app.state.daemon = AppState(
             config=cfg,
             db=db,
@@ -928,13 +1025,16 @@ def create_app(
             workspace_assets=resolved_workspace_assets,
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
+            google_oauth=resolved_google_oauth,
             orchestrator=orchestrator,
             ops_service=resolved_ops,
             api_token=resolved_token,
+            sync_google_mcp=sync_google_mcp,
         )
         try:
             yield
         finally:
+            await resolved_google_oauth.aclose()
             await resolved_ops.aclose()
             if owns_hub:
                 await resolved_hub.stop()
@@ -2241,6 +2341,289 @@ def create_app(
             action_type="system",
         )
         return DeleteCustomMcpResponse(deleted=True, id=server_id)
+
+    def _build_google_status_response(st: AppState) -> GoogleMcpStatusResponse:
+        configured, hint = st.google_oauth.get_client_secret_status()
+        connected_map = st.mcp_hub.list_connected_servers()
+        accounts = _load_google_accounts_safe(st.google_oauth.credentials_dir, resolved_root)
+        return GoogleMcpStatusResponse(
+            client_secret_configured=configured,
+            client_id_hint=hint,
+            connected="google" in connected_map,
+            tool_count=int(connected_map.get("google", 0)),
+            accounts=[_to_google_account_response(acct) for acct in accounts],
+        )
+
+    @app.get(
+        "/mcps/google",
+        response_model=GoogleMcpStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_google_mcp_status() -> GoogleMcpStatusResponse:
+        return _build_google_status_response(_state())
+
+    @app.post(
+        "/mcps/google/client-secret",
+        response_model=GoogleMcpStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def upload_google_client_secret(request: Request) -> GoogleMcpStatusResponse:
+        st = _state()
+        t0 = time.monotonic()
+        content_type = (request.headers.get("content-type") or "").lower()
+        payload_data: Any
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            uploaded = form.get("file")
+            if uploaded is None or not hasattr(uploaded, "read"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Multipart upload must include a 'file' field.",
+                )
+            raw_bytes = await uploaded.read()
+            payload_data = raw_bytes
+        else:
+            raw_bytes = await request.body()
+            if len(raw_bytes) > 128 * 1024:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Client secret payload exceeds 128 KiB.",
+                )
+            try:
+                parsed_body = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="Invalid JSON payload.") from exc
+            if isinstance(parsed_body, dict) and "client_secret_json" in parsed_body:
+                payload_data = parsed_body["client_secret_json"]
+            elif isinstance(parsed_body, dict) and "raw_json" in parsed_body:
+                payload_data = parsed_body["raw_json"]
+            else:
+                payload_data = parsed_body
+
+        try:
+            _, client_id_hint = st.google_oauth.save_client_secret(payload_data)
+        except GoogleOAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="google.client_secret_updated",
+            arguments={"client_id_hint": client_id_hint},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {"client_secret_configured": True, "client_id_hint": client_id_hint}
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _build_google_status_response(st)
+
+    @app.delete(
+        "/mcps/google/client-secret",
+        response_model=DeleteGoogleClientSecretResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_google_client_secret() -> DeleteGoogleClientSecretResponse:
+        st = _state()
+        t0 = time.monotonic()
+        deleted = st.google_oauth.delete_client_secret()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="google.client_secret_deleted",
+            arguments={"deleted": deleted},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps({"deleted": deleted}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return DeleteGoogleClientSecretResponse(
+            deleted=deleted,
+            client_secret_configured=False,
+            client_id_hint=None,
+        )
+
+    @app.post(
+        "/mcps/google/oauth/start",
+        response_model=StartGoogleOAuthResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def start_google_oauth(req: StartGoogleOAuthRequest) -> StartGoogleOAuthResponse:
+        st = _state()
+        try:
+            started = await st.google_oauth.start_oauth_session(
+                account_id=req.account_id or req.id,
+                name=req.name,
+                services=req.services,
+            )
+        except GoogleOAuthConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GoogleOAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return StartGoogleOAuthResponse(**started)
+
+    @app.get(
+        "/mcps/google/oauth/status/{session_id}",
+        response_model=GoogleOAuthStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_google_oauth_status(session_id: str) -> GoogleOAuthStatusResponse:
+        st = _state()
+        try:
+            snap = await st.google_oauth.get_session_status(session_id)
+        except GoogleOAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        acct_data = snap.get("account")
+        return GoogleOAuthStatusResponse(
+            session_id=snap["session_id"],
+            status=snap["status"],
+            account_id=snap.get("account_id"),
+            account=GoogleAccountResponse(**acct_data) if isinstance(acct_data, dict) else None,
+            error=snap.get("error"),
+            expires_at=snap["expires_at"],
+        )
+
+    @app.patch(
+        "/mcps/google/accounts/{account_id}",
+        response_model=GoogleAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_google_account(
+        account_id: str,
+        req: UpdateGoogleAccountRequest,
+    ) -> GoogleAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        if str(resolved_root) not in sys.path:
+            sys.path.insert(0, str(resolved_root))
+        from mcp_servers.google_workspace.accounts import (
+            GoogleAccountNotFoundError,
+            GoogleAccountValidationError,
+            update_account,
+        )
+
+        try:
+            updated = update_account(
+                st.google_oauth.credentials_dir,
+                account_id,
+                name=req.name,
+                is_default=req.is_default,
+                enabled=req.enabled,
+                allow_writes=req.allow_writes,
+                services=req.services,
+            )
+        except GoogleAccountNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GoogleAccountValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if st.sync_google_mcp is not None:
+            await st.sync_google_mcp()
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        safe_changes = {k: v for k, v in req.model_dump(exclude_none=True).items()}
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="google.account_updated",
+            arguments={"account_id": updated.id, **safe_changes},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "id": updated.id,
+                    "enabled": updated.enabled,
+                    "is_default": updated.is_default,
+                    "allow_writes": updated.allow_writes,
+                    "services": updated.services,
+                    "needs_reauth": updated.needs_reauth,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return _to_google_account_response(updated)
+
+    @app.post(
+        "/mcps/google/accounts/{account_id}/test",
+        response_model=TestGoogleAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def test_google_account(account_id: str) -> TestGoogleAccountResponse:
+        st = _state()
+        try:
+            ok, message, updated = await st.google_oauth.test_account_connection(account_id)
+        except GoogleOAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GoogleOAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return TestGoogleAccountResponse(
+            ok=ok,
+            message=message,
+            account=_to_google_account_response(updated),
+        )
+
+    @app.delete(
+        "/mcps/google/accounts/{account_id}",
+        response_model=DeleteGoogleAccountResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_google_account(
+        account_id: str,
+        revoke: bool = Query(default=True),
+    ) -> DeleteGoogleAccountResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            removed, revoked = await st.google_oauth.revoke_and_delete_account(
+                account_id,
+                revoke=revoke,
+            )
+        except GoogleOAuthNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GoogleOAuthValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        connected = "google" in st.mcp_hub.list_connected_servers()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="google.account_deleted",
+            arguments={"account_id": removed.id, "revoke": revoke},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(
+                {
+                    "deleted": True,
+                    "account_id": removed.id,
+                    "revoked": revoked,
+                    "connected": connected,
+                }
+            ),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return DeleteGoogleAccountResponse(
+            deleted=True,
+            account_id=removed.id,
+            revoked=revoked,
+            connected=connected,
+        )
 
     @app.get(
         "/memories",

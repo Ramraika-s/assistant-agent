@@ -900,6 +900,7 @@ class BuiltinExternalMcpStatusResponse(BaseModel):
     configured: bool
     connected: bool
     tool_count: int
+    account_count: int = 0
     credentials_path: str
     setup_command: str
 
@@ -962,3 +963,83 @@ class UpdateCustomMcpRequest(BaseModel):
 class DeleteCustomMcpResponse(BaseModel):
     deleted: bool
     id: str
+
+
+class GoogleAccountResponse(BaseModel):
+    id: str
+    name: str
+    email: str
+    is_default: bool
+    enabled: bool
+    allow_writes: bool
+    services: dict[str, bool]
+    granted_scopes: list[str] = Field(default_factory=list)
+    missing_services: list[str] = Field(default_factory=list)
+    needs_reauth: bool = False
+    health: Literal["active", "needs_reauth", "error"]
+    last_error: str | None = None
+    last_checked_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class GoogleMcpStatusResponse(BaseModel):
+    client_secret_configured: bool
+    client_id_hint: str | None = None
+    connected: bool
+    tool_count: int
+    accounts: list[GoogleAccountResponse] = Field(default_factory=list)
+
+
+class DeleteGoogleClientSecretResponse(BaseModel):
+    deleted: bool
+    client_secret_configured: bool = False
+    client_id_hint: str | None = None
+
+
+class StartGoogleOAuthRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str | None = Field(default=None, max_length=64)
+    id: str | None = Field(default=None, max_length=64)
+    name: str = Field(default="", max_length=64)
+    services: dict[str, bool] | None = None
+
+
+class StartGoogleOAuthResponse(BaseModel):
+    session_id: str
+    auth_url: str
+    expires_at: str
+    redirect_uri: str
+
+
+class GoogleOAuthStatusResponse(BaseModel):
+    session_id: str
+    status: Literal["pending", "completed", "error", "expired"]
+    account_id: str | None = None
+    account: GoogleAccountResponse | None = None
+    error: str | None = None
+    expires_at: str
+
+
+class UpdateGoogleAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    is_default: bool | None = None
+    enabled: bool | None = None
+    allow_writes: bool | None = None
+    services: dict[str, bool] | None = None
+
+
+class TestGoogleAccountResponse(BaseModel):
+    ok: bool
+    message: str
+    account: GoogleAccountResponse
+
+
+class DeleteGoogleAccountResponse(BaseModel):
+    deleted: bool
+    account_id: str
+    revoked: bool
+    connected: bool

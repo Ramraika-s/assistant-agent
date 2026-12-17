@@ -8,9 +8,11 @@ import hmac
 import inspect
 import json
 import logging
+import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
@@ -33,6 +35,7 @@ from assistant_agent.memory import (
     MemorySecretRejectedError,
     MemoryValidationError,
 )
+from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyTier
 from assistant_agent.security import (
     MAX_SEND_PIN_ATTEMPTS,
@@ -368,6 +371,31 @@ def _truncate_summary(text: str, limit: int = 1000) -> str:
     return text[:limit] + "... [truncated]"
 
 
+def _redact_audit_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets=extra_secrets)
+    if isinstance(value, Mapping):
+        return {
+            str(k): _redact_audit_value(v, extra_secrets=extra_secrets) for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_audit_value(item, extra_secrets=extra_secrets) for item in value]
+    return value
+
+
+def _google_service_for_tool(canonical_name: str) -> str | None:
+    if not canonical_name.startswith("google."):
+        return None
+    short = canonical_name.split(".", 1)[1]
+    if short.startswith("gmail_"):
+        return "gmail"
+    if short.startswith("calendar_"):
+        return "calendar"
+    if short.startswith("drive_"):
+        return "drive"
+    return None
+
+
 def _parse_tool_arguments(raw: str) -> tuple[dict[str, Any] | None, str | None]:
     try:
         parsed = json.loads(raw) if raw.strip() else {}
@@ -479,6 +507,51 @@ class AgentOrchestrator:
         self._summarizing_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.max_steps = max_steps
+
+    def _google_credentials_dir(self) -> Path:
+        raw = Path(self.config.google_credentials_dir)
+        if raw.is_absolute():
+            return raw.resolve(strict=False)
+        return (self.policy._repo_root / raw).resolve(strict=False)
+
+    def _precheck_google_write_account(
+        self,
+        canonical_name: str,
+        args: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None, str | None]:
+        """Pre-validate multi-account Google write/draft/send before approval creation/execution.
+
+        Returns (bound_args, resolved_display_label, denial_reason).
+        """
+        svc = _google_service_for_tool(canonical_name)
+        if svc is None:
+            return args, None, None
+        creds_dir = self._google_credentials_dir()
+        repo_root_str = str(self.policy._repo_root)
+        if repo_root_str not in sys.path:
+            sys.path.insert(0, repo_root_str)
+        from mcp_servers.google_workspace.accounts import (
+            GoogleAccountError,
+            accounts_registry_path,
+            resolve_account,
+        )
+
+        if not accounts_registry_path(creds_dir).is_file():
+            return args, None, None
+
+        try:
+            acct = resolve_account(
+                creds_dir,
+                account_selector=str(args.get("account") or ""),
+                service=svc,
+                is_write=True,
+            )
+        except GoogleAccountError as exc:
+            return args, None, str(exc)
+
+        resolved_label = acct.display_label()
+        bound_args = {**args, "account": resolved_label}
+        return bound_args, resolved_label, None
 
     def _evaluate_policy(self, canonical_name: str, args: dict[str, Any]) -> PolicyEvaluation:
         if not getattr(self.policy, "_has_custom_external_send_provider", False):
@@ -1566,7 +1639,11 @@ class AgentOrchestrator:
                     canonical_name = tc.name
 
                 args, parse_error = _parse_tool_arguments(tc.arguments_raw)
-                trace_args: Any = args if args is not None else {"raw": tc.arguments_raw}
+                extra_secrets = self.memory_manager._extra_secrets()
+                trace_args: Any = _redact_audit_value(
+                    args if args is not None else {"raw": tc.arguments_raw},
+                    extra_secrets,
+                )
                 await _emit(
                     on_event,
                     "tool_call_started",
@@ -1588,16 +1665,16 @@ class AgentOrchestrator:
                     parse_target = extract_target_resource(
                         canonical_name,
                         {"raw": tc.arguments_raw},
-                        extra_secrets=self.memory_manager._extra_secrets(),
+                        extra_secrets=extra_secrets,
                     )
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
-                        arguments={"raw": tc.arguments_raw},
+                        arguments=_redact_audit_value({"raw": tc.arguments_raw}, extra_secrets),
                         policy_tier="unknown",
                         decision=PolicyDecision.DENY.value,
                         approval_status="denied",
-                        error_text=parse_error,
+                        error_text=redact_secrets(parse_error, extra_secrets=extra_secrets),
                         event_scope="agent_chat",
                         action_type=parse_action,
                         target_resource=parse_target,
@@ -1650,18 +1727,20 @@ class AgentOrchestrator:
                 target_res = extract_target_resource(
                     canonical_name,
                     args,
-                    extra_secrets=self.memory_manager._extra_secrets(),
+                    extra_secrets=extra_secrets,
                 )
+                safe_args = _redact_audit_value(args, extra_secrets)
 
                 if evaluation.decision is PolicyDecision.DENY:
+                    safe_reason = redact_secrets(evaluation.reason, extra_secrets=extra_secrets)
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
-                        arguments=args,
+                        arguments=safe_args,
                         policy_tier=tier_label,
                         decision=evaluation.decision.value,
                         approval_status="denied",
-                        error_text=evaluation.reason,
+                        error_text=safe_reason,
                         event_scope="agent_chat",
                         action_type=activity_action,
                         target_resource=target_res,
@@ -1675,7 +1754,7 @@ class AgentOrchestrator:
                             {
                                 "ok": False,
                                 "policy_denied": True,
-                                "reason": evaluation.reason,
+                                "reason": safe_reason,
                             }
                         ),
                     )
@@ -1685,14 +1764,14 @@ class AgentOrchestrator:
                         policy_tier=tier_label,
                         decision=evaluation.decision.value,
                         approval_status="denied",
-                        error_text=evaluation.reason,
+                        error_text=safe_reason,
                     )
                     tool_events.append(event)
                     trace_entry = {
                         "call_id": tc.id,
                         "tool_name": canonical_name,
-                        "arguments": args,
-                        "output": evaluation.reason,
+                        "arguments": safe_args,
+                        "output": safe_reason,
                         "tier": tier_label,
                         "decision": evaluation.decision.value,
                         "duration_ms": None,
@@ -1711,7 +1790,7 @@ class AgentOrchestrator:
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
-                        arguments=args,
+                        arguments=safe_args,
                         policy_tier=tier_label,
                         decision=evaluation.decision.value,
                         approval_status="auto_allowed",
@@ -1722,11 +1801,12 @@ class AgentOrchestrator:
                     )
                     t0 = time.perf_counter()
                     try:
-                        tool_output = await self._execute_tool(
+                        raw_output = await self._execute_tool(
                             canonical_name,
                             args,
                             session_id=session_id,
                         )
+                        tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         summary = _truncate_summary(tool_output)
                         self.db.update_audit_result(
@@ -1752,7 +1832,7 @@ class AgentOrchestrator:
                         trace_entry = {
                             "call_id": tc.id,
                             "tool_name": canonical_name,
-                            "arguments": args,
+                            "arguments": safe_args,
                             "output": summary,
                             "tier": tier_label,
                             "decision": evaluation.decision.value,
@@ -1761,7 +1841,7 @@ class AgentOrchestrator:
                         }
                     except Exception as exc:
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                        err_text = str(exc)
+                        err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
                         self.db.update_audit_result(
                             audit.id,
                             error_text=err_text,
@@ -1785,7 +1865,7 @@ class AgentOrchestrator:
                         trace_entry = {
                             "call_id": tc.id,
                             "tool_name": canonical_name,
-                            "arguments": args,
+                            "arguments": safe_args,
                             "output": _truncate_summary(err_text),
                             "tier": tier_label,
                             "decision": evaluation.decision.value,
@@ -1802,34 +1882,108 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
+                # Pre-check Google account write/pause/service guards BEFORE creating approval
+                bound_args, resolved_google_account, google_guard_err = (
+                    self._precheck_google_write_account(canonical_name, args)
+                )
+                if google_guard_err is not None:
+                    safe_reason = redact_secrets(google_guard_err, extra_secrets=extra_secrets)
+                    audit = self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name=canonical_name,
+                        arguments=safe_args,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=safe_reason,
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
+                    )
+                    self._append_tool_message(
+                        session_id,
+                        tool_call_id=tc.id,
+                        wire_name=tc.name,
+                        content=json.dumps(
+                            {
+                                "ok": False,
+                                "policy_denied": True,
+                                "reason": safe_reason,
+                            }
+                        ),
+                    )
+                    event = ToolEvent(
+                        audit_id=audit.id,
+                        tool_name=canonical_name,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=safe_reason,
+                    )
+                    tool_events.append(event)
+                    trace_entry = {
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": safe_args,
+                        "output": safe_reason,
+                        "tier": tier_label,
+                        "decision": PolicyDecision.DENY.value,
+                        "duration_ms": None,
+                        "status": "denied",
+                    }
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
+                    await _emit(on_event, "tool_event", asdict(event))
+                    continue
+
+                safe_bound_args = _redact_audit_value(bound_args, extra_secrets)
+
                 # Tier 1 / Tier 2 / Tier 3: obtain deterministic preview
                 is_tier3 = bool(
                     evaluation.requires_send_pin
                     or evaluation.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE
                 )
-                payload_sha256 = compute_payload_sha256(canonical_name, args) if is_tier3 else ""
+                payload_sha256 = (
+                    compute_payload_sha256(canonical_name, bound_args) if is_tier3 else ""
+                )
                 payload_preview: dict[str, Any] | None = (
                     build_payload_preview(
                         canonical_name,
-                        args,
-                        extra_secrets=self.memory_manager._extra_secrets(),
+                        bound_args,
+                        extra_secrets=extra_secrets,
+                        resolved_account=resolved_google_account,
                     )
-                    if is_tier3
+                    if (is_tier3 or resolved_google_account is not None)
                     else None
                 )
                 if evaluation.tool_supports_dry_run:
-                    dry_run_args = {**args, "dry_run": True}
+                    dry_run_args = {**bound_args, "dry_run": True}
                     try:
-                        dry_run_preview = await self._execute_tool(canonical_name, dry_run_args)
+                        dry_run_preview = redact_secrets(
+                            await self._execute_tool(canonical_name, dry_run_args),
+                            extra_secrets=extra_secrets,
+                        )
                     except Exception as exc:
-                        dry_run_preview = json.dumps({"ok": False, "preview_error": str(exc)})
+                        dry_run_preview = json.dumps(
+                            {
+                                "ok": False,
+                                "preview_error": redact_secrets(
+                                    str(exc), extra_secrets=extra_secrets
+                                ),
+                            }
+                        )
                 else:
                     preview_doc: dict[str, Any] = {
                         "ok": True,
                         "dry_run": True,
                         "external_preview": True,
                         "tool_name": canonical_name,
-                        "arguments": args,
+                        "arguments": safe_bound_args,
                         "reason": evaluation.reason,
                         "message": (
                             "External send/write requires explicit user approval, SHA-256 "
@@ -1849,7 +2003,7 @@ class AgentOrchestrator:
                 audit = self.db.record_audit_event(
                     session_id=session_id,
                     tool_name=canonical_name,
-                    arguments=args,
+                    arguments=safe_bound_args,
                     policy_tier=tier_label,
                     decision=evaluation.decision.value,
                     dry_run_preview=dry_run_preview,
@@ -1863,7 +2017,7 @@ class AgentOrchestrator:
                     audit_id=audit.id,
                     session_id=session_id,
                     tool_name=canonical_name,
-                    arguments=args,
+                    arguments=bound_args,
                     policy_tier=tier_label,
                     dry_run_preview=dry_run_preview,
                     payload_sha256=payload_sha256,
@@ -2174,23 +2328,35 @@ class AgentOrchestrator:
             self.db.update_audit_result(existing.audit_id, error_text=evaluation.reason)
             raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
 
+        _, _, google_guard_err = self._precheck_google_write_account(existing.tool_name, args)
+        if google_guard_err is not None:
+            resolved = self.db.resolve_approval(
+                approval_id,
+                ApprovalStatus.DENIED,
+                resolved_by="policy",
+            )
+            self.db.update_audit_result(existing.audit_id, error_text=google_guard_err)
+            raise ValueError(f"Google account guard denied approved execution: {google_guard_err}")
+
         # Atomically claim single-use consumption BEFORE tool execution.
         if not self.db.mark_approval_consumed(approval_id):
             raise ApprovalAlreadyConsumedError(
                 f"Approval {approval_id!r} has already been consumed; replay rejected."
             )
 
+        extra_secrets = self.memory_manager._extra_secrets()
         exec_args = {**args, "dry_run": False} if evaluation.tool_supports_dry_run else dict(args)
         t0 = time.perf_counter()
         result_summary: str | None = None
         error_text: str | None = None
         try:
-            tool_output = await self._execute_tool(existing.tool_name, exec_args)
+            raw_output = await self._execute_tool(existing.tool_name, exec_args)
+            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             result_summary = _truncate_summary(tool_output)
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            error_text = str(exc)
+            error_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
             tool_output = json.dumps({"ok": False, "error": error_text})
 
         resolved = self.db.resolve_approval(

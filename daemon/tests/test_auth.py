@@ -232,6 +232,22 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         assert client.put("/mcps/custom/my_mcp", json={"enabled": False}).status_code == 401
         assert client.post("/mcps/custom/my_mcp/reload").status_code == 401
         assert client.delete("/mcps/custom/my_mcp").status_code == 401
+        assert client.get("/mcps/google").status_code == 401
+        assert (
+            client.post(
+                "/mcps/google/client-secret",
+                json={"installed": {"client_id": "id", "client_secret": "sec"}},
+            ).status_code
+            == 401
+        )
+        assert client.delete("/mcps/google/client-secret").status_code == 401
+        assert client.post("/mcps/google/oauth/start", json={"name": "Personal"}).status_code == 401
+        assert client.get("/mcps/google/oauth/status/sess-1").status_code == 401
+        assert (
+            client.patch("/mcps/google/accounts/personal", json={"name": "Work"}).status_code == 401
+        )
+        assert client.post("/mcps/google/accounts/personal/test").status_code == 401
+        assert client.delete("/mcps/google/accounts/personal").status_code == 401
 
         # Wrong bearer token returns 401.
         assert (

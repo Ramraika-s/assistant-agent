@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import Sequence
@@ -131,6 +132,55 @@ def find_repo_root() -> Path:
     return candidate
 
 
+def resolve_google_credentials_dir(
+    repo_root: Path | None = None,
+    google_credentials_dir: Path | str | None = None,
+) -> Path:
+    """Resolve the Google credentials directory against repo_root."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    raw_creds = (
+        Path(google_credentials_dir)
+        if google_credentials_dir is not None
+        else Path("runtime/credentials")
+    )
+    return (raw_creds if raw_creds.is_absolute() else (root / raw_creds)).resolve(strict=False)
+
+
+def has_enabled_google_accounts(credentials_dir: Path) -> bool:
+    """Return True if google_accounts.json exists and has >= 1 enabled account."""
+    accounts_path = credentials_dir / "google_accounts.json"
+    if not accounts_path.is_file():
+        return False
+    try:
+        raw = json.loads(accounts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, list):
+        return False
+    return any(isinstance(item, dict) and bool(item.get("enabled", True)) for item in accounts)
+
+
+def build_google_server_spec(
+    repo_root: Path | None = None,
+    *,
+    google_credentials_dir: Path | str | None = None,
+) -> MCPServerSpec:
+    """Build the stdio MCPServerSpec for the multi-account Google Workspace server."""
+    root = repo_root if repo_root is not None else find_repo_root()
+    creds_dir = resolve_google_credentials_dir(root, google_credentials_dir)
+    return MCPServerSpec(
+        name="google",
+        command=str(root / "daemon" / ".venv" / "bin" / "python"),
+        args=("-m", "mcp_servers.google_workspace.server"),
+        cwd=root,
+        inherit_env=True,
+        extra_env=(("GOOGLE_CREDENTIALS_DIR", str(creds_dir)),),
+    )
+
+
 def default_server_specs(
     repo_root: Path | None = None,
     *,
@@ -182,23 +232,9 @@ def default_server_specs(
         ),
     ]
 
-    raw_creds = (
-        Path(google_credentials_dir)
-        if google_credentials_dir is not None
-        else Path("runtime/credentials")
-    )
-    creds_dir = (raw_creds if raw_creds.is_absolute() else (root / raw_creds)).resolve(strict=False)
-    if google_mcp_enabled or (creds_dir / "google_token.json").is_file():
-        specs.append(
-            MCPServerSpec(
-                name="google",
-                command=str(root / "daemon" / ".venv" / "bin" / "python"),
-                args=("-m", "mcp_servers.google_workspace.server"),
-                cwd=root,
-                inherit_env=True,
-                extra_env=(("GOOGLE_CREDENTIALS_DIR", str(creds_dir)),),
-            )
-        )
+    creds_dir = resolve_google_credentials_dir(root, google_credentials_dir)
+    if google_mcp_enabled or has_enabled_google_accounts(creds_dir):
+        specs.append(build_google_server_spec(root, google_credentials_dir=creds_dir))
 
     raw_github_creds = (
         Path(github_credentials_dir)
@@ -235,7 +271,9 @@ class MCPHub:
         self._specs: tuple[MCPServerSpec, ...] = (
             tuple(server_specs) if server_specs is not None else default_server_specs()
         )
-        self._builtin_names: frozenset[str] = frozenset(spec.name for spec in self._specs)
+        self._builtin_names: frozenset[str] = frozenset(
+            spec.name for spec in self._specs if spec.name != "google"
+        )
         self._custom_registry = custom_registry
         self._exit_stack: AsyncExitStack | None = None
         self._sessions: dict[str, ClientSession] = {}
@@ -467,8 +505,12 @@ class MCPHub:
         if self._exit_stack is not None:
             return
         stack = AsyncExitStack()
+        dynamic_specs: list[MCPServerSpec] = []
         try:
             for spec in self._specs:
+                if spec.name == "google":
+                    dynamic_specs.append(spec)
+                    continue
                 env = dict(os.environ) if spec.inherit_env else None
                 if spec.extra_env:
                     env = dict(env or {})
@@ -494,6 +536,9 @@ class MCPHub:
             self._untrusted_servers.clear()
             self._tools_by_canonical.clear()
             raise
+
+        for dyn_spec in dynamic_specs:
+            await self.connect_spec(dyn_spec)
 
         if self._custom_registry is not None:
             try:
