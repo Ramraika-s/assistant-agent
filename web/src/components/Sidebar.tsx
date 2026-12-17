@@ -118,17 +118,50 @@ export function Sidebar({
           value={selectedProfile}
           onChange={(e) => onSelectProfile(e.target.value)}
         >
-          {models.length === 0 ? (
-            <option value={selectedProfile}>{selectedProfile}</option>
-          ) : (
-            models
-              .filter((m) => !m.hidden_in_selector)
-              .map((m) => (
-                <option key={m.name} value={m.name}>
-                  {m.short_label || m.display_name || m.name}
-                </option>
-              ))
-          )}
+          {(() => {
+            const visible = models.filter((m) => !m.hidden_in_selector);
+            if (visible.length === 0) {
+              return <option value={selectedProfile}>{selectedProfile}</option>;
+            }
+            const localModels = visible.filter((m) => !m.is_cloud);
+            const freeCloud = visible.filter((m) => m.is_cloud && m.pool !== "paid");
+            const paidCloud = visible.filter((m) => m.is_cloud && m.pool === "paid");
+            const hasSelected = visible.some((m) => m.name === selectedProfile);
+            return (
+              <>
+                {!hasSelected && <option value={selectedProfile}>{selectedProfile}</option>}
+                {localModels.length > 0 && (
+                  <optgroup label="Local Models">
+                    {localModels.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.short_label || m.display_name || m.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {freeCloud.length > 0 && (
+                  <optgroup label="Cloud Models — Free">
+                    {freeCloud.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.short_label || m.display_name || m.name}
+                        {m.provider_id ? ` · ${m.provider_id}` : ""}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {paidCloud.length > 0 && (
+                  <optgroup label="Cloud Models — Paid">
+                    {paidCloud.map((m) => (
+                      <option key={m.name} value={m.name}>
+                        {m.short_label || m.display_name || m.name}
+                        {m.provider_id ? ` · ${m.provider_id}` : ""}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
+            );
+          })()}
         </select>
       </div>
 
@@ -300,6 +333,15 @@ export function Sidebar({
         >
           <span>MCPs</span>
           <span className="nav-sublabel">Google, GitHub &amp; Local</span>
+        </button>
+        <button
+          type="button"
+          className={activeView === "apis" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "apis" ? "page" : undefined}
+          onClick={() => onChangeView("apis")}
+        >
+          <span>APIs</span>
+          <span className="nav-sublabel">Cloud Providers</span>
         </button>
         <button
           type="button"

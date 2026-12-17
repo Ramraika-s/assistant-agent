@@ -659,13 +659,25 @@ export function ConsoleView({
   }, [plusMenuOpen]);
 
   const visibleModels = models.filter((m) => !m.hidden_in_selector);
+  const localModels = visibleModels.filter((m) => !m.is_cloud);
+  const freeCloudModels = visibleModels.filter((m) => m.is_cloud && m.pool !== "paid");
+  const paidCloudModels = visibleModels.filter((m) => m.is_cloud && m.pool === "paid");
+  const hasSelectedVisible = visibleModels.some((m) => m.name === selectedProfile);
   const activeModel = models.find((m) => m.name === selectedProfile);
-  const thinkingOptions = getThinkingOptions(activeModel);
+  const currentModelPool = activeModel
+    ? (activeModel.resource_pool ?? (activeModel.is_cloud ? "cloud_api" : "local_gpu"))
+    : selectedProfile.startsWith("cloud:")
+      ? "cloud_api"
+      : "local_gpu";
+  const isCloudModel = Boolean(activeModel?.is_cloud || selectedProfile.startsWith("cloud:"));
+  const thinkingOptions = isCloudModel ? [] : getThinkingOptions(activeModel);
   const resolvedThinkingValue = thinkingOptions.includes(reasoningEffort)
     ? reasoningEffort
     : (activeModel?.default_thinking ?? thinkingOptions[0] ?? reasoningEffort);
   const supportsVision = Boolean(activeModel?.supports_vision);
-  const localGpuLocked = Boolean(localGpuBusyNotice);
+  const effectiveLocalGpuBusyNotice =
+    currentModelPool === "local_gpu" ? localGpuBusyNotice : null;
+  const localGpuLocked = Boolean(effectiveLocalGpuBusyNotice);
   const actionLocked = sending || localGpuLocked;
 
   const hasStructuredToolTrace = messages.some(
@@ -1352,12 +1364,12 @@ export function ConsoleView({
         </div>
       )}
 
-      {localGpuBusyNotice && (
+      {effectiveLocalGpuBusyNotice && (
         <div className="local-gpu-busy-banner" role="status">
           <div className="local-gpu-busy-text">
             <strong>Local model busy:</strong> Another chat
-            {localGpuBusyNotice.activeSessionTitle
-              ? ` (“${localGpuBusyNotice.activeSessionTitle}”)`
+            {effectiveLocalGpuBusyNotice.activeSessionTitle
+              ? ` (“${effectiveLocalGpuBusyNotice.activeSessionTitle}”)`
               : ""}{" "}
             is currently using the local model.
           </div>
@@ -1366,7 +1378,7 @@ export function ConsoleView({
               <button
                 type="button"
                 className="btn-ghost btn-xs"
-                onClick={() => onJumpToSession(localGpuBusyNotice.activeSessionId)}
+                onClick={() => onJumpToSession(effectiveLocalGpuBusyNotice.activeSessionId)}
               >
                 Jump to Active Chat
               </button>
@@ -1376,7 +1388,7 @@ export function ConsoleView({
                 type="button"
                 className="btn-deny btn-xs"
                 disabled={stopping}
-                onClick={() => void onStopRun(localGpuBusyNotice.activeSessionId)}
+                onClick={() => void onStopRun(effectiveLocalGpuBusyNotice.activeSessionId)}
               >
                 {stopping ? "Stopping..." : "Stop Active Run"}
               </button>
@@ -1839,13 +1851,73 @@ export function ConsoleView({
               {visibleModels.length === 0 ? (
                 <option value={selectedProfile}>{selectedProfile}</option>
               ) : (
-                visibleModels.map((m) => (
-                  <option key={m.name} value={m.name}>
-                    {m.short_label || m.display_name || m.name}
-                  </option>
-                ))
+                <>
+                  {!hasSelectedVisible && (
+                    <option value={selectedProfile}>{selectedProfile}</option>
+                  )}
+                  {localModels.length > 0 && (
+                    <optgroup label="Local Models">
+                      {localModels.map((m) => (
+                        <option key={m.name} value={m.name}>
+                          {m.short_label || m.display_name || m.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {freeCloudModels.length > 0 && (
+                    <optgroup label="Cloud Models — Free">
+                      {freeCloudModels.map((m) => {
+                        const base = m.short_label || m.display_name || m.name;
+                        const providerTag = m.provider_id ? ` · ${m.provider_id}` : "";
+                        const healthTag =
+                          m.health_status === "unusable"
+                            ? " [Unusable]"
+                            : m.health_status === "rate_limited"
+                              ? " [Rate Limited]"
+                              : m.health_status === "cooling_down"
+                                ? " [Cooling Down]"
+                                : "";
+                        return (
+                          <option key={m.name} value={m.name}>
+                            {`${base}${providerTag}${healthTag}`}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  )}
+                  {paidCloudModels.length > 0 && (
+                    <optgroup label="Cloud Models — Paid">
+                      {paidCloudModels.map((m) => {
+                        const base = m.short_label || m.display_name || m.name;
+                        const providerTag = m.provider_id ? ` · ${m.provider_id}` : "";
+                        const healthTag =
+                          m.health_status === "unusable"
+                            ? " [Unusable]"
+                            : m.health_status === "rate_limited"
+                              ? " [Rate Limited]"
+                              : m.health_status === "cooling_down"
+                                ? " [Cooling Down]"
+                                : "";
+                        return (
+                          <option key={m.name} value={m.name}>
+                            {`${base}${providerTag}${healthTag}`}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  )}
+                </>
               )}
             </select>
+
+            {activeModel?.is_cloud && (
+              <span
+                className={`pill ${activeModel.pool === "paid" ? "pill-mcp" : "pill-ok"}`}
+                aria-label="Active cloud pool"
+              >
+                Cloud · {activeModel.pool === "paid" ? "Paid" : "Free"}
+              </span>
+            )}
 
             {thinkingOptions.length > 0 && (
               <div className="reasoning-control">
@@ -1894,7 +1966,11 @@ export function ConsoleView({
             >
               Inspect Image
             </button>
-            {sending && <span className="streaming-note">Running local turn...</span>}
+            {sending && (
+              <span className="streaming-note">
+                {currentModelPool === "local_gpu" ? "Running local turn..." : "Running cloud turn..."}
+              </span>
+            )}
           </div>
           {sending ? (
             <button

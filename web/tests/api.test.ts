@@ -1233,4 +1233,135 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       reasoning_effort: "medium",
     });
   });
+
+  it("supports all 12 /cloud/* API endpoints with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            deleted: true,
+            presets: [],
+            providers: [],
+            models: [],
+            budgets: {
+              daily_usd_cap: 2.0,
+              daily_token_cap: 200000,
+              auto_spillover_to_paid: false,
+            },
+            paid_within_budget: true,
+            today_usage: {
+              utc_date: "2026-12-17",
+              free: {
+                utc_date: "2026-12-17",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                total_cost_usd: 0,
+                request_count: 0,
+                success_count: 0,
+                error_count: 0,
+              },
+              paid: {
+                utc_date: "2026-12-17",
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                total_cost_usd: 0,
+                request_count: 0,
+                success_count: 0,
+                error_count: 0,
+              },
+              remaining_paid_usd: 2.0,
+              remaining_paid_tokens: 200000,
+            },
+            days: 14,
+            daily_breakdown: [],
+            entries: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "cloud-tok");
+
+    await client.getCloudPresets();
+    await client.getCloudOverview();
+    await client.createCloudProvider({
+      preset: "nvidia_nim",
+      name: "NVIDIA NIM",
+      api_key: "nvapi-secret-key",
+      rpm_limit_enabled: true,
+      rpm_limit: 40,
+      redact_pii: true,
+    });
+    await client.updateCloudProvider("nvidia_nim", {
+      enabled: true,
+      rpm_limit: 30,
+      redact_pii: false,
+    });
+    await client.deleteCloudProvider("nvidia_nim");
+    await client.createCloudModel({
+      provider_id: "nvidia_nim",
+      model_id: "meta/llama-3.3-70b-instruct",
+      display_name: "Llama 3.3 70B",
+      pool: "free",
+      priority: 10,
+    });
+    await client.updateCloudModel("cloud:nvidia_nim:llama-3.3-70b-instruct", {
+      model_id: "meta/llama-3.3-70b-instruct-v2",
+      allow_in_chat: true,
+    });
+    await client.deleteCloudModel("cloud:nvidia_nim:llama-3.3-70b-instruct");
+    await client.testCloudModel("cloud:nvidia_nim:llama-3.3-70b-instruct");
+    await client.resetCloudModel("cloud:nvidia_nim:llama-3.3-70b-instruct");
+    await client.updateCloudBudgets({
+      daily_usd_cap: 5.5,
+      daily_token_cap: 500000,
+      auto_spillover_to_paid: true,
+    });
+    await client.getCloudUsage(14);
+
+    expect(calls.every((c) => c.auth === "Bearer cloud-tok")).toBe(true);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`),
+    ).toEqual([
+      "GET /cloud/presets",
+      "GET /cloud/overview",
+      "POST /cloud/providers",
+      "PATCH /cloud/providers/nvidia_nim",
+      "DELETE /cloud/providers/nvidia_nim",
+      "POST /cloud/models",
+      "PATCH /cloud/models/cloud%3Anvidia_nim%3Allama-3.3-70b-instruct",
+      "DELETE /cloud/models/cloud%3Anvidia_nim%3Allama-3.3-70b-instruct",
+      "POST /cloud/models/cloud%3Anvidia_nim%3Allama-3.3-70b-instruct/test",
+      "POST /cloud/models/cloud%3Anvidia_nim%3Allama-3.3-70b-instruct/reset",
+      "PATCH /cloud/budgets",
+      "GET /cloud/usage?days=14",
+    ]);
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toMatchObject({
+      preset: "nvidia_nim",
+      api_key: "nvapi-secret-key",
+      rpm_limit: 40,
+      redact_pii: true,
+    });
+    expect(JSON.parse(calls[6]?.body ?? "{}")).toEqual({
+      model_id: "meta/llama-3.3-70b-instruct-v2",
+      allow_in_chat: true,
+    });
+    expect(JSON.parse(calls[10]?.body ?? "{}")).toEqual({
+      daily_usd_cap: 5.5,
+      daily_token_cap: 500000,
+      auto_spillover_to_paid: true,
+    });
+  });
 });

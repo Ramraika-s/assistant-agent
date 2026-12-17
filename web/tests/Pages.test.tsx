@@ -458,6 +458,78 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
           enabled_count: 0,
         });
       }
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: [] });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers: [],
+          models: [],
+          budgets: {
+            daily_usd_cap: 2.0,
+            daily_token_cap: 200000,
+            auto_spillover_to_paid: false,
+          },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
       if (url.endsWith("/ops/status")) {
         return jsonResponse({
           ok: true,
@@ -527,19 +599,20 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
 
-    // Verify sidebar navigation includes Profile, Skills, MCPs, Activity, System, Operations, Settings in order
+    // Verify sidebar navigation includes Profile, Skills, MCPs, APIs, Activity, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
     const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
     );
-    expect(navButtons).toHaveLength(7);
+    expect(navButtons).toHaveLength(8);
     expect(navButtons[0]).toContain("Profile");
     expect(navButtons[1]).toContain("Skills");
     expect(navButtons[2]).toContain("MCPs");
-    expect(navButtons[3]).toContain("Activity");
-    expect(navButtons[4]).toContain("System");
-    expect(navButtons[5]).toContain("Operations");
-    expect(navButtons[6]).toContain("Settings");
+    expect(navButtons[3]).toContain("APIs");
+    expect(navButtons[4]).toContain("Activity");
+    expect(navButtons[5]).toContain("System");
+    expect(navButtons[6]).toContain("Operations");
+    expect(navButtons[7]).toContain("Settings");
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
     // 1. Navigate to Profile page
@@ -616,7 +689,14 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(await screen.findByRole("heading", { name: /Activity Ledger/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
-    // 5. Navigate to Operations page
+    // 5. Navigate to APIs page
+    await user.click(screen.getByRole("button", { name: /APIs/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Cloud APIs & Model Control Plane/i }),
+    ).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    // 6. Navigate to Operations page
     await user.click(screen.getByRole("button", { name: /Operations/i }));
     expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);

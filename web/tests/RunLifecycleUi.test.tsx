@@ -516,4 +516,172 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(await screen.findByText("Stopped")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
   });
+
+  it("allows concurrent cloud:* chat execution without local_gpu busy banner while another session holds local_gpu", async () => {
+    const user = userEvent.setup();
+    const modelsWithCloud: ModelProfileSummary[] = [
+      ...SAMPLE_MODELS,
+      {
+        name: "cloud:nvidia_nim:llama-3.3",
+        model: "meta/llama-3.3-70b-instruct",
+        temperature: 1.0,
+        top_p: 1.0,
+        top_k: 0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        presence_penalty: 0.0,
+        reasoning_effort: null,
+        enable_thinking: null,
+        display_name: "Llama 3.3 70B",
+        parameter_size: "FREE",
+        short_label: "Llama 3.3 70B",
+        supports_reasoning_effort: false,
+        reasoning_efforts: [],
+        default_reasoning_effort: null,
+        thinking_mode: "none",
+        thinking_options: [],
+        default_thinking: null,
+        context_window: 128000,
+        supports_vision: false,
+        supports_tools: true,
+        resource_pool: "cloud:nvidia_nim",
+        hidden_in_selector: false,
+        is_cloud: true,
+        provider_id: "nvidia_nim",
+        pool: "free",
+        health_status: "healthy",
+      },
+    ];
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-local-run",
+        title: "Local GPU Run",
+        model_profile: "primary",
+        created_at: "2026-12-17T10:00:00Z",
+        updated_at: "2026-12-17T10:00:00Z",
+      },
+      {
+        id: "s-cloud-chat",
+        title: "Cloud Parallel Chat",
+        model_profile: "cloud:nvidia_nim:llama-3.3",
+        created_at: "2026-12-17T10:01:00Z",
+        updated_at: "2026-12-17T10:01:00Z",
+      },
+    ];
+
+    let cloudMessages: MessageResponse[] = [];
+    const cloudChatRequests: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(modelsWithCloud);
+      if (url.endsWith("/runs/active")) {
+        return jsonResponse([
+          {
+            run_id: "run-local-1",
+            session_id: "s-local-run",
+            resource_pool: "local_gpu",
+            status: "running",
+            started_at: "2026-12-17T10:00:01Z",
+            partial_content: "Local GPU still streaming...",
+            partial_reasoning: "",
+            tool_trace: [],
+          },
+        ]);
+      }
+      if (url.endsWith("/sessions/s-local-run/run")) {
+        return jsonResponse({
+          active: true,
+          run_id: "run-local-1",
+          session_id: "s-local-run",
+          resource_pool: "local_gpu",
+          status: "running",
+          started_at: "2026-12-17T10:00:01Z",
+          finished_at: null,
+          partial_content: "Local GPU still streaming...",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-cloud-chat/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-cloud-chat",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-cloud-chat/chat") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        cloudChatRequests.push(body);
+        const reply: MessageResponse = {
+          id: "m-cloud-a1",
+          session_id: "s-cloud-chat",
+          role: "assistant",
+          content: "Concurrent cloud response!",
+          reasoning_content: null,
+          tool_calls_json: null,
+          created_at: "2026-12-17T10:02:00Z",
+        };
+        cloudMessages = [
+          {
+            id: "m-cloud-u1",
+            session_id: "s-cloud-chat",
+            role: "user",
+            content: String(body.content),
+            reasoning_content: null,
+            tool_calls_json: null,
+            created_at: "2026-12-17T10:01:59Z",
+          },
+          reply,
+        ];
+        return jsonResponse({
+          session_id: "s-cloud-chat",
+          status: "completed",
+          assistant_message: reply,
+          tool_events: [],
+          pending_approvals: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-local-run/messages")) return jsonResponse([]);
+      if (url.endsWith("/sessions/s-cloud-chat/messages")) return jsonResponse(cloudMessages);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // Initially attached to Local GPU Run
+    expect(await screen.findByText("Local GPU still streaming...")).toBeInTheDocument();
+
+    // Switch to Cloud Parallel Chat -> auto-selects cloud:* model, hides local_gpu busy banner, keeps Send enabled
+    await user.click(screen.getByText("Cloud Parallel Chat"));
+    expect(await screen.findByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
+    expect(screen.queryByText(/is currently using the local model/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Thinking level")).not.toBeInTheDocument();
+
+    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    await user.type(input, "Run cloud query concurrently");
+    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Concurrent cloud response!")).toBeInTheDocument();
+    expect(cloudChatRequests).toHaveLength(1);
+    expect(cloudChatRequests[0]?.model_profile).toBe("cloud:nvidia_nim:llama-3.3");
+    // Local GPU session remains active in sidebar while cloud chat ran
+    expect(screen.getByLabelText("Generating")).toBeInTheDocument();
+  });
 });

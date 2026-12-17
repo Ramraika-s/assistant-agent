@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ActivityView } from "./components/ActivityView";
+import { ApisView } from "./components/ApisView";
 import { ConsoleView } from "./components/ConsoleView";
 import { McpsView } from "./components/McpsView";
 import { OperationsView } from "./components/OperationsView";
@@ -113,7 +114,7 @@ export function App({ client: injectedClient }: AppProps) {
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
   const [activeRuns, setActiveRuns] = useState<ActiveRunResponse[]>([]);
-  const [inFlightSessionId, setInFlightSessionId] = useState<string | null>(null);
+  const [inFlightSessions, setInFlightSessions] = useState<Record<string, string>>({});
   const [stoppingRun, setStoppingRun] = useState(false);
   const [busyConflict, setBusyConflict] = useState<{
     activeSessionId: string;
@@ -141,8 +142,32 @@ export function App({ client: injectedClient }: AppProps) {
   const initialActiveRunAttachedRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
-  const inFlightSessionIdRef = useRef<string | null>(null);
-  inFlightSessionIdRef.current = inFlightSessionId;
+  const inFlightSessionsRef = useRef<Record<string, string>>({});
+  inFlightSessionsRef.current = inFlightSessions;
+
+  const markSessionInFlight = useCallback((sid: string, pool: string) => {
+    setInFlightSessions((prev) => (prev[sid] === pool ? prev : { ...prev, [sid]: pool }));
+  }, []);
+
+  const clearSessionInFlight = useCallback((sid: string) => {
+    setInFlightSessions((prev) => {
+      if (!(sid in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const m = await client.getModels();
+      setModels(m);
+    } catch {
+      /* ignore transient model refresh error */
+    }
+  }, [client]);
 
   const syncActiveRuns = useCallback(
     async (clearStaleConflict = true): Promise<ActiveRunResponse[] | null> => {
@@ -191,7 +216,7 @@ export function App({ client: injectedClient }: AppProps) {
           if (running && activeSessionIdRef.current === null) {
             setActiveSessionId(running.session_id);
             setActiveView("console");
-            setInFlightSessionId(running.session_id);
+            markSessionInFlight(running.session_id, running.resource_pool || "local_gpu");
             setLiveContent(running.partial_content ?? "");
             setLiveReasoning(running.partial_reasoning || null);
             setLiveToolTrace(running.tool_trace ?? []);
@@ -219,7 +244,7 @@ export function App({ client: injectedClient }: AppProps) {
       setDaemonError(detail);
       setDiagnosticError(`Daemon unreachable at ${client.baseUrl}: ${detail}`);
     }
-  }, [client]);
+  }, [client, markSessionInFlight]);
 
   const loadSessionContext = useCallback(
     async (sessionId: string, modelProfile?: string, effort?: ThinkingLevel) => {
@@ -284,12 +309,12 @@ export function App({ client: injectedClient }: AppProps) {
           return;
         }
         if (run.active) {
-          setInFlightSessionId(sessionId);
+          markSessionInFlight(sessionId, run.resource_pool || "local_gpu");
           setLiveContent(run.partial_content ?? "");
           setLiveReasoning(run.partial_reasoning || null);
           setLiveToolTrace(run.tool_trace ?? []);
-        } else if (inFlightSessionIdRef.current === sessionId) {
-          setInFlightSessionId(null);
+        } else if (sessionId in inFlightSessionsRef.current) {
+          clearSessionInFlight(sessionId);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -298,7 +323,7 @@ export function App({ client: injectedClient }: AppProps) {
         /* ignore when /sessions/{id}/run is unavailable in minimal test mocks */
       }
     },
-    [client],
+    [clearSessionInFlight, client, markSessionInFlight],
   );
 
   useEffect(() => {
@@ -324,7 +349,7 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveToolTrace([]);
       return;
     }
-    if (inFlightSessionIdRef.current !== activeSessionId) {
+    if (!(activeSessionId in inFlightSessionsRef.current)) {
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -346,12 +371,12 @@ export function App({ client: injectedClient }: AppProps) {
       onEvent: (event: SessionWsEvent) => {
         if (event.type === "run_snapshot") {
           if (event.status === "running") {
-            setInFlightSessionId(event.session_id);
+            markSessionInFlight(event.session_id, event.resource_pool || "local_gpu");
             setLiveContent(event.partial_content ?? "");
             setLiveReasoning(event.partial_reasoning || null);
             setLiveToolTrace(event.tool_trace ?? []);
           } else {
-            setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+            clearSessionInFlight(event.session_id);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
@@ -359,7 +384,10 @@ export function App({ client: injectedClient }: AppProps) {
             void syncActiveRuns();
           }
         } else if (event.type === "turn_started") {
-          setInFlightSessionId(event.session_id);
+          markSessionInFlight(
+            event.session_id,
+            event.model_profile.startsWith("cloud:") ? "cloud_api" : "local_gpu",
+          );
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -426,13 +454,13 @@ export function App({ client: injectedClient }: AppProps) {
             }
             return [...prev, nextApproval];
           });
-          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          clearSessionInFlight(event.session_id);
           setLiveContent("");
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
         } else if (event.type === "assistant_message") {
-          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          clearSessionInFlight(event.session_id);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -444,7 +472,7 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
         } else if (event.type === "run_stopped") {
-          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          clearSessionInFlight(event.session_id);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -453,7 +481,7 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
         } else if (event.type === "context_compacted") {
-          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          clearSessionInFlight(event.session_id);
           setContextUsage(event.context_usage);
           if (event.compaction) {
             const added = event.compaction;
@@ -468,7 +496,7 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionMessages(activeSessionId);
           void refreshGlobals();
         } else if (event.type === "error") {
-          setInFlightSessionId((prev) => (prev === activeSessionId ? null : prev));
+          clearSessionInFlight(activeSessionId);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -494,10 +522,12 @@ export function App({ client: injectedClient }: AppProps) {
     };
   }, [
     activeSessionId,
+    clearSessionInFlight,
     client,
     loadSessionContext,
     loadSessionMessages,
     loadSessionWorkspace,
+    markSessionInFlight,
     reattachSessionRun,
     reasoningEffort,
     refreshGlobals,
@@ -506,7 +536,7 @@ export function App({ client: injectedClient }: AppProps) {
   ]);
 
   const hasAnyActiveRun =
-    inFlightSessionId !== null || activeRuns.some((r) => r.status === "running");
+    Object.keys(inFlightSessions).length > 0 || activeRuns.some((r) => r.status === "running");
 
   useEffect(() => {
     if (!hasAnyActiveRun) {
@@ -522,19 +552,19 @@ export function App({ client: injectedClient }: AppProps) {
         const activeForCurrent = Boolean(
           runs?.some((r) => r.status === "running" && r.session_id === sid),
         );
-        if (activeForCurrent || inFlightSessionIdRef.current === sid) {
+        if (activeForCurrent || sid in inFlightSessionsRef.current) {
           try {
             const run = await client.getSessionRun(sid);
             if (activeSessionIdRef.current !== sid) {
               return;
             }
             if (run.active) {
-              setInFlightSessionId(sid);
+              markSessionInFlight(sid, run.resource_pool || "local_gpu");
               setLiveContent(run.partial_content ?? "");
               setLiveReasoning(run.partial_reasoning || null);
               setLiveToolTrace(run.tool_trace ?? []);
             } else {
-              setInFlightSessionId((prev) => (prev === sid ? null : prev));
+              clearSessionInFlight(sid);
               setLiveContent("");
               setLiveReasoning(null);
               setLiveToolTrace([]);
@@ -554,9 +584,11 @@ export function App({ client: injectedClient }: AppProps) {
     return () => window.clearInterval(timer);
   }, [
     hasAnyActiveRun,
+    clearSessionInFlight,
     client,
     loadSessionContext,
     loadSessionMessages,
+    markSessionInFlight,
     reasoningEffort,
     refreshGlobals,
     selectedProfile,
@@ -602,7 +634,15 @@ export function App({ client: injectedClient }: AppProps) {
       setSessions(remaining);
       setPendingApprovals((prev) => prev.filter((a) => a.session_id !== sessionId));
       if (activeSessionId === sessionId) {
-        setActiveSessionId(remaining[0]?.id ?? null);
+        const nextSession = remaining[0] ?? null;
+        setActiveSessionId(nextSession?.id ?? null);
+        if (nextSession?.model_profile) {
+          const targetModel = models.find((m) => m.name === nextSession.model_profile);
+          if (targetModel || nextSession.model_profile.startsWith("cloud:")) {
+            setSelectedProfile(nextSession.model_profile);
+            setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
+          }
+        }
         setMessages([]);
         setToolEvents([]);
       }
@@ -715,9 +755,41 @@ export function App({ client: injectedClient }: AppProps) {
     [models],
   );
 
+  const resolvePoolForProfile = useCallback(
+    (profileName: string): string => {
+      const activeModel = models.find((m) => m.name === profileName);
+      if (activeModel) {
+        if (activeModel.is_cloud) {
+          return activeModel.resource_pool ?? `cloud:${activeModel.provider_id ?? "api"}`;
+        }
+        return activeModel.resource_pool ?? "local_gpu";
+      }
+      if (profileName.startsWith("cloud:")) {
+        return "cloud_api";
+      }
+      return "local_gpu";
+    },
+    [models],
+  );
+
+  const syncProfileForSession = useCallback(
+    (sessionId: string) => {
+      const sess = sessions.find((s) => s.id === sessionId);
+      if (!sess?.model_profile) {
+        return;
+      }
+      const targetModel = models.find((m) => m.name === sess.model_profile);
+      if (targetModel || sess.model_profile.startsWith("cloud:")) {
+        setSelectedProfile(sess.model_profile);
+        setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
+      }
+    },
+    [models, sessions],
+  );
+
   const isCurrentSessionRunning = Boolean(
     activeSessionId &&
-      (inFlightSessionId === activeSessionId ||
+      (activeSessionId in inFlightSessions ||
         activeRuns.some((r) => r.status === "running" && r.session_id === activeSessionId)),
   );
 
@@ -783,7 +855,7 @@ export function App({ client: injectedClient }: AppProps) {
           return [...prev, ...fresh];
         });
       }
-      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      clearSessionInFlight(sid);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -794,12 +866,19 @@ export function App({ client: injectedClient }: AppProps) {
       }
       await refreshGlobals();
     },
-    [loadSessionContext, loadSessionMessages, reasoningEffort, refreshGlobals, selectedProfile],
+    [
+      clearSessionInFlight,
+      loadSessionContext,
+      loadSessionMessages,
+      reasoningEffort,
+      refreshGlobals,
+      selectedProfile,
+    ],
   );
 
   const handleRunError = useCallback(
     (err: unknown, sid: string) => {
-      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      clearSessionInFlight(sid);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -824,7 +903,7 @@ export function App({ client: injectedClient }: AppProps) {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
-    [syncActiveRuns],
+    [clearSessionInFlight, syncActiveRuns],
   );
 
   const handleSendMessage = async (
@@ -840,6 +919,7 @@ export function App({ client: injectedClient }: AppProps) {
     const activeSkills = options?.activeSkills ?? [];
     const activeConnectors = options?.connectors ?? [];
     const effectiveEffort = resolveEffectiveEffort();
+    const targetPool = resolvePoolForProfile(selectedProfile);
     let sid = activeSessionId;
     try {
       if (!sid) {
@@ -852,7 +932,7 @@ export function App({ client: injectedClient }: AppProps) {
         setActiveSessionId(sid);
       }
 
-      setInFlightSessionId(sid);
+      markSessionInFlight(sid, targetPool);
 
       if (wsReady && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -892,7 +972,7 @@ export function App({ client: injectedClient }: AppProps) {
     setDiagnosticError(null);
     try {
       await client.stopSessionRun(sid);
-      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      clearSessionInFlight(sid);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -927,7 +1007,7 @@ export function App({ client: injectedClient }: AppProps) {
     }
     setDiagnosticError(null);
     setConnectorWarnings([]);
-    setInFlightSessionId(sid);
+    markSessionInFlight(sid, resolvePoolForProfile(selectedProfile));
     setLiveContent("");
     setLiveReasoning(null);
     setLiveToolTrace([]);
@@ -967,7 +1047,7 @@ export function App({ client: injectedClient }: AppProps) {
     }
     setDiagnosticError(null);
     setConnectorWarnings([]);
-    setInFlightSessionId(sid);
+    markSessionInFlight(sid, resolvePoolForProfile(selectedProfile));
     setLiveContent("");
     setLiveReasoning(null);
     setLiveToolTrace([]);
@@ -1016,6 +1096,7 @@ export function App({ client: injectedClient }: AppProps) {
 
   const handleJumpToSession = (sessionId: string) => {
     setActiveSessionId(sessionId);
+    syncProfileForSession(sessionId);
     setActiveView("console");
     setToolEvents([]);
   };
@@ -1075,16 +1156,16 @@ export function App({ client: injectedClient }: AppProps) {
         ids.add(r.session_id);
       }
     }
-    if (inFlightSessionId) {
-      ids.add(inFlightSessionId);
+    for (const sid of Object.keys(inFlightSessions)) {
+      ids.add(sid);
     }
     return ids;
-  }, [activeRuns, inFlightSessionId]);
+  }, [activeRuns, inFlightSessions]);
 
-  const currentModelPool = useMemo(() => {
-    const activeModel = models.find((m) => m.name === selectedProfile);
-    return activeModel?.resource_pool ?? "local_gpu";
-  }, [models, selectedProfile]);
+  const currentModelPool = useMemo(
+    () => resolvePoolForProfile(selectedProfile),
+    [resolvePoolForProfile, selectedProfile],
+  );
 
   const localGpuBusyNotice = useMemo(() => {
     if (currentModelPool !== "local_gpu") {
@@ -1096,8 +1177,12 @@ export function App({ client: injectedClient }: AppProps) {
         r.resource_pool === "local_gpu" &&
         r.session_id !== activeSessionId,
     );
+    const otherInFlight = Object.entries(inFlightSessions).find(
+      ([sid, pool]) => pool === "local_gpu" && sid !== activeSessionId,
+    );
     const activeId =
       otherActive?.session_id ??
+      otherInFlight?.[0] ??
       (busyConflict &&
       busyConflict.resourcePool === "local_gpu" &&
       busyConflict.activeSessionId !== activeSessionId
@@ -1113,7 +1198,7 @@ export function App({ client: injectedClient }: AppProps) {
       activeSessionTitle,
       activeRunId,
     };
-  }, [activeRuns, activeSessionId, busyConflict, currentModelPool, sessions]);
+  }, [activeRuns, activeSessionId, busyConflict, currentModelPool, inFlightSessions, sessions]);
 
   return (
     <div className="app-shell">
@@ -1138,6 +1223,7 @@ export function App({ client: injectedClient }: AppProps) {
           onSelectProfile={handleSelectProfile}
           onSelectSession={(sid) => {
             setActiveSessionId(sid);
+            syncProfileForSession(sid);
             setActiveView("console");
             setToolEvents([]);
           }}
@@ -1229,6 +1315,9 @@ export function App({ client: injectedClient }: AppProps) {
               void refreshGlobals();
             }}
           />
+        )}
+        {activeView === "apis" && (
+          <ApisView client={client} onCloudChanged={() => void refreshModels()} />
         )}
         {activeView === "system" && (
           <SystemView

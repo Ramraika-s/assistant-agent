@@ -3797,3 +3797,178 @@ body,
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* Task 11.1B: Cloud APIs & Model Control Plane */
+.cloud-budget-meters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.cloud-meter-card {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-meter-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.cloud-meter-header strong {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.cloud-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-stone);
+  border: 1px solid var(--border-warm);
+  overflow: hidden;
+}
+
+.cloud-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--tier0-ink);
+  transition: width 0.2s ease;
+}
+
+.cloud-progress-fill.warn {
+  background: var(--tier1-ink);
+}
+
+.cloud-progress-fill.danger {
+  background: var(--tier2-ink);
+}
+
+.cloud-budget-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.cloud-budget-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cloud-checkbox-help,
+.cloud-inline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.cloud-providers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cloud-provider-settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+}
+
+.cloud-limit-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cloud-num-input {
+  width: 96px;
+  min-width: 80px;
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.cloud-models-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-models-heading {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.cloud-add-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.cloud-models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-model-row {
+  border: 1px solid var(--border-warm);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cloud-model-top,
+.cloud-model-mid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cloud-model-id-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cloud-usage-table-wrap {
+  max-height: 360px;
+}
+
+.cloud-usage-model-cell,
+.cloud-usage-status-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

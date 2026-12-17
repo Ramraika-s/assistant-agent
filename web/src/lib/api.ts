@@ -13,11 +13,19 @@ import type {
   ChatResponse,
   CleanupResponse,
   CloneWorkspaceRepoRequest,
+  CloudBudgetResponse,
+  CloudModelResponse,
+  CloudOverviewResponse,
+  CloudPresetsResponse,
+  CloudProviderResponse,
+  CloudUsageResponse,
   CompactSessionRequest,
   CompactSessionResponse,
   ConnectGitHubPatPayload,
   ConnectorsResponse,
   CreateBackupResponse,
+  CreateCloudModelRequest,
+  CreateCloudProviderRequest,
   CreateMemoryRequest,
   CreateSessionRequest,
   CreateSkillRequest,
@@ -32,6 +40,8 @@ import type {
   DataReindexResponse,
   DataSearchResponse,
   DeleteBackupResponse,
+  DeleteCloudModelResponse,
+  DeleteCloudProviderResponse,
   DeleteGitHubAccountResponse,
   DeleteGoogleAccountResponse,
   DeleteMemoryResponse,
@@ -62,6 +72,7 @@ import type {
   OpsStatusResponse,
   PromptSettingsResponse,
   RegenerateMessageRequest,
+  ResetCloudModelResponse,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ServiceLogsResponse,
@@ -80,8 +91,12 @@ import type {
   SummarizeSessionResponse,
   SwapGitHubTokenPayload,
   SystemToolsResponse,
+  TestCloudModelResponse,
   TestGitHubAccountResponse,
   TestGoogleAccountResponse,
+  UpdateCloudBudgetRequest,
+  UpdateCloudModelRequest,
+  UpdateCloudProviderRequest,
   UpdateGitHubAccountPayload,
   UpdateGoogleAccountPayload,
   UpdateMemoryRequest,
@@ -1238,6 +1253,103 @@ export class DaemonApiClient {
 
   getFullStackAuditStatus(): Promise<AuditJobResponse> {
     return this.requestJson<AuditJobResponse>("/ops/audit/status");
+  }
+
+  getCloudPresets(): Promise<CloudPresetsResponse> {
+    return this.requestJson<CloudPresetsResponse>("/cloud/presets");
+  }
+
+  getCloudOverview(): Promise<CloudOverviewResponse> {
+    return this.requestJson<CloudOverviewResponse>("/cloud/overview");
+  }
+
+  createCloudProvider(payload: CreateCloudProviderRequest): Promise<CloudProviderResponse> {
+    return this.requestJson<CloudProviderResponse>("/cloud/providers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateCloudProvider(
+    providerId: string,
+    payload: UpdateCloudProviderRequest,
+  ): Promise<CloudProviderResponse> {
+    return this.requestJson<CloudProviderResponse>(
+      `/cloud/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteCloudProvider(providerId: string): Promise<DeleteCloudProviderResponse> {
+    return this.requestJson<DeleteCloudProviderResponse>(
+      `/cloud/providers/${encodeURIComponent(providerId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  createCloudModel(payload: CreateCloudModelRequest): Promise<CloudModelResponse> {
+    return this.requestJson<CloudModelResponse>("/cloud/models", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateCloudModel(
+    modelSlug: string,
+    payload: UpdateCloudModelRequest,
+  ): Promise<CloudModelResponse> {
+    return this.requestJson<CloudModelResponse>(
+      `/cloud/models/${encodeURIComponent(modelSlug)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteCloudModel(modelSlug: string): Promise<DeleteCloudModelResponse> {
+    return this.requestJson<DeleteCloudModelResponse>(
+      `/cloud/models/${encodeURIComponent(modelSlug)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  testCloudModel(modelSlug: string): Promise<TestCloudModelResponse> {
+    return this.requestJson<TestCloudModelResponse>(
+      `/cloud/models/${encodeURIComponent(modelSlug)}/test`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  resetCloudModel(modelSlug: string): Promise<ResetCloudModelResponse> {
+    return this.requestJson<ResetCloudModelResponse>(
+      `/cloud/models/${encodeURIComponent(modelSlug)}/reset`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  updateCloudBudgets(payload: UpdateCloudBudgetRequest): Promise<CloudBudgetResponse> {
+    return this.requestJson<CloudBudgetResponse>("/cloud/budgets", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getCloudUsage(days = 7): Promise<CloudUsageResponse> {
+    return this.requestJson<CloudUsageResponse>(
+      `/cloud/usage?days=${encodeURIComponent(String(days))}`,
+    );
   }
 
   connectSessionWebSocket(

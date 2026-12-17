@@ -1148,4 +1148,216 @@ describe("Operator Console App", () => {
     const connectorCalls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/connectors"));
     expect(connectorCalls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("refreshes grouped Local/Cloud Console model selector immediately when a cloud model is added on APIs page", async () => {
+    const user = userEvent.setup();
+    let cloudModels: ModelProfileSummary[] = [];
+    let overviewModels: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/cloud/models") && method === "POST") {
+        cloudModels = [
+          {
+            name: "cloud:nvidia_nim:llama-3.3-70b",
+            model: "meta/llama-3.3-70b-instruct",
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            reasoning_effort: null,
+            enable_thinking: null,
+            display_name: "Llama 3.3 70B",
+            parameter_size: "FREE",
+            short_label: "Llama 3.3 70B",
+            supports_reasoning_effort: false,
+            reasoning_efforts: [],
+            default_reasoning_effort: null,
+            thinking_mode: "none",
+            thinking_options: [],
+            default_thinking: null,
+            context_window: 128000,
+            supports_vision: false,
+            supports_tools: true,
+            resource_pool: "cloud:nvidia_nim",
+            hidden_in_selector: false,
+            is_cloud: true,
+            provider_id: "nvidia_nim",
+            pool: "free",
+            health_status: "healthy",
+          },
+        ];
+        const created = {
+          id: "cloud:nvidia_nim:llama-3.3-70b",
+          provider_id: "nvidia_nim",
+          display_name: "Llama 3.3 70B",
+          model_id: "meta/llama-3.3-70b-instruct",
+          pool: "free",
+          priority: 100,
+          enabled: true,
+          context_window: 128000,
+          max_output_tokens: 4096,
+          input_cost_per_1m_usd: 0,
+          output_cost_per_1m_usd: 0,
+          supports_tools: true,
+          supports_vision: false,
+          allow_in_chat: true,
+          allow_in_consult: true,
+          health_status: "healthy",
+          last_error: null,
+          last_status_code: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+          consecutive_failures: 0,
+          rpm_current: 0,
+          rpm_limit: 40,
+          created_at: "2026-12-17T00:00:00Z",
+          updated_at: "2026-12-17T00:00:00Z",
+        };
+        overviewModels = [created];
+        return jsonResponse(created, 201);
+      }
+      if (url.endsWith("/models")) return jsonResponse([...SAMPLE_MODELS, ...cloudModels]);
+      if (url.includes("/sessions")) return jsonResponse([]);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
+      if (url.endsWith("/skills")) {
+        return jsonResponse({ skills: [], skills_dir: "skills", revision: 1, total: 0, enabled_count: 0 });
+      }
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: [] });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers: [
+            {
+              id: "nvidia_nim",
+              name: "NVIDIA NIM",
+              preset: "nvidia_nim",
+              adapter: "openai_compatible",
+              base_url: "https://integrate.api.nvidia.com/v1",
+              api_key_set: true,
+              api_key_masked: "nvapi-...1234",
+              enabled: true,
+              rpm_limit_enabled: true,
+              rpm_limit: 40,
+              rpd_limit_enabled: false,
+              rpd_limit: null,
+              redact_pii: true,
+              anthropic_version: "2023-06-01",
+              extra_headers: {},
+              rpm_current: 0,
+              rpm_limit_effective: 40,
+              created_at: "2026-12-17T00:00:00Z",
+              updated_at: "2026-12-17T00:00:00Z",
+            },
+          ],
+          models: overviewModels,
+          budgets: {
+            daily_usd_cap: 2.0,
+            daily_token_cap: 200000,
+            auto_spillover_to_paid: false,
+          },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
+    await user.click(screen.getByRole("button", { name: /APIs/i }));
+    expect(await screen.findByText("NVIDIA NIM")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "+ Add Model" }));
+    await user.type(screen.getByLabelText("Upstream Model ID"), "meta/llama-3.3-70b-instruct");
+    await user.type(screen.getByLabelText("Display Name (optional)"), "Llama 3.3 70B");
+    await user.click(screen.getByRole("button", { name: "Add Model" }));
+
+    expect(
+      await screen.findByText("Added model cloud:nvidia_nim:llama-3.3-70b (meta/llama-3.3-70b-instruct)."),
+    ).toBeInTheDocument();
+
+    // Return to Console -> grouped selector already includes the new Cloud Free model
+    await user.click(screen.getByRole("button", { name: "Console" }));
+    const select = await screen.findByLabelText("Active model profile");
+    expect(select.querySelector('optgroup[label="Local Models"]')).toBeInTheDocument();
+    const freeGroup = select.querySelector('optgroup[label="Cloud Models — Free"]');
+    expect(freeGroup).toBeInTheDocument();
+    expect(freeGroup?.textContent).toContain("Llama 3.3 70B · nvidia_nim");
+
+    await user.selectOptions(select, "cloud:nvidia_nim:llama-3.3-70b");
+    expect(screen.getByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
+  });
 });

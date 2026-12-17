@@ -35,8 +35,13 @@ export interface ModelProfileSummary {
   context_window?: number;
   supports_vision?: boolean;
   supports_tools?: boolean;
+  supports_parallel_tool_calls?: boolean;
   resource_pool?: string;
   hidden_in_selector?: boolean;
+  is_cloud?: boolean;
+  provider_id?: string | null;
+  pool?: CloudPoolKind | null;
+  health_status?: CloudHealthStatus | string | null;
 }
 
 export interface CreateSessionRequest {
@@ -1255,4 +1260,241 @@ export interface DeleteGitHubAccountResponse {
   deleted: boolean;
   account_id: string;
   connected: boolean;
+}
+
+export type CloudAdapterKind = "openai_compatible" | "anthropic";
+export type CloudPoolKind = "free" | "paid";
+export type CloudHealthStatus = "healthy" | "cooling_down" | "rate_limited" | "unusable";
+
+export interface CloudProviderPresetResponse {
+  id: string;
+  name: string;
+  adapter: CloudAdapterKind;
+  base_url: string;
+  default_rpm_limit_enabled: boolean;
+  default_rpm_limit: number;
+  default_pool: CloudPoolKind;
+  default_redact_pii: boolean;
+  default_anthropic_version: string;
+  optional_headers: string[];
+  description: string;
+}
+
+export interface CloudPresetsResponse {
+  presets: CloudProviderPresetResponse[];
+}
+
+export interface CloudProviderResponse {
+  id: string;
+  name: string;
+  preset: string;
+  adapter: CloudAdapterKind;
+  base_url: string;
+  api_key_set: boolean;
+  api_key_masked: string;
+  enabled: boolean;
+  rpm_limit_enabled: boolean;
+  rpm_limit: number;
+  rpd_limit_enabled: boolean;
+  rpd_limit: number | null;
+  redact_pii: boolean;
+  anthropic_version: string;
+  extra_headers: Record<string, string>;
+  rpm_current: number;
+  rpm_limit_effective: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCloudProviderRequest {
+  preset?: string;
+  id?: string | null;
+  name?: string | null;
+  adapter?: CloudAdapterKind | null;
+  base_url?: string | null;
+  api_key: string;
+  enabled?: boolean;
+  rpm_limit_enabled?: boolean | null;
+  rpm_limit?: number | null;
+  rpd_limit_enabled?: boolean;
+  rpd_limit?: number | null;
+  redact_pii?: boolean | null;
+  anthropic_version?: string | null;
+  extra_headers?: Record<string, string> | null;
+}
+
+export interface UpdateCloudProviderRequest {
+  name?: string | null;
+  adapter?: CloudAdapterKind | null;
+  base_url?: string | null;
+  api_key?: string | null;
+  enabled?: boolean | null;
+  rpm_limit_enabled?: boolean | null;
+  rpm_limit?: number | null;
+  rpd_limit_enabled?: boolean | null;
+  rpd_limit?: number | null;
+  clear_rpd_limit?: boolean;
+  redact_pii?: boolean | null;
+  anthropic_version?: string | null;
+  extra_headers?: Record<string, string> | null;
+}
+
+export interface DeleteCloudProviderResponse {
+  deleted: boolean;
+  provider_id: string;
+  removed_models: string[];
+}
+
+export interface CloudModelResponse {
+  id: string;
+  provider_id: string;
+  display_name: string;
+  model_id: string;
+  pool: CloudPoolKind;
+  priority: number;
+  enabled: boolean;
+  context_window: number;
+  max_output_tokens: number;
+  input_cost_per_1m_usd: number;
+  output_cost_per_1m_usd: number;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  allow_in_chat: boolean;
+  allow_in_consult: boolean;
+  health_status: CloudHealthStatus | string;
+  last_error: string | null;
+  last_status_code: number | null;
+  last_error_at: string | null;
+  retry_after_seconds: number | null;
+  consecutive_failures: number;
+  rpm_current: number;
+  rpm_limit: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCloudModelRequest {
+  provider_id: string;
+  model_id: string;
+  display_name?: string | null;
+  model_key?: string | null;
+  pool?: CloudPoolKind | null;
+  priority?: number;
+  enabled?: boolean;
+  context_window?: number;
+  max_output_tokens?: number;
+  input_cost_per_1m_usd?: number;
+  output_cost_per_1m_usd?: number;
+  supports_tools?: boolean;
+  supports_vision?: boolean;
+  allow_in_chat?: boolean;
+  allow_in_consult?: boolean;
+}
+
+export interface UpdateCloudModelRequest {
+  display_name?: string | null;
+  model_id?: string | null;
+  pool?: CloudPoolKind | null;
+  priority?: number | null;
+  enabled?: boolean | null;
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  input_cost_per_1m_usd?: number | null;
+  output_cost_per_1m_usd?: number | null;
+  supports_tools?: boolean | null;
+  supports_vision?: boolean | null;
+  allow_in_chat?: boolean | null;
+  allow_in_consult?: boolean | null;
+}
+
+export interface DeleteCloudModelResponse {
+  deleted: boolean;
+  model_slug: string;
+}
+
+export interface TestCloudModelResponse {
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number;
+  error: string | null;
+  model: CloudModelResponse;
+}
+
+export interface ResetCloudModelResponse {
+  ok: boolean;
+  model: CloudModelResponse;
+}
+
+export interface CloudBudgetResponse {
+  daily_usd_cap: number;
+  daily_token_cap: number;
+  auto_spillover_to_paid: boolean;
+}
+
+export interface UpdateCloudBudgetRequest {
+  daily_usd_cap?: number | null;
+  daily_token_cap?: number | null;
+  auto_spillover_to_paid?: boolean | null;
+}
+
+export interface CloudPoolTotalsResponse {
+  utc_date: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  request_count: number;
+  success_count: number;
+  error_count: number;
+}
+
+export interface CloudTodayUsageResponse {
+  utc_date: string;
+  free: CloudPoolTotalsResponse;
+  paid: CloudPoolTotalsResponse;
+  remaining_paid_usd: number;
+  remaining_paid_tokens: number;
+}
+
+export interface CloudOverviewResponse {
+  providers: CloudProviderResponse[];
+  models: CloudModelResponse[];
+  budgets: CloudBudgetResponse;
+  paid_within_budget: boolean;
+  today_usage: CloudTodayUsageResponse;
+}
+
+export interface CloudUsageEntryResponse {
+  id: string;
+  created_at: string;
+  caller: string;
+  session_id: string | null;
+  provider_id: string;
+  model_slug: string;
+  upstream_model_id: string;
+  pool: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+  status: string;
+  latency_ms: number | null;
+  pii_redacted: boolean;
+  error_summary: string | null;
+}
+
+export interface CloudDailyBreakdownItem {
+  utc_date: string;
+  pool: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  request_count: number;
+}
+
+export interface CloudUsageResponse {
+  days: number;
+  today: CloudTodayUsageResponse;
+  daily_breakdown: CloudDailyBreakdownItem[];
+  entries: CloudUsageEntryResponse[];
 }
