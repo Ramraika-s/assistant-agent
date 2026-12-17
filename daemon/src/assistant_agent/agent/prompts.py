@@ -135,6 +135,11 @@ JIT_SERVER_MICRO_RULES: dict[str, str] = {
         "- **vision**: Call `vision__inspect_image` with a local `.png`, `.jpg`, `.jpeg`, or "
         "`.webp` path to analyze screenshots or images."
     ),
+    "cloud": (
+        "- **cloud**: Call `cloud__consult(task, context?, prefer_pool?, max_tokens?)` for hard "
+        "reasoning or coding tasks, and `cloud__status()` to inspect healthy, rate-limited, or "
+        "unusable cloud APIs and daily Free/Paid budgets."
+    ),
 }
 
 

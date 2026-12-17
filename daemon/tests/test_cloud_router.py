@@ -1,0 +1,551 @@
+"""Hermetic tests for CloudRouter rate limits, circuit breaker, failover, budgets & concurrency."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from assistant_agent.api import create_app
+from assistant_agent.cloud import (
+    CloudBudgetExceededError,
+    CloudProviderRegistry,
+    CloudRouter,
+)
+from assistant_agent.config import DaemonConfig, ModelProfile
+from assistant_agent.llm import LLMResponse
+from assistant_agent.mcp import canonical_to_wire_name
+from assistant_agent.memory.dlp import clear_runtime_secrets
+from assistant_agent.policy import PolicyEngine
+from assistant_agent.security import hash_send_pin
+from assistant_agent.storage import Database
+
+TEST_API_TOKEN = "test-cloud-router-token"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_API_TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def _clean_dlp() -> Any:
+    clear_runtime_secrets()
+    yield
+    clear_runtime_secrets()
+
+
+class _MutableClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.mark.anyio
+async def test_rpm_toggle_on_and_off_and_rate_limited_failover(tmp_path: Path) -> None:
+    db = Database(tmp_path / "router.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+    clock = _MutableClock()
+
+    nim = reg.create_provider(
+        preset="nvidia_nim",
+        api_key="nvapi-nim-key-1234567890",
+        rpm_limit_enabled=True,
+        rpm_limit=1,
+    )
+    nim_m = reg.create_model(
+        provider_id=nim.id,
+        model_id="meta/llama-3.3-70b-instruct",
+        display_name="NIM Llama",
+        pool="free",
+        priority=1,
+    )
+    groq = reg.create_provider(
+        preset="groq",
+        api_key="gsk_groq_key_1234567890",
+        rpm_limit_enabled=False,
+        rpm_limit=1,
+    )
+    groq_m = reg.create_model(
+        provider_id=groq.id,
+        model_id="llama-3.3-70b-versatile",
+        display_name="Groq Llama",
+        pool="free",
+        priority=2,
+    )
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append(body["model"])
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"role": "assistant", "content": f"from:{body['model']}"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        clock=clock,
+    )
+
+    # First consult uses NIM (priority 1), consuming its 1 RPM slot
+    r1 = await router.consult(task="Solve A")
+    assert r1["model_slug"] == nim_m.id
+    assert r1["content"] == "from:meta/llama-3.3-70b-instruct"
+
+    # Second consult hits NIM 1 RPM limit -> rate_limited (not unusable) & fails over to Groq
+    r2 = await router.consult(task="Solve B")
+    assert r2["model_slug"] == groq_m.id
+    nim_health = router.get_model_health(nim_m.id)
+    assert nim_health.status == "rate_limited"
+    assert nim_health.retry_after_seconds(clock()) is not None
+
+    # Groq has rpm_limit_enabled=False, so third consult also succeeds on Groq despite rpm_limit=1
+    r3 = await router.consult(task="Solve C")
+    assert r3["model_slug"] == groq_m.id
+    assert calls.count("llama-3.3-70b-versatile") == 2
+
+    # Advance 61s -> NIM auto-recovers from rate_limited back to healthy
+    clock.advance(61.0)
+    assert router.get_model_health(nim_m.id).status == "healthy"
+    r4 = await router.consult(task="Solve D")
+    assert r4["model_slug"] == nim_m.id
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_5xx_retry_once_hard_error_unusable_and_reset(tmp_path: Path) -> None:
+    db = Database(tmp_path / "breaker.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    p1 = reg.create_provider(
+        preset="nvidia_nim",
+        api_key="nvapi-key-111111111111",
+        rpm_limit_enabled=False,
+    )
+    m_flaky = reg.create_model(
+        provider_id=p1.id,
+        model_id="flaky-model",
+        display_name="Flaky",
+        pool="free",
+        priority=1,
+    )
+    p2 = reg.create_provider(preset="groq", api_key="gsk-key-222222222222", rpm_limit_enabled=False)
+    m_bad = reg.create_model(
+        provider_id=p2.id,
+        model_id="deprecated-model",
+        display_name="Bad",
+        pool="free",
+        priority=2,
+    )
+    p3 = reg.create_provider(
+        preset="gemini",
+        api_key="AIza-key-333333333333333",
+        rpm_limit_enabled=False,
+    )
+    m_good = reg.create_model(
+        provider_id=p3.id,
+        model_id="gemini-2.5-flash",
+        display_name="Gemini Good",
+        pool="free",
+        priority=3,
+    )
+
+    # 1st call: 503->200 stays healthy; 2nd call: 502->502 marks unusable
+    flaky_outcomes = [503, 200, 502, 502]
+    bad_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal bad_calls
+        body = json.loads(request.content.decode("utf-8"))
+        mid = body["model"]
+        if mid == "flaky-model":
+            code = flaky_outcomes.pop(0)
+            if code != 200:
+                return httpx.Response(code, json={"error": f"upstream {code}"})
+            return httpx.Response(
+                200,
+                json={
+                    "model": mid,
+                    "choices": [{"message": {"role": "assistant", "content": "recovered"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                },
+            )
+        if mid == "deprecated-model":
+            bad_calls += 1
+            return httpx.Response(404, json={"error": "model deprecated"})
+        return httpx.Response(
+            200,
+            json={
+                "model": mid,
+                "choices": [{"message": {"role": "assistant", "content": "gemini ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            },
+        )
+
+    router = CloudRouter(registry=reg, db=db, transport=httpx.MockTransport(handler))
+
+    # 1st consult: flaky returns 503 then retries -> 200, stays healthy!
+    r1 = await router.consult(task="Attempt 1")
+    assert r1["model_slug"] == m_flaky.id
+    assert router.get_model_health(m_flaky.id).status == "healthy"
+
+    # 2nd consult: flaky 502x2 -> unusable; bad 404 (no retry) -> unusable; Gemini succeeds
+    r2 = await router.consult(task="Attempt 2")
+    assert r2["model_slug"] == m_good.id
+    assert bad_calls == 1
+    assert router.get_model_health(m_flaky.id).status == "unusable"
+    assert router.get_model_health(m_flaky.id).last_status_code == 502
+    assert router.get_model_health(m_bad.id).status == "unusable"
+    assert router.get_model_health(m_bad.id).last_status_code == 404
+
+    # Reset clears unusable back to healthy
+    reset_dict = router.reset_model_health(m_flaky.id)
+    assert reset_dict["health_status"] == "healthy"
+    assert reset_dict["last_error"] is None
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_free_to_paid_spillover_and_budget_caps_fail_closed(tmp_path: Path) -> None:
+    db = Database(tmp_path / "budgets.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    free_p = reg.create_provider(preset="nvidia_nim", api_key="nvapi-free-1234567890")
+    free_m = reg.create_model(
+        provider_id=free_p.id,
+        model_id="free-model",
+        display_name="Free Model",
+        pool="free",
+        priority=1,
+    )
+    paid_p = reg.create_provider(preset="anthropic", api_key="sk-ant-paid-1234567890")
+    paid_m = reg.create_model(
+        provider_id=paid_p.id,
+        model_id="claude-sonnet-4-6",
+        display_name="Claude Sonnet",
+        pool="paid",
+        priority=1,
+        input_cost_per_1m_usd=1000.0,  # high mock price to trigger $2.00 cap quickly
+        output_cost_per_1m_usd=1000.0,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["model"] == "free-model":
+            return httpx.Response(429, headers={"Retry-After": "120"}, json={"error": "rate limit"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_paid",
+                "type": "message",
+                "role": "assistant",
+                "model": paid_m.model_id,
+                "content": [{"type": "text", "text": "Paid answer"}],
+                # 2200 tokens * $1000/1M = $2.20
+                "usage": {"input_tokens": 1200, "output_tokens": 1000},
+            },
+        )
+
+    router = CloudRouter(registry=reg, db=db, transport=httpx.MockTransport(handler))
+
+    # Free fails with 429 -> auto-spills over to Paid within default $2.00 / 200k budget
+    res = await router.consult(task="Hard architecture question")
+    assert res["model_slug"] == paid_m.id
+    assert res["pool"] == "paid"
+    assert res["estimated_cost_usd"] == pytest.approx(2.2, rel=1e-4)
+    assert router.get_model_health(free_m.id).status == "rate_limited"
+
+    # Next consult tries paid spillover again, sees $2.20 >= $2.00 cap -> fails closed!
+    with pytest.raises(CloudBudgetExceededError, match="daily budget exceeded"):
+        await router.consult(task="Should be blocked by USD cap")
+
+    # Raise USD cap above $2.20, but test token cap (200,000) fail-closed
+    reg.update_budgets(daily_usd_cap=50.0)
+    db.record_cloud_usage(
+        caller="chat",
+        session_id=None,
+        provider_id=paid_p.id,
+        model_slug=paid_m.id,
+        upstream_model_id=paid_m.model_id,
+        pool="paid",
+        prompt_tokens=150_000,
+        completion_tokens=50_000,
+        estimated_cost_usd=0.10,
+    )
+    with pytest.raises(CloudBudgetExceededError, match="daily budget exceeded"):
+        await router.consult(task="Should be blocked by 200k token cap")
+    db.close()
+
+
+class _BlockingLocalLLM:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def health_check(self) -> bool:
+        return True
+
+    async def chat_completion(
+        self,
+        profile: ModelProfile,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> LLMResponse:
+        self.started.set()
+        await self.release.wait()
+        return LLMResponse(
+            content="Local done.",
+            reasoning_content=None,
+            tool_calls=(),
+            model=profile.model,
+            usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+        )
+
+
+class _PolicyTestHub:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def list_connected_servers(self) -> dict[str, int]:
+        return {"dev_ops": 1, "google": 1}
+
+    def list_openai_tools(
+        self, allowed_canonical_names: set[str] | None = None
+    ) -> list[dict[str, Any]]:
+        all_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": canonical_to_wire_name("dev_ops.git_commit"),
+                    "description": "Commit repo changes.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "repo_path": {"type": "string"},
+                            "message": {"type": "string"},
+                        },
+                        "required": ["repo_path", "message"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": canonical_to_wire_name("google.gmail_send"),
+                    "description": "Send Gmail.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string"},
+                            "subject": {"type": "string"},
+                            "body": {"type": "string"},
+                        },
+                        "required": ["to", "subject", "body"],
+                    },
+                },
+            },
+        ]
+        if allowed_canonical_names is None:
+            return all_tools
+        return [
+            t
+            for t in all_tools
+            if t["function"]["name"].replace("__", ".") in allowed_canonical_names
+        ]
+
+    async def call_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
+        self.calls.append((canonical_name, dict(arguments)))
+        return json.dumps({"ok": True, "dry_run": bool(arguments.get("dry_run"))})
+
+
+@pytest.mark.anyio
+async def test_cloud_chat_runs_concurrently_with_local_gpu_and_enforces_policy(
+    tmp_path: Path,
+) -> None:
+    creds_dir = tmp_path / "runtime" / "credentials"
+    creds_dir.mkdir(parents=True)
+    # Seed a cloud provider in the isolated runtime/credentials vault
+    vault_path = creds_dir / "cloud_providers.json"
+    reg = CloudProviderRegistry(vault_path)
+    prov = reg.create_provider(preset="nvidia_nim", api_key="nvapi-concurrent-1234567890")
+    cloud_model = reg.create_model(
+        provider_id=prov.id,
+        model_id="qwen/qwen3-coder",
+        display_name="Qwen Coder Cloud",
+    )
+
+    cloud_turn = 0
+
+    def cloud_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cloud_turn
+        cloud_turn += 1
+        if cloud_turn == 1:
+            # Simple cloud chat reply while local_gpu is blocked
+            return httpx.Response(
+                200,
+                json={
+                    "model": cloud_model.model_id,
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "Cloud concurrent ok"}}
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+                },
+            )
+        if cloud_turn == 2:
+            # Cloud model requests Tier 1 dev_ops.git_commit -> MUST require approval
+            return httpx.Response(
+                200,
+                json={
+                    "model": cloud_model.model_id,
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_commit",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "dev_ops__git_commit",
+                                            "arguments": json.dumps(
+                                                {"repo_path": str(tmp_path), "message": "test"}
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+                },
+            )
+        # Cloud model attempts Tier 3 google.gmail_send while kill-switch is OFF -> DENY
+        return httpx.Response(
+            200,
+            json={
+                "model": cloud_model.model_id,
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_send",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "google__gmail_send",
+                                        "arguments": json.dumps(
+                                            {
+                                                "to": "bob@example.com",
+                                                "subject": "Hi",
+                                                "body": "Hello",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            },
+        )
+
+    cfg = DaemonConfig(
+        db_path=tmp_path / "runtime" / "daemon.db",
+        token_path=tmp_path / "runtime" / "daemon.token",
+        custom_mcps_path=tmp_path / "runtime" / "custom_mcps.json",
+        google_credentials_dir=creds_dir,
+        github_credentials_dir=creds_dir,
+    )
+    local_llm = _BlockingLocalLLM()
+    hub = _PolicyTestHub()
+    app = create_app(
+        config=cfg,
+        repo_root=tmp_path,
+        policy=PolicyEngine(home_dir=tmp_path, repo_root=tmp_path),
+        llm_client=local_llm,  # type: ignore[arg-type]
+        mcp_hub=hub,  # type: ignore[arg-type]
+        cloud_registry=reg,
+        cloud_transport=httpx.MockTransport(cloud_handler),
+        api_token=TEST_API_TOKEN,
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:8787",
+            headers=AUTH_HEADERS,
+        ) as client:
+            await client.put("/profile", json={"auto_episodic_summary": False})
+            s_local = (await client.post("/sessions", json={"title": "Local"})).json()["id"]
+            s_cloud = (
+                await client.post(
+                    "/sessions",
+                    json={"title": "Cloud", "model_profile": cloud_model.id},
+                )
+            ).json()["id"]
+
+            # Occupy local_gpu in background
+            local_task = asyncio.create_task(
+                client.post(f"/sessions/{s_local}/chat", json={"content": "Block local GPU"})
+            )
+            await asyncio.wait_for(local_llm.started.wait(), timeout=2.0)
+
+            # Cloud session runs concurrently WITHOUT 409 local_model_busy
+            c1 = await client.post(f"/sessions/{s_cloud}/chat", json={"content": "Ping cloud"})
+            assert c1.status_code == 200
+            assert c1.json()["assistant_message"]["content"] == "Cloud concurrent ok"
+
+            local_llm.release.set()
+            local_res = await local_task
+            assert local_res.status_code == 200
+
+            # Cloud session Tier 1 local tool -> awaiting_approval
+            c2 = await client.post(f"/sessions/{s_cloud}/chat", json={"content": "Commit repo"})
+            assert c2.status_code == 200
+            assert c2.json()["status"] == "awaiting_approval"
+            assert c2.json()["pending_approvals"][0]["tool_name"] == "dev_ops.git_commit"
+
+            # Cloud session Tier 3 google.gmail_send with kill-switch OFF -> policy_denied
+            app.state.daemon.db.set_send_pin_hash(hash_send_pin("123456"))
+            s_cloud_t3 = (
+                await client.post(
+                    "/sessions",
+                    json={"title": "Cloud T3", "model_profile": cloud_model.id},
+                )
+            ).json()["id"]
+            c3 = await client.post(f"/sessions/{s_cloud_t3}/chat", json={"content": "Send email"})
+            assert c3.status_code == 200
+            # Policy denies google.gmail_send and loops until max_steps without executing MCP
+            assert any(
+                ev["tool_name"] == "google.gmail_send" and ev["decision"] == "deny"
+                for ev in c3.json()["tool_events"]
+            )
+            # Ensure google.gmail_send was NEVER executed on MCPHub
+            assert not any(name == "google.gmail_send" for name, _ in hub.calls)

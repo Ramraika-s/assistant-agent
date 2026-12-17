@@ -46,6 +46,10 @@ class ModelProfileSummary(BaseModel):
     supports_parallel_tool_calls: bool = True
     resource_pool: str = "local_gpu"
     hidden_in_selector: bool = False
+    is_cloud: bool = False
+    provider_id: str | None = None
+    pool: Literal["free", "paid"] | None = None
+    health_status: str | None = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -1179,3 +1183,246 @@ class DeleteGitHubAccountResponse(BaseModel):
     deleted: bool
     account_id: str
     connected: bool
+
+
+class CloudProviderPresetResponse(BaseModel):
+    id: str
+    name: str
+    adapter: Literal["openai_compatible", "anthropic"]
+    base_url: str
+    default_rpm_limit_enabled: bool
+    default_rpm_limit: int
+    default_pool: Literal["free", "paid"]
+    default_redact_pii: bool
+    default_anthropic_version: str
+    optional_headers: list[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class CloudPresetsResponse(BaseModel):
+    presets: list[CloudProviderPresetResponse] = Field(default_factory=list)
+
+
+class CloudProviderResponse(BaseModel):
+    id: str
+    name: str
+    preset: str
+    adapter: Literal["openai_compatible", "anthropic"]
+    base_url: str
+    api_key_set: bool
+    api_key_masked: str
+    enabled: bool
+    rpm_limit_enabled: bool
+    rpm_limit: int
+    rpd_limit_enabled: bool
+    rpd_limit: int | None = None
+    redact_pii: bool
+    anthropic_version: str
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    rpm_current: int = 0
+    rpm_limit_effective: int | None = None
+    created_at: str
+    updated_at: str
+
+
+class CreateCloudProviderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset: str = "custom"
+    id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=120)
+    adapter: Literal["openai_compatible", "anthropic"] | None = None
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str = Field(min_length=1, max_length=512)
+    enabled: bool = True
+    rpm_limit_enabled: bool | None = None
+    rpm_limit: int | None = Field(default=None, ge=1, le=100000)
+    rpd_limit_enabled: bool = False
+    rpd_limit: int | None = Field(default=None, ge=1, le=10000000)
+    redact_pii: bool | None = None
+    anthropic_version: str | None = Field(default=None, max_length=32)
+    extra_headers: dict[str, str] | None = None
+
+
+class UpdateCloudProviderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    adapter: Literal["openai_compatible", "anthropic"] | None = None
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, min_length=1, max_length=512)
+    enabled: bool | None = None
+    rpm_limit_enabled: bool | None = None
+    rpm_limit: int | None = Field(default=None, ge=1, le=100000)
+    rpd_limit_enabled: bool | None = None
+    rpd_limit: int | None = Field(default=None, ge=1, le=10000000)
+    clear_rpd_limit: bool = False
+    redact_pii: bool | None = None
+    anthropic_version: str | None = Field(default=None, max_length=32)
+    extra_headers: dict[str, str] | None = None
+
+
+class DeleteCloudProviderResponse(BaseModel):
+    deleted: bool
+    provider_id: str
+    removed_models: list[str] = Field(default_factory=list)
+
+
+class CloudModelResponse(BaseModel):
+    id: str
+    provider_id: str
+    display_name: str
+    model_id: str
+    pool: Literal["free", "paid"]
+    priority: int
+    enabled: bool
+    context_window: int
+    max_output_tokens: int
+    input_cost_per_1m_usd: float
+    output_cost_per_1m_usd: float
+    supports_tools: bool
+    supports_vision: bool
+    allow_in_chat: bool
+    allow_in_consult: bool
+    health_status: str = "healthy"
+    last_error: str | None = None
+    last_status_code: int | None = None
+    last_error_at: str | None = None
+    retry_after_seconds: int | None = None
+    consecutive_failures: int = 0
+    rpm_current: int = 0
+    rpm_limit: int | None = None
+    created_at: str
+    updated_at: str
+
+
+class CreateCloudModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: str = Field(min_length=1, max_length=64)
+    model_id: str = Field(min_length=1, max_length=200)
+    display_name: str | None = Field(default=None, max_length=160)
+    model_key: str | None = Field(default=None, max_length=96)
+    pool: Literal["free", "paid"] | None = None
+    priority: int = Field(default=100, ge=0, le=100000)
+    enabled: bool = True
+    context_window: int = Field(default=128000, ge=1024, le=4000000)
+    max_output_tokens: int = Field(default=4096, ge=1, le=512000)
+    input_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    output_cost_per_1m_usd: float = Field(default=0.0, ge=0.0)
+    supports_tools: bool = True
+    supports_vision: bool = False
+    allow_in_chat: bool = True
+    allow_in_consult: bool = True
+
+
+class UpdateCloudModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=160)
+    model_id: str | None = Field(default=None, min_length=1, max_length=200)
+    pool: Literal["free", "paid"] | None = None
+    priority: int | None = Field(default=None, ge=0, le=100000)
+    enabled: bool | None = None
+    context_window: int | None = Field(default=None, ge=1024, le=4000000)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=512000)
+    input_cost_per_1m_usd: float | None = Field(default=None, ge=0.0)
+    output_cost_per_1m_usd: float | None = Field(default=None, ge=0.0)
+    supports_tools: bool | None = None
+    supports_vision: bool | None = None
+    allow_in_chat: bool | None = None
+    allow_in_consult: bool | None = None
+
+
+class DeleteCloudModelResponse(BaseModel):
+    deleted: bool
+    model_slug: str
+
+
+class TestCloudModelResponse(BaseModel):
+    ok: bool
+    status_code: int | None = None
+    latency_ms: int
+    error: str | None = None
+    model: CloudModelResponse
+
+
+class ResetCloudModelResponse(BaseModel):
+    ok: bool = True
+    model: CloudModelResponse
+
+
+class CloudBudgetResponse(BaseModel):
+    daily_usd_cap: float
+    daily_token_cap: int
+    auto_spillover_to_paid: bool
+
+
+class UpdateCloudBudgetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    daily_usd_cap: float | None = Field(default=None, ge=0.0)
+    daily_token_cap: int | None = Field(default=None, ge=0)
+    auto_spillover_to_paid: bool | None = None
+
+
+class CloudPoolTotalsResponse(BaseModel):
+    utc_date: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_cost_usd: float
+    request_count: int
+    success_count: int
+    error_count: int
+
+
+class CloudTodayUsageResponse(BaseModel):
+    utc_date: str
+    free: CloudPoolTotalsResponse
+    paid: CloudPoolTotalsResponse
+    remaining_paid_usd: float
+    remaining_paid_tokens: int
+
+
+class CloudOverviewResponse(BaseModel):
+    providers: list[CloudProviderResponse] = Field(default_factory=list)
+    models: list[CloudModelResponse] = Field(default_factory=list)
+    budgets: CloudBudgetResponse
+    paid_within_budget: bool
+    today_usage: CloudTodayUsageResponse
+
+
+class CloudUsageEntryResponse(BaseModel):
+    id: str
+    created_at: str
+    caller: str
+    session_id: str | None = None
+    provider_id: str
+    model_slug: str
+    upstream_model_id: str
+    pool: str
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_cost_usd: float
+    status: str
+    latency_ms: int | None = None
+    pii_redacted: bool
+    error_summary: str | None = None
+
+
+class CloudDailyBreakdownItem(BaseModel):
+    utc_date: str
+    pool: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    total_cost_usd: float
+    request_count: int
+
+
+class CloudUsageResponse(BaseModel):
+    days: int
+    today: CloudTodayUsageResponse
+    daily_breakdown: list[CloudDailyBreakdownItem] = Field(default_factory=list)
+    entries: list[CloudUsageEntryResponse] = Field(default_factory=list)

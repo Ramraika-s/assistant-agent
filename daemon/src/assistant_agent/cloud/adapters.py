@@ -1,0 +1,717 @@
+"""Dual cloud LLM adapters: Unified OpenAI-Compatible and Native Anthropic Messages."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from assistant_agent.cloud.registry import (
+    DEFAULT_ANTHROPIC_VERSION,
+    CloudModelRecord,
+    CloudProviderRecord,
+)
+from assistant_agent.llm.client import LLMResponse, LLMToolCall, extract_reasoning_and_content
+from assistant_agent.memory.dlp import redact_secrets
+
+DEFAULT_CLOUD_TIMEOUT_SECONDS = 90.0
+DEFAULT_PROBE_TIMEOUT_SECONDS = 20.0
+_HARD_ERROR_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422})
+
+
+def _sanitize_error_text(
+    raw_text: str, *, extra_secrets: Sequence[str] = (), limit: int = 400
+) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_text or "").strip()
+    scrubbed = redact_secrets(cleaned, extra_secrets=extra_secrets)
+    if len(scrubbed) <= limit:
+        return scrubbed
+    return scrubbed[: limit - 3] + "..."
+
+
+def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    return max(1.0, val) if val > 0 else None
+
+
+class CloudAdapterError(RuntimeError):
+    """Structured upstream cloud HTTP/transport/parse failure for circuit-breaker routing."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        provider_id: str,
+        model_slug: str,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+        retryable: bool = False,
+        hard_error: bool = False,
+        rate_limited: bool = False,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.provider_id = provider_id
+        self.model_slug = model_slug
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+        self.retryable = retryable
+        self.hard_error = hard_error
+        self.rate_limited = rate_limited
+
+
+@dataclass(frozen=True, slots=True)
+class CloudProbeResult:
+    """Outcome of a lightweight connectivity probe against a configured cloud model."""
+
+    ok: bool
+    status_code: int | None
+    latency_ms: int
+    error: str | None = None
+    retry_after_seconds: float | None = None
+    rate_limited: bool = False
+    hard_error: bool = False
+    retryable: bool = False
+
+
+def _classify_http_error(
+    status_code: int,
+    body_text: str,
+    headers: Mapping[str, str],
+    *,
+    provider: CloudProviderRecord,
+    model: CloudModelRecord,
+) -> CloudAdapterError:
+    preview = _sanitize_error_text(body_text, extra_secrets=(provider.api_key,))
+    detail = f"{provider.name} ({model.model_id}) returned HTTP {status_code}: {preview}"
+    if status_code == 429:
+        return CloudAdapterError(
+            detail,
+            provider_id=provider.id,
+            model_slug=model.id,
+            status_code=429,
+            retry_after_seconds=_parse_retry_after(headers) or 60.0,
+            retryable=False,
+            hard_error=False,
+            rate_limited=True,
+        )
+    if status_code in _HARD_ERROR_STATUS_CODES:
+        return CloudAdapterError(
+            detail,
+            provider_id=provider.id,
+            model_slug=model.id,
+            status_code=status_code,
+            retryable=False,
+            hard_error=True,
+            rate_limited=False,
+        )
+    if status_code >= 500 or status_code == 408:
+        return CloudAdapterError(
+            detail,
+            provider_id=provider.id,
+            model_slug=model.id,
+            status_code=status_code,
+            retryable=True,
+            hard_error=False,
+            rate_limited=False,
+        )
+    return CloudAdapterError(
+        detail,
+        provider_id=provider.id,
+        model_slug=model.id,
+        status_code=status_code,
+        retryable=False,
+        hard_error=True,
+        rate_limited=False,
+    )
+
+
+class OpenAICompatibleAdapter:
+    """Adapter for OpenAI-compatible /chat/completions providers (NIM, OpenRouter, Gemini, etc)."""
+
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_CLOUD_TIMEOUT_SECONDS,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.transport = transport
+
+    def _build_headers(self, provider: CloudProviderRecord) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        for k, v in provider.extra_headers.items():
+            if k.lower() not in {"authorization", "content-type"}:
+                headers[k] = v
+        headers["Authorization"] = f"Bearer {provider.api_key}"
+        headers["Content-Type"] = "application/json"
+        return headers
+
+    @staticmethod
+    def build_payload(
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Build a clean OpenAI-compatible chat completions request payload."""
+        resolved_max = (
+            min(max_tokens, model.max_output_tokens)
+            if max_tokens is not None
+            else model.max_output_tokens
+        )
+        payload: dict[str, Any] = {
+            "model": model.model_id,
+            "messages": messages,
+            "max_tokens": max(1, int(resolved_max)),
+        }
+        if tools and model.supports_tools:
+            payload["tools"] = tools
+        return payload
+
+    async def chat_completion(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Send chat completion request to {base_url}/chat/completions and parse response."""
+        url = f"{provider.base_url.rstrip('/')}/chat/completions"
+        headers = self._build_headers(provider)
+        payload = self.build_payload(model, messages, tools=tools, max_tokens=max_tokens)
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout),
+            transport=self.transport,
+        ) as client:
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) timed out: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) network error: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+
+        if resp.status_code != 200:
+            raise _classify_http_error(
+                resp.status_code,
+                resp.text,
+                resp.headers,
+                provider=provider,
+                model=model,
+            )
+
+        try:
+            data = resp.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise ValueError("Missing choices in OpenAI-compatible response")
+            msg = choices[0].get("message") or {}
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise CloudAdapterError(
+                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=resp.status_code,
+                retryable=True,
+            ) from exc
+
+        parsed_calls: list[LLMToolCall] = []
+        for idx, tc in enumerate(msg.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            call_id = tc.get("id") or f"call_{idx}"
+            raw_args = fn.get("arguments")
+            if not isinstance(raw_args, str):
+                raw_args = json.dumps(raw_args) if isinstance(raw_args, Mapping) else "{}"
+            parsed_calls.append(
+                LLMToolCall(id=str(call_id), name=str(name), arguments_raw=raw_args)
+            )
+
+        content, reasoning_content = extract_reasoning_and_content(msg)
+        raw_usage = data.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+        return LLMResponse(
+            content=content,
+            reasoning_content=reasoning_content,
+            tool_calls=tuple(parsed_calls),
+            model=str(data.get("model") or model.model_id),
+            usage=usage,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+
+    async def test_model(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+    ) -> CloudProbeResult:
+        """Execute a lightweight max_tokens=16 connectivity probe."""
+        t0 = time.perf_counter()
+        url = f"{provider.base_url.rstrip('/')}/chat/completions"
+        headers = self._build_headers(provider)
+        payload = {
+            "model": model.model_id,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 16,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(DEFAULT_PROBE_TIMEOUT_SECONDS),
+                transport=self.transport,
+            ) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return CloudProbeResult(
+                ok=False,
+                status_code=None,
+                latency_ms=elapsed,
+                error=f"Request timed out: {exc}",
+                retryable=True,
+            )
+        except httpx.HTTPError as exc:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return CloudProbeResult(
+                ok=False,
+                status_code=None,
+                latency_ms=elapsed,
+                error=f"Network error: {exc}",
+                retryable=True,
+            )
+
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code == 200:
+            return CloudProbeResult(ok=True, status_code=200, latency_ms=elapsed)
+
+        err = _classify_http_error(
+            resp.status_code,
+            resp.text,
+            resp.headers,
+            provider=provider,
+            model=model,
+        )
+        return CloudProbeResult(
+            ok=False,
+            status_code=err.status_code,
+            latency_ms=elapsed,
+            error=err.detail,
+            retry_after_seconds=err.retry_after_seconds,
+            rate_limited=err.rate_limited,
+            hard_error=err.hard_error,
+            retryable=err.retryable,
+        )
+
+
+def _translate_openai_content_to_anthropic_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, Sequence):
+        return []
+    blocks: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, Mapping):
+            continue
+        ptype = part.get("type")
+        if ptype == "text":
+            txt = str(part.get("text") or "")
+            if txt:
+                blocks.append({"type": "text", "text": txt})
+        elif ptype == "image_url":
+            url_obj = part.get("image_url")
+            url_str = str(url_obj.get("url") or "") if isinstance(url_obj, Mapping) else ""
+            if url_str.startswith("data:") and ";base64," in url_str:
+                header, b64_data = url_str.split(";base64,", 1)
+                media_type = header[len("data:") :] or "image/png"
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": b64_data,
+                        },
+                    }
+                )
+            elif url_str:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url_str}})
+    return blocks
+
+
+def _append_anthropic_message(
+    out: list[dict[str, Any]],
+    role: str,
+    blocks: list[dict[str, Any]],
+) -> None:
+    if not blocks:
+        return
+    if out and out[-1]["role"] == role:
+        existing = out[-1]["content"]
+        if isinstance(existing, str):
+            existing_blocks: list[dict[str, Any]] = (
+                [{"type": "text", "text": existing}] if existing else []
+            )
+            out[-1]["content"] = [*existing_blocks, *blocks]
+        elif isinstance(existing, list):
+            existing.extend(blocks)
+        return
+    if len(blocks) == 1 and blocks[0].get("type") == "text":
+        out.append({"role": role, "content": blocks[0]["text"]})
+    else:
+        out.append({"role": role, "content": list(blocks)})
+
+
+class AnthropicMessagesAdapter:
+    """Native Anthropic Messages API adapter (compliant with 2026-10-21)."""
+
+    def __init__(
+        self,
+        *,
+        timeout: float = DEFAULT_CLOUD_TIMEOUT_SECONDS,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.transport = transport
+
+    def _resolve_endpoint(self, provider: CloudProviderRecord) -> str:
+        base = provider.base_url.rstrip("/")
+        if base.endswith("/messages"):
+            return base
+        return f"{base}/messages"
+
+    def _build_headers(self, provider: CloudProviderRecord) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        for k, v in provider.extra_headers.items():
+            if k.lower() not in {"x-api-key", "anthropic-version", "content-type"}:
+                headers[k] = v
+        headers["x-api-key"] = provider.api_key
+        headers["anthropic-version"] = provider.anthropic_version or DEFAULT_ANTHROPIC_VERSION
+        headers["content-type"] = "application/json"
+        return headers
+
+    @staticmethod
+    def build_payload(
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Translate OpenAI-style messages & tools into a native Anthropic Messages payload.
+
+        For anthropic_version >= '2026-10-21', omits temperature, top_p, and top_k.
+        """
+        system_parts: list[str] = []
+        anth_messages: list[dict[str, Any]] = []
+
+        for msg in messages:
+            role = str(msg.get("role") or "user")
+            if role == "system":
+                raw = msg.get("content")
+                if isinstance(raw, str) and raw.strip():
+                    system_parts.append(raw.strip())
+                continue
+
+            if role == "user":
+                blocks = _translate_openai_content_to_anthropic_blocks(msg.get("content"))
+                if not blocks:
+                    blocks = [{"type": "text", "text": ""}]
+                _append_anthropic_message(anth_messages, "user", blocks)
+                continue
+
+            if role == "assistant":
+                blocks = _translate_openai_content_to_anthropic_blocks(msg.get("content"))
+                for idx, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    name = fn.get("name")
+                    if not name:
+                        continue
+                    tc_id = str(tc.get("id") or f"toolu_{idx}")
+                    raw_args = fn.get("arguments")
+                    parsed_input: dict[str, Any] = {}
+                    if isinstance(raw_args, Mapping):
+                        parsed_input = dict(raw_args)
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            decoded = json.loads(raw_args)
+                            if isinstance(decoded, Mapping):
+                                parsed_input = dict(decoded)
+                        except ValueError:
+                            parsed_input = {}
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc_id,
+                            "name": str(name),
+                            "input": parsed_input,
+                        }
+                    )
+                if not blocks:
+                    blocks = [{"type": "text", "text": ""}]
+                _append_anthropic_message(anth_messages, "assistant", blocks)
+                continue
+
+            if role == "tool":
+                tool_use_id = str(msg.get("tool_call_id") or "")
+                raw_content = msg.get("content")
+                content_str = (
+                    raw_content if isinstance(raw_content, str) else json.dumps(raw_content)
+                )
+                _append_anthropic_message(
+                    anth_messages,
+                    "user",
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": content_str,
+                        }
+                    ],
+                )
+
+        resolved_max = (
+            min(max_tokens, model.max_output_tokens)
+            if max_tokens is not None
+            else model.max_output_tokens
+        )
+        payload: dict[str, Any] = {
+            "model": model.model_id,
+            "max_tokens": max(1, int(resolved_max)),
+            "messages": anth_messages,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+
+        if tools and model.supports_tools:
+            anth_tools: list[dict[str, Any]] = []
+            for item in tools:
+                fn = item.get("function") if isinstance(item, Mapping) else None
+                if not isinstance(fn, Mapping):
+                    continue
+                name = fn.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                anth_tools.append(
+                    {
+                        "name": name,
+                        "description": str(fn.get("description") or ""),
+                        "input_schema": dict(
+                            fn.get("parameters") or {"type": "object", "properties": {}}
+                        ),
+                    }
+                )
+            if anth_tools:
+                payload["tools"] = anth_tools
+
+        # 2026-10-21 compliance: explicitly ensure temperature, top_p, and top_k are omitted.
+        version = (provider.anthropic_version or DEFAULT_ANTHROPIC_VERSION).strip()
+        if version >= "2026-10-21":
+            payload.pop("temperature", None)
+            payload.pop("top_p", None)
+            payload.pop("top_k", None)
+
+        return payload
+
+    async def chat_completion(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Send request to Anthropic /v1/messages and translate back to LLMResponse."""
+        url = self._resolve_endpoint(provider)
+        headers = self._build_headers(provider)
+        payload = self.build_payload(
+            provider,
+            model,
+            messages,
+            tools=tools,
+            max_tokens=max_tokens,
+        )
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout),
+            transport=self.transport,
+        ) as client:
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) timed out: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) network error: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+
+        if resp.status_code != 200:
+            raise _classify_http_error(
+                resp.status_code,
+                resp.text,
+                resp.headers,
+                provider=provider,
+                model=model,
+            )
+
+        try:
+            data = resp.json()
+            blocks = data.get("content")
+            if not isinstance(blocks, list):
+                raise ValueError("Missing content blocks in Anthropic response")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CloudAdapterError(
+                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=resp.status_code,
+                retryable=True,
+            ) from exc
+
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        parsed_calls: list[LLMToolCall] = []
+
+        for idx, block in enumerate(blocks):
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                txt = block.get("text")
+                if isinstance(txt, str) and txt:
+                    text_parts.append(txt)
+            elif btype == "thinking":
+                thought = block.get("thinking")
+                if isinstance(thought, str) and thought.strip():
+                    thinking_parts.append(thought.strip())
+            elif btype == "tool_use":
+                name = block.get("name")
+                if not name:
+                    continue
+                tc_id = str(block.get("id") or f"toolu_{idx}")
+                raw_input = block.get("input")
+                args_json = json.dumps(raw_input) if isinstance(raw_input, Mapping) else "{}"
+                parsed_calls.append(LLMToolCall(id=tc_id, name=str(name), arguments_raw=args_json))
+
+        raw_usage = data.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        input_tokens = int(usage.get("input_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        total_tokens = input_tokens + output_tokens
+        normalized_usage = {
+            **usage,
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": total_tokens,
+        }
+        return LLMResponse(
+            content="\n".join(text_parts),
+            reasoning_content="\n\n".join(thinking_parts) or None,
+            tool_calls=tuple(parsed_calls),
+            model=str(data.get("model") or model.model_id),
+            usage=normalized_usage,
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=total_tokens,
+        )
+
+    async def test_model(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+    ) -> CloudProbeResult:
+        """Execute a lightweight 2026-10-21 compliant max_tokens=16 probe."""
+        t0 = time.perf_counter()
+        url = self._resolve_endpoint(provider)
+        headers = self._build_headers(provider)
+        payload = self.build_payload(
+            provider,
+            model,
+            [{"role": "user", "content": "Reply with OK."}],
+            max_tokens=16,
+        )
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(DEFAULT_PROBE_TIMEOUT_SECONDS),
+                transport=self.transport,
+            ) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return CloudProbeResult(
+                ok=False,
+                status_code=None,
+                latency_ms=elapsed,
+                error=f"Request timed out: {exc}",
+                retryable=True,
+            )
+        except httpx.HTTPError as exc:
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            return CloudProbeResult(
+                ok=False,
+                status_code=None,
+                latency_ms=elapsed,
+                error=f"Network error: {exc}",
+                retryable=True,
+            )
+
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code == 200:
+            return CloudProbeResult(ok=True, status_code=200, latency_ms=elapsed)
+
+        err = _classify_http_error(
+            resp.status_code,
+            resp.text,
+            resp.headers,
+            provider=provider,
+            model=model,
+        )
+        return CloudProbeResult(
+            ok=False,
+            status_code=err.status_code,
+            latency_ms=elapsed,
+            error=err.detail,
+            retry_after_seconds=err.retry_after_seconds,
+            rate_limited=err.rate_limited,
+            hard_error=err.hard_error,
+            retryable=err.retryable,
+        )

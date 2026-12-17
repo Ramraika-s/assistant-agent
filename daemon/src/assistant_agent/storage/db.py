@@ -226,6 +226,27 @@ class ExternalSendSecurityState:
     updated_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class CloudUsageRecord:
+    """Persisted cloud LLM usage, cost, privacy, and error audit entry."""
+
+    id: str
+    created_at: str
+    caller: str
+    session_id: str | None
+    provider_id: str
+    model_slug: str
+    upstream_model_id: str
+    pool: str
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_cost_usd: float
+    status: str
+    latency_ms: int | None
+    pii_redacted: bool
+    error_summary: str | None
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -442,6 +463,29 @@ CREATE TABLE IF NOT EXISTS session_repos (
     attached_at TEXT NOT NULL,
     PRIMARY KEY (session_id, repo_id)
 );
+
+CREATE TABLE IF NOT EXISTS cloud_usage_log (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    caller TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    provider_id TEXT NOT NULL,
+    model_slug TEXT NOT NULL,
+    upstream_model_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL,
+    latency_ms INTEGER,
+    pii_redacted INTEGER NOT NULL DEFAULT 0,
+    error_summary TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_cloud_usage_created
+    ON cloud_usage_log (created_at);
+CREATE INDEX IF NOT EXISTS idx_cloud_usage_pool_created
+    ON cloud_usage_log (pool, created_at);
 """
 
 
@@ -2683,3 +2727,188 @@ class Database:
         with self._conn:
             self._conn.execute("DELETE FROM workspace_repos WHERE id = ?", (repo_id,))
         return existing
+
+    @staticmethod
+    def _row_to_cloud_usage(row: sqlite3.Row) -> CloudUsageRecord:
+        return CloudUsageRecord(
+            id=row["id"],
+            created_at=row["created_at"],
+            caller=row["caller"],
+            session_id=row["session_id"],
+            provider_id=row["provider_id"],
+            model_slug=row["model_slug"],
+            upstream_model_id=row["upstream_model_id"],
+            pool=row["pool"],
+            prompt_tokens=int(row["prompt_tokens"] or 0),
+            completion_tokens=int(row["completion_tokens"] or 0),
+            estimated_cost_usd=float(row["estimated_cost_usd"] or 0.0),
+            status=row["status"],
+            latency_ms=int(row["latency_ms"]) if row["latency_ms"] is not None else None,
+            pii_redacted=bool(row["pii_redacted"]),
+            error_summary=row["error_summary"],
+        )
+
+    def record_cloud_usage(
+        self,
+        *,
+        caller: str,
+        session_id: str | None,
+        provider_id: str,
+        model_slug: str,
+        upstream_model_id: str,
+        pool: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+        status: str = "ok",
+        latency_ms: int | None = None,
+        pii_redacted: bool = False,
+        error_summary: str | None = None,
+        created_at: str | None = None,
+    ) -> CloudUsageRecord:
+        """Persist a cloud LLM request usage and privacy audit row."""
+        entry_id = str(uuid.uuid4())
+        timestamp = created_at or _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO cloud_usage_log (
+                    id, created_at, caller, session_id, provider_id, model_slug,
+                    upstream_model_id, pool, prompt_tokens, completion_tokens,
+                    estimated_cost_usd, status, latency_ms, pii_redacted, error_summary
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    timestamp,
+                    caller,
+                    session_id,
+                    provider_id,
+                    model_slug,
+                    upstream_model_id,
+                    pool,
+                    max(0, int(prompt_tokens)),
+                    max(0, int(completion_tokens)),
+                    max(0.0, float(estimated_cost_usd)),
+                    status,
+                    int(latency_ms) if latency_ms is not None else None,
+                    1 if pii_redacted else 0,
+                    error_summary,
+                ),
+            )
+        row = self._conn.execute(
+            "SELECT * FROM cloud_usage_log WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_cloud_usage(row)
+
+    def get_cloud_daily_totals(
+        self,
+        *,
+        pool: str | None = None,
+        utc_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Return aggregated token, USD spend, and request counts for a UTC date."""
+        day = utc_date or datetime.now(UTC).date().isoformat()
+        start_iso = f"{day}T00:00:00"
+        next_day = (datetime.fromisoformat(day).date() + timedelta(days=1)).isoformat()
+        end_iso = f"{next_day}T00:00:00"
+        clauses = ["created_at >= ?", "created_at < ?"]
+        params: list[Any] = [start_iso, end_iso]
+        if pool is not None:
+            clauses.append("pool = ?")
+            params.append(pool)
+        where_sql = " AND ".join(clauses)
+        row = self._conn.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
+                COUNT(*) AS request_count,
+                COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS success_count,
+                COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) AS error_count
+            FROM cloud_usage_log
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()
+        assert row is not None
+        return {
+            "utc_date": day,
+            "prompt_tokens": int(row["prompt_tokens"] or 0),
+            "completion_tokens": int(row["completion_tokens"] or 0),
+            "total_tokens": int(row["total_tokens"] or 0),
+            "total_cost_usd": round(float(row["total_cost_usd"] or 0.0), 6),
+            "request_count": int(row["request_count"] or 0),
+            "success_count": int(row["success_count"] or 0),
+            "error_count": int(row["error_count"] or 0),
+        }
+
+    def list_cloud_usage(
+        self,
+        *,
+        days: int = 7,
+        limit: int = 200,
+    ) -> list[CloudUsageRecord]:
+        """List recent cloud_usage_log entries within the last N UTC days."""
+        bounded_days = max(1, min(90, int(days)))
+        bounded_limit = max(1, min(1000, int(limit)))
+        cutoff = (datetime.now(UTC) - timedelta(days=bounded_days)).isoformat()
+        rows = self._conn.execute(
+            """
+            SELECT *
+            FROM cloud_usage_log
+            WHERE created_at >= ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (cutoff, bounded_limit),
+        ).fetchall()
+        return [self._row_to_cloud_usage(r) for r in rows]
+
+    def get_cloud_usage_summary(self, *, days: int = 7) -> dict[str, Any]:
+        """Return today's Free/Paid totals and per-day breakdown over the last N days."""
+        today_str = datetime.now(UTC).date().isoformat()
+        today_free = self.get_cloud_daily_totals(pool="free", utc_date=today_str)
+        today_paid = self.get_cloud_daily_totals(pool="paid", utc_date=today_str)
+        bounded_days = max(1, min(90, int(days)))
+        cutoff_day = (datetime.now(UTC).date() - timedelta(days=bounded_days - 1)).isoformat()
+        rows = self._conn.execute(
+            """
+            SELECT
+                substr(created_at, 1, 10) AS utc_date,
+                pool,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
+                COUNT(*) AS request_count
+            FROM cloud_usage_log
+            WHERE substr(created_at, 1, 10) >= ?
+            GROUP BY substr(created_at, 1, 10), pool
+            ORDER BY utc_date DESC, pool ASC
+            """,
+            (cutoff_day,),
+        ).fetchall()
+        daily_breakdown = [
+            {
+                "utc_date": str(r["utc_date"]),
+                "pool": str(r["pool"]),
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "total_tokens": int(r["total_tokens"] or 0),
+                "total_cost_usd": round(float(r["total_cost_usd"] or 0.0), 6),
+                "request_count": int(r["request_count"] or 0),
+            }
+            for r in rows
+        ]
+        return {
+            "utc_date": today_str,
+            "today_free": today_free,
+            "today_paid": today_paid,
+            "daily_breakdown": daily_breakdown,
+        }

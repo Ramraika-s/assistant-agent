@@ -17,6 +17,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from assistant_agent.cloud import (
+    CloudBudgetExceededError,
+    CloudProviderRegistry,
+    CloudRouter,
+    CloudUnavailableError,
+)
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -364,6 +370,53 @@ DATA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+CLOUD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "cloud__consult",
+            "description": (
+                "Consult a configured cloud LLM for hard reasoning, coding, or synthesis tasks "
+                "(enforces secret DLP, Free-first -> Paid spillover, rate limits, and budgets)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Clear statement of the question, problem, or task.",
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional relevant code, logs, or context (DLP-scrubbed).",
+                    },
+                    "prefer_pool": {
+                        "type": "string",
+                        "enum": ["auto", "free", "paid"],
+                        "description": "Optional pool preference (default 'auto': free-first).",
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "description": "Optional max output tokens for the cloud reply.",
+                    },
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cloud__status",
+            "description": (
+                "Inspect configured cloud providers, model health/circuit-breaker states, "
+                "rate limits, and Free/Paid daily budget usage."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+)
+
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
@@ -498,6 +551,9 @@ _DISCOVERY_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "files": ("files_rag", "data"),
     "pdf": ("data", "files_rag"),
     "vault": ("data",),
+    "cloud": ("cloud",),
+    "consult": ("cloud",),
+    "reasoning": ("cloud",),
 }
 
 
@@ -722,6 +778,7 @@ class AgentOrchestrator:
         data_vault: DataVault | None = None,
         connector_registry: ConnectorRegistry | None = None,
         custom_mcp_registry: CustomMcpRegistry | None = None,
+        cloud_router: CloudRouter | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -779,6 +836,17 @@ class AgentOrchestrator:
             if custom_mcp_registry is not None
             else CustomMcpRegistry(config.custom_mcps_path, repo_root=policy._repo_root)
         )
+        if cloud_router is not None:
+            self.cloud_router = cloud_router
+        else:
+            default_cloud_vault = (
+                config.db_path.parent / "credentials" / "cloud_providers.json"
+            ).resolve(strict=False)
+            self.cloud_router = CloudRouter(
+                registry=CloudProviderRegistry(default_cloud_vault),
+                db=db,
+                extra_secrets_provider=self.memory_manager._extra_secrets,
+            )
         self.enable_auto_summarize = enable_auto_summarize
         self._summarizing_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
@@ -902,6 +970,38 @@ class AgentOrchestrator:
         if session is None:
             raise KeyError(f"Session not found: {session_id!r}")
         return session
+
+    def resolve_model_profile(
+        self,
+        profile_name: str | None = None,
+        reasoning_effort: ThinkingLevel | None = None,
+        *,
+        user_default_reasoning_effort: str | None = None,
+    ) -> tuple[ModelProfile, str | None]:
+        """Resolve a local or cloud:* model profile and effective thinking level."""
+        key = self.config.default_profile if profile_name is None else profile_name
+        if key.startswith("cloud:"):
+            cloud_model = self.cloud_router.registry.get_model(key)
+            provider = self.cloud_router.registry.get_provider(cloud_model.provider_id)
+            if not provider.enabled or not cloud_model.enabled or not cloud_model.allow_in_chat:
+                raise ValueError(f"Cloud model {key!r} is disabled or not allowed for direct chat.")
+            profile = ModelProfile(
+                model=cloud_model.id,
+                display_name=cloud_model.display_name,
+                short_label=cloud_model.display_name,
+                context_window=cloud_model.context_window,
+                supports_vision=cloud_model.supports_vision,
+                supports_tools=cloud_model.supports_tools,
+                supports_parallel_tool_calls=True,
+                resource_pool=f"cloud:{cloud_model.provider_id}",
+                thinking_mode="none",
+            )
+            return (profile, None)
+        return self.config.resolve_profile_and_effort(
+            key,
+            reasoning_effort,
+            user_default_reasoning_effort=user_default_reasoning_effort,
+        )
 
     def _compose_system_prompt(
         self,
@@ -1169,7 +1269,7 @@ class AgentOrchestrator:
         session = self._get_session(session_id)
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
-        profile, resolved_effort = self.config.resolve_profile_and_effort(
+        profile, resolved_effort = self.resolve_model_profile(
             profile_name,
             reasoning_effort,  # type: ignore[arg-type]
             user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
@@ -1202,7 +1302,7 @@ class AgentOrchestrator:
         session = self._get_session(session_id)
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
-        profile, resolved_effort = self.config.resolve_profile_and_effort(
+        profile, resolved_effort = self.resolve_model_profile(
             profile_name,
             reasoning_effort,  # type: ignore[arg-type]
             user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
@@ -1210,9 +1310,35 @@ class AgentOrchestrator:
         extra_secrets = self.memory_manager._extra_secrets()
         sys_chars = len(self._compose_system_prompt())
         t0 = time.monotonic()
+        compaction_llm: Any = self.llm_client
+        if profile.model.startswith("cloud:"):
+
+            class _CloudCompactionClient:
+                def __init__(self, router: CloudRouter, sid: str) -> None:
+                    self._router = router
+                    self._sid = sid
+
+                async def chat_completion(
+                    self,
+                    c_profile: ModelProfile,
+                    c_messages: list[dict[str, Any]],
+                    *,
+                    tools: list[dict[str, Any]] | None = None,
+                    max_tokens: int | None = None,
+                    reasoning_effort: str | None = None,
+                ) -> LLMResponse:
+                    del tools, reasoning_effort
+                    return await self._router.chat_completion(
+                        c_profile.model,
+                        c_messages,
+                        max_tokens=max_tokens,
+                        session_id=self._sid,
+                    )
+
+            compaction_llm = _CloudCompactionClient(self.cloud_router, session_id)
         outcome = await compact_session(
             db=self.db,
-            llm_client=self.llm_client,
+            llm_client=compaction_llm,
             session=session,
             active_profile=profile,
             profile_name=profile_name,
@@ -1318,6 +1444,7 @@ class AgentOrchestrator:
             *MEMORY_TOOL_SCHEMAS,
             *SKILL_TOOL_SCHEMAS,
             *DATA_TOOL_SCHEMAS,
+            *CLOUD_TOOL_SCHEMAS,
         ]
         existing_wires = {(item.get("function") or {}).get("name") for item in filtered}
         for schema in builtin_schemas:
@@ -1541,7 +1668,7 @@ class AgentOrchestrator:
         if "." not in canonical_name:
             return False
         server_id, _ = canonical_name.split(".", 1)
-        if server_id in RESERVED_SERVER_IDS:
+        if server_id in RESERVED_SERVER_IDS or server_id == "cloud":
             return False
         try:
             rec = self.custom_mcp_registry.get_server(server_id)
@@ -1781,6 +1908,37 @@ class AgentOrchestrator:
             except (DataVaultValidationError, DataVaultNotFoundError) as exc:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps(res)
+        if canonical_name == "cloud.consult":
+            task = str(arguments.get("task") or "")
+            raw_context = arguments.get("context")
+            context = str(raw_context) if isinstance(raw_context, str) else None
+            raw_pool = arguments.get("prefer_pool")
+            prefer_pool = str(raw_pool).strip().lower() if isinstance(raw_pool, str) else None
+            raw_max = arguments.get("max_tokens")
+            max_tokens = (
+                int(raw_max)
+                if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+                else None
+            )
+            try:
+                res = await self.cloud_router.consult(
+                    task=task,
+                    context=context,
+                    prefer_pool=prefer_pool,  # type: ignore[arg-type]
+                    max_tokens=max_tokens,
+                    session_id=session_id,
+                )
+            except (CloudBudgetExceededError, CloudUnavailableError, ValueError) as exc:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": str(exc),
+                        "budget_exceeded": isinstance(exc, CloudBudgetExceededError),
+                    }
+                )
+            return json.dumps(res)
+        if canonical_name == "cloud.status":
+            return json.dumps({"ok": True, **self.cloud_router.get_status_report()})
         output = await self.mcp_hub.call_tool(canonical_name, arguments)
         if self._should_wrap_untrusted_mcp_output(canonical_name):
             server_id, tool_name = canonical_name.split(".", 1)
@@ -1831,7 +1989,15 @@ class AgentOrchestrator:
         *,
         tools: list[dict[str, Any]] | None,
         reasoning_effort: str | None,
+        session_id: str | None = None,
     ) -> LLMResponse:
+        if profile.model.startswith("cloud:"):
+            return await self.cloud_router.chat_completion(
+                profile.model,
+                messages,
+                tools=tools,
+                session_id=session_id,
+            )
         sig = inspect.signature(self.llm_client.chat_completion)
         if "reasoning_effort" in sig.parameters:
             return await self.llm_client.chat_completion(
@@ -1921,7 +2087,7 @@ class AgentOrchestrator:
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
         user_default_effort = user_profile.get("default_reasoning_effort")
-        profile, resolved_effort = self.config.resolve_profile_and_effort(
+        profile, resolved_effort = self.resolve_model_profile(
             profile_name,
             reasoning_effort,
             user_default_reasoning_effort=user_default_effort,
@@ -2247,6 +2413,7 @@ class AgentOrchestrator:
                 messages,
                 tools=tools_schema or None,
                 reasoning_effort=resolved_effort,
+                session_id=session_id,
             )
             raw_prompt_toks = getattr(response, "prompt_tokens", 0) or int(
                 (response.usage or {}).get("prompt_tokens") or 0
@@ -3272,7 +3439,7 @@ class AgentOrchestrator:
             )
             session = self._get_session(resolved.session_id)
             user_profile = self.db.get_user_profile()
-            profile, resolved_effort = self.config.resolve_profile_and_effort(
+            profile, resolved_effort = self.resolve_model_profile(
                 session.model_profile,
                 user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
             )
@@ -3291,6 +3458,7 @@ class AgentOrchestrator:
                 messages,
                 tools=None,
                 reasoning_effort=resolved_effort,
+                session_id=resolved.session_id,
             )
             if llm_resp.reasoning_content and llm_resp.reasoning_content.strip():
                 r_text = llm_resp.reasoning_content.strip()

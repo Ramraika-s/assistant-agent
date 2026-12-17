@@ -21,6 +21,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import httpx
 from fastapi import (
     Depends,
     FastAPI,
@@ -41,6 +42,7 @@ from fastapi.staticfiles import StaticFiles
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
+    CLOUD_TOOL_SCHEMAS,
     DATA_TOOL_SCHEMAS,
     MEMORY_TOOL_SCHEMAS,
     SKILL_TOOL_SCHEMAS,
@@ -49,6 +51,16 @@ from assistant_agent.agent.orchestrator import (
 )
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.agent.runs import ManagedRun, ResourcePoolBusyError, RunManager
+from assistant_agent.cloud import (
+    CloudModelNotFoundError,
+    CloudModelRecord,
+    CloudProviderAlreadyExistsError,
+    CloudProviderNotFoundError,
+    CloudProviderRecord,
+    CloudProviderRegistry,
+    CloudRouter,
+    CloudValidationError,
+)
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -166,6 +178,17 @@ from .schemas import (
     CleanupApplyRequest,
     CleanupResponse,
     CloneWorkspaceRepoRequest,
+    CloudBudgetResponse,
+    CloudDailyBreakdownItem,
+    CloudModelResponse,
+    CloudOverviewResponse,
+    CloudPoolTotalsResponse,
+    CloudPresetsResponse,
+    CloudProviderPresetResponse,
+    CloudProviderResponse,
+    CloudTodayUsageResponse,
+    CloudUsageEntryResponse,
+    CloudUsageResponse,
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
@@ -174,6 +197,8 @@ from .schemas import (
     ContextUsageResponse,
     CreateBackupRequest,
     CreateBackupResponse,
+    CreateCloudModelRequest,
+    CreateCloudProviderRequest,
     CreateCustomMcpRequest,
     CreateGitHubAccountRequest,
     CreateMemoryRequest,
@@ -190,6 +215,8 @@ from .schemas import (
     DeleteActivityBulkResponse,
     DeleteActivityEntryResponse,
     DeleteBackupResponse,
+    DeleteCloudModelResponse,
+    DeleteCloudProviderResponse,
     DeleteCustomMcpResponse,
     DeleteGitHubAccountResponse,
     DeleteGoogleAccountResponse,
@@ -221,6 +248,7 @@ from .schemas import (
     PromptSettingsResponse,
     RegenerateMessageRequest,
     RenameSessionRequest,
+    ResetCloudModelResponse,
     ResetPromptSettingsRequest,
     ResolveApprovalRequest,
     ResolveApprovalResponse,
@@ -245,12 +273,16 @@ from .schemas import (
     SystemToolItem,
     SystemToolServerGroup,
     SystemToolsResponse,
+    TestCloudModelResponse,
     TestGitHubAccountResponse,
     TestGoogleAccountResponse,
     ToggleExternalSendRequest,
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
+    UpdateCloudBudgetRequest,
+    UpdateCloudModelRequest,
+    UpdateCloudProviderRequest,
     UpdateCustomMcpRequest,
     UpdateGitHubAccountRequest,
     UpdateGoogleAccountRequest,
@@ -288,6 +320,8 @@ class AppState:
     custom_mcp_registry: CustomMcpRegistry
     google_oauth: GoogleOAuthManager
     github_auth: GitHubAccountManager
+    cloud_registry: CloudProviderRegistry
+    cloud_router: CloudRouter
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     ops_service: OpsService
@@ -704,14 +738,57 @@ def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> Ses
     )
 
 
+def _to_cloud_provider_response(
+    provider: CloudProviderRecord,
+    router: CloudRouter,
+) -> CloudProviderResponse:
+    rpm_current, rpm_limit_effective = router.get_provider_rpm_status(provider.id)
+    data = provider.to_safe_dict()
+    data["rpm_current"] = rpm_current
+    data["rpm_limit_effective"] = rpm_limit_effective
+    return CloudProviderResponse(**data)
+
+
+def _to_cloud_model_response(
+    model: CloudModelRecord,
+    router: CloudRouter,
+) -> CloudModelResponse:
+    health_dict = router.get_model_health_dict(model.id)
+    rpm_current, rpm_limit = router.get_provider_rpm_status(model.provider_id)
+    data = model.to_dict()
+    data.update(health_dict)
+    data["rpm_current"] = rpm_current
+    data["rpm_limit"] = rpm_limit
+    return CloudModelResponse(**data)
+
+
+def _build_cloud_today_usage(st: AppState) -> tuple[bool, CloudTodayUsageResponse]:
+    within_budget, _, today_paid = st.cloud_router.check_paid_budget()
+    budgets = st.cloud_registry.get_budgets()
+    today_free = st.db.get_cloud_daily_totals(pool="free", utc_date=st.cloud_router._utc_date_fn())
+    return within_budget, CloudTodayUsageResponse(
+        utc_date=today_paid["utc_date"],
+        free=CloudPoolTotalsResponse(**today_free),
+        paid=CloudPoolTotalsResponse(**today_paid),
+        remaining_paid_usd=round(
+            max(0.0, budgets.daily_usd_cap - float(today_paid["total_cost_usd"])),
+            6,
+        ),
+        remaining_paid_tokens=max(
+            0,
+            budgets.daily_token_cap - int(today_paid["total_tokens"]),
+        ),
+    )
+
+
 def _resolve_session_run_pool(st: AppState, session_id: str, requested_profile: str | None) -> str:
     session = st.db.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
     profile_key = requested_profile or session.model_profile
     try:
-        profile, _ = st.config.resolve_profile_and_effort(profile_key)
-    except KeyError as exc:
+        profile, _ = st.orchestrator.resolve_model_profile(profile_key)
+    except (KeyError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return profile.resource_pool
 
@@ -945,6 +1022,8 @@ def create_app(
     custom_mcp_registry: CustomMcpRegistry | None = None,
     google_oauth_manager: GoogleOAuthManager | None = None,
     github_auth_manager: GitHubAccountManager | None = None,
+    cloud_registry: CloudProviderRegistry | None = None,
+    cloud_transport: httpx.AsyncBaseTransport | None = None,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -1077,6 +1156,21 @@ def create_app(
         sync_credentials_dir_secrets(google_creds_dir, token_path=resolved_token_file)
         if github_creds_dir != google_creds_dir:
             sync_credentials_dir_secrets(github_creds_dir)
+        resolved_cloud_vault_path = (
+            resolved_db_path.parent / "credentials" / "cloud_providers.json"
+        ).resolve(strict=False)
+        resolved_cloud_registry = (
+            cloud_registry
+            if cloud_registry is not None
+            else CloudProviderRegistry(resolved_cloud_vault_path)
+        )
+        resolved_cloud_registry.sync_dlp_secrets()
+        resolved_cloud_router = CloudRouter(
+            registry=resolved_cloud_registry,
+            db=db,
+            transport=cloud_transport,
+            extra_secrets_provider=memory_manager._extra_secrets,
+        )
 
         async def sync_google_mcp() -> None:
             should_connect = bool(cfg.google_mcp_enabled) or has_enabled_google_accounts(
@@ -1166,6 +1260,7 @@ def create_app(
             data_vault=data_vault,
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
+            cloud_router=resolved_cloud_router,
         )
         run_manager = RunManager(db)
         app.state.sync_google_mcp = sync_google_mcp
@@ -1185,6 +1280,8 @@ def create_app(
             custom_mcp_registry=resolved_custom_registry,
             google_oauth=resolved_google_oauth,
             github_auth=resolved_github_auth,
+            cloud_registry=resolved_cloud_registry,
+            cloud_router=resolved_cloud_router,
             orchestrator=orchestrator,
             run_manager=run_manager,
             ops_service=resolved_ops,
@@ -1269,7 +1366,7 @@ def create_app(
     @app.get("/models", response_model=list[ModelProfileSummary])
     async def get_models() -> list[ModelProfileSummary]:
         st = _state()
-        return [
+        items = [
             ModelProfileSummary(
                 name=name,
                 model=profile.model,
@@ -1296,9 +1393,44 @@ def create_app(
                 supports_parallel_tool_calls=profile.supports_parallel_tool_calls,
                 resource_pool=profile.resource_pool,
                 hidden_in_selector=profile.hidden_in_selector,
+                is_cloud=False,
             )
             for name, profile in st.config.model_profiles.items()
         ]
+        for cmodel in st.cloud_registry.list_models(enabled_only=True):
+            if not cmodel.allow_in_chat:
+                continue
+            health = st.cloud_router.get_model_health_dict(cmodel.id)
+            items.append(
+                ModelProfileSummary(
+                    name=cmodel.id,
+                    model=cmodel.model_id,
+                    temperature=1.0,
+                    top_p=1.0,
+                    top_k=0,
+                    min_p=0.0,
+                    repeat_penalty=1.0,
+                    presence_penalty=0.0,
+                    display_name=cmodel.display_name,
+                    parameter_size=cmodel.pool.upper(),
+                    short_label=cmodel.display_name,
+                    supports_reasoning_effort=False,
+                    reasoning_efforts=[],
+                    thinking_mode="none",
+                    thinking_options=[],
+                    context_window=cmodel.context_window,
+                    supports_vision=cmodel.supports_vision,
+                    supports_tools=cmodel.supports_tools,
+                    supports_parallel_tool_calls=True,
+                    resource_pool=f"cloud:{cmodel.provider_id}",
+                    hidden_in_selector=False,
+                    is_cloud=True,
+                    provider_id=cmodel.provider_id,
+                    pool=cmodel.pool,
+                    health_status=str(health["health_status"]),
+                )
+            )
+        return items
 
     @app.post(
         "/sessions",
@@ -1310,8 +1442,8 @@ def create_app(
         st = _state()
         profile_name = req.model_profile or st.config.default_profile
         try:
-            st.config.get_profile(profile_name)
-        except KeyError as exc:
+            st.orchestrator.resolve_model_profile(profile_name)
+        except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         rec = st.db.create_session(title=req.title, model_profile=profile_name)
         return _to_session_response(rec)
@@ -2447,11 +2579,14 @@ def create_app(
     )
     async def update_profile(req: UpdateUserProfileRequest) -> UserProfileResponse:
         st = _state()
-        if req.preferred_model is not None and req.preferred_model not in st.config.model_profiles:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Unknown preferred_model: {req.preferred_model!r}",
-            )
+        if req.preferred_model is not None:
+            try:
+                st.orchestrator.resolve_model_profile(req.preferred_model)
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unknown or disabled preferred_model: {req.preferred_model!r}",
+                ) from exc
         try:
             updated = st.db.update_user_profile(
                 display_name=req.display_name,
@@ -2480,6 +2615,7 @@ def create_app(
         raw_tools.extend(MEMORY_TOOL_SCHEMAS)
         raw_tools.extend(SKILL_TOOL_SCHEMAS)
         raw_tools.extend(DATA_TOOL_SCHEMAS)
+        raw_tools.extend(CLOUD_TOOL_SCHEMAS)
 
         tier_counts: dict[str, int] = {}
         for entry in raw_tools:
@@ -3291,6 +3427,351 @@ def create_app(
             deleted=True,
             account_id=removed.id,
             connected=connected,
+        )
+
+    @app.get(
+        "/cloud/presets",
+        response_model=CloudPresetsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_cloud_presets() -> CloudPresetsResponse:
+        st = _state()
+        return CloudPresetsResponse(
+            presets=[
+                CloudProviderPresetResponse(**preset.to_dict())
+                for preset in st.cloud_registry.list_presets()
+            ]
+        )
+
+    @app.get(
+        "/cloud/overview",
+        response_model=CloudOverviewResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_cloud_overview() -> CloudOverviewResponse:
+        st = _state()
+        within_budget, today_usage = _build_cloud_today_usage(st)
+        budgets = st.cloud_registry.get_budgets()
+        return CloudOverviewResponse(
+            providers=[
+                _to_cloud_provider_response(p, st.cloud_router)
+                for p in st.cloud_registry.list_providers()
+            ],
+            models=[
+                _to_cloud_model_response(m, st.cloud_router)
+                for m in st.cloud_registry.list_models()
+            ],
+            budgets=CloudBudgetResponse(**budgets.to_dict()),
+            paid_within_budget=within_budget,
+            today_usage=today_usage,
+        )
+
+    @app.post(
+        "/cloud/providers",
+        response_model=CloudProviderResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_cloud_provider(req: CreateCloudProviderRequest) -> CloudProviderResponse:
+        st = _state()
+        t0 = time.perf_counter()
+        try:
+            rec = st.cloud_registry.create_provider(
+                preset=req.preset,
+                name=req.name,
+                provider_id=req.id,
+                adapter=req.adapter,
+                base_url=req.base_url,
+                api_key=req.api_key,
+                enabled=req.enabled,
+                rpm_limit_enabled=req.rpm_limit_enabled,
+                rpm_limit=req.rpm_limit,
+                rpd_limit_enabled=req.rpd_limit_enabled,
+                rpd_limit=req.rpd_limit,
+                redact_pii=req.redact_pii,
+                anthropic_version=req.anthropic_version,
+                extra_headers=req.extra_headers,
+            )
+        except CloudProviderAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="cloud.provider_create",
+            arguments={"provider_id": rec.id, "preset": rec.preset, "adapter": rec.adapter},
+            policy_tier="tier_0_read_only",
+            decision="auto_allow",
+            approval_status="auto_allowed",
+            result_summary=json.dumps({"ok": True, "provider_id": rec.id}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+            target_resource=rec.id,
+        )
+        return _to_cloud_provider_response(rec, st.cloud_router)
+
+    @app.patch(
+        "/cloud/providers/{provider_id}",
+        response_model=CloudProviderResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_cloud_provider(
+        provider_id: str,
+        req: UpdateCloudProviderRequest,
+    ) -> CloudProviderResponse:
+        st = _state()
+        t0 = time.perf_counter()
+        try:
+            rec = st.cloud_registry.update_provider(
+                provider_id,
+                name=req.name,
+                adapter=req.adapter,
+                base_url=req.base_url,
+                api_key=req.api_key,
+                enabled=req.enabled,
+                rpm_limit_enabled=req.rpm_limit_enabled,
+                rpm_limit=req.rpm_limit,
+                rpd_limit_enabled=req.rpd_limit_enabled,
+                rpd_limit=req.rpd_limit,
+                clear_rpd_limit=req.clear_rpd_limit,
+                redact_pii=req.redact_pii,
+                anthropic_version=req.anthropic_version,
+                extra_headers=req.extra_headers,
+            )
+        except CloudProviderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="cloud.provider_update",
+            arguments={"provider_id": rec.id, "enabled": rec.enabled},
+            policy_tier="tier_0_read_only",
+            decision="auto_allow",
+            approval_status="auto_allowed",
+            result_summary=json.dumps({"ok": True, "provider_id": rec.id}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+            target_resource=rec.id,
+        )
+        return _to_cloud_provider_response(rec, st.cloud_router)
+
+    @app.delete(
+        "/cloud/providers/{provider_id}",
+        response_model=DeleteCloudProviderResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_cloud_provider(provider_id: str) -> DeleteCloudProviderResponse:
+        st = _state()
+        t0 = time.perf_counter()
+        try:
+            deleted, removed_models = st.cloud_registry.delete_provider(provider_id)
+        except CloudProviderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        st.cloud_router.remove_provider_state(provider_id, removed_models)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="cloud.provider_delete",
+            arguments={"provider_id": provider_id},
+            policy_tier="tier_0_read_only",
+            decision="auto_allow",
+            approval_status="auto_allowed",
+            result_summary=json.dumps({"deleted": deleted, "removed_models": removed_models}),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+            target_resource=provider_id,
+        )
+        return DeleteCloudProviderResponse(
+            deleted=deleted,
+            provider_id=provider_id.strip().lower(),
+            removed_models=removed_models,
+        )
+
+    @app.post(
+        "/cloud/models",
+        response_model=CloudModelResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_cloud_model(req: CreateCloudModelRequest) -> CloudModelResponse:
+        st = _state()
+        try:
+            rec = st.cloud_registry.create_model(
+                provider_id=req.provider_id,
+                model_id=req.model_id,
+                display_name=req.display_name,
+                model_key=req.model_key,
+                pool=req.pool,
+                priority=req.priority,
+                enabled=req.enabled,
+                context_window=req.context_window,
+                max_output_tokens=req.max_output_tokens,
+                input_cost_per_1m_usd=req.input_cost_per_1m_usd,
+                output_cost_per_1m_usd=req.output_cost_per_1m_usd,
+                supports_tools=req.supports_tools,
+                supports_vision=req.supports_vision,
+                allow_in_chat=req.allow_in_chat,
+                allow_in_consult=req.allow_in_consult,
+            )
+        except CloudProviderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _to_cloud_model_response(rec, st.cloud_router)
+
+    @app.patch(
+        "/cloud/models/{model_slug}",
+        response_model=CloudModelResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_cloud_model(
+        model_slug: str,
+        req: UpdateCloudModelRequest,
+    ) -> CloudModelResponse:
+        st = _state()
+        try:
+            rec = st.cloud_registry.update_model(
+                model_slug,
+                display_name=req.display_name,
+                model_id=req.model_id,
+                pool=req.pool,
+                priority=req.priority,
+                enabled=req.enabled,
+                context_window=req.context_window,
+                max_output_tokens=req.max_output_tokens,
+                input_cost_per_1m_usd=req.input_cost_per_1m_usd,
+                output_cost_per_1m_usd=req.output_cost_per_1m_usd,
+                supports_tools=req.supports_tools,
+                supports_vision=req.supports_vision,
+                allow_in_chat=req.allow_in_chat,
+                allow_in_consult=req.allow_in_consult,
+            )
+        except CloudModelNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _to_cloud_model_response(rec, st.cloud_router)
+
+    @app.delete(
+        "/cloud/models/{model_slug}",
+        response_model=DeleteCloudModelResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_cloud_model(model_slug: str) -> DeleteCloudModelResponse:
+        st = _state()
+        try:
+            deleted = st.cloud_registry.delete_model(model_slug)
+        except CloudModelNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        st.cloud_router.remove_model_state(model_slug)
+        return DeleteCloudModelResponse(deleted=deleted, model_slug=model_slug.strip().lower())
+
+    @app.post(
+        "/cloud/models/{model_slug}/test",
+        response_model=TestCloudModelResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def test_cloud_model(model_slug: str) -> TestCloudModelResponse:
+        st = _state()
+        try:
+            probe, _ = await st.cloud_router.test_model(model_slug)
+            model = st.cloud_registry.get_model(model_slug)
+        except (CloudModelNotFoundError, CloudProviderNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return TestCloudModelResponse(
+            ok=probe.ok,
+            status_code=probe.status_code,
+            latency_ms=probe.latency_ms,
+            error=probe.error,
+            model=_to_cloud_model_response(model, st.cloud_router),
+        )
+
+    @app.post(
+        "/cloud/models/{model_slug}/reset",
+        response_model=ResetCloudModelResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_cloud_model(model_slug: str) -> ResetCloudModelResponse:
+        st = _state()
+        try:
+            st.cloud_router.reset_model_health(model_slug)
+            model = st.cloud_registry.get_model(model_slug)
+        except CloudModelNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return ResetCloudModelResponse(
+            ok=True,
+            model=_to_cloud_model_response(model, st.cloud_router),
+        )
+
+    @app.patch(
+        "/cloud/budgets",
+        response_model=CloudBudgetResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_cloud_budgets(req: UpdateCloudBudgetRequest) -> CloudBudgetResponse:
+        st = _state()
+        try:
+            updated = st.cloud_registry.update_budgets(
+                daily_usd_cap=req.daily_usd_cap,
+                daily_token_cap=req.daily_token_cap,
+                auto_spillover_to_paid=req.auto_spillover_to_paid,
+            )
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return CloudBudgetResponse(**updated.to_dict())
+
+    @app.get(
+        "/cloud/usage",
+        response_model=CloudUsageResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_cloud_usage(
+        days: int = Query(default=7, ge=1, le=90),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> CloudUsageResponse:
+        st = _state()
+        _, today_usage = _build_cloud_today_usage(st)
+        summary = st.db.get_cloud_usage_summary(days=days)
+        entries = st.db.list_cloud_usage(days=days, limit=limit)
+        extra_secrets = tuple(
+            list(st.memory_manager._extra_secrets()) + st.cloud_registry.get_extra_secrets()
+        )
+        return CloudUsageResponse(
+            days=days,
+            today=today_usage,
+            daily_breakdown=[
+                CloudDailyBreakdownItem(**item) for item in summary["daily_breakdown"]
+            ],
+            entries=[
+                CloudUsageEntryResponse(
+                    id=e.id,
+                    created_at=e.created_at,
+                    caller=e.caller,
+                    session_id=e.session_id,
+                    provider_id=e.provider_id,
+                    model_slug=e.model_slug,
+                    upstream_model_id=e.upstream_model_id,
+                    pool=e.pool,
+                    prompt_tokens=e.prompt_tokens,
+                    completion_tokens=e.completion_tokens,
+                    estimated_cost_usd=e.estimated_cost_usd,
+                    status=e.status,
+                    latency_ms=e.latency_ms,
+                    pii_redacted=e.pii_redacted,
+                    error_summary=(
+                        redact_secrets(e.error_summary, extra_secrets=extra_secrets)
+                        if e.error_summary
+                        else None
+                    ),
+                )
+                for e in entries
+            ],
         )
 
     @app.get(

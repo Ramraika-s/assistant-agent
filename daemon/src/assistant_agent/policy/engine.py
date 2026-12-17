@@ -525,6 +525,19 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Activate up to 3 toolsets for the current turn by server name or keyword.",
         requires_dry_run=False,
     ),
+    # Phase 11: Cloud Gateway Consultation & Status (Tier 0 — Monitored & Budget-Gated)
+    ToolPolicyRule(
+        tool_name="cloud.consult",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Consult a configured cloud LLM for hard reasoning (DLP + budget gated).",
+        requires_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="cloud.status",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Inspect live cloud provider health, rate limits, and Free/Paid budgets.",
+        requires_dry_run=False,
+    ),
     # Phase 9 / 10: Google Workspace (Opt-in — Tier 0 Read-Only, Tier 1 Draft, Tier 3 External)
     ToolPolicyRule(
         tool_name="google.list_accounts",
@@ -804,6 +817,7 @@ _CREDENTIAL_ARTIFACT_SUBSTRINGS: tuple[str, ...] = (
     "google_client_secret",
     "google_accounts.json",
     "github_accounts.json",
+    "cloud_providers.json",
     "custom_mcps.json",
     "daemon.token",
 )
@@ -1247,6 +1261,7 @@ _RESERVED_BUILTIN_SERVERS = frozenset(
         "vision",
         "skills",
         "tools",
+        "cloud",
     }
 )
 

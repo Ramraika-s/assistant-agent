@@ -491,7 +491,7 @@ def test_prompt_profile_system_tools_and_trace_endpoints(tmp_path: Path) -> None
         tools_resp = client.get("/system/tools")
         assert tools_resp.status_code == 200
         tdata = tools_resp.json()
-        assert tdata["total_tools"] == 13  # +2 skills +3 data
+        assert tdata["total_tools"] == 15  # +2 skills +3 data +2 cloud
         servers = {s["server"]: s for s in tdata["servers"]}
         assert set(servers.keys()) == {
             "fedora_sys",
@@ -500,6 +500,7 @@ def test_prompt_profile_system_tools_and_trace_endpoints(tmp_path: Path) -> None
             "memory",
             "skills",
             "data",
+            "cloud",
         }
         browser_by_name = {t["canonical_name"]: t for t in servers["browser"]["tools"]}
         assert (
