@@ -24,8 +24,11 @@ from assistant_agent.web_llm import (
     clean_extracted_response,
 )
 from assistant_agent.web_llm.driver import (
+    _EXTRACT_MAIN_BLOCKS_JS,
     _RESPONSE_SELECTORS_BY_SITE,
+    _detect_transient_site_error,
     _diff_main_blocks,
+    _is_ui_disclaimer_or_chrome,
     _parse_aria_snapshot_editables,
     create_fast_llm_aria_resolver,
 )
@@ -1509,4 +1512,335 @@ async def test_new_page_closed_target_race_relaunches_once_without_cooling_down(
     assert sum(len(rt.launch_calls) for rt in runtimes) == 2
     assert reg.get_effective_site_status("gemini")["status"] == "healthy"
     assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+    await driver.aclose()
+
+
+def test_clean_extracted_response_strips_speaker_labels_and_disclaimers() -> None:
+    assert clean_extracted_response("Gemini said\n\n14 × 26 = 364\nCopy") == "14 × 26 = 364"
+    assert (
+        clean_extracted_response(
+            "ChatGPT said\n\nAnswer\nChatGPT can make mistakes. Check important info."
+        )
+        == "Answer"
+    )
+    assert (
+        clean_extracted_response(
+            "Assistant said:\n\n89 × 36 = 3204\nShare\nRegenerate\nSee Cookie Preferences."
+        )
+        == "89 × 36 = 3204"
+    )
+    assert clean_extracted_response("ChatGPT is AI and can make mistakes.") == ""
+    assert (
+        clean_extracted_response("Gemini said hello to the user.")
+        == "Gemini said hello to the user."
+    )
+
+
+def test_disclaimer_filter_and_main_blocks_js_exclusions() -> None:
+    for footer_sel in ("footer", '[role="contentinfo"]', "form"):
+        assert footer_sel in _EXTRACT_MAIN_BLOCKS_JS
+
+    for boilerplate in (
+        "ChatGPT can make mistakes. Check important info.",
+        "ChatGPT is AI and can make mistakes.",
+        "See Cookie Preferences.",
+        "Gemini can make mistakes, so double-check it",
+        "Gemini is AI and can make mistakes.",
+        "Google Terms",
+        "Google Privacy Policy",
+        "Temporary Chat",
+        "Free Research Preview",
+        "Get responses tailored to you",
+        "Gemini said",
+        "ChatGPT said",
+    ):
+        assert _is_ui_disclaimer_or_chrome(boilerplate) is True
+
+    assert _is_ui_disclaimer_or_chrome("KV caching reuses attention tensors.") is False
+
+    assert (
+        _diff_main_blocks(
+            [],
+            [
+                "You said\nWhat is kv cache",
+                "ChatGPT can make mistakes. Check important info.",
+                "ChatGPT is AI and can make mistakes.",
+                "Temporary Chat",
+            ],
+            "What is kv cache",
+        )
+        is None
+    )
+
+
+@pytest.mark.anyio
+async def test_chatgpt_disclaimer_regression_delayed_tier1_and_block_diff_fallback(
+    tmp_path: Path,
+) -> None:
+    # Case 1: Delayed Tier 1 mount (> block_diff_grace_seconds) while disclaimer sits in <main>
+    behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "title": "ChatGPT",
+        }
+    }
+    _, driver, clock, _ = _make_driver_env(
+        tmp_path,
+        behaviors,
+        default_provider="chatgpt",
+        block_diff_grace_seconds=0.04,
+    )
+
+    orig_factory = driver._playwright_factory
+
+    class _DelayedTier1Page(_FakePage):
+        def __init__(self, context: _FakeBrowserContext, site_behaviors: dict[str, Any]) -> None:
+            super().__init__(context, site_behaviors)
+            self._tier1_polls = 0
+
+        async def evaluate(self, script: str) -> Any:
+            if "document.querySelector('main" in script:
+                if not self.submitted_prompts:
+                    return []
+                return [
+                    "You said\nWhat is kv cache",
+                    "ChatGPT can make mistakes. Check important info.",
+                    "ChatGPT is AI and can make mistakes.",
+                    "See Cookie Preferences.",
+                ]
+            return await super().evaluate(script)
+
+        def locator(self, selector: str) -> _FakeLocator:
+            if selector in _RESPONSE_SELECTORS_BY_SITE["chatgpt"]:
+
+                def _items() -> list[_FakeElementHandle]:
+                    if not self.submitted_prompts:
+                        return []
+                    self._tier1_polls += 1
+                    # Keep Tier 1 unmounted for first 6 polls (past grace + stability windows)
+                    if self._tier1_polls <= 6:
+                        return []
+                    return [
+                        _FakeElementHandle(
+                            visible=True,
+                            text=(
+                                "ChatGPT said\n\nKV cache stores past keys and values."
+                                "\nChatGPT can make mistakes. Check important info."
+                            ),
+                        )
+                    ]
+
+                return _FakeLocator(_items)
+            return super().locator(selector)
+
+    async def delayed_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _DelayedTier1Page(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    driver._playwright_factory = delayed_pw_factory
+    res1 = await _run_with_clock(
+        driver.query("What is kv cache", preferred_site="chatgpt"), clock, steps=60
+    )
+    assert res1.site == "chatgpt"
+    assert res1.content == "KV cache stores past keys and values."
+    assert "can make mistakes" not in res1.content.lower()
+    await driver.aclose()
+
+    # Case 2: <main> block-diff fallback where disclaimer appears immediately before real answer
+    fallback_behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "disable_site_selectors": True,
+            "main_pre_blocks": ["Temporary Chat"],
+            "main_stream_blocks": [
+                ["Temporary Chat", "ChatGPT can make mistakes. Check important info."],
+                ["Temporary Chat", "ChatGPT is AI and can make mistakes."],
+                ["Temporary Chat", "ChatGPT can make mistakes. Check important info."],
+                [
+                    "Temporary Chat",
+                    "You said\nWhat is kv cache",
+                    "KV cache avoids recomputing key/value projections.\n\nCopy\n"
+                    "ChatGPT can make mistakes. Check important info.",
+                    "See Cookie Preferences.",
+                ],
+                [
+                    "Temporary Chat",
+                    "You said\nWhat is kv cache",
+                    "KV cache avoids recomputing key/value projections.\n\nCopy\n"
+                    "ChatGPT can make mistakes. Check important info.",
+                    "See Cookie Preferences.",
+                ],
+            ],
+        }
+    }
+    _, fb_driver, fb_clock, _ = _make_driver_env(
+        tmp_path / "fallback",
+        fallback_behaviors,
+        default_provider="chatgpt",
+        block_diff_grace_seconds=0.02,
+    )
+    res2 = await _run_with_clock(
+        fb_driver.query("What is kv cache", preferred_site="chatgpt"), fb_clock, steps=60
+    )
+    assert res2.site == "chatgpt"
+    assert res2.content == "KV cache avoids recomputing key/value projections."
+    await fb_driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_transient_site_error_triggers_failover_while_long_answer_passes(
+    tmp_path: Path,
+) -> None:
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "stream_chunks": [
+                "Gemini said\n\nI'm having a hard time fulfilling your request. Try again later.",
+                "Gemini said\n\nI'm having a hard time fulfilling your request. Try again later.",
+            ],
+        },
+        "https://chatgpt.com": {
+            "stream_chunks": [
+                "ChatGPT said\n\n3204\nCopy",
+                "ChatGPT said\n\n3204\nCopy",
+            ],
+        },
+    }
+    reg, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="gemini")
+
+    res = await _run_with_clock(
+        driver.query("What is 89 x 36 ?", preferred_site="gemini"), clock, steps=60
+    )
+    assert res.site == "chatgpt"
+    assert res.content == "3204"
+    assert len(res.failover_attempts) == 1
+    assert "gemini:" in res.failover_attempts[0]
+    assert "hard time fulfilling" in res.failover_attempts[0].lower()
+    assert reg.get_effective_site_status("gemini")["status"] == "cooling_down"
+
+    # A long normal answer (>280 chars) mentioning "something went wrong" is NOT rejected
+    long_normal = (
+        "When troubleshooting a failed systemd user unit, an error message stating that "
+        "'something went wrong' is usually too generic on its own. Instead, inspect the "
+        "journal with journalctl --user -u service-name -n 100 --no-pager to locate the "
+        "exact exit code, missing binary path, or environment variable mismatch."
+    )
+    assert len(long_normal) > 280
+    assert _detect_transient_site_error(long_normal) is None
+
+    driver.resume_site("gemini")
+    behaviors["https://gemini.google.com/app"] = {
+        "stream_chunks": [f"Gemini said\n\n{long_normal}\nCopy", f"Gemini said\n\n{long_normal}"],
+    }
+    res_long = await _run_with_clock(
+        driver.query("How do I debug systemd errors?", preferred_site="gemini"),
+        clock,
+        steps=60,
+    )
+    assert res_long.site == "gemini"
+    assert res_long.content == long_normal
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_multiline_prompt_inserted_atomically_before_single_submit(
+    tmp_path: Path,
+) -> None:
+    events: list[tuple[str, str]] = []
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "stream_chunks": ["Follow-up handled!", "Follow-up handled!"],
+        }
+    }
+    _, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="gemini")
+    orig_factory = driver._playwright_factory
+
+    class _ContentEditableTextbox(_FakeElementHandle):
+        async def click(self) -> None:
+            events.append(("click", ""))
+            await super().click()
+
+        async def fill(self, value: str) -> None:
+            events.append(("fill", value))
+            raise AssertionError("fill() must not be used for contenteditable multi-line prompt")
+
+        async def press(self, key: str) -> None:
+            events.append(("press", key))
+            await super().press(key)
+
+        async def evaluate(self, script: str) -> Any:
+            if "isContentEditable" in script:
+                return True
+            return await super().evaluate(script)
+
+    class _RichEditorPage(_FakePage):
+        def __init__(self, context: _FakeBrowserContext, site_behaviors: dict[str, Any]) -> None:
+            super().__init__(context, site_behaviors)
+            self._editor = _ContentEditableTextbox(
+                visible=True,
+                in_main=True,
+                on_press=lambda _k: self._handle_submit(),
+            )
+
+            class _RecordingKeyboard(_FakeKeyboard):
+                async def insert_text(self, text: str) -> None:
+                    events.append(("insert_text", text))
+                    await super().insert_text(text)
+
+            self.keyboard = _RecordingKeyboard(on_insert=self._handle_fill)
+
+        def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
+            if role == "textbox":
+                return _FakeLocator(lambda: [self._editor])
+            if role == "button":
+                name_str = name.pattern if hasattr(name, "pattern") else str(name or "")
+                if "send" in name_str.lower():
+                    # Force single final Enter submission path
+                    return _FakeLocator(lambda: [])
+            return super().get_by_role(role, name=name)
+
+    async def rich_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _RichEditorPage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    driver._playwright_factory = rich_pw_factory
+    multi_prompt = (
+        "Recent conversation:\nUser: What is 14 x 26 ?\nAssistant: 364\n\nNow compute 89 x 36."
+    )
+    res = await _run_with_clock(driver.query(multi_prompt, preferred_site="gemini"), clock)
+    assert res.content == "Follow-up handled!"
+    assert events == [
+        ("click", ""),
+        ("insert_text", multi_prompt),
+        ("press", "Enter"),
+    ]
     await driver.aclose()

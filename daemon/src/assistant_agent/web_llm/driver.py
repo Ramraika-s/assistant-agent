@@ -12,7 +12,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,9 +28,32 @@ _SEND_BUTTON_RE = re.compile(
     re.I,
 )
 _STOP_BUTTON_RE = re.compile(r"^stop(?:\s+(?:generating|response|streaming))?$", re.I)
+_LEADING_SPEAKER_LINE_RE = re.compile(
+    r"^(?:gemini|chatgpt|assistant)\s+said\s*:?$",
+    re.I,
+)
 _TRAILING_CHROME_LINE_RE = re.compile(
     r"^(?:copy(?:\s+code)?|good\s+response|bad\s+response|regenerate|"
     r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud)$",
+    re.I,
+)
+_DISCLAIMER_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:gemini|chatgpt|assistant)\s+(?:is\s+(?:an?\s+)?ai\s+and\s+)?can\s+make\s+mistakes\b.*"
+    r"|check\s+important\s+info\.?"
+    r"|see\s+cookie\s+preferences\.?"
+    r"|google\s+terms(?:\s+of\s+service)?(?:\s*[·•|/&-]\s*google\s+privacy\s+policy)?\.?"
+    r"|google\s+privacy\s+policy\.?"
+    r"|temporary\s+chat\.?"
+    r"|free\s+research\s+preview\.?"
+    r"|get\s+responses\s+tailored\s+to\s+you\.?"
+    r")$",
+    re.I,
+)
+_STRICT_MISTAKES_DISCLAIMER_RE = re.compile(
+    r"^(?:gemini|chatgpt|assistant)\s+(?:is\s+(?:an?\s+)?ai\s+and\s+)?can\s+make\s+mistakes"
+    r"(?:[,.\s]+(?:check\s+important\s+info|consider\s+checking\s+important\s+information|"
+    r"so\s+double-?check\s+it|see\s+cookie\s+preferences|double-?check\s+responses)[.!?\s]*)*$",
     re.I,
 )
 _UI_CHROME_ONLY_LINE_RE = re.compile(
@@ -38,8 +61,21 @@ _UI_CHROME_ONLY_LINE_RE = re.compile(
     r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud|"
     r"new\s+chat|sign\s+in|log\s+in|sign\s+up|ask\s+gemini|ask\s+chatgpt|"
     r"ask\s+anything|stop(?:\s+(?:generating|response|streaming))?|"
-    r"(?:gemini|chatgpt)\s+can\s+make\s+mistakes.*|you\s+said|you)$",
+    r"you\s+said|you)$",
     re.I,
+)
+_TRANSIENT_SITE_ERROR_MAX_CHARS = 280
+_TRANSIENT_SITE_ERROR_PHRASES: tuple[str, ...] = (
+    "i'm having a hard time fulfilling your request",
+    "something went wrong",
+    "unable to process your request",
+    "reached your limit",
+    "try again later",
+    "something seems to have gone wrong",
+    "there was an error generating a response",
+    "too many requests in 1 hour",
+    "a network error occurred",
+    "you've reached our limit",
 )
 
 _CAPTCHA_BODY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -75,6 +111,7 @@ _RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, tuple[str, ...]] = {
     "chatgpt": (
         '[data-message-author-role="assistant"]',
         'article[data-turn="assistant"]',
+        '[data-message-author-role="assistant"] .markdown',
     ),
     "gemini": (
         "model-response",
@@ -85,15 +122,16 @@ _RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, tuple[str, ...]] = {
 
 _CHROME_ANCESTOR_JS = (
     "el => Boolean(el.closest("
-    '\'nav, aside, header, [role="navigation"], [role="complementary"], [role="banner"]\''
+    '\'nav, aside, header, footer, [role="navigation"], [role="complementary"], '
+    '[role="banner"], [role="contentinfo"]\''
     "))"
 )
 _EXTRACT_MAIN_BLOCKS_JS = """() => {
   const root = document.querySelector('main, [role="main"]') || document.body;
   if (!root) return [];
   const chromeSel = (
-    'nav, aside, header, form, '
-    + '[role="navigation"], [role="complementary"], [role="banner"]'
+    'nav, aside, header, footer, form, '
+    + '[role="navigation"], [role="complementary"], [role="banner"], [role="contentinfo"]'
   );
   const composerSel = (
     'textarea, [contenteditable="true"], [role="textbox"], [role="combobox"]'
@@ -185,6 +223,10 @@ class WebLlmBrowserClosedError(WebLlmDriverError):
     """Raised when the Chrome context/target closes unexpectedly during a query."""
 
 
+class WebLlmTransientError(WebLlmDriverError):
+    """Raised when a Web-LLM site emits a short generic error reply instead of a response."""
+
+
 def _is_closed_target_error(exc: BaseException) -> bool:
     """Return True if exc indicates a closed Playwright page, context, or browser."""
     if any(cls.__name__ == "TargetClosedError" for cls in type(exc).__mro__):
@@ -212,16 +254,50 @@ class WebLlmQueryResult:
     content: str
     latency_ms: int
     url: str
+    failover_attempts: tuple[str, ...] = ()
+
+
+def _is_disclaimer_line(line: str) -> bool:
+    """Return True if a single line matches known UI disclaimer / legal footer boilerplate."""
+    stripped = (line or "").strip()
+    if not stripped or len(stripped) > 220:
+        return False
+    if not _DISCLAIMER_LINE_RE.fullmatch(stripped):
+        return False
+    if re.search(r"can\s+make\s+mistakes", stripped, re.I) and len(stripped) > 140:
+        return bool(_STRICT_MISTAKES_DISCLAIMER_RE.fullmatch(stripped))
+    return True
+
+
+def _detect_transient_site_error(text: str) -> str | None:
+    """Return an error reason if cleaned text is a short generic platform failure reply."""
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > _TRANSIENT_SITE_ERROR_MAX_CHARS:
+        return None
+    normalized = " ".join(stripped.split()).lower().replace("\u2019", "'").replace("\u2018", "'")
+    for phrase in _TRANSIENT_SITE_ERROR_PHRASES:
+        if phrase in normalized:
+            return f"transient site error reply ({stripped})"
+    return None
 
 
 def clean_extracted_response(raw_text: str) -> str:
-    """Strip trailing UI chrome labels while preserving genuine Markdown prose."""
+    """Strip leading speaker headings and trailing UI chrome/disclaimers while preserving prose."""
     if not raw_text:
         return ""
     lines = raw_text.replace("\r\n", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and _LEADING_SPEAKER_LINE_RE.fullmatch(lines[0].strip()):
+        lines.pop(0)
+        while lines and not lines[0].strip():
+            lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    while lines and _TRAILING_CHROME_LINE_RE.fullmatch(lines[-1].strip()):
+    while lines and (
+        _TRAILING_CHROME_LINE_RE.fullmatch(lines[-1].strip())
+        or _is_disclaimer_line(lines[-1].strip())
+    ):
         lines.pop()
         while lines and not lines[-1].strip():
             lines.pop()
@@ -389,11 +465,19 @@ def _norm_block_text(text: str) -> str:
     return " ".join((text or "").split())
 
 
-def _is_ui_chrome_only_block(text: str) -> bool:
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+def _is_ui_disclaimer_or_chrome(text: str) -> bool:
+    """Return True if text is empty or consists solely of UI chrome or disclaimer lines."""
+    lines = [
+        line.strip() for line in (text or "").replace("\r\n", "\n").splitlines() if line.strip()
+    ]
     if not lines:
         return True
-    return all(_UI_CHROME_ONLY_LINE_RE.fullmatch(line) for line in lines)
+    return all(
+        _UI_CHROME_ONLY_LINE_RE.fullmatch(line)
+        or _LEADING_SPEAKER_LINE_RE.fullmatch(line)
+        or _is_disclaimer_line(line)
+        for line in lines
+    )
 
 
 def _strip_echoed_prompt(block_text: str, prompt: str) -> str:
@@ -441,7 +525,9 @@ def _diff_main_blocks(
             baseline_counts[norm] -= 1
             continue
         stripped = _strip_echoed_prompt(block, prompt)
-        if not stripped or _is_ui_chrome_only_block(stripped):
+        if not stripped or _is_ui_disclaimer_or_chrome(stripped):
+            continue
+        if not clean_extracted_response(stripped):
             continue
         surviving.append(stripped)
     return surviving[-1] if surviving else None
@@ -1182,13 +1268,48 @@ class WebLlmDriver:
         return await self._resolve_role_name_locator(page, role, name)
 
     async def _submit_prompt(self, page: Any, textbox: Any, prompt: str) -> None:
-        """Fill prompt into semantic textbox and submit via Send button or Enter."""
+        """Insert prompt atomically into textbox/rich-editor and submit once via Send or Enter."""
+        clean_prompt = (prompt or "").replace("\r\n", "\n").replace("\r", "\n")
         with contextlib.suppress(Exception):
             await textbox.click()
-        try:
-            await textbox.fill(prompt)
-        except Exception:
-            await page.keyboard.insert_text(prompt)
+
+        is_contenteditable = False
+        eval_fn = getattr(textbox, "evaluate", None)
+        if callable(eval_fn):
+            with contextlib.suppress(Exception):
+                is_contenteditable = bool(await eval_fn("el => Boolean(el.isContentEditable)"))
+
+        if is_contenteditable or "\n" in clean_prompt:
+            if is_contenteditable:
+                existing = ""
+                inner_fn = getattr(textbox, "inner_text", None)
+                if callable(inner_fn):
+                    with contextlib.suppress(Exception):
+                        existing = str(await inner_fn() or "").strip()
+                if existing:
+                    keyboard = getattr(page, "keyboard", None)
+                    press_fn = getattr(keyboard, "press", None)
+                    if callable(press_fn):
+                        with contextlib.suppress(Exception):
+                            await press_fn("Control+a")
+                            await press_fn("Backspace")
+                    else:
+                        with contextlib.suppress(Exception):
+                            await textbox.fill("")
+                try:
+                    await page.keyboard.insert_text(clean_prompt)
+                except Exception:
+                    await textbox.fill(clean_prompt)
+            else:
+                try:
+                    await page.keyboard.insert_text(clean_prompt)
+                except Exception:
+                    await textbox.fill(clean_prompt)
+        else:
+            try:
+                await textbox.fill(clean_prompt)
+            except Exception:
+                await page.keyboard.insert_text(clean_prompt)
 
         send_btn = page.get_by_role("button", name=_SEND_BUTTON_RE)
         try:
@@ -1261,7 +1382,7 @@ class WebLlmDriver:
     ) -> str:
         """Wait for a new assistant response via ordered selectors, <main> diff, or Tier 3."""
         start = self._clock()
-        last_sig: tuple[int, str] | None = None
+        last_sig: tuple[str, int, str] | None = None
         stable_since: float | None = None
         active_selector: str | None = None
         tier3_mid_attempted = False
@@ -1275,45 +1396,59 @@ class WebLlmDriver:
                 if challenge is not None:
                     raise WebLlmNeedsHumanError(site, challenge)
                 tier3_text = await self._extract_response_tier3(page=page, site=site, prompt=prompt)
-                if tier3_text:
+                if tier3_text and not _is_ui_disclaimer_or_chrome(tier3_text):
                     return tier3_text
                 raise WebLlmDriverError(
                     f"{site}: timed out waiting {self._max_wait_seconds:.0f}s for completion."
                 )
 
             raw_text = ""
+            cleaned_candidate = ""
             found_response = False
+            candidate_tier = ""
 
-            # Tier 1: Ordered single-level site selectors (never mixing parent+child nodes)
+            # Tier 1: Always check ordered single-level site selectors on every poll iteration
             check_selectors = (active_selector,) if active_selector is not None else selectors
             for sel in check_selectors:
                 loc = page.locator(sel)
                 cur = int(await loc.count())
                 if cur > before_counts.get(sel, 0):
-                    active_selector = sel
                     newest = loc.nth(cur - 1)
                     await self._scroll_newest_response(page, newest)
+                    cand_raw = ""
                     try:
-                        raw_text = str(await newest.inner_text() or "")
+                        cand_raw = str(await newest.inner_text() or "")
                     except Exception:
                         with contextlib.suppress(Exception):
-                            raw_text = str(await newest.text_content() or "")
-                    found_response = True
-                    break
+                            cand_raw = str(await newest.text_content() or "")
+                    cand_cleaned = clean_extracted_response(cand_raw)
+                    if cand_cleaned and not _is_ui_disclaimer_or_chrome(cand_cleaned):
+                        active_selector = sel
+                        raw_text = cand_raw
+                        cleaned_candidate = cand_cleaned
+                        found_response = True
+                        candidate_tier = "tier1"
+                        break
 
             # Tier 2: Layout-agnostic <main> before/after block-diff fallback
             if not found_response and elapsed >= self._block_diff_grace_seconds:
                 current_blocks = await self._capture_main_blocks(page)
                 diff_text = _diff_main_blocks(before_blocks, current_blocks, prompt)
                 if diff_text is not None:
-                    await self._scroll_newest_response(page, None)
-                    raw_text = diff_text
-                    found_response = True
+                    diff_cleaned = clean_extracted_response(diff_text)
+                    if diff_cleaned and not _is_ui_disclaimer_or_chrome(diff_cleaned):
+                        await self._scroll_newest_response(page, None)
+                        raw_text = diff_text
+                        cleaned_candidate = diff_cleaned
+                        found_response = True
+                        candidate_tier = "tier2"
 
             stop_btn = page.get_by_role("button", name=_STOP_BUTTON_RE)
             is_generating = await _locator_is_visible(stop_btn)
 
             if not found_response:
+                last_sig = None
+                stable_since = None
                 challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
                 if challenge is not None:
                     raise WebLlmNeedsHumanError(site, challenge)
@@ -1329,21 +1464,19 @@ class WebLlmDriver:
                     tier3_text = await self._extract_response_tier3(
                         page=page, site=site, prompt=prompt
                     )
-                    if tier3_text:
+                    if tier3_text and not _is_ui_disclaimer_or_chrome(tier3_text):
                         return tier3_text
 
                 await asyncio.sleep(self._poll_interval_seconds)
                 continue
 
             digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
-            sig = (len(raw_text), digest)
+            sig = (candidate_tier, len(raw_text), digest)
 
-            if not is_generating and raw_text.strip():
+            if not is_generating and cleaned_candidate:
                 if sig == last_sig and stable_since is not None:
                     if (now - stable_since) >= self._stability_seconds:
-                        cleaned = clean_extracted_response(raw_text)
-                        if cleaned:
-                            return cleaned
+                        return cleaned_candidate
                 else:
                     last_sig = sig
                     stable_since = now
@@ -1462,6 +1595,9 @@ class WebLlmDriver:
                     raise
 
                 elapsed_ms = max(0, int((self._clock() - t0) * 1000))
+                transient_err = _detect_transient_site_error(content)
+                if transient_err is not None:
+                    raise WebLlmTransientError(f"{site}: {transient_err}")
                 self.registry.mark_site_healthy(site)
                 return WebLlmQueryResult(
                     site=site,
@@ -1564,11 +1700,14 @@ class WebLlmDriver:
         for site, url in candidates:
             try:
                 async with self._tab_semaphore:
-                    return await self._run_single_tab_query(
+                    res = await self._run_single_tab_query(
                         site=site,
                         target_url=url,
                         prompt=clean_prompt,
                     )
+                if errors:
+                    return replace(res, failover_attempts=tuple(errors))
+                return res
             except asyncio.CancelledError:
                 raise
             except WebLlmNeedsHumanError as exc:
@@ -1579,6 +1718,9 @@ class WebLlmDriver:
                 errors.append(str(exc))
                 continue
             except WebLlmDriverError as exc:
+                logger.warning(
+                    "web_llm provider %s failed; failing over if available: %s", site, exc
+                )
                 self.registry.mark_site_cooling_down(site, error=str(exc))
                 errors.append(str(exc))
                 continue
