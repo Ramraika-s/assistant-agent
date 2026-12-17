@@ -398,6 +398,23 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       }
 
       if (url.endsWith("/system/tools")) return jsonResponse(systemTools);
+      if (url.endsWith("/mcps/google")) {
+        return jsonResponse({
+          client_secret_configured: false,
+          client_id_hint: null,
+          connected: false,
+          tool_count: 0,
+          accounts: [],
+        });
+      }
+      if (url.endsWith("/mcps/github")) {
+        return jsonResponse({
+          connected: false,
+          tool_count: 0,
+          gh_cli_available: false,
+          accounts: [],
+        });
+      }
       if (url.endsWith("/mcps/custom")) {
         return jsonResponse({
           servers: [],
@@ -510,18 +527,19 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
 
-    // Verify sidebar navigation includes Profile, Skills, Activity, System, Operations, Settings in order
+    // Verify sidebar navigation includes Profile, Skills, MCPs, Activity, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
     const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
     );
-    expect(navButtons).toHaveLength(6);
+    expect(navButtons).toHaveLength(7);
     expect(navButtons[0]).toContain("Profile");
     expect(navButtons[1]).toContain("Skills");
-    expect(navButtons[2]).toContain("Activity");
-    expect(navButtons[3]).toContain("System");
-    expect(navButtons[4]).toContain("Operations");
-    expect(navButtons[5]).toContain("Settings");
+    expect(navButtons[2]).toContain("MCPs");
+    expect(navButtons[3]).toContain("Activity");
+    expect(navButtons[4]).toContain("System");
+    expect(navButtons[5]).toContain("Operations");
+    expect(navButtons[6]).toContain("Settings");
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
     // 1. Navigate to Profile page
@@ -558,14 +576,19 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       ).not.toBeInTheDocument();
     });
 
-    // 2. Navigate to System page & filter tools
+    // 2. Navigate to System page (focused on Local Models & Service Health)
     await user.click(screen.getByRole("button", { name: /System/i }));
-    expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
-    expect(screen.getByText("fedora_sys.get_current_time")).toBeInTheDocument();
+    expect(await screen.findByText("Local Model Profiles")).toBeInTheDocument();
     expect(screen.getAllByText("32K ctx").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("64K ctx")).toBeInTheDocument();
     expect(screen.getByText("Thinking (Low / Med / High)")).toBeInTheDocument();
     expect(screen.getAllByText("Thinking (Off / On)").length).toBe(2);
+    expect(screen.queryByText("Registered Tools & Policy Tiers")).not.toBeInTheDocument();
+
+    // 2b. Jump to MCPs page & filter Registered Tools
+    await user.click(screen.getByRole("button", { name: "Manage MCPs & Tools" }));
+    expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
+    expect(screen.getByText("fedora_sys.get_current_time")).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
     await user.selectOptions(screen.getByLabelText("Filter by tier"), "tier_1_local_write");

@@ -985,4 +985,109 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       clear_env_keys: ["OLD_TOKEN"],
     });
   });
+
+  it("supports all 8 Google Workspace and 7 GitHub multi-account MCP endpoints with Bearer auth", async () => {
+    const calls: Array<{
+      url: string;
+      method: string;
+      auth: string;
+      body: string;
+      isFormData: boolean;
+    }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: init?.body instanceof FormData ? "" : String(init?.body ?? ""),
+        isFormData: init?.body instanceof FormData,
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, deleted: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ext-tok");
+    const secretFile = new File(['{"installed":{"client_id":"cid","client_secret":"csec"}}'], "google_client_secret.json", {
+      type: "application/json",
+    });
+
+    await client.getGoogleMcpStatus();
+    await client.uploadGoogleClientSecret(secretFile);
+    await client.uploadGoogleClientSecret({ raw_json: '{"installed":{}}' });
+    await client.deleteGoogleClientSecret();
+    await client.startGoogleOAuth({
+      account_id: "personal",
+      name: "Personal Gmail",
+      services: { gmail: true, calendar: true, drive: false },
+    });
+    await client.getGoogleOAuthStatus("sess-123");
+    await client.updateGoogleAccount("personal", {
+      name: "Primary Gmail",
+      is_default: true,
+      enabled: true,
+      allow_writes: true,
+      services: { drive: true },
+    });
+    await client.testGoogleAccount("personal");
+    await client.deleteGoogleAccount("personal", false);
+
+    await client.getGitHubMcpStatus();
+    await client.connectGitHubPat({
+      id: "work",
+      name: "Work GitHub",
+      token: "github_pat_secret_123",
+    });
+    await client.importGitHubFromGh({ id: "oss", name: "OSS GitHub" });
+    await client.updateGitHubAccount("work", {
+      name: "Work Org",
+      is_default: true,
+      enabled: false,
+      allow_writes: true,
+    });
+    await client.swapGitHubToken("work", { token: "github_pat_rotated_456" });
+    await client.testGitHubAccount("work");
+    await client.deleteGitHubAccount("work");
+
+    expect(calls.every((c) => c.auth === "Bearer ext-tok")).toBe(true);
+    expect(calls[1]?.isFormData).toBe(true);
+    expect(calls[2]?.isFormData).toBe(false);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`),
+    ).toEqual([
+      "GET /mcps/google",
+      "POST /mcps/google/client-secret",
+      "POST /mcps/google/client-secret",
+      "DELETE /mcps/google/client-secret",
+      "POST /mcps/google/oauth/start",
+      "GET /mcps/google/oauth/status/sess-123",
+      "PATCH /mcps/google/accounts/personal",
+      "POST /mcps/google/accounts/personal/test",
+      "DELETE /mcps/google/accounts/personal?revoke=false",
+      "GET /mcps/github",
+      "POST /mcps/github/accounts",
+      "POST /mcps/github/accounts/import-gh",
+      "PATCH /mcps/github/accounts/work",
+      "POST /mcps/github/accounts/work/token",
+      "POST /mcps/github/accounts/work/test",
+      "DELETE /mcps/github/accounts/work",
+    ]);
+    expect(JSON.parse(calls[4]?.body ?? "{}")).toEqual({
+      account_id: "personal",
+      name: "Personal Gmail",
+      services: { gmail: true, calendar: true, drive: false },
+    });
+    expect(JSON.parse(calls[10]?.body ?? "{}")).toEqual({
+      id: "work",
+      name: "Work GitHub",
+      token: "github_pat_secret_123",
+    });
+    expect(JSON.parse(calls[13]?.body ?? "{}")).toEqual({
+      token: "github_pat_rotated_456",
+    });
+  });
 });

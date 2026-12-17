@@ -14,6 +14,7 @@ import type {
   CloneWorkspaceRepoRequest,
   CompactSessionRequest,
   CompactSessionResponse,
+  ConnectGitHubPatPayload,
   ConnectorsResponse,
   CreateBackupResponse,
   CreateMemoryRequest,
@@ -30,6 +31,8 @@ import type {
   DataReindexResponse,
   DataSearchResponse,
   DeleteBackupResponse,
+  DeleteGitHubAccountResponse,
+  DeleteGoogleAccountResponse,
   DeleteMemoryResponse,
   DeleteSessionResponse,
   DeleteSkillResponse,
@@ -37,7 +40,15 @@ import type {
   DeleteWorkspaceRepoResponse,
   DetachSessionRepoResponse,
   ExternalSendSecurityStatus,
+  GitHubAccountItem,
+  GitHubMcpStatusResponse,
+  GoogleAccountItem,
+  GoogleClientSecretStatusResponse,
+  GoogleClientSecretUploadPayload,
+  GoogleMcpStatusResponse,
+  GoogleOAuthStatusResponse,
   HealthResponse,
+  ImportGitHubGhPayload,
   MemoryItemResponse,
   MemoryListResponse,
   MemoryType,
@@ -58,8 +69,15 @@ import type {
   SkillDetailResponse,
   SkillListResponse,
   SqliteCheckpointResponse,
+  StartGoogleOAuthPayload,
+  StartGoogleOAuthResponse,
   SummarizeSessionResponse,
+  SwapGitHubTokenPayload,
   SystemToolsResponse,
+  TestGitHubAccountResponse,
+  TestGoogleAccountResponse,
+  UpdateGitHubAccountPayload,
+  UpdateGoogleAccountPayload,
   UpdateMemoryRequest,
   UpdateSkillRequest,
   UpdateUserProfileRequest,
@@ -849,6 +867,139 @@ export class DaemonApiClient {
   deleteCustomMcp(serverId: string): Promise<CustomMcpDeleteResponse> {
     return this.requestJson<CustomMcpDeleteResponse>(
       `/mcps/custom/${encodeURIComponent(serverId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  getGoogleMcpStatus(): Promise<GoogleMcpStatusResponse> {
+    return this.requestJson<GoogleMcpStatusResponse>("/mcps/google");
+  }
+
+  uploadGoogleClientSecret(
+    payload: GoogleClientSecretUploadPayload,
+  ): Promise<GoogleMcpStatusResponse> {
+    if (typeof File !== "undefined" && payload instanceof File) {
+      const formData = new FormData();
+      formData.append("file", payload);
+      return this.requestMultipart<GoogleMcpStatusResponse>("/mcps/google/client-secret", formData);
+    }
+    return this.requestJson<GoogleMcpStatusResponse>("/mcps/google/client-secret", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteGoogleClientSecret(): Promise<GoogleClientSecretStatusResponse> {
+    return this.requestJson<GoogleClientSecretStatusResponse>("/mcps/google/client-secret", {
+      method: "DELETE",
+    });
+  }
+
+  startGoogleOAuth(payload: StartGoogleOAuthPayload): Promise<StartGoogleOAuthResponse> {
+    return this.requestJson<StartGoogleOAuthResponse>("/mcps/google/oauth/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getGoogleOAuthStatus(sessionId: string): Promise<GoogleOAuthStatusResponse> {
+    return this.requestJson<GoogleOAuthStatusResponse>(
+      `/mcps/google/oauth/status/${encodeURIComponent(sessionId)}`,
+    );
+  }
+
+  updateGoogleAccount(
+    accountId: string,
+    payload: UpdateGoogleAccountPayload,
+  ): Promise<GoogleAccountItem> {
+    return this.requestJson<GoogleAccountItem>(
+      `/mcps/google/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  testGoogleAccount(accountId: string): Promise<TestGoogleAccountResponse> {
+    return this.requestJson<TestGoogleAccountResponse>(
+      `/mcps/google/accounts/${encodeURIComponent(accountId)}/test`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteGoogleAccount(
+    accountId: string,
+    revoke = true,
+  ): Promise<DeleteGoogleAccountResponse> {
+    return this.requestJson<DeleteGoogleAccountResponse>(
+      `/mcps/google/accounts/${encodeURIComponent(accountId)}?revoke=${revoke ? "true" : "false"}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  getGitHubMcpStatus(): Promise<GitHubMcpStatusResponse> {
+    return this.requestJson<GitHubMcpStatusResponse>("/mcps/github");
+  }
+
+  connectGitHubPat(payload: ConnectGitHubPatPayload): Promise<GitHubAccountItem> {
+    return this.requestJson<GitHubAccountItem>("/mcps/github/accounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  importGitHubFromGh(payload: ImportGitHubGhPayload = {}): Promise<GitHubAccountItem> {
+    return this.requestJson<GitHubAccountItem>("/mcps/github/accounts/import-gh", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateGitHubAccount(
+    accountId: string,
+    payload: UpdateGitHubAccountPayload,
+  ): Promise<GitHubAccountItem> {
+    return this.requestJson<GitHubAccountItem>(
+      `/mcps/github/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  swapGitHubToken(
+    accountId: string,
+    payload: SwapGitHubTokenPayload,
+  ): Promise<GitHubAccountItem> {
+    return this.requestJson<GitHubAccountItem>(
+      `/mcps/github/accounts/${encodeURIComponent(accountId)}/token`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  testGitHubAccount(accountId: string): Promise<TestGitHubAccountResponse> {
+    return this.requestJson<TestGitHubAccountResponse>(
+      `/mcps/github/accounts/${encodeURIComponent(accountId)}/test`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteGitHubAccount(accountId: string): Promise<DeleteGitHubAccountResponse> {
+    return this.requestJson<DeleteGitHubAccountResponse>(
+      `/mcps/github/accounts/${encodeURIComponent(accountId)}`,
       {
         method: "DELETE",
       },

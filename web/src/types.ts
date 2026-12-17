@@ -1009,3 +1009,161 @@ export interface CustomMcpDeleteResponse {
   deleted: boolean;
   id: string;
 }
+
+export type ExternalAccountHealth = "active" | "needs_reauth" | "error";
+
+export interface GoogleServicesConfig {
+  gmail: boolean;
+  calendar: boolean;
+  drive: boolean;
+}
+
+export interface GoogleAccountItem {
+  id: string;
+  name: string;
+  email: string;
+  is_default: boolean;
+  enabled: boolean;
+  allow_writes: boolean;
+  services: GoogleServicesConfig;
+  granted_scopes: string[];
+  missing_services: string[];
+  needs_reauth: boolean;
+  health: ExternalAccountHealth;
+  last_error: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GoogleMcpStatusResponse {
+  client_secret_configured: boolean;
+  client_id_hint: string | null;
+  connected: boolean;
+  tool_count: number;
+  accounts: GoogleAccountItem[];
+}
+
+export type GoogleClientSecretUploadPayload =
+  | File
+  | { client_secret_json: string | Record<string, unknown> }
+  | { raw_json: string | Record<string, unknown> }
+  | Record<string, unknown>;
+
+export interface GoogleClientSecretStatusResponse {
+  deleted?: boolean;
+  client_secret_configured: boolean;
+  client_id_hint: string | null;
+}
+
+export interface StartGoogleOAuthPayload {
+  account_id?: string | null;
+  id?: string | null;
+  name?: string;
+  services?: Partial<GoogleServicesConfig> | null;
+}
+
+export interface StartGoogleOAuthResponse {
+  session_id: string;
+  auth_url: string;
+  expires_at: string;
+  redirect_uri: string;
+}
+
+export type GoogleOAuthSessionStatus = "pending" | "completed" | "error" | "expired";
+
+export interface GoogleOAuthStatusResponse {
+  session_id: string;
+  status: GoogleOAuthSessionStatus;
+  account_id: string | null;
+  account: GoogleAccountItem | null;
+  error: string | null;
+  expires_at: string;
+}
+
+export interface UpdateGoogleAccountPayload {
+  name?: string | null;
+  is_default?: boolean | null;
+  enabled?: boolean | null;
+  allow_writes?: boolean | null;
+  services?: Partial<GoogleServicesConfig> | null;
+}
+
+export interface TestGoogleAccountResponse {
+  ok: boolean;
+  message: string;
+  account: GoogleAccountItem;
+}
+
+export interface DeleteGoogleAccountResponse {
+  deleted: boolean;
+  account_id: string;
+  revoked: boolean;
+  connected: boolean;
+}
+
+export type GitHubTokenType =
+  | "pat_fine_grained"
+  | "pat_classic"
+  | "gh_cli"
+  | "oauth"
+  | "unknown";
+
+export interface GitHubAccountItem {
+  id: string;
+  name: string;
+  username: string;
+  display_name: string | null;
+  token_type: GitHubTokenType;
+  scopes: string[];
+  is_default: boolean;
+  enabled: boolean;
+  allow_writes: boolean;
+  health: ExternalAccountHealth;
+  last_error: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitHubMcpStatusResponse {
+  connected: boolean;
+  tool_count: number;
+  gh_cli_available: boolean;
+  accounts: GitHubAccountItem[];
+}
+
+export interface ConnectGitHubPatPayload {
+  id?: string | null;
+  name?: string;
+  token: string;
+}
+
+export interface ImportGitHubGhPayload {
+  id?: string | null;
+  name?: string;
+}
+
+export interface UpdateGitHubAccountPayload {
+  name?: string | null;
+  is_default?: boolean | null;
+  enabled?: boolean | null;
+  allow_writes?: boolean | null;
+}
+
+export interface SwapGitHubTokenPayload {
+  token?: string | null;
+  from_gh?: boolean;
+}
+
+export interface TestGitHubAccountResponse {
+  ok: boolean;
+  message: string;
+  account: GitHubAccountItem;
+}
+
+export interface DeleteGitHubAccountResponse {
+  deleted: boolean;
+  account_id: string;
+  connected: boolean;
+}

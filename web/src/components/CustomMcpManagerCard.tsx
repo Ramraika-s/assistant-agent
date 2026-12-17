@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { DaemonApiClient } from "../lib/api";
 import type {
-  BuiltinExternalMcpStatus,
   CustomMcpDefaultTier,
   CustomMcpListResponse,
   CustomMcpServerItem,
@@ -11,6 +10,7 @@ import type {
 interface CustomMcpManagerCardProps {
   client: DaemonApiClient;
   onMcpsChanged?: () => void;
+  onServersLoaded?: (servers: CustomMcpServerItem[]) => void;
 }
 
 const CUSTOM_MCP_ID_PATTERN = /^[a-z][a-z0-9_-]{1,31}$/;
@@ -40,28 +40,6 @@ function getTierBadgeClass(tier: CustomMcpDefaultTier): string {
   }
 }
 
-function getBuiltinStatusMeta(item: BuiltinExternalMcpStatus): {
-  label: string;
-  className: string;
-} {
-  if (item.connected) {
-    return {
-      label: `Connected · ${item.tool_count} tools`,
-      className: "pill pill-ok",
-    };
-  }
-  if (item.configured) {
-    return {
-      label: "Configured · Offline",
-      className: "pill pill-warn",
-    };
-  }
-  return {
-    label: "Opt-In · Not Configured",
-    className: "pill pill-neutral",
-  };
-}
-
 function getCustomStatusMeta(srv: CustomMcpServerItem): {
   label: string;
   className: string;
@@ -78,12 +56,15 @@ function getCustomStatusMeta(srv: CustomMcpServerItem): {
   return { label: "Offline", className: "pill pill-warn" };
 }
 
-export function CustomMcpManagerCard({ client, onMcpsChanged }: CustomMcpManagerCardProps) {
+export function CustomMcpManagerCard({
+  client,
+  onMcpsChanged,
+  onServersLoaded,
+}: CustomMcpManagerCardProps) {
   const [data, setData] = useState<CustomMcpListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [formMode, setFormMode] = useState<"closed" | "create" | "edit">("closed");
   const [editingServer, setEditingServer] = useState<CustomMcpServerItem | null>(null);
@@ -115,12 +96,13 @@ export function CustomMcpManagerCard({ client, onMcpsChanged }: CustomMcpManager
     try {
       const res = await client.listCustomMcps();
       setData(res);
+      onServersLoaded?.(res.servers);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, onServersLoaded]);
 
   useEffect(() => {
     void loadMcps();
@@ -190,20 +172,6 @@ export function CustomMcpManagerCard({ client, onMcpsChanged }: CustomMcpManager
     setClearEnvKeys([]);
     clearSecretState();
     setFormError(null);
-  };
-
-  const handleCopyCommand = async (id: string, command: string) => {
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(command);
-      }
-      setCopiedId(id);
-      window.setTimeout(() => {
-        setCopiedId((prev) => (prev === id ? null : prev));
-      }, 2000);
-    } catch {
-      setCopiedId(id);
-    }
   };
 
   const handleStageEnvVar = () => {
@@ -400,17 +368,16 @@ export function CustomMcpManagerCard({ client, onMcpsChanged }: CustomMcpManager
     }
   };
 
-  const builtinExternal = data?.builtin_external ?? [];
   const customServers = data?.servers ?? [];
 
   return (
-    <section className="panel-card" aria-label="External & Custom MCP Servers">
+    <section className="panel-card" aria-label="Custom Local Stdio MCP Servers">
       <div className="panel-header-row">
         <div>
-          <h2 className="panel-title">External &amp; Custom MCP Servers</h2>
+          <h2 className="panel-title">Custom Local Stdio MCP Servers</h2>
           <p className="page-subtitle">
-            Inspect opt-in external connectors (<code>@google</code>, <code>@github</code>) and
-            register local stdio MCP servers (such as Blender) with Tier 1 approval defaults.
+            Register local stdio MCP servers (such as Blender) with Tier 1 approval defaults and{" "}
+            <code>@&lt;id&gt;</code> Console mention discovery.
           </p>
         </div>
         <div className="page-header-actions">
@@ -441,43 +408,6 @@ export function CustomMcpManagerCard({ client, onMcpsChanged }: CustomMcpManager
       {errorMsg && (
         <div className="status-banner status-err" role="alert">
           {errorMsg}
-        </div>
-      )}
-
-      {builtinExternal.length > 0 && (
-        <div className="custom-mcp-subsection">
-          <h3 className="custom-mcp-subheading">Opt-In External Connectors</h3>
-          <div className="builtin-external-grid">
-            {builtinExternal.map((item) => {
-              const statusMeta = getBuiltinStatusMeta(item);
-              return (
-                <article key={item.id} className="builtin-external-card">
-                  <div className="builtin-external-top">
-                    <div className="builtin-external-title">
-                      <span className="pill pill-mcp">@{item.id}</span>
-                      <strong>{item.label}</strong>
-                    </div>
-                    <span className={statusMeta.className}>{statusMeta.label}</span>
-                  </div>
-                  <div className="builtin-external-meta">
-                    <span className="muted-note">Credentials:</span>{" "}
-                    <code className="tool-name">{item.credentials_path}</code>
-                  </div>
-                  <div className="builtin-external-cmd-row">
-                    <code className="custom-mcp-cmd-code">{item.setup_command}</code>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      aria-label={`Copy ${item.label} setup command`}
-                      onClick={() => void handleCopyCommand(item.id, item.setup_command)}
-                    >
-                      {copiedId === item.id ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
         </div>
       )}
 

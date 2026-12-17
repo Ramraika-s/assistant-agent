@@ -4,6 +4,7 @@ export type ActiveView =
   | "console"
   | "profile"
   | "skills"
+  | "mcps"
   | "activity"
   | "system"
   | "operations"
@@ -12,6 +13,7 @@ export type ActiveView =
 const PAGE_LABELS: Partial<Record<ActiveView, string>> = {
   profile: "Profile",
   skills: "Skills",
+  mcps: "MCPs",
   activity: "Activity",
   system: "System",
   operations: "Operations",

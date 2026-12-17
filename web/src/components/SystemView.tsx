@@ -1,31 +1,58 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { DaemonApiClient } from "../lib/api";
-import type { ModelProfileSummary, SystemToolsResponse } from "../types";
-import { CustomMcpManagerCard } from "./CustomMcpManagerCard";
-import { PolicyBadge } from "./PolicyBadge";
+import type { HealthResponse, ModelProfileSummary, OpsStatusResponse } from "../types";
 
 interface SystemViewProps {
   client: DaemonApiClient;
   models: ModelProfileSummary[];
-  onMcpsChanged?: () => void;
+  health?: HealthResponse | null;
+  onOpenMcps?: () => void;
+  onRefreshHealth?: () => void;
 }
 
-export function SystemView({ client, models, onMcpsChanged }: SystemViewProps) {
-  const [catalog, setCatalog] = useState<SystemToolsResponse | null>(null);
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+export function SystemView({
+  client,
+  models,
+  health = null,
+  onOpenMcps,
+  onRefreshHealth,
+}: SystemViewProps) {
+  const [liveHealth, setLiveHealth] = useState<HealthResponse | null>(health);
+  const [opsStatus, setOpsStatus] = useState<OpsStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [searchText, setSearchText] = useState("");
-  const [tierFilter, setTierFilter] = useState("all");
-  const [serverFilter, setServerFilter] = useState("all");
+  useEffect(() => {
+    if (health) {
+      setLiveHealth(health);
+    }
+  }, [health]);
 
-  const loadTools = useCallback(async () => {
+  const loadTelemetry = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const data = await client.getSystemTools();
-      setCatalog(data);
+      const [h, ops] = await Promise.all([
+        client.getHealth().catch(() => null),
+        client.getOpsStatus().catch(() => null),
+      ]);
+      if (h) {
+        setLiveHealth(h);
+      }
+      if (ops) {
+        setOpsStatus(ops);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -34,77 +61,68 @@ export function SystemView({ client, models, onMcpsChanged }: SystemViewProps) {
   }, [client]);
 
   useEffect(() => {
-    void loadTools();
-  }, [loadTools]);
+    void loadTelemetry();
+  }, [loadTelemetry]);
 
-  const filteredServers = useMemo(() => {
-    if (!catalog) {
-      return [];
-    }
-    const query = searchText.trim().toLowerCase();
-    return catalog.servers
-      .filter((group) => serverFilter === "all" || group.server === serverFilter)
-      .map((group) => {
-        const tools = group.tools.filter((tool) => {
-          if (tierFilter !== "all" && tool.tier !== tierFilter) {
-            return false;
-          }
-          if (!query) {
-            return true;
-          }
-          return (
-            tool.canonical_name.toLowerCase().includes(query) ||
-            tool.description.toLowerCase().includes(query) ||
-            tool.category.toLowerCase().includes(query)
-          );
-        });
-        return { ...group, tools };
-      })
-      .filter((group) => group.tools.length > 0);
-  }, [catalog, searchText, serverFilter, tierFilter]);
-
-  const serverNames = useMemo(
-    () => (catalog ? catalog.servers.map((s) => s.server) : []),
-    [catalog],
-  );
+  const activeServers = Object.entries(liveHealth?.mcp_servers ?? {});
+  const totalConnectedTools = activeServers.reduce((sum, [, count]) => sum + count, 0);
+  const dbEntries = Object.entries(opsStatus?.databases ?? {});
 
   return (
     <main className="page-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">System Capabilities, Tools &amp; Models</h1>
+          <h1 className="page-title">System Models, Hardware &amp; Service Health</h1>
           <p className="page-subtitle">
-            Inspect active local models, MCP tool servers, and deterministic policy tiers.
+            Inspect active local model profiles, VRAM/RAM discipline, and local service health.
           </p>
         </div>
-        <button type="button" className="btn-ghost" onClick={() => void loadTools()}>
-          Refresh Tools
-        </button>
+        <div className="page-header-actions">
+          {onOpenMcps && (
+            <button type="button" className="btn-ghost" onClick={onOpenMcps}>
+              Manage MCPs &amp; Tools
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              onRefreshHealth?.();
+              void loadTelemetry();
+            }}
+            disabled={loading}
+          >
+            {loading ? "Refreshing..." : "Refresh System"}
+          </button>
+        </div>
       </div>
 
-      {catalog && (
-        <section className="overview-strip" aria-label="System overview counts">
-          <span className="pill pill-mcp">Total Tools: {catalog.total_tools}</span>
-          <span className="pill pill-neutral">Groups: {catalog.servers.length}</span>
-          <span className="pill pill-ok">
-            Tier 0 Read-Only: {catalog.tier_counts.tier_0_read_only ?? 0}
-          </span>
-          <span className="pill pill-amber">
-            Tier 1 Local Write: {catalog.tier_counts.tier_1_local_write ?? 0}
-          </span>
-          <span className="pill pill-err">
-            Tier 2 Privileged: {catalog.tier_counts.tier_2_privileged ?? 0}
-          </span>
-          {(catalog.tier_counts.unregistered ?? 0) > 0 && (
-            <span className="pill pill-neutral">
-              Denied / Unregistered: {catalog.tier_counts.unregistered}
-            </span>
-          )}
-        </section>
+      {errorMsg && (
+        <div className="status-banner status-err" role="alert">
+          {errorMsg}
+        </div>
       )}
 
+      <section className="overview-strip" aria-label="System overview counts">
+        <span className={`pill ${liveHealth ? "pill-ok" : "pill-warn"}`}>
+          Daemon:{" "}
+          {liveHealth ? `${liveHealth.daemon_host}:${liveHealth.daemon_port}` : "checking"}
+        </span>
+        <span className={`pill ${liveHealth?.llm_reachable ? "pill-ok" : "pill-err"}`}>
+          LLM Router: {liveHealth?.llm_reachable ? "Reachable" : "Unreachable"}
+        </span>
+        <span className="pill pill-neutral">Model Profiles: {models.length}</span>
+        <span className="pill pill-mcp">Connected MCPs: {activeServers.length}</span>
+        <span className="pill pill-neutral">Active MCP Tools: {totalConnectedTools}</span>
+      </section>
+
       <section className="panel-card" aria-label="Local Model Profiles">
-        <h2 className="panel-title">Local Model Profiles</h2>
+        <div className="panel-header-row">
+          <h2 className="panel-title">Local Model Profiles</h2>
+          <span className="muted-note">
+            On-demand via llama-swap (127.0.0.1) · ~10–12 GiB active budget
+          </span>
+        </div>
         <div className="models-grid">
           {models.map((m) => (
             <article key={m.name} className="model-info-card">
@@ -136,115 +154,89 @@ export function SystemView({ client, models, onMcpsChanged }: SystemViewProps) {
         </div>
       </section>
 
-      <CustomMcpManagerCard
-        client={client}
-        onMcpsChanged={() => {
-          void loadTools();
-          onMcpsChanged?.();
-        }}
-      />
-
-      <section className="panel-card" aria-label="Categorized Tools Explorer">
+      <section className="panel-card" aria-label="Service Health & Hardware Telemetry">
         <div className="panel-header-row">
-          <h2 className="panel-title">Registered Tools &amp; Policy Tiers</h2>
+          <h2 className="panel-title">Service Health &amp; Hardware Telemetry</h2>
+          {onOpenMcps && (
+            <button type="button" className="btn-ghost btn-xs" onClick={onOpenMcps}>
+              Open MCPs Hub →
+            </button>
+          )}
         </div>
 
-        <div className="system-filters">
-          <div className="form-field grow">
-            <label className="sr-only" htmlFor="system-tools-search">
-              Search tools
-            </label>
-            <input
-              id="system-tools-search"
-              name="system_tools_search"
-              type="search"
-              className="text-input"
-              placeholder="Search tools by name, description, or category..."
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-            />
-          </div>
-          <div className="form-field">
-            <label className="sr-only" htmlFor="system-tools-tier-filter">
-              Filter by tier
-            </label>
-            <select
-              id="system-tools-tier-filter"
-              name="system_tools_tier_filter"
-              className="select-input"
-              value={tierFilter}
-              onChange={(e) => setTierFilter(e.target.value)}
-            >
-              <option value="all">All tiers</option>
-              <option value="tier_0_read_only">Tier 0 Read-Only</option>
-              <option value="tier_1_local_write">Tier 1 Local Write</option>
-              <option value="tier_2_privileged">Tier 2 Privileged</option>
-              <option value="unregistered">Denied / Unregistered</option>
-            </select>
-          </div>
-          <div className="form-field">
-            <label className="sr-only" htmlFor="system-tools-server-filter">
-              Filter by server
-            </label>
-            <select
-              id="system-tools-server-filter"
-              name="system_tools_server_filter"
-              className="select-input"
-              value={serverFilter}
-              onChange={(e) => setServerFilter(e.target.value)}
-            >
-              <option value="all">All servers</option>
-              {serverNames.map((srv) => (
-                <option key={srv} value={srv}>
-                  {srv}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {errorMsg && (
-          <div className="status-banner status-err" role="alert">
-            {errorMsg}
-          </div>
-        )}
-
-        {loading && !catalog ? (
-          <p className="muted-note">Loading tools catalog...</p>
-        ) : filteredServers.length === 0 ? (
-          <p className="muted-note">No tools match the current filters.</p>
-        ) : (
-          <div className="server-groups-list">
-            {filteredServers.map((group) => (
-              <div key={group.server} className="server-group-card">
-                <div className="server-group-header">
-                  <strong>{group.server}</strong>
-                  <span className="pill pill-mcp">{group.tools.length} tools</span>
-                </div>
-                <div className="server-tools-list">
-                  {group.tools.map((tool) => (
-                    <div key={tool.canonical_name} className="system-tool-row">
-                      <div className="system-tool-top">
-                        <code className="tool-name">{tool.canonical_name}</code>
-                        <div className="system-tool-badges">
-                          <PolicyBadge tier={tool.tier} decision={tool.decision} />
-                          <span className="pill pill-neutral">{tool.category}</span>
-                          {tool.requires_dry_run && (
-                            <span className="pill pill-amber">dry-run</span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="system-tool-desc">{tool.description}</div>
-                      <div className="system-tool-params">
-                        Params: <code>{tool.parameters_summary}</code>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+        <div className="system-telemetry-grid">
+          <article className="model-info-card">
+            <div className="model-info-top">
+              <strong>Inference &amp; Host</strong>
+              <span className={`pill ${liveHealth?.llm_reachable ? "pill-ok" : "pill-warn"}`}>
+                {liveHealth?.llm_reachable ? "Vulkan + Zen 4 Online" : "LLM Offline"}
+              </span>
+            </div>
+            <div className="system-telemetry-lines">
+              <div>
+                <span className="muted-note">Router URL:</span>{" "}
+                <code className="tool-name">{liveHealth?.llm_base_url ?? "http://127.0.0.1:8080/v1"}</code>
               </div>
-            ))}
-          </div>
-        )}
+              <div>
+                <span className="muted-note">Daemon Bind:</span>{" "}
+                <code className="tool-name">
+                  {liveHealth ? `${liveHealth.daemon_host}:${liveHealth.daemon_port}` : "127.0.0.1:8787"}
+                </code>
+              </div>
+              <div>
+                <span className="muted-note">Hardware Target:</span>{" "}
+                <span>Ryzen 7 8840HS · Radeon 780M (gfx1103) · 32 GiB Unified RAM</span>
+              </div>
+              <div>
+                <span className="muted-note">OS / Desktop:</span>{" "}
+                <span>Fedora 45 · KDE Plasma Wayland · SELinux Enforcing</span>
+              </div>
+            </div>
+          </article>
+
+          <article className="model-info-card">
+            <div className="model-info-top">
+              <strong>Runtime Storage &amp; Security</strong>
+              <span className={`pill ${opsStatus?.daemon_token?.exists ? "pill-ok" : "pill-neutral"}`}>
+                {opsStatus?.daemon_token?.exists
+                  ? `Token ${opsStatus.daemon_token.mode ?? "0600"}`
+                  : "Local Runtime"}
+              </span>
+            </div>
+            <div className="system-telemetry-lines">
+              <div>
+                <span className="muted-note">Database Path:</span>{" "}
+                <code className="tool-name">{liveHealth?.db_path ?? "runtime/assistant_agent.db"}</code>
+              </div>
+              {dbEntries.length > 0 && (
+                <div>
+                  <span className="muted-note">SQLite Footprints:</span>{" "}
+                  <span>
+                    {dbEntries
+                      .map(([name, stat]) => `${name} (${formatBytes(stat.total_bytes)})`)
+                      .join(" · ")}
+                  </span>
+                </div>
+              )}
+              <div>
+                <span className="muted-note">Backups:</span>{" "}
+                <span>
+                  {opsStatus
+                    ? `${opsStatus.backups_summary.count} snapshot(s)`
+                    : "Managed in Operations"}
+                </span>
+              </div>
+              <div>
+                <span className="muted-note">Active MCP Servers:</span>{" "}
+                <span>
+                  {activeServers.length > 0
+                    ? activeServers.map(([srv, count]) => `${srv} (${count})`).join(", ")
+                    : "None connected"}
+                </span>
+              </div>
+            </div>
+          </article>
+        </div>
       </section>
     </main>
   );

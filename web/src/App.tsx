@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ActivityView } from "./components/ActivityView";
 import { ConsoleView } from "./components/ConsoleView";
+import { McpsView } from "./components/McpsView";
 import { OperationsView } from "./components/OperationsView";
 import { ProfileView } from "./components/ProfileView";
 import { SettingsView } from "./components/SettingsView";
@@ -778,14 +779,23 @@ export function App({ client: injectedClient }: AppProps) {
           />
         )}
         {activeView === "skills" && <SkillsView client={client} />}
-        {activeView === "system" && (
-          <SystemView
+        {activeView === "mcps" && (
+          <McpsView
             client={client}
-            models={models}
+            health={health}
             onMcpsChanged={() => {
               void refreshComposerCatalog();
               void refreshGlobals();
             }}
+          />
+        )}
+        {activeView === "system" && (
+          <SystemView
+            client={client}
+            models={models}
+            health={health}
+            onOpenMcps={() => setActiveView("mcps")}
+            onRefreshHealth={() => void refreshGlobals()}
           />
         )}
         {activeView === "operations" && <OperationsView client={client} />}

@@ -1031,4 +1031,121 @@ describe("Operator Console App", () => {
       },
     ]);
   });
+
+  it("navigates to MCPs page from sidebar and refreshes /connectors when an account is added", async () => {
+    const user = userEvent.setup();
+    let githubAccounts: Array<Record<string, unknown>> = [];
+    let connectorMentions = ["@fedora_sys", "@dev_ops"];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) {
+        return jsonResponse({
+          ...SAMPLE_HEALTH,
+          mcp_servers: {
+            ...SAMPLE_HEALTH.mcp_servers,
+            ...(githubAccounts.length > 0 ? { github: 6 } : {}),
+          },
+        });
+      }
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.includes("/sessions")) return jsonResponse([]);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.endsWith("/skills")) {
+        return jsonResponse({ skills: [], skills_dir: "skills", revision: 1, total: 0, enabled_count: 0 });
+      }
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: connectorMentions.map((mention) => ({
+            id: mention.slice(1),
+            mention,
+            label: mention,
+            kind: "mcp",
+            description: "MCP",
+            requires_argument: false,
+            argument_hint: "",
+            tool_count: 6,
+            available: true,
+          })),
+          commands: [],
+          total: connectorMentions.length,
+          mcp_count: connectorMentions.length,
+          builtin_count: 0,
+        });
+      }
+      if (url.endsWith("/mcps/google")) {
+        return jsonResponse({
+          client_secret_configured: false,
+          client_id_hint: null,
+          connected: false,
+          tool_count: 0,
+          accounts: [],
+        });
+      }
+      if (url.endsWith("/mcps/github") && method === "GET") {
+        return jsonResponse({
+          connected: githubAccounts.length > 0,
+          tool_count: githubAccounts.length > 0 ? 6 : 0,
+          gh_cli_available: false,
+          accounts: githubAccounts,
+        });
+      }
+      if (url.endsWith("/mcps/github/accounts") && method === "POST") {
+        const acct = {
+          id: "personal",
+          name: "Personal GitHub",
+          username: "shivam",
+          display_name: "Shivam",
+          token_type: "pat_fine_grained",
+          scopes: [],
+          is_default: true,
+          enabled: true,
+          allow_writes: false,
+          health: "active",
+          last_error: null,
+          last_checked_at: "2026-12-17T02:00:00Z",
+          created_at: "2026-12-17T02:00:00Z",
+          updated_at: "2026-12-17T02:00:00Z",
+        };
+        githubAccounts = [acct];
+        connectorMentions = ["@fedora_sys", "@dev_ops", "@github"];
+        return jsonResponse(acct, 201);
+      }
+      if (url.endsWith("/mcps/custom")) {
+        return jsonResponse({ servers: [], builtin_external: [] });
+      }
+      if (url.endsWith("/system/tools")) {
+        return jsonResponse({ total_tools: 0, tier_counts: {}, servers: [] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
+    await user.click(screen.getByRole("button", { name: /MCPs/i }));
+
+    expect(
+      await screen.findByRole("heading", { name: /MCP Connectors, Accounts & Tools/i }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "+ Add GitHub Account" }));
+    await user.type(screen.getByLabelText("Account Slug ID (optional)"), "personal");
+    await user.type(screen.getByLabelText("Display Name"), "Personal GitHub");
+    await user.type(
+      screen.getByLabelText("GitHub Personal Access Token (Write-Only)"),
+      "github_pat_live_999",
+    );
+    await user.click(screen.getByRole("button", { name: "Connect GitHub PAT" }));
+
+    expect(
+      await screen.findByText(/Connected GitHub account @shivam \(personal\)\./i),
+    ).toBeInTheDocument();
+
+    // Verify /connectors was refreshed dynamically after account mutation
+    const connectorCalls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/connectors"));
+    expect(connectorCalls.length).toBeGreaterThanOrEqual(2);
+  });
 });

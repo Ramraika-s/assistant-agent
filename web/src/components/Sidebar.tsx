@@ -277,6 +277,15 @@ export function Sidebar({
         </button>
         <button
           type="button"
+          className={activeView === "mcps" ? "nav-btn active" : "nav-btn"}
+          aria-current={activeView === "mcps" ? "page" : undefined}
+          onClick={() => onChangeView("mcps")}
+        >
+          <span>MCPs</span>
+          <span className="nav-sublabel">Google, GitHub &amp; Local</span>
+        </button>
+        <button
+          type="button"
           className={activeView === "activity" ? "nav-btn active" : "nav-btn"}
           aria-current={activeView === "activity" ? "page" : undefined}
           onClick={() => onChangeView("activity")}

@@ -29,14 +29,9 @@ function assertUniqueFormIdsAndNames(container: HTMLElement) {
   expect(new Set(ids).size).toBe(ids.length);
 }
 
-describe("CustomMcpManagerCard (Task 9.3B)", () => {
-  it("renders opt-in @google/@github cards, enforces safe defaults, manages full CRUD + write-only env secrets, and clears secret state", async () => {
+describe("CustomMcpManagerCard (Task 9.3B / 10.1C)", () => {
+  it("enforces safe defaults, manages full CRUD + write-only env secrets, and clears secret state without static builtin_external cards", async () => {
     const user = userEvent.setup();
-    const writeTextMock = vi.fn(async () => {});
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: writeTextMock },
-      configurable: true,
-    });
 
     const builtinExternal: BuiltinExternalMcpStatus[] = [
       {
@@ -176,30 +171,12 @@ describe("CustomMcpManagerCard (Task 9.3B)", () => {
       <CustomMcpManagerCard client={client} onMcpsChanged={onMcpsChanged} />,
     );
 
-    // 1. Built-in opt-in @google & @github status cards + Copy setup command
-    expect(await screen.findByText("Google Workspace")).toBeInTheDocument();
-    expect(screen.getAllByText("@google").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("Opt-In · Not Configured")).toBeInTheDocument();
-    expect(screen.getByText("runtime/credentials/google_token.json")).toBeInTheDocument();
+    // 1. Existing broken_srv shows inline last_error callout & env key name only (static builtin_external strip removed in Task 10.1C)
     expect(
-      screen.getByText("daemon/.venv/bin/python scripts/setup_google_oauth.py"),
-    ).toBeInTheDocument();
-
-    expect(screen.getAllByText("@github").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText("GitHub")).toBeInTheDocument();
-    expect(screen.getByText("Connected · 6 tools")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Copy Google Workspace setup command" }));
-    expect(writeTextMock).toHaveBeenCalledWith(
-      "daemon/.venv/bin/python scripts/setup_google_oauth.py",
-    );
-    expect(screen.getByText("Copied")).toBeInTheDocument();
-
-    // Existing broken_srv shows inline last_error callout & env key name only
-    expect(
-      screen.getByText(/ENOENT: \/nonexistent\/mcp-bin not found/i),
+      await screen.findByText(/ENOENT: \/nonexistent\/mcp-bin not found/i),
     ).toBeInTheDocument();
     expect(screen.getByText("EXISTING_SECRET")).toBeInTheDocument();
+    expect(screen.queryByText("Opt-In External Connectors")).not.toBeInTheDocument();
 
     // 2. Open + Add Custom MCP form and verify defaults + unique id/name hygiene
     await user.click(screen.getByRole("button", { name: "+ Add Custom MCP" }));
