@@ -10,9 +10,11 @@ import { Sidebar } from "./components/Sidebar";
 import { SkillsView } from "./components/SkillsView";
 import { StatusBar, type ActiveView } from "./components/StatusBar";
 import { SystemView } from "./components/SystemView";
-import { DaemonApiClient, DaemonApiError } from "./lib/api";
+import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import type {
+  ActiveRunResponse,
   ApprovalResponse,
+  ChatResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
   ConnectorItem,
@@ -107,12 +109,20 @@ export function App({ client: injectedClient }: AppProps) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
+  const [liveContent, setLiveContent] = useState<string>("");
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
+  const [activeRuns, setActiveRuns] = useState<ActiveRunResponse[]>([]);
+  const [inFlightSessionId, setInFlightSessionId] = useState<string | null>(null);
+  const [stoppingRun, setStoppingRun] = useState(false);
+  const [busyConflict, setBusyConflict] = useState<{
+    activeSessionId: string;
+    activeRunId: string;
+    resourcePool: string;
+  } | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
   const [activeView, setActiveView] = useState<ActiveView>("console");
   const [creatingSession, setCreatingSession] = useState(false);
-  const [sending, setSending] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [compactions, setCompactions] = useState<CompactionRecord[]>([]);
@@ -128,21 +138,68 @@ export function App({ client: injectedClient }: AppProps) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
+  const initialActiveRunAttachedRef = useRef(false);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
+  const inFlightSessionIdRef = useRef<string | null>(null);
+  inFlightSessionIdRef.current = inFlightSessionId;
+
+  const syncActiveRuns = useCallback(
+    async (clearStaleConflict = true): Promise<ActiveRunResponse[] | null> => {
+      try {
+        const runs = await client.getActiveRuns();
+        setActiveRuns(runs);
+        if (clearStaleConflict) {
+          setBusyConflict((prev) => {
+            if (!prev) {
+              return null;
+            }
+            const stillRunning = runs.some(
+              (r) => r.status === "running" && r.session_id === prev.activeSessionId,
+            );
+            return stillRunning ? prev : null;
+          });
+        }
+        return runs;
+      } catch {
+        return null;
+      }
+    },
+    [client],
+  );
 
   const refreshGlobals = useCallback(async () => {
     try {
-      const [h, m, s, approvals, prof] = await Promise.all([
+      const [h, m, s, approvals, prof, runs] = await Promise.all([
         client.getHealth(),
         client.getModels(),
         client.listSessions(),
         client.listApprovals("pending"),
         client.getProfile().catch(() => null),
+        client.getActiveRuns().catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
       setModels(m);
       setSessions(s);
       setPendingApprovals(approvals);
+      if (Array.isArray(runs)) {
+        setActiveRuns(runs);
+        if (!initialActiveRunAttachedRef.current) {
+          initialActiveRunAttachedRef.current = true;
+          const running = runs.find((r) => r.status === "running");
+          if (running && activeSessionIdRef.current === null) {
+            setActiveSessionId(running.session_id);
+            setActiveView("console");
+            setInFlightSessionId(running.session_id);
+            setLiveContent(running.partial_content ?? "");
+            setLiveReasoning(running.partial_reasoning || null);
+            setLiveToolTrace(running.tool_trace ?? []);
+          }
+        }
+      } else {
+        initialActiveRunAttachedRef.current = true;
+      }
       if (prof) {
         setUserProfile(prof);
         if (!profileInitializedRef.current) {
@@ -219,6 +276,31 @@ export function App({ client: injectedClient }: AppProps) {
     }
   }, [client]);
 
+  const reattachSessionRun = useCallback(
+    async (sessionId: string) => {
+      try {
+        const run = await client.getSessionRun(sessionId);
+        if (activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        if (run.active) {
+          setInFlightSessionId(sessionId);
+          setLiveContent(run.partial_content ?? "");
+          setLiveReasoning(run.partial_reasoning || null);
+          setLiveToolTrace(run.tool_trace ?? []);
+        } else if (inFlightSessionIdRef.current === sessionId) {
+          setInFlightSessionId(null);
+          setLiveContent("");
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
+        }
+      } catch {
+        /* ignore when /sessions/{id}/run is unavailable in minimal test mocks */
+      }
+    },
+    [client],
+  );
+
   useEffect(() => {
     void refreshGlobals();
   }, [refreshGlobals]);
@@ -237,20 +319,53 @@ export function App({ client: injectedClient }: AppProps) {
       setCompactionNotice(null);
       setWorkspaceAttachments([]);
       setWorkspaceRepos([]);
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
       return;
+    }
+    if (inFlightSessionIdRef.current !== activeSessionId) {
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
     }
     void loadSessionMessages(activeSessionId);
     void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
     void loadSessionWorkspace(activeSessionId);
+    void reattachSessionRun(activeSessionId);
+    void syncActiveRuns();
 
     const socket = client.connectSessionWebSocket(activeSessionId, {
-      onOpen: () => setWsReady(true),
+      onOpen: () => {
+        setWsReady(true);
+        void syncActiveRuns();
+        void reattachSessionRun(activeSessionId);
+      },
       onClose: () => setWsReady(false),
       onError: () => setWsReady(false),
       onEvent: (event: SessionWsEvent) => {
-        if (event.type === "turn_started") {
+        if (event.type === "run_snapshot") {
+          if (event.status === "running") {
+            setInFlightSessionId(event.session_id);
+            setLiveContent(event.partial_content ?? "");
+            setLiveReasoning(event.partial_reasoning || null);
+            setLiveToolTrace(event.tool_trace ?? []);
+          } else {
+            setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
+            void loadSessionMessages(activeSessionId);
+            void syncActiveRuns();
+          }
+        } else if (event.type === "turn_started") {
+          setInFlightSessionId(event.session_id);
+          setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          void syncActiveRuns();
+        } else if (event.type === "content_chunk") {
+          setLiveContent((prev) => `${prev}${event.text}`);
         } else if (event.type === "reasoning_chunk") {
           setLiveReasoning((prev) => (prev ? `${prev}\n\n${event.text}` : event.text));
         } else if (event.type === "reasoning_done") {
@@ -311,21 +426,34 @@ export function App({ client: injectedClient }: AppProps) {
             }
             return [...prev, nextApproval];
           });
-          setSending(false);
+          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          setLiveContent("");
+          setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
         } else if (event.type === "assistant_message") {
-          setSending(false);
+          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           if (event.connector_warnings && event.connector_warnings.length > 0) {
             setConnectorWarnings(event.connector_warnings);
           }
           void loadSessionMessages(activeSessionId);
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
+        } else if (event.type === "run_stopped") {
+          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
+          setLiveContent("");
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
+          setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
+          void loadSessionMessages(activeSessionId);
+          void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
+          void refreshGlobals();
         } else if (event.type === "context_compacted") {
-          setSending(false);
+          setInFlightSessionId((prev) => (prev === event.session_id ? null : prev));
           setContextUsage(event.context_usage);
           if (event.compaction) {
             const added = event.compaction;
@@ -340,10 +468,20 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionMessages(activeSessionId);
           void refreshGlobals();
         } else if (event.type === "error") {
-          setSending(false);
+          setInFlightSessionId((prev) => (prev === activeSessionId ? null : prev));
+          setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
-          setDiagnosticError(event.detail);
+          if (event.code === "local_model_busy" && event.active_session_id) {
+            setBusyConflict({
+              activeSessionId: event.active_session_id,
+              activeRunId: event.active_run_id ?? "",
+              resourcePool: event.resource_pool ?? "local_gpu",
+            });
+            void syncActiveRuns(false);
+          } else {
+            setDiagnosticError(event.detail);
+          }
         }
       },
     });
@@ -360,9 +498,69 @@ export function App({ client: injectedClient }: AppProps) {
     loadSessionContext,
     loadSessionMessages,
     loadSessionWorkspace,
+    reattachSessionRun,
     reasoningEffort,
     refreshGlobals,
     selectedProfile,
+    syncActiveRuns,
+  ]);
+
+  const hasAnyActiveRun =
+    inFlightSessionId !== null || activeRuns.some((r) => r.status === "running");
+
+  useEffect(() => {
+    if (!hasAnyActiveRun) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void (async () => {
+        const runs = await syncActiveRuns();
+        const sid = activeSessionIdRef.current;
+        if (!sid) {
+          return;
+        }
+        const activeForCurrent = Boolean(
+          runs?.some((r) => r.status === "running" && r.session_id === sid),
+        );
+        if (activeForCurrent || inFlightSessionIdRef.current === sid) {
+          try {
+            const run = await client.getSessionRun(sid);
+            if (activeSessionIdRef.current !== sid) {
+              return;
+            }
+            if (run.active) {
+              setInFlightSessionId(sid);
+              setLiveContent(run.partial_content ?? "");
+              setLiveReasoning(run.partial_reasoning || null);
+              setLiveToolTrace(run.tool_trace ?? []);
+            } else {
+              setInFlightSessionId((prev) => (prev === sid ? null : prev));
+              setLiveContent("");
+              setLiveReasoning(null);
+              setLiveToolTrace([]);
+              await Promise.all([
+                loadSessionMessages(sid),
+                loadSessionContext(sid, selectedProfile, reasoningEffort),
+                refreshGlobals(),
+              ]);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      })();
+    }, 900);
+
+    return () => window.clearInterval(timer);
+  }, [
+    hasAnyActiveRun,
+    client,
+    loadSessionContext,
+    loadSessionMessages,
+    reasoningEffort,
+    refreshGlobals,
+    selectedProfile,
+    syncActiveRuns,
   ]);
 
   const handleCreateSession = async () => {
@@ -517,8 +715,14 @@ export function App({ client: injectedClient }: AppProps) {
     [models],
   );
 
+  const isCurrentSessionRunning = Boolean(
+    activeSessionId &&
+      (inFlightSessionId === activeSessionId ||
+        activeRuns.some((r) => r.status === "running" && r.session_id === activeSessionId)),
+  );
+
   const handleCompactSession = async () => {
-    if (!activeSessionId || compacting || sending) {
+    if (!activeSessionId || compacting || isCurrentSessionRunning) {
       return;
     }
     setCompacting(true);
@@ -548,6 +752,81 @@ export function App({ client: injectedClient }: AppProps) {
     }
   };
 
+  const resolveEffectiveEffort = useCallback((): ThinkingLevel | undefined => {
+    const activeModel = models.find((m) => m.name === selectedProfile);
+    const thinkingOptions = getModelThinkingOptions(activeModel);
+    return thinkingOptions.length > 0
+      ? reconcileThinkingLevel(activeModel, reasoningEffort)
+      : undefined;
+  }, [models, reasoningEffort, selectedProfile]);
+
+  const applyCompletedChatResponse = useCallback(
+    async (sid: string, resp: ChatResponse) => {
+      if (resp.connector_warnings && resp.connector_warnings.length > 0) {
+        setConnectorWarnings(resp.connector_warnings);
+      }
+      setToolEvents((prev) => [...prev, ...resp.tool_events]);
+      if (resp.compaction) {
+        setContextUsage(resp.compaction.context_usage);
+        if (resp.compaction.compaction) {
+          const added = resp.compaction.compaction;
+          setCompactions((prev) =>
+            prev.some((c) => c.id === added.id) ? prev : [...prev, added],
+          );
+        }
+        setCompactionNotice(formatCompactionNotice(resp.compaction));
+      }
+      if (resp.pending_approvals.length > 0) {
+        setPendingApprovals((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const fresh = resp.pending_approvals.filter((p) => !existingIds.has(p.id));
+          return [...prev, ...fresh];
+        });
+      }
+      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
+      setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
+      if (activeSessionIdRef.current === sid) {
+        await loadSessionMessages(sid);
+        await loadSessionContext(sid, selectedProfile, reasoningEffort);
+      }
+      await refreshGlobals();
+    },
+    [loadSessionContext, loadSessionMessages, reasoningEffort, refreshGlobals, selectedProfile],
+  );
+
+  const handleRunError = useCallback(
+    (err: unknown, sid: string) => {
+      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
+      setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
+      if (
+        err instanceof LocalModelBusyError ||
+        (err instanceof DaemonApiError && err.isLocalModelBusy)
+      ) {
+        if (err.active_session_id) {
+          setBusyConflict({
+            activeSessionId: err.active_session_id,
+            activeRunId: err.active_run_id ?? "",
+            resourcePool: err.resource_pool ?? "local_gpu",
+          });
+          void syncActiveRuns(false);
+        } else {
+          setDiagnosticError(err.detail);
+        }
+      } else if (err instanceof DaemonApiError && err.isLlmUnavailable) {
+        setDiagnosticError(`Local LLM unavailable (HTTP 503): ${err.detail}`);
+      } else {
+        setDiagnosticError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [syncActiveRuns],
+  );
+
   const handleSendMessage = async (
     content: string,
     attachments: string[] = [],
@@ -555,19 +834,14 @@ export function App({ client: injectedClient }: AppProps) {
   ) => {
     setDiagnosticError(null);
     setConnectorWarnings([]);
-    setSending(true);
+    setLiveContent("");
     setLiveReasoning(null);
     setLiveToolTrace([]);
     const activeSkills = options?.activeSkills ?? [];
     const activeConnectors = options?.connectors ?? [];
-    const activeModel = models.find((m) => m.name === selectedProfile);
-    const thinkingOptions = getModelThinkingOptions(activeModel);
-    const effectiveEffort =
-      thinkingOptions.length > 0
-        ? reconcileThinkingLevel(activeModel, reasoningEffort)
-        : undefined;
+    const effectiveEffort = resolveEffectiveEffort();
+    let sid = activeSessionId;
     try {
-      let sid = activeSessionId;
       if (!sid) {
         const created = await client.createSession({
           title: content.slice(0, 48),
@@ -577,6 +851,8 @@ export function App({ client: injectedClient }: AppProps) {
         setSessions((prev) => [created, ...prev]);
         setActiveSessionId(sid);
       }
+
+      setInFlightSessionId(sid);
 
       if (wsReady && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
@@ -601,39 +877,147 @@ export function App({ client: injectedClient }: AppProps) {
         ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
         ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
       });
-      if (resp.connector_warnings && resp.connector_warnings.length > 0) {
-        setConnectorWarnings(resp.connector_warnings);
-      }
-      setToolEvents((prev) => [...prev, ...resp.tool_events]);
-      if (resp.compaction) {
-        setContextUsage(resp.compaction.context_usage);
-        if (resp.compaction.compaction) {
-          const added = resp.compaction.compaction;
-          setCompactions((prev) =>
-            prev.some((c) => c.id === added.id) ? prev : [...prev, added],
-          );
-        }
-        setCompactionNotice(formatCompactionNotice(resp.compaction));
-      }
-      if (resp.pending_approvals.length > 0) {
-        setPendingApprovals((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          const fresh = resp.pending_approvals.filter((p) => !existingIds.has(p.id));
-          return [...prev, ...fresh];
-        });
-      }
-      await loadSessionMessages(sid);
-      await loadSessionContext(sid, selectedProfile, reasoningEffort);
-      await refreshGlobals();
-      setSending(false);
+      await applyCompletedChatResponse(sid, resp);
     } catch (err) {
-      setSending(false);
-      if (err instanceof DaemonApiError && err.isLlmUnavailable) {
-        setDiagnosticError(`Local LLM unavailable (HTTP 503): ${err.detail}`);
-      } else {
-        setDiagnosticError(err instanceof Error ? err.message : String(err));
-      }
+      handleRunError(err, sid ?? "");
     }
+  };
+
+  const handleStopRun = async (targetSessionId?: string) => {
+    const sid = targetSessionId ?? activeSessionId;
+    if (!sid || stoppingRun) {
+      return;
+    }
+    setStoppingRun(true);
+    setDiagnosticError(null);
+    try {
+      await client.stopSessionRun(sid);
+      setInFlightSessionId((prev) => (prev === sid ? null : prev));
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
+      setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
+      setBusyConflict((prev) => (prev?.activeSessionId === sid ? null : prev));
+      if (activeSessionIdRef.current === sid) {
+        await loadSessionMessages(sid);
+        await loadSessionContext(sid, selectedProfile, reasoningEffort);
+      }
+      await refreshGlobals();
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingRun(false);
+    }
+  };
+
+  const handleFetchEditImpact = useCallback(
+    async (messageId: string) => {
+      if (!activeSessionId) {
+        throw new Error("No active session selected");
+      }
+      return client.getMessageEditImpact(activeSessionId, messageId);
+    },
+    [activeSessionId, client],
+  );
+
+  const handleEditMessage = async (messageId: string, content: string) => {
+    const sid = activeSessionId;
+    if (!sid) {
+      return;
+    }
+    setDiagnosticError(null);
+    setConnectorWarnings([]);
+    setInFlightSessionId(sid);
+    setLiveContent("");
+    setLiveReasoning(null);
+    setLiveToolTrace([]);
+    const effectiveEffort = resolveEffectiveEffort();
+    let settled = false;
+    const syncTimer = window.setTimeout(() => {
+      if (!settled && activeSessionIdRef.current === sid) {
+        void syncActiveRuns(false);
+        void loadSessionMessages(sid);
+        void client
+          .listApprovals("pending")
+          .then((approvals) => setPendingApprovals(approvals))
+          .catch(() => {});
+      }
+    }, 150);
+    try {
+      const resp = await client.editMessage(sid, messageId, {
+        content,
+        model_profile: selectedProfile,
+        ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
+      });
+      settled = true;
+      await applyCompletedChatResponse(sid, resp);
+    } catch (err) {
+      settled = true;
+      handleRunError(err, sid);
+      throw err;
+    } finally {
+      window.clearTimeout(syncTimer);
+    }
+  };
+
+  const handleRegenerateMessage = async (messageId: string) => {
+    const sid = activeSessionId;
+    if (!sid) {
+      return;
+    }
+    setDiagnosticError(null);
+    setConnectorWarnings([]);
+    setInFlightSessionId(sid);
+    setLiveContent("");
+    setLiveReasoning(null);
+    setLiveToolTrace([]);
+    const effectiveEffort = resolveEffectiveEffort();
+    let settled = false;
+    const syncTimer = window.setTimeout(() => {
+      if (!settled && activeSessionIdRef.current === sid) {
+        void syncActiveRuns(false);
+        void loadSessionMessages(sid);
+        void client
+          .listApprovals("pending")
+          .then((approvals) => setPendingApprovals(approvals))
+          .catch(() => {});
+      }
+    }, 150);
+    try {
+      const resp = await client.regenerateMessage(sid, messageId, {
+        model_profile: selectedProfile,
+        ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
+      });
+      settled = true;
+      await applyCompletedChatResponse(sid, resp);
+    } catch (err) {
+      settled = true;
+      handleRunError(err, sid);
+    } finally {
+      window.clearTimeout(syncTimer);
+    }
+  };
+
+  const handleBranchMessage = async (messageId: string) => {
+    if (!activeSessionId) {
+      return;
+    }
+    setDiagnosticError(null);
+    try {
+      const branched = await client.branchFromMessage(activeSessionId, messageId);
+      setSessions((prev) => [branched, ...prev.filter((s) => s.id !== branched.id)]);
+      setActiveSessionId(branched.id);
+      setActiveView("console");
+      setToolEvents([]);
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleJumpToSession = (sessionId: string) => {
+    setActiveSessionId(sessionId);
+    setActiveView("console");
+    setToolEvents([]);
   };
 
   const handleResolveApproval = async (
@@ -684,6 +1068,53 @@ export function App({ client: injectedClient }: AppProps) {
     return sessions.find((s) => s.id === activeSessionId)?.pinned_skills ?? [];
   }, [activeSessionId, sessions]);
 
+  const activeRunSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of activeRuns) {
+      if (r.status === "running") {
+        ids.add(r.session_id);
+      }
+    }
+    if (inFlightSessionId) {
+      ids.add(inFlightSessionId);
+    }
+    return ids;
+  }, [activeRuns, inFlightSessionId]);
+
+  const currentModelPool = useMemo(() => {
+    const activeModel = models.find((m) => m.name === selectedProfile);
+    return activeModel?.resource_pool ?? "local_gpu";
+  }, [models, selectedProfile]);
+
+  const localGpuBusyNotice = useMemo(() => {
+    if (currentModelPool !== "local_gpu") {
+      return null;
+    }
+    const otherActive = activeRuns.find(
+      (r) =>
+        r.status === "running" &&
+        r.resource_pool === "local_gpu" &&
+        r.session_id !== activeSessionId,
+    );
+    const activeId =
+      otherActive?.session_id ??
+      (busyConflict &&
+      busyConflict.resourcePool === "local_gpu" &&
+      busyConflict.activeSessionId !== activeSessionId
+        ? busyConflict.activeSessionId
+        : null);
+    if (!activeId) {
+      return null;
+    }
+    const activeRunId = otherActive?.run_id ?? busyConflict?.activeRunId ?? null;
+    const activeSessionTitle = sessions.find((s) => s.id === activeId)?.title ?? null;
+    return {
+      activeSessionId: activeId,
+      activeSessionTitle,
+      activeRunId,
+    };
+  }, [activeRuns, activeSessionId, busyConflict, currentModelPool, sessions]);
+
   return (
     <div className="app-shell">
       <StatusBar
@@ -714,6 +1145,7 @@ export function App({ client: injectedClient }: AppProps) {
           onRenameSession={handleRenameSession}
           onDeleteSession={handleDeleteSession}
           creatingSession={creatingSession}
+          activeRunSessionIds={activeRunSessionIds}
         />
 
         {activeView === "console" && (
@@ -727,13 +1159,22 @@ export function App({ client: injectedClient }: AppProps) {
             onSelectProfile={handleSelectProfile}
             reasoningEffort={reasoningEffort}
             onChangeReasoningEffort={setReasoningEffort}
-            sending={sending}
+            sending={isCurrentSessionRunning}
+            stopping={stoppingRun}
+            onStopRun={handleStopRun}
+            localGpuBusyNotice={localGpuBusyNotice}
+            onJumpToSession={handleJumpToSession}
+            onFetchEditImpact={handleFetchEditImpact}
+            onEditMessage={handleEditMessage}
+            onRegenerateMessage={handleRegenerateMessage}
+            onBranchMessage={handleBranchMessage}
             compacting={compacting}
             contextUsage={contextUsage}
             compactions={compactions}
             compactionNotice={compactionNotice}
             onDismissCompactionNotice={() => setCompactionNotice(null)}
             onCompactSession={handleCompactSession}
+            liveContent={liveContent}
             liveReasoning={liveReasoning}
             liveToolTrace={liveToolTrace}
             diagnosticError={diagnosticError}

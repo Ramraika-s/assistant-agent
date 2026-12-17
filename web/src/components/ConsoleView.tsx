@@ -16,6 +16,7 @@ import type {
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
+  EditImpactResponse,
   MessageResponse,
   ModelProfileSummary,
   PayloadPreview,
@@ -40,6 +41,12 @@ import {
 import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
 import { GitHubCloneModal } from "./GitHubCloneModal";
 import { MarkdownContent } from "./MarkdownContent";
+import {
+  AssistantMessageActions,
+  StoppedBadge,
+  UserMessageActions,
+  UserMessageEditor,
+} from "./MessageActions";
 import { PolicyBadge } from "./PolicyBadge";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
@@ -64,6 +71,19 @@ interface ConsoleViewProps {
   onCompactSession?: () => Promise<void>;
   liveReasoning: string | null;
   liveToolTrace: ToolTraceItem[];
+  liveContent?: string;
+  stopping?: boolean;
+  onStopRun?: (sessionId?: string) => Promise<void>;
+  localGpuBusyNotice?: {
+    activeSessionId: string;
+    activeSessionTitle?: string | null;
+    activeRunId?: string | null;
+  } | null;
+  onJumpToSession?: (sessionId: string) => void;
+  onFetchEditImpact?: (messageId: string) => Promise<EditImpactResponse>;
+  onEditMessage?: (messageId: string, content: string) => Promise<void>;
+  onRegenerateMessage?: (messageId: string) => Promise<void>;
+  onBranchMessage?: (messageId: string) => Promise<void>;
   diagnosticError: string | null;
   onSendMessage: (
     content: string,
@@ -553,6 +573,15 @@ export function ConsoleView({
   onCompactSession,
   liveReasoning,
   liveToolTrace,
+  liveContent = "",
+  stopping = false,
+  onStopRun,
+  localGpuBusyNotice = null,
+  onJumpToSession,
+  onFetchEditImpact,
+  onEditMessage,
+  onRegenerateMessage,
+  onBranchMessage,
   diagnosticError,
   onSendMessage,
   onResolveApproval,
@@ -595,12 +624,17 @@ export function ConsoleView({
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
   const [changeRequestNote, setChangeRequestNote] = useState<string | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSelectionRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusImageInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setEditingMessageId(null);
+  }, [activeSessionId]);
 
   useEffect(() => {
     if (!plusMenuOpen) {
@@ -631,6 +665,8 @@ export function ConsoleView({
     ? reasoningEffort
     : (activeModel?.default_thinking ?? thinkingOptions[0] ?? reasoningEffort);
   const supportsVision = Boolean(activeModel?.supports_vision);
+  const localGpuLocked = Boolean(localGpuBusyNotice);
+  const actionLocked = sending || localGpuLocked;
 
   const hasStructuredToolTrace = messages.some(
     (m) => Array.isArray(m.tool_trace) && m.tool_trace.length > 0,
@@ -953,7 +989,7 @@ export function ConsoleView({
 
   const submitDraft = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending || uploadingImage) {
+    if (!trimmed || sending || uploadingImage || localGpuLocked) {
       return;
     }
     const { cleanedText, fileConnectors } = extractInlineFileConnectors(trimmed);
@@ -1088,7 +1124,7 @@ export function ConsoleView({
             </p>
           </div>
         ) : (
-          messages.map((msg) => {
+          messages.map((msg, idx) => {
             if (msg.role === "tool") {
               if (hasStructuredToolTrace) {
                 return null;
@@ -1115,6 +1151,23 @@ export function ConsoleView({
 
             const msgTrace = msg.tool_trace ?? [];
             const msgCompactions = compactionsByMessageId.get(msg.id) ?? [];
+            const isEditingUser =
+              msg.role === "user" &&
+              editingMessageId === msg.id &&
+              Boolean(onFetchEditImpact && onEditMessage);
+            const hasLaterMessages = messages
+              .slice(idx + 1)
+              .some(
+                (later) =>
+                  later.role === "user" ||
+                  (later.role === "assistant" &&
+                    !(
+                      hasStructuredToolTrace &&
+                      !later.content.trim() &&
+                      Boolean(later.tool_calls_json)
+                    )),
+              );
+            const hasLaterTurns = hasLaterMessages || pendingApprovals.length > 0;
 
             return (
               <Fragment key={msg.id}>
@@ -1125,6 +1178,7 @@ export function ConsoleView({
                     <span className="msg-role">
                       {msg.role === "user" ? "Operator" : "Assistant"}
                     </span>
+                    {msg.role === "assistant" && msg.stopped && <StoppedBadge />}
                   </div>
 
                   {msg.role === "assistant" && msg.reasoning_content && (
@@ -1138,7 +1192,20 @@ export function ConsoleView({
                     <ToolCallsDropdown toolTrace={msgTrace} />
                   )}
 
-                  {msg.content &&
+                  {isEditingUser && onFetchEditImpact && onEditMessage ? (
+                    <UserMessageEditor
+                      messageId={msg.id}
+                      initialContent={msg.content}
+                      disabled={actionLocked}
+                      onFetchEditImpact={onFetchEditImpact}
+                      onConfirmEdit={async (id, nextContent) => {
+                        await onEditMessage(id, nextContent);
+                        setEditingMessageId(null);
+                      }}
+                      onCancel={() => setEditingMessageId(null)}
+                    />
+                  ) : (
+                    msg.content &&
                     (msg.role === "assistant" ? (
                       <div className="msg-body msg-body-assistant">
                         <MarkdownContent content={msg.content} />
@@ -1147,7 +1214,8 @@ export function ConsoleView({
                       <div className="msg-body msg-body-user">
                         {renderUserPromptPlainText(msg.content)}
                       </div>
-                    ))}
+                    ))
+                  )}
 
                   {msg.role === "user" && msg.attachments && msg.attachments.length > 0 && (
                     <div className="message-attachments">
@@ -1167,6 +1235,26 @@ export function ConsoleView({
                       <pre className="mono-preview">{msg.tool_calls_json}</pre>
                     </details>
                   )}
+
+                  {msg.role === "user" && !isEditingUser && (
+                    <UserMessageActions
+                      messageId={msg.id}
+                      content={msg.content}
+                      editDisabled={actionLocked || !onEditMessage}
+                      onStartEdit={(id) => setEditingMessageId(id)}
+                    />
+                  )}
+
+                  {msg.role === "assistant" && onRegenerateMessage && onBranchMessage && (
+                    <AssistantMessageActions
+                      messageId={msg.id}
+                      content={msg.content}
+                      hasLaterTurns={hasLaterTurns}
+                      regenerateDisabled={actionLocked}
+                      onRegenerate={onRegenerateMessage}
+                      onBranch={onBranchMessage}
+                    />
+                  )}
                 </article>
                 {msgCompactions.map((comp) => (
                   <CompactionDivider key={comp.id} compaction={comp} />
@@ -1180,9 +1268,15 @@ export function ConsoleView({
           <article className="msg-card msg-assistant msg-streaming" aria-live="polite">
             <div className="msg-header">
               <span className="msg-role">Assistant</span>
+              <span className="pill pill-generating">Generating...</span>
             </div>
             <ThinkingDropdown reasoningContent={liveReasoning} isStreaming={true} />
             {liveToolTrace.length > 0 && <ToolCallsDropdown toolTrace={liveToolTrace} />}
+            {liveContent && (
+              <div className="msg-body msg-body-assistant">
+                <MarkdownContent content={liveContent} />
+              </div>
+            )}
           </article>
         )}
 
@@ -1255,6 +1349,39 @@ export function ConsoleView({
           >
             ×
           </button>
+        </div>
+      )}
+
+      {localGpuBusyNotice && (
+        <div className="local-gpu-busy-banner" role="status">
+          <div className="local-gpu-busy-text">
+            <strong>Local model busy:</strong> Another chat
+            {localGpuBusyNotice.activeSessionTitle
+              ? ` (“${localGpuBusyNotice.activeSessionTitle}”)`
+              : ""}{" "}
+            is currently using the local model.
+          </div>
+          <div className="local-gpu-busy-actions">
+            {onJumpToSession && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => onJumpToSession(localGpuBusyNotice.activeSessionId)}
+              >
+                Jump to Active Chat
+              </button>
+            )}
+            {onStopRun && (
+              <button
+                type="button"
+                className="btn-deny btn-xs"
+                disabled={stopping}
+                onClick={() => void onStopRun(localGpuBusyNotice.activeSessionId)}
+              >
+                {stopping ? "Stopping..." : "Stop Active Run"}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1769,13 +1896,25 @@ export function ConsoleView({
             </button>
             {sending && <span className="streaming-note">Running local turn...</span>}
           </div>
-          <button
-            type="submit"
-            className="btn-primary"
-            disabled={sending || uploadingImage || !draft.trim()}
-          >
-            {sending ? "Running..." : "Send"}
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              className="btn-stop"
+              aria-label="Stop generation"
+              disabled={stopping}
+              onClick={() => void onStopRun?.()}
+            >
+              {stopping ? "Stopping..." : "Stop"}
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={uploadingImage || !draft.trim() || localGpuLocked}
+            >
+              Send
+            </button>
+          )}
         </div>
       </form>
 

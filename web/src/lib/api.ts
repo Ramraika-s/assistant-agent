@@ -1,4 +1,5 @@
 import type {
+  ActiveRunResponse,
   ActivityBulkDeleteResponse,
   ActivityDeleteResponse,
   ActivityListResponse,
@@ -39,6 +40,8 @@ import type {
   DeleteWorkspaceAttachmentResponse,
   DeleteWorkspaceRepoResponse,
   DetachSessionRepoResponse,
+  EditImpactResponse,
+  EditMessageRequest,
   ExternalSendSecurityStatus,
   GitHubAccountItem,
   GitHubMcpStatusResponse,
@@ -58,11 +61,13 @@ import type {
   OpsServiceName,
   OpsStatusResponse,
   PromptSettingsResponse,
+  RegenerateMessageRequest,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
   ServiceLogsResponse,
   SessionContextResponse,
   SessionResponse,
+  SessionRunResponse,
   SessionSkillsResponse,
   SessionWsEvent,
   SessionWorkspaceResponse,
@@ -71,6 +76,7 @@ import type {
   SqliteCheckpointResponse,
   StartGoogleOAuthPayload,
   StartGoogleOAuthResponse,
+  StopRunResponse,
   SummarizeSessionResponse,
   SwapGitHubTokenPayload,
   SystemToolsResponse,
@@ -154,6 +160,9 @@ export class DaemonApiError extends Error {
   readonly code: string | null;
   readonly remaining_attempts: number | null;
   readonly retry_after_seconds: number | null;
+  readonly active_session_id: string | null;
+  readonly active_run_id: string | null;
+  readonly resource_pool: string | null;
 
   constructor(
     status: number,
@@ -162,6 +171,9 @@ export class DaemonApiError extends Error {
     options?: {
       remaining_attempts?: number | null;
       retry_after_seconds?: number | null;
+      active_session_id?: string | null;
+      active_run_id?: string | null;
+      resource_pool?: string | null;
     },
   ) {
     super(detail);
@@ -171,10 +183,39 @@ export class DaemonApiError extends Error {
     this.code = code;
     this.remaining_attempts = options?.remaining_attempts ?? null;
     this.retry_after_seconds = options?.retry_after_seconds ?? null;
+    this.active_session_id = options?.active_session_id ?? null;
+    this.active_run_id = options?.active_run_id ?? null;
+    this.resource_pool = options?.resource_pool ?? null;
   }
 
   get isLlmUnavailable(): boolean {
     return this.status === 503;
+  }
+
+  get isLocalModelBusy(): boolean {
+    return this.status === 409 && this.code === "local_model_busy";
+  }
+}
+
+export class LocalModelBusyError extends DaemonApiError {
+  declare readonly active_session_id: string;
+  declare readonly active_run_id: string;
+  declare readonly resource_pool: string;
+
+  constructor(
+    detail: string,
+    options: {
+      active_session_id: string;
+      active_run_id: string;
+      resource_pool?: string | null;
+    },
+  ) {
+    super(409, detail, "local_model_busy", {
+      active_session_id: options.active_session_id,
+      active_run_id: options.active_run_id,
+      resource_pool: options.resource_pool ?? "local_gpu",
+    });
+    this.name = "LocalModelBusyError";
   }
 }
 
@@ -201,15 +242,35 @@ export class DaemonApiClient {
     let code: string | null = null;
     let remainingAttempts: number | null = null;
     let retryAfterSeconds: number | null = null;
+    let activeSessionId: string | null = null;
+    let activeRunId: string | null = null;
+    let resourcePool: string | null = null;
     try {
       const body = (await response.json()) as {
         detail?: unknown;
         code?: unknown;
+        message?: unknown;
         remaining_attempts?: unknown;
         retry_after_seconds?: unknown;
+        active_session_id?: unknown;
+        active_run_id?: unknown;
+        resource_pool?: unknown;
       };
+      const detailObj =
+        body.detail && typeof body.detail === "object" && !Array.isArray(body.detail)
+          ? (body.detail as Record<string, unknown>)
+          : null;
+
       if (typeof body.detail === "string" && body.detail.trim()) {
         detail = body.detail;
+      } else if (detailObj) {
+        if (typeof detailObj.message === "string" && detailObj.message.trim()) {
+          detail = detailObj.message;
+        } else if (typeof detailObj.detail === "string" && detailObj.detail.trim()) {
+          detail = detailObj.detail;
+        }
+      } else if (typeof body.message === "string" && body.message.trim()) {
+        detail = body.message;
       } else if (Array.isArray(body.detail) && body.detail.length > 0) {
         const msgs = body.detail
           .map((item) =>
@@ -222,8 +283,10 @@ export class DaemonApiClient {
           detail = msgs.join("; ");
         }
       }
-      if (typeof body.code === "string" && body.code.trim()) {
-        code = body.code;
+
+      const rawCode = detailObj?.code ?? body.code;
+      if (typeof rawCode === "string" && rawCode.trim()) {
+        code = rawCode;
       }
       if (typeof body.remaining_attempts === "number" && Number.isFinite(body.remaining_attempts)) {
         remainingAttempts = body.remaining_attempts;
@@ -234,15 +297,37 @@ export class DaemonApiClient {
       ) {
         retryAfterSeconds = body.retry_after_seconds;
       }
+      const rawSessionId = detailObj?.active_session_id ?? body.active_session_id;
+      if (typeof rawSessionId === "string" && rawSessionId.trim()) {
+        activeSessionId = rawSessionId;
+      }
+      const rawRunId = detailObj?.active_run_id ?? body.active_run_id;
+      if (typeof rawRunId === "string" && rawRunId.trim()) {
+        activeRunId = rawRunId;
+      }
+      const rawPool = detailObj?.resource_pool ?? body.resource_pool;
+      if (typeof rawPool === "string" && rawPool.trim()) {
+        resourcePool = rawPool;
+      }
     } catch {
       const text = await response.text().catch(() => "");
       if (text.trim()) {
         detail = text.slice(0, 300);
       }
     }
+    if (response.status === 409 && code === "local_model_busy") {
+      return new LocalModelBusyError(detail, {
+        active_session_id: activeSessionId ?? "",
+        active_run_id: activeRunId ?? "",
+        resource_pool: resourcePool ?? "local_gpu",
+      });
+    }
     return new DaemonApiError(response.status, detail, code, {
       remaining_attempts: remainingAttempts,
       retry_after_seconds: retryAfterSeconds,
+      active_session_id: activeSessionId,
+      active_run_id: activeRunId,
+      resource_pool: resourcePool,
     });
   }
 
@@ -393,6 +478,68 @@ export class DaemonApiClient {
       method: "POST",
       body: JSON.stringify(payload),
     });
+  }
+
+  getActiveRuns(): Promise<ActiveRunResponse[]> {
+    return this.requestJson<ActiveRunResponse[]>("/runs/active");
+  }
+
+  getSessionRun(sessionId: string): Promise<SessionRunResponse> {
+    return this.requestJson<SessionRunResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/run`,
+    );
+  }
+
+  stopSessionRun(sessionId: string): Promise<StopRunResponse> {
+    return this.requestJson<StopRunResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/stop`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  getMessageEditImpact(sessionId: string, messageId: string): Promise<EditImpactResponse> {
+    return this.requestJson<EditImpactResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/edit-impact`,
+    );
+  }
+
+  editMessage(
+    sessionId: string,
+    messageId: string,
+    payload: EditMessageRequest,
+  ): Promise<ChatResponse> {
+    return this.requestJson<ChatResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/edit`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  regenerateMessage(
+    sessionId: string,
+    messageId: string,
+    payload?: RegenerateMessageRequest,
+  ): Promise<ChatResponse> {
+    return this.requestJson<ChatResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/regenerate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  }
+
+  branchFromMessage(sessionId: string, messageId: string): Promise<SessionResponse> {
+    return this.requestJson<SessionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/branch`,
+      {
+        method: "POST",
+      },
+    );
   }
 
   listApprovals(status?: "pending" | "approved" | "denied" | "expired"): Promise<ApprovalResponse[]> {

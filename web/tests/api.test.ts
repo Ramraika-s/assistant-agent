@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DaemonApiClient,
   DaemonApiError,
+  LocalModelBusyError,
   deriveWsUrl,
   getDefaultDaemonToken,
   validateLoopbackBaseUrl,
@@ -1088,6 +1089,148 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     });
     expect(JSON.parse(calls[13]?.body ?? "{}")).toEqual({
       token: "github_pat_rotated_456",
+    });
+  });
+
+  it("supports run lifecycle, edit-impact, edit, regenerate, branch endpoints and 409 local_model_busy parsing", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+
+      if (url.endsWith("/sessions/s-busy/chat")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              detail: {
+                code: "local_model_busy",
+                active_session_id: "s-active",
+                active_run_id: "run-99",
+                resource_pool: "local_gpu",
+                message: "Local model is currently busy in session s-active (run run-99).",
+              },
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+
+      if (url.endsWith("/runs/active")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                run_id: "run-1",
+                session_id: "s-1",
+                resource_pool: "local_gpu",
+                status: "running",
+                started_at: "2026-12-17T10:00:00Z",
+                partial_content: "Hi",
+                partial_reasoning: "Thinking",
+                tool_trace: [],
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            active: true,
+            run_id: "run-1",
+            session_id: "s-1",
+            message_id: "m-1",
+            deleted_messages_count: 3,
+            later_messages_count: 2,
+            pending_approvals_count: 1,
+            stopped: true,
+            status: "completed",
+            id: "s-branch",
+            title: "Branch: Session 1",
+            model_profile: "primary",
+            created_at: "2026-12-17T10:00:00Z",
+            updated_at: "2026-12-17T10:00:00Z",
+            assistant_message: null,
+            tool_events: [],
+            pending_approvals: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "run-tok");
+    const activeRuns = await client.getActiveRuns();
+    expect(activeRuns).toHaveLength(1);
+    expect(activeRuns[0]?.run_id).toBe("run-1");
+
+    const sessionRun = await client.getSessionRun("s-1");
+    expect(sessionRun.active).toBe(true);
+
+    const stopRes = await client.stopSessionRun("s-1");
+    expect(stopRes.stopped).toBe(true);
+
+    const impact = await client.getMessageEditImpact("s-1", "m-1");
+    expect(impact.later_messages_count).toBe(2);
+    expect(impact.pending_approvals_count).toBe(1);
+
+    await client.editMessage("s-1", "m-1", {
+      content: "Edited prompt",
+      model_profile: "fast",
+      reasoning_effort: "off",
+    });
+
+    await client.regenerateMessage("s-1", "m-2", {
+      model_profile: "primary",
+      reasoning_effort: "medium",
+    });
+
+    const branched = await client.branchFromMessage("s-1", "m-2");
+    expect(branched.title).toBe("Branch: Session 1");
+
+    await expect(
+      client.chat("s-busy", { content: "Hello" }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof LocalModelBusyError &&
+        err instanceof DaemonApiError &&
+        err.status === 409 &&
+        err.code === "local_model_busy" &&
+        err.isLocalModelBusy &&
+        err.active_session_id === "s-active" &&
+        err.active_run_id === "run-99" &&
+        err.resource_pool === "local_gpu"
+      );
+    });
+
+    expect(calls.every((c) => c.auth === "Bearer run-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /runs/active",
+      "GET /sessions/s-1/run",
+      "POST /sessions/s-1/stop",
+      "GET /sessions/s-1/messages/m-1/edit-impact",
+      "POST /sessions/s-1/messages/m-1/edit",
+      "POST /sessions/s-1/messages/m-2/regenerate",
+      "POST /sessions/s-1/messages/m-2/branch",
+      "POST /sessions/s-busy/chat",
+    ]);
+    expect(JSON.parse(calls[4]?.body ?? "{}")).toEqual({
+      content: "Edited prompt",
+      model_profile: "fast",
+      reasoning_effort: "off",
+    });
+    expect(JSON.parse(calls[5]?.body ?? "{}")).toEqual({
+      model_profile: "primary",
+      reasoning_effort: "medium",
     });
   });
 });

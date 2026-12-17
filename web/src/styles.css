@@ -3618,3 +3618,182 @@ body,
   font-size: 12.5px;
   font-weight: 500;
 }
+
+/* Task 10.3B: Background Run Lifecycle, Stop, Local GPU Busy & Message Actions */
+.session-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-run-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent-brass);
+  flex-shrink: 0;
+  animation: thinkingPulse 1.2s ease-in-out infinite;
+}
+
+.pill-stopped {
+  background: var(--tier1-bg);
+  color: var(--tier1-ink);
+  border-color: #e2c58d;
+  font-size: 11px;
+  padding: 1px 7px;
+}
+
+.pill-generating {
+  background: var(--accent-brass-soft);
+  color: #5c451c;
+  border-color: #dcc9a3;
+  font-size: 11px;
+  padding: 1px 7px;
+}
+
+.btn-stop {
+  border-radius: 6px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--tier2-ink);
+  color: #ffffff;
+  border: 1px solid var(--tier2-ink);
+}
+
+.btn-stop:hover:not(:disabled) {
+  background: #731511;
+  border-color: #731511;
+}
+
+.btn-stop:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.local-gpu-busy-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: var(--tier1-bg);
+  border: 1px solid #e2c58d;
+  color: var(--tier1-ink);
+  font-size: 12.5px;
+}
+
+.local-gpu-busy-text {
+  line-height: 1.4;
+}
+
+.local-gpu-busy-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.msg-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(217, 207, 194, 0.55);
+}
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.msg-action-btn:hover:not(:disabled) {
+  background: var(--bg-stone);
+  color: var(--ink-primary);
+  border-color: var(--border-warm);
+}
+
+.msg-user .msg-action-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+}
+
+.msg-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.msg-action-icon {
+  flex-shrink: 0;
+}
+
+.msg-inline-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.msg-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.msg-edit-textarea {
+  background: var(--bg-surface);
+  min-height: 68px;
+}
+
+.msg-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.msg-edit-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tier2-ink);
+}
+
+.msg-edit-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--tier1-bg);
+  border: 1px solid #e2c58d;
+  color: var(--tier1-ink);
+  font-size: 12px;
+}
+
+.msg-edit-confirm-text {
+  line-height: 1.4;
+}
+
+.msg-edit-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

@@ -1,0 +1,519 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { App } from "../src/App";
+import { DaemonApiClient } from "../src/lib/api";
+import type {
+  ActiveRunResponse,
+  HealthResponse,
+  MessageResponse,
+  ModelProfileSummary,
+  SessionResponse,
+} from "../src/types";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const SAMPLE_HEALTH: HealthResponse = {
+  status: "ok",
+  daemon_host: "127.0.0.1",
+  daemon_port: 8787,
+  db_path: "runtime/assistant_agent.db",
+  llm_base_url: "http://127.0.0.1:8080/v1",
+  llm_reachable: true,
+  mcp_servers: {},
+};
+
+const SAMPLE_MODELS: ModelProfileSummary[] = [
+  {
+    name: "primary",
+    model: "primary",
+    temperature: 1.0,
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 0.0,
+    reasoning_effort: "medium",
+    enable_thinking: null,
+    display_name: "GPT-OSS",
+    parameter_size: "20B",
+    short_label: "GPT-OSS (20B)",
+    supports_reasoning_effort: true,
+    reasoning_efforts: ["low", "medium", "high"],
+    default_reasoning_effort: "medium",
+    thinking_mode: "effort",
+    thinking_options: ["low", "medium", "high"],
+    default_thinking: "medium",
+    context_window: 32768,
+    supports_vision: false,
+    supports_tools: true,
+    resource_pool: "local_gpu",
+    hidden_in_selector: false,
+  },
+  {
+    name: "cloud_mock",
+    model: "cloud_mock",
+    temperature: 0.7,
+    top_p: 0.9,
+    top_k: 0,
+    min_p: 0.0,
+    repeat_penalty: 1.0,
+    presence_penalty: 0.0,
+    reasoning_effort: null,
+    enable_thinking: null,
+    display_name: "Cloud API",
+    parameter_size: "remote",
+    short_label: "Cloud API",
+    supports_reasoning_effort: false,
+    reasoning_efforts: [],
+    default_reasoning_effort: null,
+    thinking_mode: "none",
+    thinking_options: [],
+    default_thinking: null,
+    context_window: 128000,
+    supports_vision: false,
+    supports_tools: true,
+    resource_pool: "cloud_api",
+    hidden_in_selector: false,
+  },
+];
+
+describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GPU Busy Banner", () => {
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", undefined);
+  });
+
+  it("reattaches on initial load via GET /runs/active, shows sidebar Generating dot, swaps Send->Stop, and handles Stop + Stopped badge", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-run",
+        title: "Running Chat",
+        model_profile: "primary",
+        created_at: "2026-12-17T09:00:00Z",
+        updated_at: "2026-12-17T09:00:00Z",
+      },
+      {
+        id: "s-other",
+        title: "Idle Chat",
+        model_profile: "primary",
+        created_at: "2026-12-17T08:50:00Z",
+        updated_at: "2026-12-17T08:50:00Z",
+      },
+    ];
+
+    let isRunning = true;
+    let messagesBySession: Record<string, MessageResponse[]> = {
+      "s-run": [
+        {
+          id: "m-u1",
+          session_id: "s-run",
+          role: "user",
+          content: "Long analysis prompt",
+          reasoning_content: null,
+          tool_calls_json: null,
+          created_at: "2026-12-17T09:00:01Z",
+        },
+      ],
+      "s-other": [],
+    };
+    const stopCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) {
+        const active: ActiveRunResponse[] = isRunning
+          ? [
+              {
+                run_id: "run-live-1",
+                session_id: "s-run",
+                resource_pool: "local_gpu",
+                status: "running",
+                started_at: "2026-12-17T09:00:02Z",
+                partial_content: "Buffered partial answer so far.",
+                partial_reasoning: "Buffered thinking trace.",
+                tool_trace: [
+                  {
+                    call_id: "c-live",
+                    tool_name: "fedora_sys.system_info",
+                    arguments: {},
+                    output: '{"ok": true}',
+                    tier: "tier_0_read_only",
+                    decision: "auto_allow",
+                    duration_ms: 9,
+                    status: "completed",
+                  },
+                ],
+              },
+            ]
+          : [];
+        return jsonResponse(active);
+      }
+      if (url.endsWith("/sessions/s-run/run")) {
+        return jsonResponse({
+          active: isRunning,
+          run_id: "run-live-1",
+          session_id: "s-run",
+          resource_pool: "local_gpu",
+          status: isRunning ? "running" : "stopped",
+          started_at: "2026-12-17T09:00:02Z",
+          finished_at: isRunning ? null : "2026-12-17T09:00:10Z",
+          partial_content: isRunning ? "Buffered partial answer so far." : "",
+          partial_reasoning: isRunning ? "Buffered thinking trace." : "",
+          tool_trace: isRunning
+            ? [
+                {
+                  call_id: "c-live",
+                  tool_name: "fedora_sys.system_info",
+                  arguments: {},
+                  output: '{"ok": true}',
+                  tier: "tier_0_read_only",
+                  decision: "auto_allow",
+                  duration_ms: 9,
+                  status: "completed",
+                },
+              ]
+            : [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-other/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-other",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-run/stop") && method === "POST") {
+        stopCalls.push("s-run");
+        isRunning = false;
+        const stoppedMsg: MessageResponse = {
+          id: "m-stopped-1",
+          session_id: "s-run",
+          role: "assistant",
+          content: "Buffered partial answer so far.",
+          reasoning_content: "Buffered thinking trace.",
+          tool_calls_json: null,
+          stopped: true,
+          created_at: "2026-12-17T09:00:10Z",
+        };
+        messagesBySession["s-run"] = [...messagesBySession["s-run"], stoppedMsg];
+        return jsonResponse({
+          ok: true,
+          session_id: "s-run",
+          stopped: true,
+          status: "stopped",
+          run_id: "run-live-1",
+          assistant_message: stoppedMsg,
+        });
+      }
+      if (url.endsWith("/sessions/s-run/messages")) {
+        return jsonResponse(messagesBySession["s-run"]);
+      }
+      if (url.endsWith("/sessions/s-other/messages")) {
+        return jsonResponse(messagesBySession["s-other"]);
+      }
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // Reattached automatically to s-run on mount/refresh
+    expect(await screen.findByText("Buffered partial answer so far.")).toBeInTheDocument();
+    expect(await screen.findByText("Long analysis prompt")).toBeInTheDocument();
+    expect(screen.getByLabelText("Generating")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Tool Calls \(1\)/i })).toBeInTheDocument();
+
+    // Composer shows Stop button instead of Send
+    const stopBtn = screen.getByRole("button", { name: "Stop generation" });
+    expect(stopBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+
+    // Switch to Idle Chat -> local_gpu busy banner appears with Jump to Active Chat & Stop Active Run
+    await user.click(screen.getByText("Idle Chat"));
+    expect(await screen.findByText(/is currently using the local model/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Switching to non-local resource pool unblocks Send
+    await user.selectOptions(screen.getByLabelText("Active model profile"), "cloud_mock");
+    await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Cloud prompt");
+    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
+
+    // Switch back to local_gpu model -> busy banner returns
+    await user.selectOptions(screen.getByLabelText("Active model profile"), "primary");
+    expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
+
+    // Jump to Active Chat -> returns to s-run and reattaches
+    await user.click(screen.getByRole("button", { name: "Jump to Active Chat" }));
+    expect(await screen.findByRole("button", { name: "Stop generation" })).toBeInTheDocument();
+    expect(screen.getByText("Buffered partial answer so far.")).toBeInTheDocument();
+
+    // Switch back to Idle Chat and click Stop Active Run -> stops s-run and clears banner
+    await user.click(screen.getByText("Idle Chat"));
+    await user.click(await screen.findByRole("button", { name: "Stop Active Run" }));
+
+    await waitFor(() => {
+      expect(stopCalls).toEqual(["s-run"]);
+      expect(screen.queryByRole("button", { name: "Stop Active Run" })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Generating")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
+
+    // Jump to Running Chat and verify Stopped badge on saved partial message
+    await user.click(screen.getByText("Running Chat"));
+    expect(await screen.findByText("Stopped")).toBeInTheDocument();
+    expect(screen.getByText("Buffered partial answer so far.")).toBeInTheDocument();
+  });
+
+  it("shows local_gpu busy banner on HTTP 409 local_model_busy and lets user Stop from current session composer", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-busy-owner",
+        title: "Owner Chat",
+        model_profile: "primary",
+        created_at: "2026-12-17T09:00:00Z",
+        updated_at: "2026-12-17T09:00:00Z",
+      },
+      {
+        id: "s-second",
+        title: "Second Chat",
+        model_profile: "primary",
+        created_at: "2026-12-17T09:01:00Z",
+        updated_at: "2026-12-17T09:01:00Z",
+      },
+    ];
+    let ownerRunning = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) {
+        return jsonResponse(
+          ownerRunning
+            ? [
+                {
+                  run_id: "r-owner",
+                  session_id: "s-busy-owner",
+                  resource_pool: "local_gpu",
+                  status: "running",
+                  started_at: "2026-12-17T09:05:00Z",
+                  partial_content: "",
+                  partial_reasoning: "",
+                  tool_trace: [],
+                },
+              ]
+            : [],
+        );
+      }
+      if (url.endsWith("/sessions/s-second/chat") && method === "POST") {
+        ownerRunning = true;
+        return jsonResponse(
+          {
+            detail: {
+              code: "local_model_busy",
+              active_session_id: "s-busy-owner",
+              active_run_id: "r-owner",
+              resource_pool: "local_gpu",
+              message: "Local model is busy in s-busy-owner",
+            },
+          },
+          409,
+        );
+      }
+      if (url.endsWith("/sessions/s-busy-owner/stop") && method === "POST") {
+        ownerRunning = false;
+        return jsonResponse({
+          ok: true,
+          session_id: "s-busy-owner",
+          stopped: true,
+          status: "stopped",
+          run_id: "r-owner",
+          assistant_message: null,
+        });
+      }
+      if (url.includes("/messages")) return jsonResponse([]);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Second Chat"));
+    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    await user.type(input, "Trigger 409{Enter}");
+
+    expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop Active Run" })).toBeInTheDocument();
+    const banner = within(document.querySelector(".local-gpu-busy-banner") as HTMLElement);
+    expect(banner.getByText(/Owner Chat/i)).toBeInTheDocument();
+  });
+
+  it("handles WebSocket run_snapshot, live content_chunk, and direct composer Stop button", async () => {
+    const user = userEvent.setup();
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+
+    class MockWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-ws",
+        title: "WS Live Run",
+        model_profile: "primary",
+        created_at: "2026-12-17T09:00:00Z",
+        updated_at: "2026-12-17T09:00:00Z",
+      },
+    ];
+    let messages: MessageResponse[] = [
+      {
+        id: "m-1",
+        session_id: "s-ws",
+        role: "user",
+        content: "Stream test",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-17T09:00:01Z",
+      },
+    ];
+    let stopCalled = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) return jsonResponse([]);
+      if (url.endsWith("/sessions/s-ws/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-ws",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-ws/stop") && method === "POST") {
+        stopCalled = true;
+        messages = [
+          ...messages,
+          {
+            id: "m-2",
+            session_id: "s-ws",
+            role: "assistant",
+            content: "Hello world!",
+            reasoning_content: "Initial thought",
+            tool_calls_json: null,
+            stopped: true,
+            created_at: "2026-12-17T09:00:05Z",
+          },
+        ];
+        return jsonResponse({
+          ok: true,
+          session_id: "s-ws",
+          stopped: true,
+          status: "stopped",
+          run_id: "r-ws",
+          assistant_message: messages[1],
+        });
+      }
+      if (url.endsWith("/sessions/s-ws/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("WS Live Run"));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    const ws = sockets[0];
+    ws.onopen?.();
+    ws.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "run_snapshot",
+          run_id: "r-ws",
+          session_id: "s-ws",
+          resource_pool: "local_gpu",
+          status: "running",
+          started_at: "2026-12-17T09:00:02Z",
+          finished_at: null,
+          partial_content: "Hello ",
+          partial_reasoning: "Initial thought",
+          tool_trace: [],
+        }),
+      }),
+    );
+
+    expect(await screen.findByText("Hello")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop generation" })).toBeInTheDocument();
+
+    ws.onmessage?.(
+      new MessageEvent("message", {
+        data: JSON.stringify({
+          type: "content_chunk",
+          session_id: "s-ws",
+          text: "world!",
+        }),
+      }),
+    );
+
+    expect(await screen.findByText("Hello world!")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Stop generation" }));
+    await waitFor(() => expect(stopCalled).toBe(true));
+    expect(await screen.findByText("Stopped")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
+  });
+});

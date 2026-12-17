@@ -17,6 +17,7 @@ interface SidebarProps {
   onRenameSession: (sessionId: string, title: string) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   creatingSession: boolean;
+  activeRunSessionIds?: Set<string> | string[];
 }
 
 export function Sidebar({
@@ -33,7 +34,12 @@ export function Sidebar({
   onRenameSession,
   onDeleteSession,
   creatingSession,
+  activeRunSessionIds,
 }: SidebarProps) {
+  const activeRunSet =
+    activeRunSessionIds instanceof Set
+      ? activeRunSessionIds
+      : new Set(activeRunSessionIds ?? []);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -136,6 +142,7 @@ export function Sidebar({
               const isEditing = editingId === session.id;
               const isConfirmingDelete = confirmDeleteId === session.id;
               const isBusy = busySessionId === session.id;
+              const isGenerating = activeRunSet.has(session.id);
 
               return (
                 <li
@@ -195,7 +202,17 @@ export function Sidebar({
                         className="session-item"
                         onClick={() => onSelectSession(session.id)}
                       >
-                        <span className="session-title">{session.title}</span>
+                        <span className="session-title-row">
+                          <span className="session-title">{session.title}</span>
+                          {isGenerating && (
+                            <span
+                              className="session-run-dot"
+                              role="status"
+                              aria-label="Generating"
+                              title="Generating response"
+                            />
+                          )}
+                        </span>
                         <span className="session-meta">{session.model_profile}</span>
                       </button>
 

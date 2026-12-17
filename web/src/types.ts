@@ -35,6 +35,7 @@ export interface ModelProfileSummary {
   context_window?: number;
   supports_vision?: boolean;
   supports_tools?: boolean;
+  resource_pool?: string;
   hidden_in_selector?: boolean;
 }
 
@@ -81,6 +82,7 @@ export interface MessageResponse {
   tool_calls_json: string | null;
   tool_trace?: ToolTraceItem[];
   attachments?: string[];
+  stopped?: boolean;
   created_at: string;
 }
 
@@ -188,6 +190,60 @@ export interface ChatResponse {
   connector_warnings?: string[];
 }
 
+export interface ActiveRunResponse {
+  run_id: string;
+  session_id: string;
+  resource_pool: string;
+  status: string;
+  started_at: string;
+  partial_content: string;
+  partial_reasoning: string;
+  tool_trace: ToolTraceItem[];
+}
+
+export interface SessionRunResponse {
+  active: boolean;
+  run_id: string | null;
+  session_id: string;
+  resource_pool: string | null;
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+  partial_content: string;
+  partial_reasoning: string;
+  tool_trace: ToolTraceItem[];
+  events: Array<Record<string, unknown>>;
+}
+
+export interface StopRunResponse {
+  ok: boolean;
+  session_id: string;
+  stopped: boolean;
+  status: string;
+  run_id: string | null;
+  assistant_message: MessageResponse | null;
+}
+
+export interface EditImpactResponse {
+  session_id: string;
+  message_id: string;
+  deleted_messages_count: number;
+  later_messages_count: number;
+  pending_approvals_count: number;
+}
+
+export interface EditMessageRequest {
+  content: string;
+  connectors?: string[];
+  model_profile?: string | null;
+  reasoning_effort?: ThinkingLevel | null;
+}
+
+export interface RegenerateMessageRequest {
+  model_profile?: string | null;
+  reasoning_effort?: ThinkingLevel | null;
+}
+
 export interface ResolveApprovalRequest {
   decision: "approved" | "denied";
   approved_by?: string;
@@ -268,10 +324,29 @@ export interface UploadImageResponse {
 
 export type SessionWsEvent =
   | {
+      type: "run_snapshot";
+      run_id: string;
+      session_id: string;
+      resource_pool: string;
+      status: string;
+      started_at: string;
+      finished_at: string | null;
+      partial_content: string;
+      partial_reasoning: string;
+      tool_trace: ToolTraceItem[];
+      events?: Array<Record<string, unknown>>;
+    }
+  | {
       type: "turn_started";
       session_id: string;
       model_profile: string;
       reasoning_effort?: ThinkingLevel | null;
+    }
+  | {
+      type: "content_chunk";
+      session_id?: string;
+      step?: number;
+      text: string;
     }
   | {
       type: "reasoning_chunk";
@@ -337,6 +412,16 @@ export type SessionWsEvent =
       connector_warnings?: string[];
     }
   | {
+      type: "run_stopped";
+      session_id: string;
+      run_id: string;
+      message_id: string | null;
+      content?: string;
+      reasoning_content?: string | null;
+      tool_trace?: ToolTraceItem[];
+      stopped: boolean;
+    }
+  | {
       type: "connectors_resolved";
       session_id: string;
       resolved: Array<Record<string, unknown>>;
@@ -367,6 +452,10 @@ export type SessionWsEvent =
   | {
       type: "error";
       detail: string;
+      code?: string;
+      active_session_id?: string;
+      active_run_id?: string;
+      resource_pool?: string;
     };
 
 export type MemoryType = "core" | "semantic" | "episodic" | "procedural";
