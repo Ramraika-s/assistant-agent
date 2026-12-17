@@ -985,3 +985,154 @@ async def test_rolling_24h_bayesian_penalty_only_reliability_and_recovery(
 
     await router.aclose()
     db.close()
+
+
+@pytest.mark.anyio
+async def test_consult_prefer_web_llm_disabled_or_uninitialized_does_not_fallback_to_cloud(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from assistant_agent.web_llm import ChromeManager, WebLlmDriver, WebLlmRegistry
+
+    db = Database(tmp_path / "router_webllm.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+    nim = reg.create_provider(preset="nvidia_nim", api_key="nvapi-nim-key-1234567890")
+    reg.create_model(
+        provider_id=nim.id,
+        model_id="meta/llama-3.3-70b-instruct",
+        display_name="NIM Llama",
+        pool="free",
+        priority=1,
+    )
+
+    cloud_calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal cloud_calls
+        cloud_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "model": "meta/llama-3.3-70b-instruct",
+                "choices": [{"message": {"role": "assistant", "content": "silent-cloud"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            },
+        )
+
+    runtime_dir = tmp_path / "runtime"
+    web_reg = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
+    fake_chrome = tmp_path / "google-chrome"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_chrome, 0o755)
+    cm = ChromeManager(
+        repo_root=tmp_path,
+        runtime_dir=runtime_dir,
+        registry=web_reg,
+        system_chrome_paths=(fake_chrome,),
+        which_fn=lambda _n: None,
+    )
+    driver = WebLlmDriver(runtime_dir=runtime_dir, registry=web_reg, chrome_manager=cm)
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        enable_background_probes=False,
+        web_llm_driver=driver,
+    )
+
+    # 1. Disabled in APIs -> ok=False, 0 Cloud API calls
+    res_disabled = await router.consult(task="2 x 6", prefer_web_llm=True)
+    assert res_disabled["ok"] is False
+    assert "disabled" in res_disabled["error"].lower()
+    assert "APIs -> Web-LLM Browser Fallback" in res_disabled["error"]
+    assert cloud_calls == 0
+
+    # 2. Enabled but Chrome not initialized -> ok=False, 0 Cloud API calls
+    web_reg.update_settings(enabled=True)
+    res_uninit = await router.consult(
+        task="2 x 6",
+        prefer_web_llm=True,
+        preferred_web_llm_site="gemini",
+    )
+    assert res_uninit["ok"] is False
+    assert "initialization" in res_uninit["error"].lower()
+    assert "APIs -> Web-LLM Browser Fallback" in res_uninit["error"]
+    assert cloud_calls == 0
+
+    await router.aclose()
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_consult_rejects_empty_content_from_reasoning_model_and_fails_over(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "router_empty.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    nim = reg.create_provider(preset="nvidia_nim", api_key="nvapi-nim-key-1234567890")
+    m_reasoning = reg.create_model(
+        provider_id=nim.id,
+        model_id="z-ai/glm4.7",
+        display_name="GLM Reasoning",
+        pool="free",
+        priority=1,
+        priority_override=True,
+    )
+    groq = reg.create_provider(preset="groq", api_key="gsk_groq_key_1234567890")
+    m_backup = reg.create_model(
+        provider_id=groq.id,
+        model_id="llama-3.3-70b-versatile",
+        display_name="Groq Backup",
+        pool="free",
+        priority=2,
+        priority_override=True,
+    )
+
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_models.append(body["model"])
+        if body["model"] == m_reasoning.model_id:
+            return httpx.Response(
+                200,
+                json={
+                    "model": m_reasoning.model_id,
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "   ",
+                                "reasoning_content": "Internal thought truncated...",
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 50, "total_tokens": 60},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": m_backup.model_id,
+                "choices": [{"message": {"role": "assistant", "content": "Answer is 12."}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        enable_background_probes=False,
+    )
+    res = await router.consult(task="What is 2 x 6?")
+    assert res["ok"] is True
+    assert res["model_slug"] == m_backup.id
+    assert res["content"] == "Answer is 12."
+    assert seen_models == [m_reasoning.model_id, m_backup.model_id]
+    assert any("empty_content" in item for item in res["failover_attempts"])
+
+    await router.aclose()
+    db.close()

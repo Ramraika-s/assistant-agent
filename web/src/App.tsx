@@ -158,6 +158,107 @@ export function App({ client: injectedClient }: AppProps) {
   activeSessionIdRef.current = activeSessionId;
   const inFlightSessionsRef = useRef<Record<string, string>>({});
   inFlightSessionsRef.current = inFlightSessions;
+  const messagesRef = useRef<MessageResponse[]>(messages);
+  messagesRef.current = messages;
+  const optimisticMessagesBySessionRef = useRef<
+    Record<string, Array<{ message: MessageResponse; baselineUserIds: Set<string> }>>
+  >({});
+  const localHttpSendCountRef = useRef<Record<string, number>>({});
+
+  const reconcileMessagesWithOptimistic = useCallback(
+    (sessionId: string, serverMsgs: MessageResponse[]): MessageResponse[] => {
+      const pending = optimisticMessagesBySessionRef.current[sessionId];
+      if (!pending || pending.length === 0) {
+        return serverMsgs;
+      }
+      const matchedServerIds = new Set<string>();
+      const remainingPending: Array<{ message: MessageResponse; baselineUserIds: Set<string> }> =
+        [];
+      for (const entry of pending) {
+        const match = serverMsgs.find(
+          (m) =>
+            m.role === "user" &&
+            !matchedServerIds.has(m.id) &&
+            !entry.baselineUserIds.has(m.id) &&
+            m.content.trim() === entry.message.content.trim(),
+        );
+        if (match) {
+          matchedServerIds.add(match.id);
+        } else {
+          remainingPending.push(entry);
+        }
+      }
+      if (remainingPending.length > 0) {
+        optimisticMessagesBySessionRef.current[sessionId] = remainingPending;
+      } else {
+        delete optimisticMessagesBySessionRef.current[sessionId];
+      }
+      return [...serverMsgs, ...remainingPending.map((p) => p.message)];
+    },
+    [],
+  );
+
+  const enqueueOptimisticUserMessage = useCallback(
+    (sessionId: string, content: string, attachments: string[]): MessageResponse => {
+      const baselineUserIds = new Set(
+        messagesRef.current
+          .filter(
+            (m) =>
+              m.session_id === sessionId &&
+              m.role === "user" &&
+              !m.id.startsWith("optimistic-"),
+          )
+          .map((m) => m.id),
+      );
+      const optMsg: MessageResponse = {
+        id: `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        session_id: sessionId,
+        role: "user",
+        content,
+        reasoning_content: null,
+        tool_calls_json: null,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        created_at: new Date().toISOString(),
+      };
+      const existing = optimisticMessagesBySessionRef.current[sessionId] ?? [];
+      optimisticMessagesBySessionRef.current[sessionId] = [
+        ...existing,
+        { message: optMsg, baselineUserIds },
+      ];
+      return optMsg;
+    },
+    [],
+  );
+
+  const rollbackOptimisticUserMessages = useCallback(
+    (sessionId: string, messageId?: string) => {
+      if (!sessionId) {
+        return;
+      }
+      const existing = optimisticMessagesBySessionRef.current[sessionId];
+      if (!existing || existing.length === 0) {
+        return;
+      }
+      const removedIds = new Set<string>();
+      const kept: Array<{ message: MessageResponse; baselineUserIds: Set<string> }> = [];
+      for (const entry of existing) {
+        if (!messageId || entry.message.id === messageId) {
+          removedIds.add(entry.message.id);
+        } else {
+          kept.push(entry);
+        }
+      }
+      if (kept.length > 0) {
+        optimisticMessagesBySessionRef.current[sessionId] = kept;
+      } else {
+        delete optimisticMessagesBySessionRef.current[sessionId];
+      }
+      if (removedIds.size > 0 && activeSessionIdRef.current === sessionId) {
+        setMessages((prev) => prev.filter((m) => !removedIds.has(m.id)));
+      }
+    },
+    [],
+  );
 
   const markSessionInFlight = useCallback((sid: string, pool: string) => {
     setInFlightSessions((prev) => (prev[sid] === pool ? prev : { ...prev, [sid]: pool }));
@@ -318,12 +419,15 @@ export function App({ client: injectedClient }: AppProps) {
     async (sessionId: string) => {
       try {
         const msgs = await client.getMessages(sessionId);
-        setMessages(msgs);
+        if (activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        setMessages(reconcileMessagesWithOptimistic(sessionId, msgs));
       } catch (err) {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
-    [client],
+    [client, reconcileMessagesWithOptimistic],
   );
 
   const loadSessionSubagents = useCallback(
@@ -383,7 +487,10 @@ export function App({ client: injectedClient }: AppProps) {
           if (Array.isArray(run.subagent_batches) && run.subagent_batches.length > 0) {
             setLiveSubagentBatches(normalizeLiveSubagentBatches(sessionId, run.subagent_batches));
           }
-        } else if (sessionId in inFlightSessionsRef.current) {
+        } else if (
+          sessionId in inFlightSessionsRef.current &&
+          (localHttpSendCountRef.current[sessionId] ?? 0) === 0
+        ) {
           clearSessionInFlight(sessionId);
           setLiveContent("");
           setLiveReasoning(null);
@@ -457,7 +564,7 @@ export function App({ client: injectedClient }: AppProps) {
                 normalizeLiveSubagentBatches(event.session_id, event.subagent_batches),
               );
             }
-          } else {
+          } else if ((localHttpSendCountRef.current[event.session_id] ?? 0) === 0) {
             clearSessionInFlight(event.session_id);
             setLiveContent("");
             setLiveReasoning(null);
@@ -707,6 +814,7 @@ export function App({ client: injectedClient }: AppProps) {
           void refreshGlobals();
         } else if (event.type === "error") {
           clearSessionInFlight(activeSessionId);
+          rollbackOptimisticUserMessages(activeSessionId);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
@@ -743,6 +851,7 @@ export function App({ client: injectedClient }: AppProps) {
     reattachSessionRun,
     reasoningEffort,
     refreshGlobals,
+    rollbackOptimisticUserMessages,
     selectedProfile,
     syncActiveRuns,
   ]);
@@ -1144,8 +1253,9 @@ export function App({ client: injectedClient }: AppProps) {
   );
 
   const handleRunError = useCallback(
-    (err: unknown, sid: string) => {
+    (err: unknown, sid: string, optimisticMessageId?: string) => {
       clearSessionInFlight(sid);
+      rollbackOptimisticUserMessages(sid, optimisticMessageId);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -1170,7 +1280,7 @@ export function App({ client: injectedClient }: AppProps) {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
-    [clearSessionInFlight, syncActiveRuns],
+    [clearSessionInFlight, rollbackOptimisticUserMessages, syncActiveRuns],
   );
 
   const handleSendMessage = async (
@@ -1188,7 +1298,10 @@ export function App({ client: injectedClient }: AppProps) {
     const effectiveEffort = resolveEffectiveEffort();
     const targetPool = resolvePoolForProfile(selectedProfile);
     let sid = activeSessionId;
+    let optimisticId: string | undefined;
+    let trackingHttpSend = false;
     try {
+      let createdNewSession = false;
       if (!sid) {
         const created = await client.createSession({
           title: content.slice(0, 48),
@@ -1196,9 +1309,18 @@ export function App({ client: injectedClient }: AppProps) {
           mode: activeSessionMode,
         });
         sid = created.id;
+        createdNewSession = true;
         setSessions((prev) => [created, ...prev]);
-        setActiveSessionId(sid);
         setDraftSessionMode(created.mode ?? activeSessionMode);
+      }
+
+      const optMsg = enqueueOptimisticUserMessage(sid, content, attachments);
+      optimisticId = optMsg.id;
+      if (createdNewSession) {
+        setMessages([optMsg]);
+        setActiveSessionId(sid);
+      } else if (activeSessionIdRef.current === sid) {
+        setMessages((prev) => [...prev, optMsg]);
       }
 
       markSessionInFlight(sid, targetPool);
@@ -1219,18 +1341,31 @@ export function App({ client: injectedClient }: AppProps) {
         return;
       }
 
-      const resp = await client.chat(sid, {
-        content,
-        model_profile: selectedProfile,
-        mode: activeSessionMode,
-        ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
-        ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
-      });
-      await applyCompletedChatResponse(sid, resp);
+      localHttpSendCountRef.current[sid] = (localHttpSendCountRef.current[sid] ?? 0) + 1;
+      trackingHttpSend = true;
+      try {
+        const resp = await client.chat(sid, {
+          content,
+          model_profile: selectedProfile,
+          mode: activeSessionMode,
+          ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
+          ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
+        });
+        await applyCompletedChatResponse(sid, resp);
+      } finally {
+        if (trackingHttpSend && sid) {
+          const nextCount = Math.max(0, (localHttpSendCountRef.current[sid] ?? 1) - 1);
+          if (nextCount > 0) {
+            localHttpSendCountRef.current[sid] = nextCount;
+          } else {
+            delete localHttpSendCountRef.current[sid];
+          }
+        }
+      }
     } catch (err) {
-      handleRunError(err, sid ?? "");
+      handleRunError(err, sid ?? "", optimisticId);
     }
   };
 

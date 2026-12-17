@@ -12,7 +12,8 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -630,6 +631,26 @@ _WEB_LLM_MENTION_RE = re.compile(
     r"(?:^|(?<=\s))@web_llm(?::(gemini|chatgpt))?(?=$|[\s.,;:!?)\]])",
     re.IGNORECASE,
 )
+_INLINE_CONNECTOR_MENTION_RE = re.compile(
+    r"(?:^|(?<=\s))@([a-zA-Z0-9_-]+)(?::[^\s.,;:!?)\]]+)?(?=$|[\s.,;:!?)\]])"
+)
+_BUILTIN_CONNECTOR_TOKENS: frozenset[str] = frozenset(
+    {
+        "google",
+        "github",
+        "dev_ops",
+        "files_rag",
+        "browser",
+        "fedora_sys",
+        "kde_wayland",
+        "web_search",
+        "web",
+        "data",
+        "memory",
+        "cloud",
+        "file",
+    }
+)
 _DIVIDER_PUNCT_CHARS = frozenset({"-", "=", "_", "*", "~", "#"})
 _COLLAPSE_PUNCT_SET = frozenset({"?", "!", "…", ".", "·"})
 
@@ -680,6 +701,59 @@ def _parse_web_llm_mentions(
         _record_tag(match.group(1))
 
     return prefer_web_llm, preferred_site, remaining, resolved_items
+
+
+def _has_other_connector_mentions(
+    user_content: str,
+    *,
+    known_servers: Iterable[str] = (),
+) -> bool:
+    """Return True if user_content contains non-web_llm @connector mentions."""
+    allowed = _BUILTIN_CONNECTOR_TOKENS | {
+        str(s).strip().lstrip("@").lower() for s in known_servers if str(s).strip()
+    }
+    for match in _INLINE_CONNECTOR_MENTION_RE.finditer(user_content or ""):
+        token = match.group(1).strip().lower()
+        if token == "web_llm":
+            continue
+        if token in allowed:
+            return True
+    return False
+
+
+def _clean_web_llm_prompt(user_content: str) -> str:
+    """Remove @web_llm tags from user text while preserving multiline structure."""
+    stripped_lines: list[str] = []
+    for line in (user_content or "").replace("\r\n", "\n").split("\n"):
+        cleaned = _WEB_LLM_MENTION_RE.sub("", line)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        if cleaned:
+            stripped_lines.append(cleaned)
+    result = "\n".join(stripped_lines).strip()
+    return result or (user_content or "").strip()
+
+
+def _format_web_llm_followup_context(
+    messages: Sequence[MessageRecord],
+    *,
+    exclude_message_id: str | None,
+) -> str | None:
+    """Format concise recent user/assistant turns for Solo @web_llm follow-ups."""
+    prior: list[str] = []
+    for msg in messages:
+        if exclude_message_id is not None and msg.id == exclude_message_id:
+            continue
+        if msg.role not in {"user", "assistant"}:
+            continue
+        if msg.role == "assistant" and msg.tool_calls_json and not (msg.content or "").strip():
+            continue
+        text = (msg.content or "").strip()
+        if not text:
+            continue
+        prior.append(f"{msg.role}: {text[:800]}")
+    if not prior:
+        return None
+    return "\n".join(prior[-6:])
 
 
 def _is_uniform_markdown_divider(chars: list[str]) -> bool:
@@ -2652,6 +2726,27 @@ class AgentOrchestrator:
                         tool_trace=(),
                     )
 
+        has_other_connectors = bool(remaining_connectors) or _has_other_connector_mentions(
+            user_content,
+            known_servers=self._known_connector_tokens(),
+        )
+        if (
+            effective_mode == "solo"
+            and prefer_web_llm
+            and not has_other_connectors
+            and not clean_attachments
+        ):
+            return await self._run_solo_web_llm_turn(
+                session_id=session_id,
+                user_content=user_content,
+                parent_turn_user_message_id=parent_turn_user_message_id,
+                profile_name=profile_name,
+                user_profile=user_profile,
+                preferred_web_llm_site=preferred_web_llm_site,
+                connector_warnings=connector_warnings,
+                on_event=on_event,
+            )
+
         active_namespaces: set[str] = set(BASE_TOOL_NAMESPACES)
         if effective_mode == "orchestrator" and profile.supports_tools:
             active_namespaces.add("subagent")
@@ -2725,6 +2820,254 @@ class AgentOrchestrator:
                     )
                     responded_call_ids.add(call_id)
             raise
+
+    def _known_connector_tokens(self) -> set[str]:
+        tokens: set[str] = set()
+        if self.mcp_hub is not None:
+            for server_id in getattr(self.mcp_hub, "connected_servers", lambda: ())():
+                if isinstance(server_id, str) and server_id.strip():
+                    tokens.add(server_id.strip().lower())
+        return tokens
+
+    async def _run_solo_web_llm_turn(
+        self,
+        *,
+        session_id: str,
+        user_content: str,
+        parent_turn_user_message_id: str | None,
+        profile_name: str,
+        user_profile: dict[str, Any],
+        preferred_web_llm_site: WebLlmSiteId | None,
+        connector_warnings: list[str],
+        on_event: EventCallback | None,
+    ) -> TurnResult:
+        """Deterministically execute cloud.consult for Solo-mode @web_llm turns."""
+        cleaned_task = _clean_web_llm_prompt(user_content)
+        conv_context = _format_web_llm_followup_context(
+            self.db.get_messages(session_id),
+            exclude_message_id=parent_turn_user_message_id,
+        )
+        canonical_name = "cloud.consult"
+        wire_name = canonical_to_wire_name(canonical_name)
+        call_id = f"call_web_llm_{uuid.uuid4().hex[:12]}"
+
+        exec_args: dict[str, Any] = {"task": cleaned_task}
+        if conv_context:
+            exec_args["context"] = conv_context
+
+        trace_display_args: dict[str, Any] = {
+            **exec_args,
+            "prefer_web_llm": True,
+        }
+        if preferred_web_llm_site is not None:
+            trace_display_args["preferred_web_llm_site"] = preferred_web_llm_site
+
+        extra_secrets = self.memory_manager._extra_secrets()
+        safe_args = _redact_audit_value(trace_display_args, extra_secrets)
+        await _emit(
+            on_event,
+            "tool_call_started",
+            {
+                "session_id": session_id,
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+            },
+        )
+
+        evaluation = self._evaluate_policy(canonical_name, exec_args)
+        tier_label = evaluation.tier.value if evaluation.tier is not None else "tier_0_read_only"
+        _, activity_action = classify_activity(
+            "tool_call",
+            canonical_name,
+            tier_label,
+            session_id=session_id,
+        )
+        target_res = extract_target_resource(
+            canonical_name,
+            exec_args,
+            extra_secrets=extra_secrets,
+        )
+        audit = self.db.record_audit_event(
+            session_id=session_id,
+            tool_name=canonical_name,
+            arguments=safe_args,
+            policy_tier=tier_label,
+            decision=evaluation.decision.value,
+            approval_status="auto_allowed",
+            event_scope="agent_chat",
+            action_type=activity_action,
+            target_resource=target_res,
+            model_profile=profile_name,
+        )
+
+        self.db.add_message(
+            session_id,
+            "assistant",
+            "",
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": wire_name,
+                        "arguments": json.dumps(exec_args),
+                    },
+                }
+            ],
+        )
+
+        t0 = time.perf_counter()
+        res_ok = False
+        final_text = ""
+        tool_output = ""
+        try:
+            raw_output = await self._execute_tool(
+                canonical_name,
+                exec_args,
+                session_id=session_id,
+                prefer_web_llm=True,
+                preferred_web_llm_site=preferred_web_llm_site,
+            )
+            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            summary = _truncate_summary(tool_output)
+            try:
+                parsed = json.loads(tool_output)
+            except ValueError:
+                parsed = {}
+            if isinstance(parsed, dict) and parsed.get("ok") is True:
+                content_str = str(parsed.get("content") or "").strip()
+                if content_str:
+                    res_ok = True
+                    final_text = content_str
+                else:
+                    final_text = "Web-LLM returned an empty response."
+            else:
+                err_detail = (
+                    str(parsed.get("error") or "").strip() if isinstance(parsed, dict) else ""
+                )
+                final_text = err_detail or "Web-LLM consultation failed."
+
+            if res_ok:
+                self.db.update_audit_result(
+                    audit.id,
+                    result_summary=summary,
+                    duration_ms=elapsed_ms,
+                )
+            else:
+                self.db.update_audit_result(
+                    audit.id,
+                    result_summary=summary,
+                    error_text=redact_secrets(final_text, extra_secrets=extra_secrets),
+                    duration_ms=elapsed_ms,
+                )
+            self._append_tool_message(
+                session_id,
+                tool_call_id=call_id,
+                wire_name=wire_name,
+                content=tool_output,
+            )
+            event = ToolEvent(
+                audit_id=audit.id,
+                tool_name=canonical_name,
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                approval_status="auto_allowed",
+                result_summary=summary if res_ok else None,
+                error_text=None if res_ok else final_text,
+                duration_ms=elapsed_ms,
+            )
+            trace_entry: dict[str, Any] = {
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+                "output": summary,
+                "tier": tier_label,
+                "decision": evaluation.decision.value,
+                "duration_ms": elapsed_ms,
+                "status": "completed" if res_ok else "error",
+            }
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+            final_text = err_text
+            tool_output = json.dumps({"ok": False, "error": err_text})
+            self.db.update_audit_result(
+                audit.id,
+                error_text=err_text,
+                duration_ms=elapsed_ms,
+            )
+            self._append_tool_message(
+                session_id,
+                tool_call_id=call_id,
+                wire_name=wire_name,
+                content=tool_output,
+            )
+            event = ToolEvent(
+                audit_id=audit.id,
+                tool_name=canonical_name,
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                approval_status="auto_allowed",
+                error_text=err_text,
+                duration_ms=elapsed_ms,
+            )
+            trace_entry = {
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+                "output": _truncate_summary(err_text),
+                "tier": tier_label,
+                "decision": evaluation.decision.value,
+                "duration_ms": elapsed_ms,
+                "status": "error",
+            }
+
+        tool_events = [event]
+        tool_trace = [trace_entry]
+        await _emit(
+            on_event,
+            "tool_call_finished",
+            {"session_id": session_id, **trace_entry},
+        )
+        await _emit(on_event, "tool_event", asdict(event))
+        await _emit(
+            on_event,
+            "content_chunk",
+            {"session_id": session_id, "text": final_text},
+        )
+
+        assistant_msg = self.db.add_message(
+            session_id,
+            "assistant",
+            final_text,
+            reasoning_content=None,
+            tool_trace=tool_trace,
+        )
+        await _emit(
+            on_event,
+            "assistant_message",
+            {
+                "session_id": session_id,
+                "message_id": assistant_msg.id,
+                "content": assistant_msg.content,
+                "reasoning_content": None,
+                "tool_trace": tool_trace,
+                "connector_warnings": connector_warnings,
+            },
+        )
+        self._schedule_episodic_summary(session_id, user_profile)
+        return TurnResult(
+            session_id=session_id,
+            status="completed",
+            assistant_message=assistant_msg,
+            tool_events=tuple(tool_events),
+            pending_approvals=(),
+            tool_trace=tuple(tool_trace),
+            connector_warnings=tuple(connector_warnings),
+            subagent_batches=(),
+        )
 
     def _reconstruct_turn_active_namespaces(
         self,

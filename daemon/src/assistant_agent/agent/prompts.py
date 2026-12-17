@@ -220,12 +220,16 @@ def format_web_llm_priority_hint(
             f"[Connector @web_llm{target_label}] Priority Web-LLM routing active for this turn: "
             "delegated subagents with `connectors=[]` (research/analysis/synthesis) will execute "
             "directly via parallel Web-LLM Chrome tabs, while subagents needing MCP tools "
-            "(non-empty `connectors`) stay on tool-capable Cloud APIs / local models."
+            "(non-empty `connectors`) stay on tool-capable Cloud APIs / local models. "
+            "Always run fresh tool/subagent execution for this turn and avoid unrelated tools "
+            "such as `memory__search` unless explicitly requested."
         )
     return (
         f"[Connector @web_llm{target_label}] Priority Web-LLM routing active for this turn: "
-        "call `cloud__consult(task=...)` first to route this request through Web-LLM ahead of "
-        "Cloud APIs."
+        "you MUST invoke a fresh `cloud__consult(task=...)` call for this turn to route "
+        "reasoning and synthesis through Web-LLM ahead of Cloud APIs. Do NOT answer directly "
+        "from prior context without calling `cloud__consult`, and avoid unrelated tools such as "
+        "`memory__search` unless explicitly requested."
     )
 
 

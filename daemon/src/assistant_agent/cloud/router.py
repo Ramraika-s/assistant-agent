@@ -1288,6 +1288,19 @@ class CloudRouter:
                     rate_limited=True,
                 )
 
+    def _web_llm_setup_block_reason(self) -> str | None:
+        """Return setup/config reason if Web-LLM cannot be used before runtime queries."""
+        if self.web_llm_driver is None:
+            return "Web-LLM browser driver is not configured."
+        cfg = self.web_llm_driver.registry.get_config()
+        if not cfg.enabled:
+            return "Web-LLM is disabled in APIs settings."
+        if not self.web_llm_driver.chrome_manager.is_chrome_installed():
+            return "Google Chrome is not installed."
+        if not cfg.chrome_initialized or cfg.needs_chrome_init:
+            return "Chrome first-run initialization has not been completed."
+        return None
+
     async def _consult_web_llm(
         self,
         *,
@@ -1432,6 +1445,22 @@ class CloudRouter:
         attempts: list[str] = []
 
         if prefer_web_llm and not require_vision:
+            setup_block = self._web_llm_setup_block_reason()
+            if setup_block is not None:
+                attempts.append(f"web_llm: {setup_block}")
+                target_slug = (
+                    f"web_llm:{preferred_web_llm_site}" if preferred_web_llm_site else "web_llm"
+                )
+                return {
+                    "ok": False,
+                    "provider_id": "web_llm",
+                    "model_slug": target_slug,
+                    "error": (
+                        f"Web-LLM is unavailable ({setup_block}) Enable Web-LLM and finish "
+                        "Chrome setup under APIs -> Web-LLM Browser Fallback."
+                    ),
+                    "failover_attempts": list(attempts),
+                }
             web_res = await self._consult_web_llm(
                 messages=messages,
                 session_id=session_id,
@@ -1465,6 +1494,9 @@ class CloudRouter:
                         caller="cloud.consult",
                         session_id=session_id,
                     )
+                    if not (resp.content or "").strip():
+                        attempts.append(f"{model.id}[{key.id}]: empty_content")
+                        continue
                     return {
                         "ok": True,
                         "model_slug": model.id,

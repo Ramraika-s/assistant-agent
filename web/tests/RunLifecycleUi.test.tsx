@@ -818,4 +818,199 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(screen.getByRole("button", { name: "Solo" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Orchestrator" })).toBeDisabled();
   });
+
+  it("preserves optimistic Operator message above Thinking when delayed getMessages returns empty or stale turns", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-opt-existing",
+        title: "Existing Chat",
+        model_profile: "primary",
+        created_at: "2026-12-17T09:00:00Z",
+        updated_at: "2026-12-17T09:00:00Z",
+      },
+    ];
+    const priorMessages: MessageResponse[] = [
+      {
+        id: "m-prior-u1",
+        session_id: "s-opt-existing",
+        role: "user",
+        content: "Earlier prompt",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-17T09:00:01Z",
+      },
+      {
+        id: "m-prior-a1",
+        session_id: "s-opt-existing",
+        role: "assistant",
+        content: "Earlier reply",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-17T09:00:02Z",
+      },
+    ];
+
+    let resolveDelayedMessages!: (res: Response) => void;
+    let resolveChat!: (res: Response) => void;
+    let newSessionMessagesCalls = 0;
+    let newSessionChatFinished = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) return jsonResponse([]);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      if (url.includes("/audit")) return jsonResponse([]);
+      if (url.includes("/connectors")) return jsonResponse({ connectors: [], commands: [] });
+      if (url.endsWith("/skills")) return jsonResponse({ skills: [] });
+      if (url.includes("/sessions") && !url.includes("/sessions/") && method === "GET") {
+        return jsonResponse(sessions);
+      }
+      if (url.endsWith("/sessions") && method === "POST") {
+        const created: SessionResponse = {
+          id: "s-opt-new",
+          title: "@web_llm what is 2 x 6 ?",
+          model_profile: "primary",
+          mode: "solo",
+          created_at: "2026-12-17T10:00:00Z",
+          updated_at: "2026-12-17T10:00:00Z",
+        };
+        sessions.unshift(created);
+        return jsonResponse(created, 201);
+      }
+      if (url.endsWith("/sessions/s-opt-new/messages")) {
+        newSessionMessagesCalls += 1;
+        if (newSessionMessagesCalls === 1) {
+          // Simulate delayed getMessages() returning [] while /chat is still streaming!
+          return new Promise<Response>((resolve) => {
+            resolveDelayedMessages = resolve;
+          });
+        }
+        if (newSessionChatFinished) {
+          return jsonResponse([
+            {
+              id: "m-new-u1",
+              session_id: "s-opt-new",
+              role: "user",
+              content: "@web_llm what is 2 x 6 ?",
+              reasoning_content: null,
+              tool_calls_json: null,
+              created_at: "2026-12-17T10:00:01Z",
+            },
+            {
+              id: "m-new-a1",
+              session_id: "s-opt-new",
+              role: "assistant",
+              content: "12",
+              reasoning_content: null,
+              tool_calls_json: null,
+              created_at: "2026-12-17T10:00:02Z",
+            },
+          ]);
+        }
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/sessions/s-opt-new/chat") && method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveChat = resolve;
+        });
+      }
+      if (url.endsWith("/sessions/s-opt-existing/messages")) {
+        return jsonResponse(priorMessages);
+      }
+      if (url.endsWith("/sessions/s-opt-existing/chat") && method === "POST") {
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes("/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-opt-new",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+        });
+      }
+      if (url.includes("/context")) {
+        return jsonResponse({
+          context_usage: {
+            session_id: "s-opt-new",
+            prompt_tokens: 0,
+            context_window: 32768,
+            utilization: 0,
+            compaction_count: 0,
+          },
+          compactions: [],
+        });
+      }
+      if (url.includes("/subagents")) return jsonResponse({ batches: [] });
+      if (url.includes("/workspace")) return jsonResponse({ attachments: [], repos: [] });
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // Wait for initial session list to load, then start a new session turn
+    expect(await screen.findByText("Existing Chat")).toBeInTheDocument();
+    const input = await screen.findByPlaceholderText(/Ask about systemd/i);
+    await user.type(input, "@web_llm what is 2 x 6 ?{Enter}");
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    // Immediately after sending on a new session, Operator message AND Generating/Thinking appear
+    expect(await within(timeline).findByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
+    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText("Thinking...")).toBeInTheDocument();
+
+    // Delayed getMessages() resolves with [] while stream is still active — Operator message MUST NOT disappear!
+    await waitFor(() => expect(resolveDelayedMessages).toBeTypeOf("function"));
+    await act(async () => {
+      resolveDelayedMessages(jsonResponse([]));
+    });
+
+    expect(within(timeline).getByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
+    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText("Thinking...")).toBeInTheDocument();
+
+    // Now /chat completes and server returns persisted messages -> reconciled cleanly with no duplicate
+    newSessionChatFinished = true;
+    await act(async () => {
+      resolveChat(
+        jsonResponse({
+          session_id: "s-opt-new",
+          status: "completed",
+          assistant_message: {
+            id: "m-new-a1",
+            session_id: "s-opt-new",
+            role: "assistant",
+            content: "12",
+            reasoning_content: null,
+            tool_calls_json: null,
+            created_at: "2026-12-17T10:00:02Z",
+          },
+          tool_events: [],
+          pending_approvals: [],
+          tool_trace: [],
+        }),
+      );
+    });
+
+    expect(await within(timeline).findByText("12")).toBeInTheDocument();
+    expect(within(timeline).getAllByText(/what is 2 x 6 \?/i)).toHaveLength(1);
+
+    // Also verify existing session: stale getMessages() returning priorMessages preserves new optimistic Operator turn
+    await user.click(screen.getByText("Existing Chat"));
+    expect(await within(timeline).findByText("Earlier prompt")).toBeInTheDocument();
+    const existingInput = screen.getByPlaceholderText(/Ask about systemd/i);
+    await user.type(existingInput, "Follow-up prompt{Enter}");
+    expect(await within(timeline).findByText("Follow-up prompt")).toBeInTheDocument();
+    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+  });
 });

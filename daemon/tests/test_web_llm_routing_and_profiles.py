@@ -501,7 +501,7 @@ async def test_smart_hybrid_web_llm_solo_and_orchestrator_modes(tmp_path: Path) 
         enable_auto_summarize=False,
     )
 
-    # 1. Solo mode with @web_llm:chatgpt
+    # 1. Solo mode with @web_llm:chatgpt executes deterministically via cloud.consult
     s_solo = db.create_session("Solo WebLLM", mode="solo")
     events_solo: list[tuple[str, dict[str, Any]]] = []
 
@@ -516,7 +516,11 @@ async def test_smart_hybrid_web_llm_solo_and_orchestrator_modes(tmp_path: Path) 
     )
     assert res_solo.connector_warnings == ()
     assert res_solo.assistant_message is not None
-    assert "web_llm:chatgpt" in res_solo.assistant_message.content
+    assert "web_llm(chatgpt): Explain RDNA3" in res_solo.assistant_message.content
+    assert len(res_solo.tool_trace) == 1
+    assert res_solo.tool_trace[0]["tool_name"] == "cloud.consult"
+    assert any(ev == "tool_call_started" for ev, _ in events_solo)
+    assert any(ev == "tool_call_finished" for ev, _ in events_solo)
 
     # 2. Orchestrator mode Smart Hybrid with @web_llm:gemini
     s_orch = db.create_session("Orch WebLLM", mode="orchestrator")
@@ -708,3 +712,149 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
         assert driver.profile_dir.is_dir()
         assert not (driver.profile_dir / "Default" / "Cookies").exists()
         assert reg.get_config().chrome_initialized is False
+
+
+@pytest.mark.anyio
+async def test_solo_web_llm_deterministic_and_cotagged_hybrid_loop(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, "solo_det")
+    db = Database(cfg.db_path)
+    hub = _StubHub()
+    policy = PolicyEngine(repo_root=tmp_path)
+    cloud_reg = CloudProviderRegistry(tmp_path / "runtime" / "credentials" / "cloud.json")
+    _, web_reg, _, driver = _setup_ready_web_llm(tmp_path)
+
+    cloud_calls = 0
+
+    def cloud_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal cloud_calls
+        cloud_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "model": "meta/llama-3.3-70b-instruct",
+                "choices": [{"message": {"role": "assistant", "content": "cloud-fallback"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            },
+        )
+
+    nim = cloud_reg.create_provider(preset="nvidia_nim", api_key="nvapi-test-1234567890")
+    cloud_reg.create_model(
+        provider_id=nim.id,
+        model_id="meta/llama-3.3-70b-instruct",
+        display_name="NIM Llama",
+        pool="free",
+        priority=1,
+    )
+
+    router = CloudRouter(
+        registry=cloud_reg,
+        db=db,
+        transport=httpx.MockTransport(cloud_handler),
+        enable_background_probes=False,
+        web_llm_driver=driver,
+    )
+
+    llm_calls: list[list[dict[str, Any]]] = []
+
+    class _TrackingLLM:
+        async def chat_completion(
+            self,
+            _profile: ModelProfile,
+            messages: list[dict[str, Any]],
+            *,
+            tools: list[dict[str, Any]] | None = None,
+            reasoning_effort: str | None = None,
+        ) -> LLMResponse:
+            _ = tools, reasoning_effort
+            llm_calls.append(messages)
+            if any(m.get("role") == "tool" for m in messages):
+                return LLMResponse(
+                    content="Hybrid answer using GitHub + Web-LLM.",
+                    reasoning_content=None,
+                    tool_calls=(),
+                    model="primary",
+                    usage={},
+                )
+            return LLMResponse(
+                content="",
+                reasoning_content=None,
+                tool_calls=(
+                    LLMToolCall(
+                        id="hybrid_consult_1",
+                        name="cloud__consult",
+                        arguments_raw=json.dumps({"task": "Summarize PR #1"}),
+                    ),
+                ),
+                model="primary",
+                usage={},
+            )
+
+    orch = AgentOrchestrator(
+        config=cfg,
+        db=db,
+        policy=policy,
+        llm_client=_TrackingLLM(),  # type: ignore[arg-type]
+        mcp_hub=hub,  # type: ignore[arg-type]
+        cloud_router=router,
+        enable_auto_summarize=False,
+    )
+
+    # 1. Solo @web_llm (no other connectors): deterministic execution, 0 local LLM calls
+    s_solo = db.create_session("Deterministic Solo", mode="solo")
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def _cap(ev_type: str, payload: dict[str, Any]) -> None:
+        events.append((ev_type, payload))
+
+    res = await orch.run_turn(s_solo.id, "@web_llm what is 2 x 6 ?", on_event=_cap)
+    assert len(llm_calls) == 0
+    assert cloud_calls == 0
+    assert driver.prompts_seen[-1] == ("what is 2 x 6 ?", None)
+    assert res.assistant_message is not None
+    assert res.assistant_message.content == "web_llm(gemini): what is 2 x 6 ?"
+    assert len(res.tool_trace) == 1
+    assert res.tool_trace[0]["tool_name"] == "cloud.consult"
+    assert res.tool_trace[0]["tier"] == "tier_0_read_only"
+    assert res.tool_trace[0]["status"] == "completed"
+    persisted_msgs = db.get_messages(s_solo.id)
+    assert persisted_msgs[-1].tool_trace_json is not None
+    assert json.loads(persisted_msgs[-1].tool_trace_json)[0]["tool_name"] == "cloud.consult"
+    ev_types = [ev for ev, _ in events]
+    assert "tool_call_started" in ev_types
+    assert "tool_call_finished" in ev_types
+    assert "assistant_message" in ev_types
+
+    # Follow-up turn passes concise previous turn context
+    await orch.run_turn(s_solo.id, "@web_llm:chatgpt now double it")
+    assert len(llm_calls) == 0
+    followup_prompt, followup_site = driver.prompts_seen[-1]
+    assert followup_site == "chatgpt"
+    assert "now double it" in followup_prompt
+    assert "what is 2 x 6 ?" in followup_prompt
+
+    # 2. If Web-LLM is disabled on explicit @web_llm, NO silent fallback to NIM/Cloud!
+    web_reg.update_settings(enabled=False)
+    res_disabled = await orch.run_turn(s_solo.id, "@web_llm test disabled")
+    assert cloud_calls == 0
+    assert res_disabled.assistant_message is not None
+    assert "APIs -> Web-LLM Browser Fallback" in res_disabled.assistant_message.content
+    assert res_disabled.tool_trace[0]["status"] == "error"
+
+    # 3. Co-tagged connector (@web_llm @github) keeps hybrid tool loop via local LLM
+    web_reg.update_settings(enabled=True)
+    s_hybrid = db.create_session("Hybrid CoTag", mode="solo")
+    res_hybrid = await orch.run_turn(
+        s_hybrid.id,
+        "@web_llm @github summarize PR #1",
+        connectors=["web_llm", "github"],
+    )
+    assert len(llm_calls) >= 1
+    assert any(
+        "you MUST invoke a fresh `cloud__consult(task=...)`" in str(m.get("content") or "")
+        for m in llm_calls[0]
+    )
+    assert res_hybrid.assistant_message is not None
+    assert res_hybrid.assistant_message.content == "Hybrid answer using GitHub + Web-LLM."
+
+    await router.aclose()
+    db.close()
