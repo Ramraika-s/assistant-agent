@@ -159,6 +159,7 @@ from assistant_agent.web_llm import (
     WebLlmDriver,
     WebLlmRegistry,
 )
+from assistant_agent.web_llm.driver import create_fast_llm_aria_resolver
 from assistant_agent.workspace import (
     PrivateRepoAuthRequiredError,
     WorkspaceAssetsService,
@@ -1383,6 +1384,10 @@ def create_app(
                 runtime_dir=resolved_db_path.parent,
                 registry=resolved_web_llm_registry,
                 chrome_manager=resolved_web_llm_chrome,
+                llm_aria_resolver=create_fast_llm_aria_resolver(
+                    resolved_llm,
+                    cfg.get_profile("fast" if "fast" in cfg.model_profiles else None),
+                ),
             )
         )
         resolved_browser_profiles = (

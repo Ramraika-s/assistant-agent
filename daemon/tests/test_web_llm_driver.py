@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import stat
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any
 import httpx
 import pytest
 
+from assistant_agent.config import DaemonConfig
+from assistant_agent.llm.client import LLMResponse
 from assistant_agent.web_llm import (
     ChromeManager,
     WebLlmDriver,
@@ -19,6 +22,12 @@ from assistant_agent.web_llm import (
     WebLlmRegistry,
     WebLlmUnavailableError,
     clean_extracted_response,
+)
+from assistant_agent.web_llm.driver import (
+    _RESPONSE_SELECTORS_BY_SITE,
+    _diff_main_blocks,
+    _parse_aria_snapshot_editables,
+    create_fast_llm_aria_resolver,
 )
 
 
@@ -40,6 +49,11 @@ class _FakeElementHandle:
         visible: bool = True,
         text: str = "",
         disabled: bool = False,
+        in_chrome: bool = False,
+        in_main: bool = False,
+        box: dict[str, float] | None = None,
+        role: str = "",
+        name: str = "",
         on_fill: Any = None,
         on_press: Any = None,
         on_click: Any = None,
@@ -48,6 +62,11 @@ class _FakeElementHandle:
         self._visible = visible
         self._text = text
         self._disabled = disabled
+        self._in_chrome = in_chrome
+        self._in_main = in_main
+        self._box = box
+        self._role = role
+        self._name = name
         self._on_fill = on_fill
         self._on_press = on_press
         self._on_click = on_click
@@ -81,10 +100,24 @@ class _FakeElementHandle:
         if self._on_scroll is not None:
             self._on_scroll()
 
+    async def evaluate(self, script: str) -> Any:
+        if "closest" in script:
+            return self._in_chrome
+        return None
+
+    async def bounding_box(self) -> dict[str, float] | None:
+        return self._box
+
 
 class _FakeLocator:
-    def __init__(self, items_fn: Any) -> None:
+    def __init__(
+        self,
+        items_fn: Any,
+        *,
+        aria_snapshot_fn: Any = None,
+    ) -> None:
         self._items_fn = items_fn
+        self._aria_snapshot_fn = aria_snapshot_fn
 
     async def count(self) -> int:
         return len(self._items_fn())
@@ -98,13 +131,10 @@ class _FakeLocator:
         items = self._items_fn()
         return items[idx]
 
-
-class _FakeAccessibility:
-    def __init__(self, snapshot_data: dict[str, Any] | None = None) -> None:
-        self._snapshot = snapshot_data
-
-    async def snapshot(self) -> dict[str, Any] | None:
-        return self._snapshot
+    async def aria_snapshot(self, **kwargs: Any) -> str:
+        if self._aria_snapshot_fn is not None:
+            return str(await self._aria_snapshot_fn(**kwargs) or "")
+        return ""
 
 
 class _FakeKeyboard:
@@ -133,11 +163,23 @@ class _FakePage:
         self._poll_step = 0
         self._stop_visible_polls = 0
         self._use_ax_fallback = False
+        self._aria_snapshot_yaml: str = ""
+        self._body_aria_snapshot_yaml: str = ""
+        self._aria_snapshot_ai_yaml: str = ""
+        self._disable_page_aria_snapshot = False
+        self._disable_site_selectors = False
+        self._hide_textboxes = False
+        self._textboxes: list[_FakeElementHandle] = []
+        self._structural_editables: list[_FakeElementHandle] = []
+        self._dialogs: list[_FakeElementHandle] = []
+        self._main_pre_blocks: list[str] = []
+        self._main_stream_blocks: list[list[str]] = []
+        self._selector_counts: dict[str, list[str]] = {}
         self._captcha_text: str | None = None
         self._has_turnstile_iframe = False
         self._login_wall = False
         self._site_key = ""
-        self.accessibility = _FakeAccessibility(None)
+        self.aria_snapshot_calls: list[dict[str, Any]] = []
         self.keyboard = _FakeKeyboard(on_insert=self._handle_fill)
 
     def is_closed(self) -> bool:
@@ -154,9 +196,25 @@ class _FakePage:
     async def title(self) -> str:
         return self._title
 
-    async def evaluate(self, _script: str) -> Any:
+    async def evaluate(self, script: str) -> Any:
+        if "document.querySelector('main" in script:
+            if not self.submitted_prompts:
+                return list(self._main_pre_blocks)
+            if self._main_stream_blocks:
+                self._poll_step += 1
+                idx = min(len(self._main_stream_blocks) - 1, max(0, self._poll_step - 1))
+                return list(self._main_stream_blocks[idx])
+            return list(self._main_pre_blocks)
         self.scroll_calls += 1
         return None
+
+    async def aria_snapshot(self, **kwargs: Any) -> str:
+        self.aria_snapshot_calls.append(dict(kwargs))
+        if self._disable_page_aria_snapshot:
+            raise AttributeError("simulated page without page.aria_snapshot")
+        if kwargs.get("mode") == "ai" and self._aria_snapshot_ai_yaml:
+            return self._aria_snapshot_ai_yaml
+        return self._aria_snapshot_yaml
 
     async def goto(self, url: str, **_kwargs: Any) -> None:
         self.visited_urls.append(url)
@@ -173,16 +231,45 @@ class _FakePage:
         self._stream_chunks = list(behavior.get("stream_chunks", ["Mock reply"]))
         self._stop_visible_polls = int(behavior.get("stop_visible_polls", 0))
         self._use_ax_fallback = bool(behavior.get("use_ax_fallback", False))
+        self._aria_snapshot_yaml = str(behavior.get("aria_snapshot_yaml", ""))
+        self._body_aria_snapshot_yaml = str(behavior.get("body_aria_snapshot_yaml", ""))
+        self._aria_snapshot_ai_yaml = str(behavior.get("aria_snapshot_ai_yaml", ""))
+        self._disable_page_aria_snapshot = bool(behavior.get("disable_page_aria_snapshot", False))
+        self._disable_site_selectors = bool(behavior.get("disable_site_selectors", False))
+        self._hide_textboxes = bool(behavior.get("hide_textboxes", False))
+        self._dialogs = [
+            _FakeElementHandle(visible=True, text=t) for t in behavior.get("dialogs", [])
+        ]
+        self._main_pre_blocks = list(behavior.get("main_pre_blocks", []))
+        self._main_stream_blocks = [list(b) for b in behavior.get("main_stream_blocks", [])]
+        self._selector_counts = {
+            k: list(v) for k, v in dict(behavior.get("selector_responses", {})).items()
+        }
+        self._textboxes = self._build_handles(behavior.get("textboxes", []))
+        self._structural_editables = self._build_handles(behavior.get("structural_editables", []))
         self._captcha_text = behavior.get("captcha_text")
         self._has_turnstile_iframe = bool(behavior.get("has_turnstile_iframe", False))
         self._login_wall = bool(behavior.get("login_wall", False))
-        if self._use_ax_fallback:
-            self.accessibility = _FakeAccessibility(
-                {
-                    "role": "WebArea",
-                    "children": [{"role": "textbox", "name": "AX Prompt Input"}],
-                }
+        if self._use_ax_fallback and not self._aria_snapshot_yaml:
+            self._aria_snapshot_yaml = '- main:\n  - textbox "AX Prompt Input"\n'
+
+    def _build_handles(self, specs: list[dict[str, Any]]) -> list[_FakeElementHandle]:
+        handles: list[_FakeElementHandle] = []
+        for spec in specs:
+            handles.append(
+                _FakeElementHandle(
+                    visible=bool(spec.get("visible", True)),
+                    disabled=bool(spec.get("disabled", False)),
+                    in_chrome=bool(spec.get("in_chrome", False)),
+                    in_main=bool(spec.get("in_main", False)),
+                    box=spec.get("box"),
+                    role=str(spec.get("role", "textbox")),
+                    name=str(spec.get("name", "")),
+                    on_fill=self._handle_fill,
+                    on_press=lambda _k: self._handle_submit(),
+                )
             )
+        return handles
 
     def _handle_fill(self, text: str) -> None:
         self.submitted_prompts.append(text)
@@ -207,9 +294,22 @@ class _FakePage:
 
     def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
         def _items() -> list[_FakeElementHandle]:
-            if role == "textbox":
-                if self._captcha_text or self._login_wall:
+            if role in {"textbox", "combobox"}:
+                if self._captcha_text or self._login_wall or self._hide_textboxes:
                     return []
+                if self._textboxes:
+                    out: list[_FakeElementHandle] = []
+                    for tb in self._textboxes:
+                        if tb._role and tb._role != role:
+                            continue
+                        if name is not None:
+                            if hasattr(name, "search"):
+                                if not name.search(tb._name):
+                                    continue
+                            elif tb._name != str(name):
+                                continue
+                        out.append(tb)
+                    return out
                 if self._use_ax_fallback:
                     if name == "AX Prompt Input":
                         return [
@@ -220,13 +320,15 @@ class _FakePage:
                             )
                         ]
                     return []
-                return [
-                    _FakeElementHandle(
-                        visible=True,
-                        on_fill=self._handle_fill,
-                        on_press=lambda _k: self._handle_submit(),
-                    )
-                ]
+                if role == "textbox":
+                    return [
+                        _FakeElementHandle(
+                            visible=True,
+                            on_fill=self._handle_fill,
+                            on_press=lambda _k: self._handle_submit(),
+                        )
+                    ]
+                return []
             if role == "button":
                 name_str = name.pattern if hasattr(name, "pattern") else str(name or "")
                 if "send" in name_str.lower():
@@ -234,7 +336,11 @@ class _FakePage:
                         return []
                     return [_FakeElementHandle(visible=True, on_click=self._handle_submit)]
                 if "stop" in name_str.lower():
-                    if self.submitted_prompts and self._poll_step <= self._stop_visible_polls:
+                    if (
+                        self.submitted_prompts
+                        and self._stop_visible_polls > 0
+                        and self._poll_step <= self._stop_visible_polls
+                    ):
                         return [_FakeElementHandle(visible=True)]
                     return []
             return []
@@ -252,10 +358,31 @@ class _FakePage:
             text = self._captcha_text or (
                 "Sign in to continue" if self._login_wall else self._body_text
             )
-            return _FakeLocator(lambda: [_FakeElementHandle(visible=True, text=text)])
+
+            async def _body_aria(**kwargs: Any) -> str:
+                if kwargs.get("mode") == "ai" and self._aria_snapshot_ai_yaml:
+                    return self._aria_snapshot_ai_yaml
+                return self._body_aria_snapshot_yaml or self._aria_snapshot_yaml
+
+            return _FakeLocator(
+                lambda: [_FakeElementHandle(visible=True, text=text)],
+                aria_snapshot_fn=_body_aria,
+            )
+        if selector == '[role="dialog"], [aria-modal="true"]':
+            return _FakeLocator(lambda: list(self._dialogs))
+        if "textarea" in selector and "combobox" in selector:
+            return _FakeLocator(lambda: list(self._structural_editables))
         if "turnstile" in selector and self._has_turnstile_iframe:
             return _FakeLocator(lambda: [_FakeElementHandle(visible=True)])
-        if "assistant" in selector or "model-response" in selector:
+        if selector in self._selector_counts:
+            return _FakeLocator(
+                lambda sel=selector: [
+                    _FakeElementHandle(visible=True, text=t) for t in self._selector_counts[sel]
+                ]
+            )
+        if not self._disable_site_selectors and (
+            "assistant" in selector or "model-response" in selector
+        ):
             return _FakeLocator(self._response_items)
         return _FakeLocator(lambda: [])
 
@@ -771,3 +898,517 @@ async def test_open_init_window_opens_and_reuses_setup_tabs_and_complete_init_cl
     assert driver.is_browser_open is True
 
     await driver.aclose()
+
+
+def _make_driver_env(
+    tmp_path: Path,
+    behaviors: dict[str, Any],
+    *,
+    default_provider: str = "gemini",
+    clock_start: float = 5000.0,
+    max_wait_seconds: float = 120.0,
+    block_diff_grace_seconds: float = 0.05,
+    llm_aria_resolver: Any = None,
+) -> tuple[WebLlmRegistry, WebLlmDriver, _MutableClock, list[_FakePlaywrightRuntime]]:
+    runtime_dir = tmp_path / "runtime"
+    reg = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
+    reg.update_settings(enabled=True, default_provider=default_provider)
+    reg.mark_complete_init()
+
+    fake_chrome = tmp_path / "google-chrome-stable"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_chrome, 0o755)
+    cm = ChromeManager(
+        repo_root=tmp_path,
+        runtime_dir=runtime_dir,
+        registry=reg,
+        system_chrome_paths=(fake_chrome,),
+        which_fn=lambda _name: None,
+    )
+    runtimes: list[_FakePlaywrightRuntime] = []
+
+    async def pw_factory() -> _FakePlaywrightRuntime:
+        rt = _FakePlaywrightRuntime(behaviors)
+        runtimes.append(rt)
+        return rt
+
+    clock = _MutableClock(clock_start)
+    driver = WebLlmDriver(
+        runtime_dir=runtime_dir,
+        registry=reg,
+        chrome_manager=cm,
+        playwright_factory=pw_factory,
+        clock=clock,
+        idle_check_interval_seconds=60.0,
+        poll_interval_seconds=0.01,
+        stability_seconds=0.02,
+        max_wait_seconds=max_wait_seconds,
+        block_diff_grace_seconds=block_diff_grace_seconds,
+        llm_aria_resolver=llm_aria_resolver,
+    )
+    return reg, driver, clock, runtimes
+
+
+async def _run_with_clock(coro: Any, clock: _MutableClock, *, steps: int = 40) -> Any:
+    async def _advance() -> None:
+        for _ in range(steps):
+            await asyncio.sleep(0.01)
+            clock.advance(0.05)
+
+    adv = asyncio.create_task(_advance())
+    try:
+        return await coro
+    finally:
+        await adv
+
+
+@pytest.mark.anyio
+async def test_logged_out_header_signin_does_not_false_positive_while_real_walls_fail(
+    tmp_path: Path,
+) -> None:
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "title": "Google Gemini",
+            "body_text": "Gemini\nSign in\nNew chat\nAsk Gemini\nGemini can make mistakes",
+            "textboxes": [{"role": "textbox", "name": "Ask Gemini", "in_main": True}],
+            "stream_chunks": ["Logged-out Gemini works!", "Logged-out Gemini works!"],
+        },
+        "https://chatgpt.com": {
+            "title": "ChatGPT",
+            "body_text": "ChatGPT\nLog in\nSign up\nAsk anything",
+            "textboxes": [{"role": "textbox", "name": "Ask ChatGPT", "in_main": True}],
+            "stream_chunks": ["Logged-out ChatGPT works!", "Logged-out ChatGPT works!"],
+        },
+    }
+    reg, driver, clock, _ = _make_driver_env(tmp_path, behaviors)
+
+    res_gem = await _run_with_clock(driver.query("Hello Gemini", preferred_site="gemini"), clock)
+    assert res_gem.site == "gemini"
+    assert res_gem.content == "Logged-out Gemini works!"
+    assert reg.get_effective_site_status("gemini")["status"] == "healthy"
+
+    res_gpt = await _run_with_clock(driver.query("Hello ChatGPT", preferred_site="chatgpt"), clock)
+    assert res_gpt.site == "chatgpt"
+    assert res_gpt.content == "Logged-out ChatGPT works!"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+
+    # Real login walls still trigger WebLlmNeedsHumanError:
+    # 1) No prompt box + "Sign in" / "Welcome back"
+    behaviors["https://gemini.google.com/app"] = {
+        "body_text": "Welcome back\nSign in",
+        "hide_textboxes": True,
+    }
+    # 2) Strong blocking wall text even if background textbox exists in DOM
+    behaviors["https://chatgpt.com"] = {
+        "body_text": "Sign in to continue\nCreate an account",
+        "textboxes": [{"role": "textbox", "name": "Ask anything"}],
+    }
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await driver.query("Should hit login walls")
+    assert reg.get_effective_site_status("gemini")["status"] == "needs_human_login"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "needs_human_login"
+
+    # 3) Login redirect URL triggers WebLlmNeedsHumanError even with textbox text
+    driver.resume_site("gemini")
+    behaviors["https://gemini.google.com/app"] = {
+        "redirect_url": "https://accounts.google.com/v3/signin/identifier",
+        "body_text": "Sign in",
+    }
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await driver.query("Redirect test", preferred_site="gemini")
+    assert reg.get_effective_site_status("gemini")["status"] == "needs_human_login"
+
+    # 4) Login modal dialog blocks composer
+    driver.resume_site("chatgpt")
+    behaviors["https://chatgpt.com"] = {
+        "body_text": "ChatGPT",
+        "dialogs": ["Welcome back. Log in or sign up"],
+        "textboxes": [{"role": "textbox", "name": "Ask anything"}],
+    }
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await driver.query("Modal test", preferred_site="chatgpt")
+    assert reg.get_effective_site_status("chatgpt")["status"] == "needs_human_login"
+
+    await driver.aclose()
+
+
+def test_parse_aria_snapshot_editables_prefers_main_and_ignores_chrome_landmarks() -> None:
+    snap = """
+- banner:
+  - textbox "Header Quick Search"
+- navigation:
+  - textbox "Search chats"
+- complementary:
+  - textbox "Sidebar Filter"
+- main:
+  - textbox "Disabled Box" [disabled]
+  - combobox "Ask Gemini"
+  - textbox "Secondary"
+"""
+    assert _parse_aria_snapshot_editables(snap) == [
+        ("combobox", "Ask Gemini"),
+        ("textbox", "Secondary"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_aria_snapshot_yaml_and_structural_bottom_most_prompt_fallbacks(
+    tmp_path: Path,
+) -> None:
+    # 1) page.accessibility does NOT exist; body.aria_snapshot() resolves main combobox
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "hide_textboxes": False,
+            "disable_page_aria_snapshot": True,
+            "body_aria_snapshot_yaml": (
+                '- navigation:\n  - textbox "Sidebar Search"\n'
+                '- main:\n  - combobox "AX Prompt Input"\n'
+            ),
+            "textboxes": [
+                {
+                    "role": "textbox",
+                    "name": "Sidebar Search",
+                    "in_chrome": True,
+                    "box": {"x": 10.0, "y": 20.0, "width": 200.0, "height": 32.0},
+                },
+                {
+                    "role": "combobox",
+                    "name": "AX Prompt Input",
+                    "in_main": True,
+                    "box": {"x": 100.0, "y": 600.0, "width": 500.0, "height": 48.0},
+                },
+            ],
+            "stream_chunks": [
+                "Resolved via body aria_snapshot!",
+                "Resolved via body aria_snapshot!",
+            ],
+        },
+        # 2) Localized/unlabeled page: Tier 1 + Tier 2A miss, Tier 2B picks bottom-most box
+        "https://chatgpt.com": {
+            "hide_textboxes": True,
+            "aria_snapshot_yaml": '- main:\n  - heading "Localized Chat"\n',
+            "structural_editables": [
+                {
+                    "role": "textbox",
+                    "name": "Nav Search",
+                    "in_chrome": True,
+                    "box": {"x": 10.0, "y": 15.0, "width": 250.0, "height": 36.0},
+                },
+                {
+                    "role": "textbox",
+                    "name": "Tiny Chip",
+                    "in_chrome": False,
+                    "box": {"x": 100.0, "y": 800.0, "width": 40.0, "height": 18.0},
+                },
+                {
+                    "role": "textbox",
+                    "name": "Top Filter",
+                    "in_chrome": False,
+                    "box": {"x": 100.0, "y": 120.0, "width": 300.0, "height": 36.0},
+                },
+                {
+                    "role": "textbox",
+                    "name": "Bottom Composer",
+                    "in_chrome": False,
+                    "box": {"x": 100.0, "y": 680.0, "width": 600.0, "height": 52.0},
+                },
+            ],
+            "stream_chunks": ["Picked bottom-most composer!", "Picked bottom-most composer!"],
+        },
+    }
+    _, driver, clock, runtimes = _make_driver_env(tmp_path, behaviors)
+
+    res_gem = await _run_with_clock(driver.query("Test aria YAML", preferred_site="gemini"), clock)
+    assert res_gem.content == "Resolved via body aria_snapshot!"
+    gem_page = runtimes[0].contexts[0].all_created_pages[1]
+    assert not hasattr(gem_page, "accessibility")
+
+    res_gpt = await _run_with_clock(
+        driver.query("Test structural fallback", preferred_site="chatgpt"), clock
+    )
+    assert res_gpt.content == "Picked bottom-most composer!"
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_ordered_single_level_selectors_and_main_block_diff_fallback(
+    tmp_path: Path,
+) -> None:
+    # Verify site selectors are tuples of single-level selectors (no comma-joined parent+child)
+    for site_id, selectors in _RESPONSE_SELECTORS_BY_SITE.items():
+        assert isinstance(selectors, tuple)
+        assert all("," not in sel for sel in selectors), f"{site_id} has comma selector"
+        assert all("conversation-turn" not in sel for sel in selectors)
+
+    # Verify _diff_main_blocks filters echoed prompt, "You said", and chrome blocks
+    diff_res = _diff_main_blocks(
+        ["Old question", "Old answer"],
+        [
+            "Old question",
+            "Old answer",
+            "You said\nExplain Linux namespaces",
+            "Copy\nGood response",
+            "Namespaces isolate kernel resources.\n\nCopy\nRegenerate",
+        ],
+        "Explain Linux namespaces",
+    )
+    assert diff_res == "Namespaces isolate kernel resources.\n\nCopy\nRegenerate"
+
+    # 1) Verify parent+child selectors do not double-count or pick child/user-turn nodes
+    # Simulate Gemini where BOTH `model-response` and `message-content` exist, with
+    # `model-response` holding the complete turn and `message-content` holding a partial child.
+    collision_behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "selector_responses": {
+                "model-response": ["Old turn"],
+                "message-content": ["Old child"],
+            },
+        }
+    }
+    _, col_driver, col_clock, col_runtimes = _make_driver_env(tmp_path, collision_behaviors)
+
+    orig_factory = col_driver._playwright_factory
+
+    class _CollisionPage(_FakePage):
+        def locator(self, selector: str) -> _FakeLocator:
+            if selector == "model-response":
+                items = ["Old turn"]
+                if self.submitted_prompts:
+                    items.append("Full parent model-response answer")
+                return _FakeLocator(lambda lst=items: [_FakeElementHandle(text=t) for t in lst])
+            if selector == "message-content":
+                items = ["Old child"]
+                if self.submitted_prompts:
+                    items.extend(["Partial child A", "Partial child B"])
+                return _FakeLocator(lambda lst=items: [_FakeElementHandle(text=t) for t in lst])
+            return super().locator(selector)
+
+    async def col_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _CollisionPage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    col_driver._playwright_factory = col_pw_factory
+    col_res = await _run_with_clock(
+        col_driver.query("Check parent child", preferred_site="gemini"), col_clock
+    )
+    assert col_res.content == "Full parent model-response answer"
+    await col_driver.aclose()
+
+    # 2) End-to-end redesigned site: ALL site selectors return 0 matches, grace window elapses,
+    # and <main> block-diff extracts the streaming answer while ignoring echoed prompt!
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "disable_site_selectors": True,
+            "main_pre_blocks": ["Previous user Q", "Previous assistant A"],
+            "stop_visible_polls": 1,
+            "main_stream_blocks": [
+                ["Previous user Q", "Previous assistant A", "Explain cgroups v2"],
+                [
+                    "Previous user Q",
+                    "Previous assistant A",
+                    "You said\nExplain cgroups v2",
+                    "Cgroups v2 provides a unified hierarchy...",
+                ],
+                [
+                    "Previous user Q",
+                    "Previous assistant A",
+                    "You said\nExplain cgroups v2",
+                    (
+                        "Cgroups v2 provides a unified hierarchy for resource control."
+                        "\n\nCopy\nGood response"
+                    ),
+                ],
+                [
+                    "Previous user Q",
+                    "Previous assistant A",
+                    "You said\nExplain cgroups v2",
+                    (
+                        "Cgroups v2 provides a unified hierarchy for resource control."
+                        "\n\nCopy\nGood response"
+                    ),
+                ],
+            ],
+        }
+    }
+    _, driver, clock, _ = _make_driver_env(
+        tmp_path,
+        behaviors,
+        block_diff_grace_seconds=0.1,
+    )
+    res = await _run_with_clock(
+        driver.query("Explain cgroups v2", preferred_site="gemini"), clock, steps=60
+    )
+    assert res.site == "gemini"
+    assert res.content == "Cgroups v2 provides a unified hierarchy for resource control."
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_tier3_local_llm_aria_resolver_triggers_only_without_captcha_or_login_wall(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    tier3_calls: list[tuple[str, int, str]] = []
+
+    async def fake_tier3_resolver(task: str, aria_ai: str, context: str) -> dict[str, Any] | None:
+        tier3_calls.append((task, len(aria_ai), context))
+        if task == "locate_prompt":
+            return {"role": "textbox", "name": "Hidden Redesigned Input"}
+        if task == "extract_response":
+            return {"response": "Recovered via Tier 3 AI ARIA!\nCopy"}
+        return None
+
+    oversized_aria = '- main:\n  - paragraph "' + ("X" * 7500) + '"\n'
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            # Force Tiers 1 & 2 to fail locating the prompt on first load,
+            # while Tier 3 returns name "Hidden Redesigned Input"
+            "hide_textboxes": True,
+            "aria_snapshot_yaml": '- main:\n  - paragraph "No textbox role in default tree"\n',
+            "aria_snapshot_ai_yaml": oversized_aria,
+            "disable_site_selectors": True,
+            "main_pre_blocks": [],
+            "main_stream_blocks": [],
+        }
+    }
+    reg, driver, clock, runtimes = _make_driver_env(
+        tmp_path,
+        behaviors,
+        max_wait_seconds=1.0,
+        block_diff_grace_seconds=0.05,
+        llm_aria_resolver=fake_tier3_resolver,
+    )
+
+    # Allow _FakePage.get_by_role to resolve "Hidden Redesigned Input" once Tier 3 names it
+    orig_pw_factory = driver._playwright_factory
+
+    class _Tier3FakePage(_FakePage):
+        def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
+            if role == "textbox" and name == "Hidden Redesigned Input":
+                return _FakeLocator(
+                    lambda: [
+                        _FakeElementHandle(
+                            visible=True,
+                            on_fill=self._handle_fill,
+                            on_press=lambda _k: self._handle_submit(),
+                        )
+                    ]
+                )
+            return super().get_by_role(role, name=name)
+
+    class _Tier3Runtime(_FakePlaywrightRuntime):
+        async def stop(self) -> None:
+            await super().stop()
+
+    async def tier3_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_pw_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+            orig_new_page = ctx.new_page
+
+            async def _new_page() -> _FakePage:
+                p = _Tier3FakePage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            _ = orig_new_page
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    driver._playwright_factory = tier3_pw_factory
+
+    with caplog.at_level(logging.WARNING, logger="assistant_agent.web_llm.driver"):
+        res = await _run_with_clock(
+            driver.query("Tier 3 rescue test", preferred_site="gemini"), clock, steps=80
+        )
+
+    assert res.content == "Recovered via Tier 3 AI ARIA!"
+    assert [c[0] for c in tier3_calls] == ["locate_prompt", "extract_response"]
+    assert all(c[1] <= 6000 for c in tier3_calls)
+    assert any("Tier 3 self-healing triggered" in rec.message for rec in caplog.records)
+    page = runtimes[0].contexts[0].all_created_pages[1]
+    assert any(
+        call.get("depth") == 6 and call.get("mode") == "ai" for call in page.aria_snapshot_calls
+    )
+
+    # CAPTCHA or login wall MUST NEVER invoke Tier 3
+    tier3_calls.clear()
+    behaviors["https://gemini.google.com/app"] = {
+        "captcha_text": "Verify you are human",
+        "has_turnstile_iframe": True,
+        "aria_snapshot_ai_yaml": oversized_aria,
+    }
+    behaviors["https://chatgpt.com"] = {
+        "body_text": "Log in\nWelcome back",
+        "hide_textboxes": True,
+        "aria_snapshot_ai_yaml": oversized_aria,
+    }
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await driver.query("Must not call Tier 3 on CAPTCHA or login wall")
+    assert tier3_calls == []
+    assert reg.get_effective_site_status("gemini")["status"] == "needs_human_login"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "needs_human_login"
+
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_create_fast_llm_aria_resolver_uses_fast_profile_and_strict_json() -> None:
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _FakeLlmClient:
+        async def chat_completion(
+            self,
+            profile: Any,
+            messages: list[dict[str, Any]],
+            *,
+            tools: Any = None,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            recorded_calls.append(
+                {
+                    "model": profile.model,
+                    "messages": messages,
+                    "tools": tools,
+                    "max_tokens": max_tokens,
+                }
+            )
+            return LLMResponse(
+                content='```json\n{"role": "combobox", "name": "Ask Gemini"}\n```',
+                reasoning_content=None,
+                tool_calls=(),
+                model="fast",
+                usage={},
+            )
+
+    cfg = DaemonConfig()
+    resolver = create_fast_llm_aria_resolver(_FakeLlmClient(), cfg.get_profile("fast"))
+    out = await resolver("locate_prompt", "- main:\n" + ("A" * 7000), "gemini")
+    assert out == {"role": "combobox", "name": "Ask Gemini"}
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0]["model"] == "fast"
+    assert recorded_calls[0]["max_tokens"] == 400
+    assert len(recorded_calls[0]["messages"][1]["content"]) < 6100

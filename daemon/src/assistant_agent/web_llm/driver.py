@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .chrome_manager import ChromeManager
 from .registry import WebLlmRegistry, WebLlmSiteId
@@ -29,6 +31,14 @@ _STOP_BUTTON_RE = re.compile(r"^stop(?:\s+(?:generating|response|streaming))?$",
 _TRAILING_CHROME_LINE_RE = re.compile(
     r"^(?:copy(?:\s+code)?|good\s+response|bad\s+response|regenerate|"
     r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud)$",
+    re.I,
+)
+_UI_CHROME_ONLY_LINE_RE = re.compile(
+    r"^(?:copy(?:\s+code)?|good\s+response|bad\s+response|regenerate|"
+    r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud|"
+    r"new\s+chat|sign\s+in|log\s+in|sign\s+up|ask\s+gemini|ask\s+chatgpt|"
+    r"ask\s+anything|stop(?:\s+(?:generating|response|streaming))?|"
+    r"(?:gemini|chatgpt)\s+can\s+make\s+mistakes.*|you\s+said|you)$",
     re.I,
 )
 
@@ -50,16 +60,100 @@ _LOGIN_URL_FRAGMENTS: tuple[str, ...] = (
     "challenges.cloudflare.com",
 )
 
+_STRONG_LOGIN_WALL_TEXT_RE = re.compile(
+    r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue|"
+    r"create\s+an?\s+account|log\s+in\s+or\s+sign\s+up)\b",
+    re.I,
+)
 _LOGIN_WALL_TEXT_RE = re.compile(
     r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue|log\s+in|sign\s+in|"
     r"create\s+an?\s+account|welcome\s+back)\b",
     re.I,
 )
 
-_RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, str] = {
-    "chatgpt": '[data-message-author-role="assistant"], article[data-testid^="conversation-turn-"]',
-    "gemini": "model-response, .model-response-text, [data-response-id], message-content",
+_RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, tuple[str, ...]] = {
+    "chatgpt": (
+        '[data-message-author-role="assistant"]',
+        'article[data-turn="assistant"]',
+    ),
+    "gemini": (
+        "model-response",
+        "message-content",
+        "[data-response-id]",
+    ),
 }
+
+_CHROME_ANCESTOR_JS = (
+    "el => Boolean(el.closest("
+    '\'nav, aside, header, [role="navigation"], [role="complementary"], [role="banner"]\''
+    "))"
+)
+_EXTRACT_MAIN_BLOCKS_JS = """() => {
+  const root = document.querySelector('main, [role="main"]') || document.body;
+  if (!root) return [];
+  const chromeSel = (
+    'nav, aside, header, form, '
+    + '[role="navigation"], [role="complementary"], [role="banner"]'
+  );
+  const composerSel = (
+    'textarea, [contenteditable="true"], [role="textbox"], [role="combobox"]'
+  );
+  const skipSel = composerSel + ', button, script, style, svg';
+  const isExcluded = (el) => {
+    if (!el || el.nodeType !== 1) return true;
+    if (el.closest(chromeSel)) return true;
+    if (el.matches(skipSel)) return true;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return true;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width <= 0 || rect.height <= 0;
+  };
+  const hasComposer = (el) => Boolean(el.querySelector(composerSel + ', form'));
+  function collect(node, depth) {
+    if (!node || isExcluded(node)) return [];
+    const text = (node.innerText || '').trim();
+    if (!text) return [];
+    if (hasComposer(node)) {
+      const out = [];
+      for (const child of node.children) {
+        out.push(...collect(child, depth + 1));
+      }
+      return out;
+    }
+    const visibleChildren = Array.from(node.children).filter(
+      (c) => !isExcluded(c) && (c.innerText || '').trim()
+    );
+    if (visibleChildren.length === 1 && depth < 10) {
+      return collect(visibleChildren[0], depth + 1);
+    }
+    if (depth <= 4 && visibleChildren.length >= 2) {
+      const blockTags = new Set(['DIV', 'SECTION', 'ARTICLE', 'LI']);
+      if (visibleChildren.every((c) => blockTags.has(c.tagName))) {
+        const out = [];
+        for (const child of visibleChildren) {
+          out.push(...collect(child, depth + 1));
+        }
+        if (out.length > 0) return out;
+      }
+    }
+    return [text];
+  }
+  return collect(root, 0);
+}"""
+
+_LANDMARK_ROLES: frozenset[str] = frozenset(
+    {"main", "navigation", "complementary", "banner", "contentinfo"}
+)
+_CHROME_LANDMARKS: frozenset[str] = frozenset(
+    {"navigation", "complementary", "banner", "contentinfo"}
+)
+_TIER3_ARIA_MAX_CHARS = 6000
+_DEFAULT_BLOCK_DIFF_GRACE_SECONDS = 3.0
+
+LlmAriaTask = Literal["locate_prompt", "extract_response"]
+LlmAriaResolver = Callable[[LlmAriaTask, str, str], Awaitable[dict[str, Any] | None]]
 
 
 class WebLlmDriverError(RuntimeError):
@@ -111,19 +205,223 @@ def clean_extracted_response(raw_text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _find_editable_in_ax_tree(node: Any) -> tuple[str, str] | None:
-    """DFS an accessibility snapshot dict for a textbox/combobox node."""
-    if not isinstance(node, dict):
+def _extract_quoted_name(rest: str) -> tuple[str, str]:
+    """Extract an optional leading quoted accessible name and trailing metadata."""
+    stripped = rest.lstrip()
+    if not stripped or stripped[0] not in {'"', "'"}:
+        return "", stripped
+    quote = stripped[0]
+    chars: list[str] = []
+    escaped = False
+    idx = 1
+    while idx < len(stripped):
+        ch = stripped[idx]
+        if escaped:
+            chars.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == quote:
+            return "".join(chars).strip(), stripped[idx + 1 :].strip()
+        else:
+            chars.append(ch)
+        idx += 1
+    return "", stripped
+
+
+def _parse_aria_snapshot_editables(snapshot_yaml: str) -> list[tuple[str, str]]:
+    """Parse Playwright YAML aria_snapshot text for editable (role, name) candidates."""
+    if not snapshot_yaml:
+        return []
+    stack: list[tuple[int, str]] = []
+    main_entries: list[tuple[str, str]] = []
+    other_entries: list[tuple[str, str]] = []
+
+    for raw_line in snapshot_yaml.splitlines():
+        if not raw_line.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if not stripped.startswith("- "):
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+
+        body = stripped[2:].strip()
+        match = re.match(r"^([a-zA-Z0-9_-]+)(.*)$", body)
+        if not match:
+            continue
+        role = match.group(1).lower()
+        rest = match.group(2).strip()
+
+        if role in _LANDMARK_ROLES:
+            stack.append((indent, role))
+            continue
+
+        if role in {"textbox", "combobox"}:
+            name, tail = _extract_quoted_name(rest)
+            if "[disabled]" in tail.lower():
+                continue
+            in_chrome = any(r in _CHROME_LANDMARKS for _, r in stack)
+            if in_chrome:
+                continue
+            in_main = any(r == "main" for _, r in stack)
+            if in_main:
+                main_entries.append((role, name))
+            else:
+                other_entries.append((role, name))
+
+    ordered = main_entries if main_entries else other_entries
+
+    def _priority(item: tuple[str, str]) -> tuple[int, int]:
+        _role, name = item
+        if name and _PROMPT_ROLE_NAME_RE.search(name):
+            return (0, 0)
+        if name:
+            return (1, 0)
+        return (2, 0)
+
+    return sorted(ordered, key=_priority)
+
+
+def _parse_strict_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Parse a JSON object from LLM text, tolerating optional markdown fences."""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
         return None
-    role = str(node.get("role") or "").strip().lower()
-    name = str(node.get("name") or "").strip()
-    if role in {"textbox", "combobox"}:
-        return role, name
-    for child in node.get("children") or ():
-        hit = _find_editable_in_ax_tree(child)
-        if hit is not None:
-            return hit
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except ValueError:
+            return None
     return None
+
+
+def create_fast_llm_aria_resolver(
+    llm_client: Any,
+    profile: Any,
+    *,
+    timeout_seconds: float = 10.0,
+) -> LlmAriaResolver:
+    """Build a bounded Tier 3 local-LLM aria_snapshot resolver using the fast profile."""
+
+    async def _resolve(
+        task: LlmAriaTask,
+        aria_snapshot_ai: str,
+        context: str,
+    ) -> dict[str, Any] | None:
+        bounded_aria = (aria_snapshot_ai or "")[:_TIER3_ARIA_MAX_CHARS]
+        if not bounded_aria.strip():
+            return None
+        bounded_ctx = (context or "")[:400]
+        if task == "locate_prompt":
+            system_msg = (
+                "You inspect a Playwright AI ARIA snapshot and locate the primary chat prompt "
+                "input box. Reply ONLY with a strict JSON object: "
+                '{"role": "textbox" | "combobox" | null, '
+                '"name": "<accessible name or empty string>" | null}.'
+            )
+            user_msg = f"Site: {bounded_ctx}\nARIA snapshot:\n{bounded_aria}"
+        else:
+            system_msg = (
+                "You inspect a Playwright AI ARIA snapshot and extract ONLY the latest assistant "
+                "reply to the user prompt, excluding chrome, buttons, and echoed user text. "
+                'Reply ONLY with a strict JSON object: {"response": "<text>" | null}.'
+            )
+            user_msg = f"User prompt: {bounded_ctx}\nARIA snapshot:\n{bounded_aria}"
+
+        try:
+            resp = await asyncio.wait_for(
+                llm_client.chat_completion(
+                    profile,
+                    [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    tools=None,
+                    max_tokens=400,
+                ),
+                timeout=timeout_seconds,
+            )
+        except Exception as exc:
+            logger.warning("web_llm Tier 3 local LLM aria resolver failed (%s): %s", task, exc)
+            return None
+        return _parse_strict_json_object(str(getattr(resp, "content", "") or ""))
+
+    return _resolve
+
+
+def _norm_block_text(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _is_ui_chrome_only_block(text: str) -> bool:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return True
+    return all(_UI_CHROME_ONLY_LINE_RE.fullmatch(line) for line in lines)
+
+
+def _strip_echoed_prompt(block_text: str, prompt: str) -> str:
+    """Exclude echoed user prompts or strip leading echoed prompt lines from a block."""
+    raw = (block_text or "").strip()
+    if not raw:
+        return ""
+    norm_cand = _norm_block_text(raw)
+    norm_prompt = _norm_block_text(prompt)
+    if not norm_prompt:
+        return raw
+    if norm_cand == norm_prompt:
+        return ""
+    without_speaker = re.sub(r"^(?:you\s+said|you)\s*:?\s*", "", norm_cand, flags=re.I).strip()
+    if without_speaker == norm_prompt:
+        return ""
+
+    # If a container wrapped both the echoed user turn and the reply on separate lines
+    lines = [line for line in raw.replace("\r\n", "\n").split("\n")]
+    if lines and re.fullmatch(r"(?:you\s+said|you)\s*:?", lines[0].strip(), flags=re.I):
+        lines = lines[1:]
+    joined = "\n".join(lines).strip()
+    clean_prompt = prompt.strip()
+    if clean_prompt and joined.startswith(clean_prompt):
+        remainder = joined[len(clean_prompt) :].lstrip(" \t\r\n:")
+        if remainder:
+            return remainder
+        return ""
+    return raw
+
+
+def _diff_main_blocks(
+    before_blocks: list[str],
+    current_blocks: list[str],
+    prompt: str,
+) -> str | None:
+    """Return the bottom-most new non-echo, non-chrome block added after prompt submit."""
+    baseline_counts = Counter(_norm_block_text(b) for b in before_blocks if _norm_block_text(b))
+    surviving: list[str] = []
+    for block in current_blocks:
+        norm = _norm_block_text(block)
+        if not norm:
+            continue
+        if baseline_counts.get(norm, 0) > 0:
+            baseline_counts[norm] -= 1
+            continue
+        stripped = _strip_echoed_prompt(block, prompt)
+        if not stripped or _is_ui_chrome_only_block(stripped):
+            continue
+        surviving.append(stripped)
+    return surviving[-1] if surviving else None
 
 
 async def _default_playwright_factory() -> Any:
@@ -189,6 +487,8 @@ class WebLlmDriver:
         poll_interval_seconds: float = 0.25,
         stability_seconds: float = 1.5,
         max_wait_seconds: float = 120.0,
+        block_diff_grace_seconds: float = _DEFAULT_BLOCK_DIFF_GRACE_SECONDS,
+        llm_aria_resolver: LlmAriaResolver | None = None,
     ) -> None:
         self.runtime_dir = runtime_dir.resolve(strict=False)
         self.registry = registry
@@ -199,6 +499,8 @@ class WebLlmDriver:
         self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self._stability_seconds = max(0.05, float(stability_seconds))
         self._max_wait_seconds = max(1.0, float(max_wait_seconds))
+        self._block_diff_grace_seconds = max(0.0, float(block_diff_grace_seconds))
+        self._llm_aria_resolver = llm_aria_resolver
 
         self._context_lock = asyncio.Lock()
         self._playwright: Any = None
@@ -527,6 +829,7 @@ class WebLlmDriver:
         page: Any,
         *,
         textbox_present: bool,
+        check_weak_login: bool = True,
     ) -> str | None:
         """Return a human-action reason string if CAPTCHA or login wall blocks the tab."""
         url = (await _safe_page_url(page)).lower()
@@ -553,46 +856,226 @@ class WebLlmDriver:
             if pat.search(combined):
                 return reason
 
-        if not textbox_present and _LOGIN_WALL_TEXT_RE.search(combined):
+        if _STRONG_LOGIN_WALL_TEXT_RE.search(combined):
+            return "Sign-in / login wall detected; please sign in inside the visible Chrome tab."
+
+        try:
+            dialogs = page.locator('[role="dialog"], [aria-modal="true"]')
+            d_count = int(await dialogs.count())
+            for idx in range(min(d_count, 5)):
+                dialog = dialogs.nth(idx)
+                if not await dialog.is_visible():
+                    continue
+                dialog_text = str(await dialog.inner_text() or "")
+                if _LOGIN_WALL_TEXT_RE.search(dialog_text):
+                    return (
+                        "Sign-in / login modal detected; please sign in inside the "
+                        "visible Chrome tab."
+                    )
+        except Exception:
+            pass
+
+        if check_weak_login and not textbox_present and _LOGIN_WALL_TEXT_RE.search(combined):
             return "Sign-in / login wall detected; please sign in inside the visible Chrome tab."
 
         return None
 
-    async def _locate_prompt_textbox(self, page: Any) -> Any | None:
-        """Locate the prompt textbox using semantic ARIA locators + AX-tree fallback."""
-        candidates = (
-            page.get_by_role("textbox", name=_PROMPT_ROLE_NAME_RE),
-            page.get_by_role("textbox"),
-            page.get_by_placeholder(_PROMPT_PLACEHOLDER_RE),
-            page.locator('[contenteditable="true"][role="textbox"], [contenteditable="true"]'),
-        )
-        for loc in candidates:
-            if await _locator_is_visible(loc):
-                return loc.first
+    @staticmethod
+    async def _is_in_chrome(item: Any) -> bool:
+        eval_fn = getattr(item, "evaluate", None)
+        if not callable(eval_fn):
+            return False
+        try:
+            return bool(await eval_fn(_CHROME_ANCESTOR_JS))
+        except Exception:
+            return False
 
-        # Accessibility-tree snapshot fallback when primary role locators miss
-        ax_obj = getattr(page, "accessibility", None)
-        snapshot_fn = getattr(ax_obj, "snapshot", None)
-        if callable(snapshot_fn):
+    async def _pick_visible_non_chrome(
+        self,
+        locator: Any,
+        *,
+        prefer_bottom: bool = False,
+        require_size: bool = False,
+    ) -> Any | None:
+        try:
+            count = int(await locator.count())
+        except Exception:
+            return None
+        if count <= 0:
+            return None
+
+        candidates: list[tuple[float, float, Any]] = []
+        for idx in range(min(count, 30)):
+            item = locator.nth(idx)
             try:
-                snapshot = await snapshot_fn()
+                if not await item.is_visible():
+                    continue
             except Exception:
-                snapshot = None
-            hit = _find_editable_in_ax_tree(snapshot)
-            if hit is not None:
-                role, name = hit
-                if name:
-                    by_role = page.get_by_role(role, name=name)
-                    if await _locator_is_visible(by_role):
-                        return by_role.first
-                    by_label = page.get_by_label(name)
-                    if await _locator_is_visible(by_label):
-                        return by_label.first
-                by_role_plain = page.get_by_role(role)
-                if await _locator_is_visible(by_role_plain):
-                    return by_role_plain.first
+                continue
+            if await self._is_in_chrome(item):
+                continue
+            is_disabled_fn = getattr(item, "is_disabled", None)
+            if callable(is_disabled_fn):
+                with contextlib.suppress(Exception):
+                    if await is_disabled_fn():
+                        continue
 
-        return None
+            bbox_fn = getattr(item, "bounding_box", None)
+            box: dict[str, Any] | None = None
+            if callable(bbox_fn):
+                with contextlib.suppress(Exception):
+                    box = await bbox_fn()
+
+            if box is not None:
+                width = float(box.get("width", 0.0) or 0.0)
+                height = float(box.get("height", 0.0) or 0.0)
+                if width < 80.0 or height < 20.0:
+                    continue
+                bottom = float(box.get("y", 0.0) or 0.0) + height
+                candidates.append((bottom, width * height, item))
+            elif require_size:
+                continue
+            else:
+                candidates.append((0.0, 0.0, item))
+
+            if not prefer_bottom:
+                return item
+
+        if not candidates:
+            return None
+        return max(candidates, key=lambda entry: (entry[0], entry[1]))[2]
+
+    @staticmethod
+    async def _capture_aria_snapshot(
+        page: Any,
+        *,
+        depth: int | None = None,
+        mode: str | None = None,
+    ) -> str:
+        kwargs: dict[str, Any] = {}
+        if depth is not None:
+            kwargs["depth"] = depth
+        if mode is not None:
+            kwargs["mode"] = mode
+
+        async def _call_aria(target: Any) -> str:
+            aria_fn = getattr(target, "aria_snapshot", None)
+            if not callable(aria_fn):
+                return ""
+            try:
+                if kwargs:
+                    return str(await aria_fn(**kwargs) or "")
+                return str(await aria_fn() or "")
+            except TypeError:
+                with contextlib.suppress(Exception):
+                    return str(await aria_fn() or "")
+                return ""
+            except Exception:
+                return ""
+
+        snap = await _call_aria(page)
+        if snap:
+            return snap
+        try:
+            return await _call_aria(page.locator("body"))
+        except Exception:
+            return ""
+
+    async def _resolve_role_name_locator(
+        self,
+        page: Any,
+        role: str,
+        name: str,
+    ) -> Any | None:
+        if name:
+            by_role = page.get_by_role(role, name=name)
+            hit = await self._pick_visible_non_chrome(by_role, prefer_bottom=True)
+            if hit is not None:
+                return hit
+            by_label = page.get_by_label(name)
+            hit = await self._pick_visible_non_chrome(by_label, prefer_bottom=True)
+            if hit is not None:
+                return hit
+        by_role_plain = page.get_by_role(role)
+        return await self._pick_visible_non_chrome(by_role_plain, prefer_bottom=True)
+
+    async def _locate_prompt_textbox(self, page: Any) -> Any | None:
+        """Locate the prompt textbox via Tier 1 main-biased ARIA, Tier 2A YAML, and Tier 2B rect."""
+        # Tier 1: Main-biased semantic ARIA locators (excluding nav/aside/header chrome)
+        try:
+            main_loc = page.locator("main")
+            if await main_loc.count() > 0 and callable(getattr(main_loc, "get_by_role", None)):
+                main_candidates = (
+                    (main_loc.get_by_role("textbox", name=_PROMPT_ROLE_NAME_RE), False),
+                    (main_loc.get_by_placeholder(_PROMPT_PLACEHOLDER_RE), False),
+                    (main_loc.get_by_role("textbox"), True),
+                    (
+                        main_loc.locator(
+                            '[contenteditable="true"][role="textbox"], [contenteditable="true"]'
+                        ),
+                        True,
+                    ),
+                )
+                for loc, prefer_bottom in main_candidates:
+                    hit = await self._pick_visible_non_chrome(loc, prefer_bottom=prefer_bottom)
+                    if hit is not None:
+                        return hit
+        except Exception:
+            pass
+
+        page_candidates = (
+            (page.get_by_role("textbox", name=_PROMPT_ROLE_NAME_RE), False),
+            (page.get_by_placeholder(_PROMPT_PLACEHOLDER_RE), False),
+            (page.get_by_role("textbox"), True),
+            (
+                page.locator('[contenteditable="true"][role="textbox"], [contenteditable="true"]'),
+                True,
+            ),
+        )
+        for loc, prefer_bottom in page_candidates:
+            hit = await self._pick_visible_non_chrome(loc, prefer_bottom=prefer_bottom)
+            if hit is not None:
+                return hit
+
+        # Tier 2A: Playwright aria_snapshot() YAML parser
+        snapshot_yaml = await self._capture_aria_snapshot(page)
+        for role, name in _parse_aria_snapshot_editables(snapshot_yaml):
+            hit = await self._resolve_role_name_locator(page, role, name)
+            if hit is not None:
+                return hit
+
+        # Tier 2B: Structural bottom-most editable box outside nav/aside/header
+        structural = page.locator(
+            'textarea, [contenteditable="true"], [role="textbox"], [role="combobox"]'
+        )
+        return await self._pick_visible_non_chrome(
+            structural,
+            prefer_bottom=True,
+            require_size=True,
+        )
+
+    async def _locate_prompt_textbox_tier3(
+        self,
+        page: Any,
+        site: WebLlmSiteId,
+    ) -> Any | None:
+        """Tier 3 self-healing prompt locator via bounded aria_snapshot(depth=6, mode='ai')."""
+        if self._llm_aria_resolver is None:
+            return None
+        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai"))[
+            :_TIER3_ARIA_MAX_CHARS
+        ]
+        if not snapshot_ai.strip():
+            return None
+        logger.warning("web_llm Tier 3 self-healing triggered for %s (locate_prompt)", site)
+        result = await self._llm_aria_resolver("locate_prompt", snapshot_ai, site)
+        if not isinstance(result, dict):
+            return None
+        role = str(result.get("role") or "").strip().lower()
+        name = str(result.get("name") or "").strip()
+        if role not in {"textbox", "combobox"}:
+            return None
+        return await self._resolve_role_name_locator(page, role, name)
 
     async def _submit_prompt(self, page: Any, textbox: Any, prompt: str) -> None:
         """Fill prompt into semantic textbox and submit via Send button or Enter."""
@@ -630,46 +1113,123 @@ class WebLlmDriver:
                     "() => { window.scrollTo(0, document.body ? document.body.scrollHeight : 0); }"
                 )
 
+    async def _capture_main_blocks(self, page: Any) -> list[str]:
+        eval_fn = getattr(page, "evaluate", None)
+        if callable(eval_fn):
+            with contextlib.suppress(Exception):
+                res = await eval_fn(_EXTRACT_MAIN_BLOCKS_JS)
+                if isinstance(res, list):
+                    return [str(item) for item in res if str(item or "").strip()]
+        return []
+
+    async def _extract_response_tier3(
+        self,
+        *,
+        page: Any,
+        site: WebLlmSiteId,
+        prompt: str,
+    ) -> str | None:
+        if self._llm_aria_resolver is None:
+            return None
+        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai"))[
+            :_TIER3_ARIA_MAX_CHARS
+        ]
+        if not snapshot_ai.strip():
+            return None
+        logger.warning("web_llm Tier 3 self-healing triggered for %s (extract_response)", site)
+        result = await self._llm_aria_resolver("extract_response", snapshot_ai, prompt[:400])
+        if not isinstance(result, dict):
+            return None
+        raw = result.get("response")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        cleaned = clean_extracted_response(raw)
+        return cleaned or None
+
     async def _wait_for_response(
         self,
         *,
         site: WebLlmSiteId,
         page: Any,
-        resp_locator: Any,
-        before_count: int,
+        before_counts: dict[str, int],
+        before_blocks: list[str],
+        prompt: str,
     ) -> str:
-        """Wait for a new assistant response to stream to completion without stale reads."""
+        """Wait for a new assistant response via ordered selectors, <main> diff, or Tier 3."""
         start = self._clock()
         last_sig: tuple[int, str] | None = None
         stable_since: float | None = None
+        active_selector: str | None = None
+        tier3_mid_attempted = False
+        selectors = _RESPONSE_SELECTORS_BY_SITE[site]
 
         while True:
             now = self._clock()
-            if now - start > self._max_wait_seconds:
+            elapsed = now - start
+            if elapsed > self._max_wait_seconds:
+                challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
+                if challenge is not None:
+                    raise WebLlmNeedsHumanError(site, challenge)
+                tier3_text = await self._extract_response_tier3(page=page, site=site, prompt=prompt)
+                if tier3_text:
+                    return tier3_text
                 raise WebLlmDriverError(
                     f"{site}: timed out waiting {self._max_wait_seconds:.0f}s for completion."
                 )
 
-            current_count = int(await resp_locator.count())
-            if current_count <= before_count:
-                challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
-                if challenge is not None:
-                    raise WebLlmNeedsHumanError(site, challenge)
-                await asyncio.sleep(self._poll_interval_seconds)
-                continue
-
-            newest = resp_locator.nth(current_count - 1)
-            await self._scroll_newest_response(page, newest)
-
             raw_text = ""
-            try:
-                raw_text = str(await newest.inner_text() or "")
-            except Exception:
-                with contextlib.suppress(Exception):
-                    raw_text = str(await newest.text_content() or "")
+            found_response = False
+
+            # Tier 1: Ordered single-level site selectors (never mixing parent+child nodes)
+            check_selectors = (active_selector,) if active_selector is not None else selectors
+            for sel in check_selectors:
+                loc = page.locator(sel)
+                cur = int(await loc.count())
+                if cur > before_counts.get(sel, 0):
+                    active_selector = sel
+                    newest = loc.nth(cur - 1)
+                    await self._scroll_newest_response(page, newest)
+                    try:
+                        raw_text = str(await newest.inner_text() or "")
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            raw_text = str(await newest.text_content() or "")
+                    found_response = True
+                    break
+
+            # Tier 2: Layout-agnostic <main> before/after block-diff fallback
+            if not found_response and elapsed >= self._block_diff_grace_seconds:
+                current_blocks = await self._capture_main_blocks(page)
+                diff_text = _diff_main_blocks(before_blocks, current_blocks, prompt)
+                if diff_text is not None:
+                    await self._scroll_newest_response(page, None)
+                    raw_text = diff_text
+                    found_response = True
 
             stop_btn = page.get_by_role("button", name=_STOP_BUTTON_RE)
             is_generating = await _locator_is_visible(stop_btn)
+
+            if not found_response:
+                challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
+                if challenge is not None:
+                    raise WebLlmNeedsHumanError(site, challenge)
+
+                tier3_mid_delay = min(12.0, self._max_wait_seconds * 0.5)
+                if (
+                    self._llm_aria_resolver is not None
+                    and not tier3_mid_attempted
+                    and not is_generating
+                    and elapsed >= max(self._block_diff_grace_seconds, tier3_mid_delay)
+                ):
+                    tier3_mid_attempted = True
+                    tier3_text = await self._extract_response_tier3(
+                        page=page, site=site, prompt=prompt
+                    )
+                    if tier3_text:
+                        return tier3_text
+
+                await asyncio.sleep(self._poll_interval_seconds)
+                continue
 
             digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
             sig = (len(raw_text), digest)
@@ -708,7 +1268,9 @@ class WebLlmDriver:
 
             textbox = await self._locate_prompt_textbox(page)
             challenge = await self._detect_captcha_or_login_wall(
-                page, textbox_present=textbox is not None
+                page,
+                textbox_present=textbox is not None,
+                check_weak_login=False,
             )
             if challenge is not None:
                 keep_tab_open = True
@@ -719,14 +1281,16 @@ class WebLlmDriver:
                 raise WebLlmNeedsHumanError(site, challenge)
 
             if textbox is None:
-                # Brief wait for hydrated SPA textbox before concluding unavailable
+                # Brief wait for hydrated SPA textbox before concluding unavailable or login-walled
                 for _ in range(10):
                     await asyncio.sleep(self._poll_interval_seconds)
                     textbox = await self._locate_prompt_textbox(page)
                     if textbox is not None:
                         break
                     challenge = await self._detect_captcha_or_login_wall(
-                        page, textbox_present=False
+                        page,
+                        textbox_present=False,
+                        check_weak_login=False,
                     )
                     if challenge is not None:
                         keep_tab_open = True
@@ -737,19 +1301,32 @@ class WebLlmDriver:
                         raise WebLlmNeedsHumanError(site, challenge)
 
             if textbox is None:
+                challenge = await self._detect_captcha_or_login_wall(page, textbox_present=False)
+                if challenge is not None:
+                    keep_tab_open = True
+                    self.registry.mark_site_needs_human_login(site, error=challenge)
+                    self._handoff_pages[site] = page
+                    with contextlib.suppress(Exception):
+                        await page.bring_to_front()
+                    raise WebLlmNeedsHumanError(site, challenge)
+                textbox = await self._locate_prompt_textbox_tier3(page, site)
+
+            if textbox is None:
                 raise WebLlmDriverError(f"{site}: prompt textbox not found on {target_url}")
 
-            resp_selector = _RESPONSE_SELECTORS_BY_SITE[site]
-            resp_locator = page.locator(resp_selector)
-            before_count = int(await resp_locator.count())
+            before_counts: dict[str, int] = {}
+            for sel in _RESPONSE_SELECTORS_BY_SITE[site]:
+                before_counts[sel] = int(await page.locator(sel).count())
+            before_blocks = await self._capture_main_blocks(page)
 
             await self._submit_prompt(page, textbox, prompt)
             try:
                 content = await self._wait_for_response(
                     site=site,
                     page=page,
-                    resp_locator=resp_locator,
-                    before_count=before_count,
+                    before_counts=before_counts,
+                    before_blocks=before_blocks,
+                    prompt=prompt,
                 )
             except WebLlmNeedsHumanError as exc:
                 keep_tab_open = True
