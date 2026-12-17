@@ -27,14 +27,17 @@ _SEND_BUTTON_RE = re.compile(
     r"^(?:send|submit)(?:\s+(?:message|prompt))?$|send\s+message|submit\s+prompt",
     re.I,
 )
-_STOP_BUTTON_RE = re.compile(r"^stop(?:\s+(?:generating|response|streaming))?$", re.I)
+_STOP_BUTTON_RE = re.compile(
+    r"^stop(?:\s+(?:generating|response|streaming|answering))?$",
+    re.I,
+)
 _LEADING_SPEAKER_LINE_RE = re.compile(
     r"^(?:gemini|chatgpt|assistant)\s+said\s*:?$",
     re.I,
 )
 _TRAILING_CHROME_LINE_RE = re.compile(
-    r"^(?:copy(?:\s+code)?|good\s+response|bad\s+response|regenerate|"
-    r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud)$",
+    r"^(?:copy(?:\s+(?:code|response))?|good\s+response|bad\s+response|regenerate|"
+    r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud|opens\s+in\s+a\s+new\s+window)$",
     re.I,
 )
 _DISCLAIMER_LINE_RE = re.compile(
@@ -57,16 +60,32 @@ _STRICT_MISTAKES_DISCLAIMER_RE = re.compile(
     re.I,
 )
 _UI_CHROME_ONLY_LINE_RE = re.compile(
-    r"^(?:copy(?:\s+code)?|good\s+response|bad\s+response|regenerate|"
+    r"^(?:copy(?:\s+(?:code|response))?|good\s+response|bad\s+response|regenerate|"
     r"listen|share|thumbs\s+up|thumbs\s+down|retry|read\s+aloud|"
-    r"new\s+chat|sign\s+in|log\s+in|sign\s+up|ask\s+gemini|ask\s+chatgpt|"
-    r"ask\s+anything|stop(?:\s+(?:generating|response|streaming))?|"
-    r"you\s+said|you)$",
+    r"new\s+chat|sign\s+in|log\s+in|sign\s+up|get\s+app|ask\s+gemini|ask\s+chatgpt|"
+    r"ask\s+anything|stop(?:\s+(?:generating|response|streaming|answering))?|"
+    r"opens\s+in\s+a\s+new\s+window|you\s+said|you)$",
+    re.I,
+)
+_PLACEHOLDER_RESPONSE_RE = re.compile(
+    r"^(?:"
+    r"gemini"
+    r"|chatgpt"
+    r"|thinking(?:\.{0,3}|…)?"
+    r"|just\s+a\s+second(?:\.{0,3}|…)?"
+    r"|show\s+thinking"
+    r"|hide\s+thinking"
+    r"|analyzing(?:\.{0,3}|…)?"
+    r"|searching(?:\.{0,3}|…)?"
+    r"|loading(?:\.{0,3}|…)?"
+    r")$",
     re.I,
 )
 _TRANSIENT_SITE_ERROR_MAX_CHARS = 280
 _TRANSIENT_SITE_ERROR_PHRASES: tuple[str, ...] = (
     "i'm having a hard time fulfilling your request",
+    "i encountered an error doing what you asked",
+    "i seem to be encountering an error",
     "something went wrong",
     "unable to process your request",
     "reached your limit",
@@ -109,15 +128,38 @@ _LOGIN_WALL_TEXT_RE = re.compile(
     re.I,
 )
 _DISMISSIBLE_NUDGE_RE = re.compile(
-    r"\b(?:stay\s+logged\s+out|continue\s+without\s+(?:logging|signing)\s+in)\b",
+    r"\b(?:stay\s+logged\s+out|continue\s+without\s+(?:logging|signing)\s+in|"
+    r"continue\s+as\s+guest|no,?\s+thanks|not\s+now|maybe\s+later|"
+    r"accept\s+all|reject\s+all)\b",
+    re.I,
+)
+_GUEST_NUDGE_BUTTON_RE = re.compile(
+    r"^(?:"
+    r"stay\s+logged\s+out"
+    r"|continue\s+without\s+(?:logging|signing)\s+in"
+    r"|continue\s+as\s+guest"
+    r"|no,?\s+thanks"
+    r"|not\s+now"
+    r"|maybe\s+later"
+    r"|accept\s+all"
+    r"|reject\s+all"
+    r"|dismiss"
+    r"|got\s+it"
+    r")[.!]*$",
+    re.I,
+)
+_UNSAFE_AUTH_BUTTON_RE = re.compile(
+    r"\b(?:sign\s+in|log\s+in|sign\s+up|create\s+(?:an?\s+)?account|verify|human|robot)\b",
     re.I,
 )
 
 _RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, tuple[str, ...]] = {
     "chatgpt": (
         '[data-message-author-role="assistant"]',
+        '[data-message-role="assistant"]',
         'article[data-turn="assistant"]',
         '[data-message-author-role="assistant"] .markdown',
+        "[data-assistant-markdown]",
     ),
     "gemini": (
         "model-response",
@@ -126,10 +168,11 @@ _RESPONSE_SELECTORS_BY_SITE: dict[WebLlmSiteId, tuple[str, ...]] = {
     ),
 }
 
+# Prompt discovery only excludes navigation/sidebar/header chrome — NEVER <form> or <footer>,
+# because ChatGPT's composer is wrapped in <form> (and in guest mode inside <footer>/<contentinfo>).
 _CHROME_ANCESTOR_JS = (
     "el => Boolean(el.closest("
-    '\'nav, aside, header, footer, [role="navigation"], [role="complementary"], '
-    '[role="banner"], [role="contentinfo"]\''
+    '\'nav, aside, header, [role="navigation"], [role="complementary"], [role="banner"]\''
     "))"
 )
 _DOM_TO_MARKDOWN_SERIALIZER_JS = """const serializeNodeToMarkdown = (root) => {
@@ -137,6 +180,8 @@ _DOM_TO_MARKDOWN_SERIALIZER_JS = """const serializeNodeToMarkdown = (root) => {
   const skipTags = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS',
     'BUTTON', 'TEXTAREA', 'INPUT', 'SELECT', 'NAV', 'FOOTER', 'HEADER',
+    'THINKING-OVERLAY', 'SOURCES-LIST', 'SOURCE-FOOTNOTE',
+    'MAT-PROGRESS-SPINNER', 'MAT-PROGRESS-BAR',
   ]);
   const skipClassRe = new RegExp(
     '\\\\b(?:' + [
@@ -144,7 +189,8 @@ _DOM_TO_MARKDOWN_SERIALIZER_JS = """const serializeNodeToMarkdown = (root) => {
       'katex-html', 'katex-mathml',
       'source-card', 'sources-carousel', 'sources-carousel-inline',
       'source-footnote', 'link-card', 'media-card', 'citation-container',
-      'response-container-footer', 'message-actions',
+      'response-container-footer', 'response-footer', 'response-container-header',
+      'thinking-overlay', 'model-thoughts', 'message-actions',
     ].join('|') + ')\\\\b',
     'i'
   );
@@ -183,16 +229,36 @@ _DOM_TO_MARKDOWN_SERIALIZER_JS = """const serializeNodeToMarkdown = (root) => {
   const isPreviewCard = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = el.tagName;
-    if (!['A', 'DIV', 'SECTION', 'ARTICLE', 'FIGURE'].includes(tag)) {
+    const previewTags = [
+      'A', 'DIV', 'SECTION', 'ARTICLE', 'FIGURE', 'SOURCE-CARD', 'SOURCES-CAROUSEL',
+    ];
+    if (!previewTags.includes(tag)) {
       return false;
     }
-    const txt = el.textContent || '';
+    const txt = (el.textContent || '').trim();
     const aria = el.getAttribute('aria-label') || '';
     if (!txt.includes('Opens in a new window') && !aria.includes('Opens in a new window')) {
       return false;
     }
-    if (tag === 'FIGURE') return true;
-    return Boolean(el.querySelector('img') || /\\bSource:\\s*\\S+/i.test(txt));
+    if (tag === 'FIGURE' || tag === 'SOURCE-CARD' || tag === 'SOURCES-CAROUSEL') return true;
+    if (
+      tag === 'A'
+      && (txt === 'Opens in a new window' || aria.includes('Opens in a new window'))
+    ) {
+      return true;
+    }
+    if (
+      ['DIV', 'SECTION', 'ARTICLE'].includes(tag)
+      && el.querySelector('p, pre, table, ul, ol, h1, h2, h3')
+    ) {
+      return false;
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    return Boolean(
+      el.querySelector('img, svg')
+      || /\\bSource:\\s*\\S+/i.test(txt)
+      || /card|source|preview|carousel/i.test(cls)
+    );
   };
 
   const extractTex = (el) => {
@@ -420,6 +486,7 @@ _EXTRACT_MAIN_BLOCKS_JS = (
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
       return true;
     }
+    if (style.display === 'contents') return false;
     const rect = el.getBoundingClientRect();
     return rect.width <= 0 || rect.height <= 0;
   };
@@ -443,11 +510,11 @@ _EXTRACT_MAIN_BLOCKS_JS = (
     const visibleChildren = Array.from(node.children).filter(
       (c) => !isExcluded(c) && (c.innerText || '').trim()
     );
-    if (visibleChildren.length === 1 && depth < 10) {
+    if (visibleChildren.length === 1 && depth < 12) {
       return collect(visibleChildren[0], depth + 1);
     }
-    if (depth <= 4 && visibleChildren.length >= 2) {
-      const blockTags = new Set(['DIV', 'SECTION', 'ARTICLE', 'LI']);
+    if (depth <= 10 && visibleChildren.length >= 2) {
+      const blockTags = new Set(['DIV', 'SECTION', 'ARTICLE', 'OL', 'UL', 'LI']);
       if (visibleChildren.every((c) => blockTags.has(c.tagName))) {
         const out = [];
         for (const child of visibleChildren) {
@@ -466,9 +533,7 @@ _EXTRACT_MAIN_BLOCKS_JS = (
 _LANDMARK_ROLES: frozenset[str] = frozenset(
     {"main", "navigation", "complementary", "banner", "contentinfo"}
 )
-_CHROME_LANDMARKS: frozenset[str] = frozenset(
-    {"navigation", "complementary", "banner", "contentinfo"}
-)
+_CHROME_LANDMARKS: frozenset[str] = frozenset({"navigation", "complementary", "banner"})
 _TIER3_ARIA_MAX_CHARS = 6000
 _DEFAULT_BLOCK_DIFF_GRACE_SECONDS = 3.0
 
@@ -551,6 +616,22 @@ def _is_disclaimer_line(line: str) -> bool:
     return True
 
 
+def _is_placeholder_response(text: str) -> bool:
+    """Return True if text is empty or only bare brand/thinking/loading placeholder text."""
+    lines = [
+        line.strip() for line in (text or "").replace("\r\n", "\n").splitlines() if line.strip()
+    ]
+    if not lines:
+        return True
+    return all(
+        _PLACEHOLDER_RESPONSE_RE.fullmatch(line)
+        or _LEADING_SPEAKER_LINE_RE.fullmatch(line)
+        or _UI_CHROME_ONLY_LINE_RE.fullmatch(line)
+        or _is_disclaimer_line(line)
+        for line in lines
+    )
+
+
 def _detect_transient_site_error(text: str) -> str | None:
     """Return an error reason if cleaned text is a short generic platform failure reply."""
     stripped = (text or "").strip()
@@ -570,7 +651,11 @@ def clean_extracted_response(raw_text: str) -> str:
     lines = raw_text.replace("\r\n", "\n").split("\n")
     while lines and not lines[0].strip():
         lines.pop(0)
-    while lines and _LEADING_SPEAKER_LINE_RE.fullmatch(lines[0].strip()):
+    while lines and (
+        _LEADING_SPEAKER_LINE_RE.fullmatch(lines[0].strip())
+        or _PLACEHOLDER_RESPONSE_RE.fullmatch(lines[0].strip())
+        or lines[0].strip().lower() == "opens in a new window"
+    ):
         lines.pop(0)
         while lines and not lines[0].strip():
             lines.pop(0)
@@ -610,13 +695,13 @@ def _extract_quoted_name(rest: str) -> tuple[str, str]:
     return "", stripped
 
 
-def _parse_aria_snapshot_editables(snapshot_yaml: str) -> list[tuple[str, str]]:
-    """Parse Playwright YAML aria_snapshot text for editable (role, name) candidates."""
+def _parse_aria_snapshot_candidates(snapshot_yaml: str) -> list[tuple[str, str, str]]:
+    """Parse Playwright YAML aria_snapshot text for editable (role, name, ref) candidates."""
     if not snapshot_yaml:
         return []
     stack: list[tuple[int, str]] = []
-    main_entries: list[tuple[str, str]] = []
-    other_entries: list[tuple[str, str]] = []
+    main_entries: list[tuple[str, str, str]] = []
+    other_entries: list[tuple[str, str, str]] = []
 
     for raw_line in snapshot_yaml.splitlines():
         if not raw_line.strip():
@@ -646,16 +731,18 @@ def _parse_aria_snapshot_editables(snapshot_yaml: str) -> list[tuple[str, str]]:
             in_chrome = any(r in _CHROME_LANDMARKS for _, r in stack)
             if in_chrome:
                 continue
+            ref_match = re.search(r"\[ref=([a-zA-Z0-9_-]+)\]", tail)
+            ref = ref_match.group(1) if ref_match else ""
             in_main = any(r == "main" for _, r in stack)
             if in_main:
-                main_entries.append((role, name))
+                main_entries.append((role, name, ref))
             else:
-                other_entries.append((role, name))
+                other_entries.append((role, name, ref))
 
     ordered = main_entries if main_entries else other_entries
 
-    def _priority(item: tuple[str, str]) -> tuple[int, int]:
-        _role, name = item
+    def _priority(item: tuple[str, str, str]) -> tuple[int, int]:
+        _role, name, _ref = item
         if name and _PROMPT_ROLE_NAME_RE.search(name):
             return (0, 0)
         if name:
@@ -663,6 +750,11 @@ def _parse_aria_snapshot_editables(snapshot_yaml: str) -> list[tuple[str, str]]:
         return (2, 0)
 
     return sorted(ordered, key=_priority)
+
+
+def _parse_aria_snapshot_editables(snapshot_yaml: str) -> list[tuple[str, str]]:
+    """Parse Playwright YAML aria_snapshot text for editable (role, name) candidates."""
+    return [(role, name) for role, name, _ref in _parse_aria_snapshot_candidates(snapshot_yaml)]
 
 
 def _parse_strict_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -711,7 +803,8 @@ def create_fast_llm_aria_resolver(
                 "You inspect a Playwright AI ARIA snapshot and locate the primary chat prompt "
                 "input box. Reply ONLY with a strict JSON object: "
                 '{"role": "textbox" | "combobox" | null, '
-                '"name": "<accessible name or empty string>" | null}.'
+                '"name": "<accessible name or empty string>" | null, '
+                '"ref": "<ref id like e12 if present>" | null}.'
             )
             user_msg = f"Site: {bounded_ctx}\nARIA snapshot:\n{bounded_aria}"
         else:
@@ -756,6 +849,7 @@ def _is_ui_disclaimer_or_chrome(text: str) -> bool:
         return True
     return all(
         _UI_CHROME_ONLY_LINE_RE.fullmatch(line)
+        or _PLACEHOLDER_RESPONSE_RE.fullmatch(line)
         or _LEADING_SPEAKER_LINE_RE.fullmatch(line)
         or _is_disclaimer_line(line)
         for line in lines
@@ -1347,6 +1441,119 @@ class WebLlmDriver:
                     loop.create_task(self._close_page_quietly(prev))
         return self.registry.resume_site(site)
 
+    async def _try_click_nudge_locator(self, locator: Any) -> bool:
+        """Click the first visible, enabled, non-auth guest-mode nudge button or link."""
+        try:
+            count = int(await locator.count())
+        except Exception:
+            return False
+        for idx in range(min(count, 5)):
+            item = locator.nth(idx)
+            try:
+                if not await item.is_visible():
+                    continue
+            except Exception:
+                continue
+            is_disabled_fn = getattr(item, "is_disabled", None)
+            if callable(is_disabled_fn):
+                with contextlib.suppress(Exception):
+                    if await is_disabled_fn():
+                        continue
+            label_parts: list[str] = []
+            inner_fn = getattr(item, "inner_text", None)
+            if callable(inner_fn):
+                with contextlib.suppress(Exception):
+                    txt = str(await inner_fn() or "").strip()
+                    if txt:
+                        label_parts.append(txt)
+            attr_fn = getattr(item, "get_attribute", None)
+            if callable(attr_fn):
+                with contextlib.suppress(Exception):
+                    aria = str(await attr_fn("aria-label") or "").strip()
+                    if aria:
+                        label_parts.append(aria)
+            combined_label = " ".join(label_parts).strip()
+            if combined_label and _UNSAFE_AUTH_BUTTON_RE.search(combined_label):
+                continue
+            if combined_label and not _GUEST_NUDGE_BUTTON_RE.fullmatch(combined_label):
+                continue
+            eval_fn = getattr(item, "evaluate", None)
+            if callable(eval_fn):
+                with contextlib.suppress(Exception):
+                    in_reply = await eval_fn(
+                        "el => Boolean(el.closest("
+                        '\'model-response, [data-message-role="assistant"], '
+                        '[data-message-author-role="assistant"]\''
+                        "))"
+                    )
+                    if in_reply:
+                        continue
+            try:
+                await item.click()
+                await asyncio.sleep(min(0.25, self._poll_interval_seconds * 2))
+                return True
+            except Exception:
+                continue
+        return False
+
+    async def _dismiss_guest_nudges(self, page: Any) -> bool:
+        """Auto-dismiss soft guest-mode nudges and cookie banners without touching auth/CAPTCHAs."""
+        url = (await _safe_page_url(page)).lower()
+        if any(frag in url for frag in _LOGIN_URL_FRAGMENTS):
+            return False
+
+        for selector in (
+            'iframe[src*="turnstile"]',
+            'iframe[src*="recaptcha"]',
+            ".cf-turnstile",
+            ".g-recaptcha",
+        ):
+            try:
+                if await page.locator(selector).count() > 0:
+                    return False
+            except Exception:
+                pass
+
+        title = await _safe_page_title(page)
+        body = await _safe_body_text(page)
+        combined = f"{title}\n{body}"
+        if any(pat.search(combined) for pat, _ in _HARD_CAPTCHA_BODY_PATTERNS):
+            return False
+
+        dismissed = False
+        try:
+            dialogs = page.locator('[role="dialog"], [aria-modal="true"], dialog')
+            d_count = int(await dialogs.count())
+            for idx in range(min(d_count, 5)):
+                dialog = dialogs.nth(idx)
+                if not await dialog.is_visible():
+                    continue
+                dialog_text = str(await dialog.inner_text() or "")
+                if any(pat.search(dialog_text) for pat, _ in _HARD_CAPTCHA_BODY_PATTERNS):
+                    continue
+                if callable(getattr(dialog, "get_by_role", None)):
+                    for role_name in ("button", "link"):
+                        if await self._try_click_nudge_locator(
+                            dialog.get_by_role(role_name, name=_GUEST_NUDGE_BUTTON_RE)
+                        ):
+                            dismissed = True
+                            break
+                if dismissed:
+                    break
+        except Exception:
+            pass
+
+        if not dismissed:
+            for role_name in ("button", "link"):
+                with contextlib.suppress(Exception):
+                    if await self._try_click_nudge_locator(
+                        page.get_by_role(role_name, name=_GUEST_NUDGE_BUTTON_RE)
+                    ):
+                        dismissed = True
+                        break
+
+        return dismissed
+
     async def _detect_captcha_or_login_wall(
         self,
         page: Any,
@@ -1493,12 +1700,15 @@ class WebLlmDriver:
         *,
         depth: int | None = None,
         mode: str | None = None,
+        boxes: bool = False,
     ) -> str:
         kwargs: dict[str, Any] = {}
         if depth is not None:
             kwargs["depth"] = depth
         if mode is not None:
             kwargs["mode"] = mode
+        if boxes:
+            kwargs["boxes"] = True
 
         async def _call_aria(target: Any) -> str:
             aria_fn = getattr(target, "aria_snapshot", None)
@@ -1509,6 +1719,12 @@ class WebLlmDriver:
                     return str(await aria_fn(**kwargs) or "")
                 return str(await aria_fn() or "")
             except TypeError:
+                if "boxes" in kwargs:
+                    fallback_kwargs = {k: v for k, v in kwargs.items() if k != "boxes"}
+                    with contextlib.suppress(Exception):
+                        if fallback_kwargs:
+                            return str(await aria_fn(**fallback_kwargs) or "")
+                        return str(await aria_fn() or "")
                 with contextlib.suppress(Exception):
                     return str(await aria_fn() or "")
                 return ""
@@ -1523,12 +1739,29 @@ class WebLlmDriver:
         except Exception:
             return ""
 
+    async def _resolve_ref_locator(self, page: Any, ref: str) -> Any | None:
+        clean_ref = (ref or "").strip()
+        if not clean_ref:
+            return None
+        get_by_ref_fn = getattr(page, "get_by_ref", None)
+        if not callable(get_by_ref_fn):
+            return None
+        try:
+            return await self._pick_visible_non_chrome(get_by_ref_fn(clean_ref), prefer_bottom=True)
+        except Exception:
+            return None
+
     async def _resolve_role_name_locator(
         self,
         page: Any,
         role: str,
         name: str,
+        ref: str = "",
     ) -> Any | None:
+        if ref:
+            by_ref = await self._resolve_ref_locator(page, ref)
+            if by_ref is not None:
+                return by_ref
         if name:
             by_role = page.get_by_role(role, name=name)
             hit = await self._pick_visible_non_chrome(by_role, prefer_bottom=True)
@@ -1579,10 +1812,10 @@ class WebLlmDriver:
             if hit is not None:
                 return hit
 
-        # Tier 2A: Playwright aria_snapshot() YAML parser
+        # Tier 2A: Playwright aria_snapshot() YAML parser (with optional ref targeting)
         snapshot_yaml = await self._capture_aria_snapshot(page)
-        for role, name in _parse_aria_snapshot_editables(snapshot_yaml):
-            hit = await self._resolve_role_name_locator(page, role, name)
+        for role, name, ref in _parse_aria_snapshot_candidates(snapshot_yaml):
+            hit = await self._resolve_role_name_locator(page, role, name, ref=ref)
             if hit is not None:
                 return hit
 
@@ -1604,7 +1837,7 @@ class WebLlmDriver:
         """Tier 3 self-healing prompt locator via bounded aria_snapshot(depth=6, mode='ai')."""
         if self._llm_aria_resolver is None:
             return None
-        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai"))[
+        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai", boxes=True))[
             :_TIER3_ARIA_MAX_CHARS
         ]
         if not snapshot_ai.strip():
@@ -1615,9 +1848,14 @@ class WebLlmDriver:
             return None
         role = str(result.get("role") or "").strip().lower()
         name = str(result.get("name") or "").strip()
+        ref = str(result.get("ref") or "").strip()
+        if ref:
+            by_ref = await self._resolve_ref_locator(page, ref)
+            if by_ref is not None:
+                return by_ref
         if role not in {"textbox", "combobox"}:
             return None
-        return await self._resolve_role_name_locator(page, role, name)
+        return await self._resolve_role_name_locator(page, role, name, ref=ref)
 
     async def _submit_prompt(self, page: Any, textbox: Any, prompt: str) -> None:
         """Insert prompt atomically into textbox/rich-editor and submit once via Send or Enter."""
@@ -1708,7 +1946,7 @@ class WebLlmDriver:
     ) -> str | None:
         if self._llm_aria_resolver is None:
             return None
-        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai"))[
+        snapshot_ai = (await self._capture_aria_snapshot(page, depth=6, mode="ai", boxes=True))[
             :_TIER3_ARIA_MAX_CHARS
         ]
         if not snapshot_ai.strip():
@@ -1721,7 +1959,9 @@ class WebLlmDriver:
         if not isinstance(raw, str) or not raw.strip():
             return None
         cleaned = clean_extracted_response(raw)
-        return cleaned or None
+        if not cleaned or _is_placeholder_response(cleaned):
+            return None
+        return cleaned
 
     async def _wait_for_response(
         self,
@@ -1744,11 +1984,16 @@ class WebLlmDriver:
             now = self._clock()
             elapsed = now - start
             if elapsed > self._max_wait_seconds:
+                await self._dismiss_guest_nudges(page)
                 challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
                 if challenge is not None:
                     raise WebLlmNeedsHumanError(site, challenge)
                 tier3_text = await self._extract_response_tier3(page=page, site=site, prompt=prompt)
-                if tier3_text and not _is_ui_disclaimer_or_chrome(tier3_text):
+                if (
+                    tier3_text
+                    and not _is_ui_disclaimer_or_chrome(tier3_text)
+                    and not _is_placeholder_response(tier3_text)
+                ):
                     return tier3_text
                 raise WebLlmDriverError(
                     f"{site}: timed out waiting {self._max_wait_seconds:.0f}s for completion."
@@ -1769,7 +2014,11 @@ class WebLlmDriver:
                     await self._scroll_newest_response(page, newest)
                     cand_raw = await _extract_element_response_text(newest)
                     cand_cleaned = clean_extracted_response(cand_raw)
-                    if cand_cleaned and not _is_ui_disclaimer_or_chrome(cand_cleaned):
+                    if (
+                        cand_cleaned
+                        and not _is_ui_disclaimer_or_chrome(cand_cleaned)
+                        and not _is_placeholder_response(cand_cleaned)
+                    ):
                         active_selector = sel
                         raw_text = cand_raw
                         cleaned_candidate = cand_cleaned
@@ -1783,7 +2032,11 @@ class WebLlmDriver:
                 diff_text = _diff_main_blocks(before_blocks, current_blocks, prompt)
                 if diff_text is not None:
                     diff_cleaned = clean_extracted_response(diff_text)
-                    if diff_cleaned and not _is_ui_disclaimer_or_chrome(diff_cleaned):
+                    if (
+                        diff_cleaned
+                        and not _is_ui_disclaimer_or_chrome(diff_cleaned)
+                        and not _is_placeholder_response(diff_cleaned)
+                    ):
                         await self._scroll_newest_response(page, None)
                         raw_text = diff_text
                         cleaned_candidate = diff_cleaned
@@ -1798,7 +2051,12 @@ class WebLlmDriver:
                 stable_since = None
                 challenge = await self._detect_captcha_or_login_wall(page, textbox_present=True)
                 if challenge is not None:
-                    raise WebLlmNeedsHumanError(site, challenge)
+                    if await self._dismiss_guest_nudges(page):
+                        challenge = await self._detect_captcha_or_login_wall(
+                            page, textbox_present=True
+                        )
+                    if challenge is not None:
+                        raise WebLlmNeedsHumanError(site, challenge)
 
                 tier3_mid_delay = min(12.0, self._max_wait_seconds * 0.5)
                 if (
@@ -1811,7 +2069,11 @@ class WebLlmDriver:
                     tier3_text = await self._extract_response_tier3(
                         page=page, site=site, prompt=prompt
                     )
-                    if tier3_text and not _is_ui_disclaimer_or_chrome(tier3_text):
+                    if (
+                        tier3_text
+                        and not _is_ui_disclaimer_or_chrome(tier3_text)
+                        and not _is_placeholder_response(tier3_text)
+                    ):
                         return tier3_text
 
                 await asyncio.sleep(self._poll_interval_seconds)
@@ -1877,6 +2139,7 @@ class WebLlmDriver:
                 grace_t0 = self._clock()
                 textbox: Any = None
                 for poll_idx in range(max_grace_polls + 1):
+                    await self._dismiss_guest_nudges(page)
                     textbox = await self._locate_prompt_textbox(page)
                     hard_challenge = await self._detect_captcha_or_login_wall(
                         page,
@@ -1899,6 +2162,8 @@ class WebLlmDriver:
                         break
                     await asyncio.sleep(self._poll_interval_seconds)
 
+                if await self._dismiss_guest_nudges(page) and textbox is None:
+                    textbox = await self._locate_prompt_textbox(page)
                 challenge = await self._detect_captcha_or_login_wall(
                     page,
                     textbox_present=textbox is not None,

@@ -24,13 +24,16 @@ from assistant_agent.web_llm import (
     clean_extracted_response,
 )
 from assistant_agent.web_llm.driver import (
+    _CHROME_ANCESTOR_JS,
     _EXTRACT_MAIN_BLOCKS_JS,
     _EXTRACT_RESPONSE_MARKDOWN_JS,
     _RESPONSE_SELECTORS_BY_SITE,
     _detect_transient_site_error,
     _diff_main_blocks,
     _extract_element_response_text,
+    _is_placeholder_response,
     _is_ui_disclaimer_or_chrome,
+    _parse_aria_snapshot_candidates,
     _parse_aria_snapshot_editables,
     create_fast_llm_aria_resolver,
 )
@@ -1742,6 +1745,18 @@ async def test_transient_site_error_triggers_failover_while_long_answer_passes(
     )
     assert len(long_normal) > 280
     assert _detect_transient_site_error(long_normal) is None
+    assert (
+        _detect_transient_site_error(
+            "I seem to be encountering an error. Can I try something else for you?"
+        )
+        is not None
+    )
+    assert (
+        _detect_transient_site_error(
+            "I encountered an error doing what you asked. Could you try again?"
+        )
+        is not None
+    )
 
     driver.resume_site("gemini")
     behaviors["https://gemini.google.com/app"] = {
@@ -2120,3 +2135,257 @@ async def test_katex_dom_to_markdown_extractor_and_contract(tmp_path: Path) -> N
     )
     assert res.content == extracted
     await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_chatgpt_form_and_footer_composer_and_guest_nudge_autodismiss(
+    tmp_path: Path,
+) -> None:
+    # 1) Prompt-finding chrome exclusion must NEVER exclude <form>, <footer>, [role="contentinfo"]
+    for forbidden in ("form", "footer", "contentinfo"):
+        assert forbidden not in _CHROME_ANCESTOR_JS
+    for required in ("nav", "aside", "header"):
+        assert required in _CHROME_ANCESTOR_JS
+
+    # Response selectors include ChatGPT guest-mode unauth-mweb selectors
+    assert '[data-message-role="assistant"]' in _RESPONSE_SELECTORS_BY_SITE["chatgpt"]
+    assert "[data-assistant-markdown]" in _RESPONSE_SELECTORS_BY_SITE["chatgpt"]
+    assert "display === 'contents'" in _EXTRACT_MAIN_BLOCKS_JS
+
+    # ARIA parser retains [role="contentinfo"] composer and extracts [ref=...]
+    contentinfo_snap = (
+        '- navigation:\n  - textbox "Search"\n'
+        '- contentinfo:\n  - textbox "Ask ChatGPT" [ref=e155] [box=431,344,618,24]\n'
+    )
+    assert _parse_aria_snapshot_candidates(contentinfo_snap) == [("textbox", "Ask ChatGPT", "e155")]
+    assert _parse_aria_snapshot_editables(contentinfo_snap) == [("textbox", "Ask ChatGPT")]
+
+    # 2) Logged-out ChatGPT with <form>/<footer> composer + soft "Stay logged out" modal
+    #    auto-dismisses the soft nudge and succeeds; a blocking login modal still fails.
+    behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "title": "ChatGPT: Chat, Work, Create & Code with AI",
+            "body_text": "Log in\nSign up for free\nGet responses tailored to you\nAsk ChatGPT",
+            "stream_chunks": [
+                "ChatGPT said:\n\n364\nCopy response",
+                "ChatGPT said:\n\n364\nCopy response",
+            ],
+        }
+    }
+    reg, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="chatgpt")
+    reg.update_settings(
+        providers={
+            "gemini": {"enabled": False},
+            "chatgpt": {"enabled": True},
+        }
+    )
+    orig_factory = driver._playwright_factory
+
+    nudge_clicks: list[str] = []
+    login_clicks: list[str] = []
+
+    class _GuestNudgePage(_FakePage):
+        def __init__(self, context: _FakeBrowserContext, site_behaviors: dict[str, Any]) -> None:
+            super().__init__(context, site_behaviors)
+            self._nudge_open = True
+            self._blocking_only = bool(site_behaviors.get(self.url, {}).get("blocking_only", False))
+
+        async def goto(self, url: str, **kwargs: Any) -> None:
+            await super().goto(url, **kwargs)
+            self._blocking_only = bool(self._behaviors.get(url, {}).get("blocking_only", False))
+            self._nudge_open = True
+            self._dialogs = [
+                _FakeElementHandle(
+                    visible=True,
+                    text=(
+                        "Welcome back. Log in or sign up"
+                        if self._blocking_only
+                        else "Log in or sign up\nStay logged out"
+                    ),
+                )
+            ]
+
+        def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
+            if role == "button":
+                pattern = name.pattern if hasattr(name, "pattern") else str(name or "")
+                if "stay" in pattern.lower():
+                    if not self._nudge_open:
+                        return _FakeLocator(lambda: [])
+                    if self._blocking_only:
+                        return _FakeLocator(
+                            lambda: [
+                                _FakeElementHandle(
+                                    visible=True,
+                                    name="Log in",
+                                    text="Log in",
+                                    on_click=lambda: login_clicks.append("Log in"),
+                                )
+                            ]
+                        )
+
+                    def _dismiss() -> None:
+                        nudge_clicks.append("Stay logged out")
+                        self._nudge_open = False
+                        self._dialogs = []
+
+                    return _FakeLocator(
+                        lambda: [
+                            _FakeElementHandle(
+                                visible=True,
+                                name="Stay logged out",
+                                text="Stay logged out",
+                                on_click=_dismiss,
+                            )
+                        ]
+                    )
+            return super().get_by_role(role, name=name)
+
+    async def nudge_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _GuestNudgePage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    driver._playwright_factory = nudge_pw_factory
+    res = await _run_with_clock(driver.query("What is 14 x 26 ?", preferred_site="chatgpt"), clock)
+    assert res.site == "chatgpt"
+    assert res.content == "364"
+    assert nudge_clicks == ["Stay logged out"]
+    assert login_clicks == []
+    assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+
+    # Real blocking modal without guest dismiss option is NOT clicked and fails with NeedsHuman
+    behaviors["https://chatgpt.com"] = {
+        "title": "ChatGPT",
+        "body_text": "ChatGPT\nLog in\nSign up",
+        "blocking_only": True,
+    }
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await driver.query("Blocked modal test", preferred_site="chatgpt")
+    assert login_clicks == []
+    assert reg.get_effective_site_status("chatgpt")["status"] == "needs_human_login"
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_gemini_placeholder_guard_and_tier3_ref_boxes(tmp_path: Path) -> None:
+    # 1) Bare brand/status placeholders never count as completed replies
+    for ph in ("Gemini", "ChatGPT", "Thinking", "Thinking...", "Just a second...", "Show thinking"):
+        assert _is_placeholder_response(ph) is True
+        assert _is_ui_disclaimer_or_chrome(ph) is True
+    assert _is_placeholder_response("KV caching stores past K and V tensors.") is False
+    assert (
+        clean_extracted_response("Gemini said\n\nOpens in a new window\n364\nCopy response")
+        == "364"
+    )
+
+    # 2) Gemini <model-response> emitting "Gemini" / "Thinking..." before streaming real answer
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "stop_visible_polls": 0,  # Even without stop button, placeholder must not settle!
+            "stream_chunks": [
+                "Gemini",
+                "Thinking...",
+                "Show thinking",
+                "Gemini said\n\nKV caching reuses $K_{1:t}$ for query $Q_t$.\nCopy",
+                "Gemini said\n\nKV caching reuses $K_{1:t}$ for query $Q_t$.\nCopy",
+            ],
+        }
+    }
+    reg, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="gemini")
+    res = await _run_with_clock(
+        driver.query("Explain KV caching", preferred_site="gemini"), clock, steps=60
+    )
+    assert res.site == "gemini"
+    assert res.content == "KV caching reuses $K_{1:t}$ for query $Q_t$."
+    assert reg.get_effective_site_status("gemini")["status"] == "healthy"
+    await driver.aclose()
+
+    # 3) Tier 3 uses boxes=True and page.get_by_ref(ref) when available
+    ref_calls: list[str] = []
+
+    async def ref_resolver(task: str, aria_ai: str, context: str) -> dict[str, Any] | None:
+        if task == "locate_prompt":
+            return {"role": "textbox", "name": "Ask ChatGPT", "ref": "e155"}
+        return None
+
+    ref_behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "hide_textboxes": True,
+            "aria_snapshot_yaml": '- main:\n  - paragraph "No textbox"\n',
+            "aria_snapshot_ai_yaml": (
+                "- contentinfo [ref=e135]:\n"
+                '  - textbox "Ask ChatGPT" [ref=e155] [box=431,344,618,24]\n'
+            ),
+            "stream_chunks": ["Resolved via get_by_ref!", "Resolved via get_by_ref!"],
+        }
+    }
+    _, ref_driver, ref_clock, ref_runtimes = _make_driver_env(
+        tmp_path / "ref",
+        ref_behaviors,
+        default_provider="chatgpt",
+        llm_aria_resolver=ref_resolver,
+    )
+    orig_ref_factory = ref_driver._playwright_factory
+
+    class _RefPage(_FakePage):
+        def get_by_ref(self, ref: str) -> _FakeLocator:
+            ref_calls.append(ref)
+            if ref == "e155":
+                return _FakeLocator(
+                    lambda: [
+                        _FakeElementHandle(
+                            visible=True,
+                            on_fill=self._handle_fill,
+                            on_press=lambda _k: self._handle_submit(),
+                        )
+                    ]
+                )
+            return _FakeLocator(lambda: [])
+
+    async def ref_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_ref_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _RefPage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    ref_driver._playwright_factory = ref_pw_factory
+    res_ref = await _run_with_clock(
+        ref_driver.query("Test ref locator", preferred_site="chatgpt"), ref_clock, steps=60
+    )
+    assert res_ref.content == "Resolved via get_by_ref!"
+    assert ref_calls == ["e155"]
+    ref_page = ref_runtimes[0].contexts[0].all_created_pages[1]
+    assert any(
+        c.get("depth") == 6 and c.get("mode") == "ai" and c.get("boxes") is True
+        for c in ref_page.aria_snapshot_calls
+    )
+    await ref_driver.aclose()
