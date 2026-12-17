@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
 from assistant_agent.mcp.custom_registry import CustomMcpDefaultTier
@@ -59,25 +59,38 @@ class ModelProfileSummary(BaseModel):
     source: Literal["discovered", "manual"] | None = None
 
 
+SessionMode = Literal["solo", "orchestrator"]
+
+
 class CreateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=200)
     model_profile: str | None = None
+    mode: SessionMode = "solo"
 
 
 class RenameSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    title: str = Field(min_length=1, max_length=120)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    mode: SessionMode | None = None
 
     @field_validator("title")
     @classmethod
-    def _strip_non_empty(cls, value: str) -> str:
+    def _strip_non_empty(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("title must not be empty or whitespace-only")
         return cleaned
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self) -> RenameSessionRequest:
+        if self.title is None and self.mode is None:
+            raise ValueError("At least one of 'title' or 'mode' must be provided")
+        return self
 
 
 class DeleteSessionResponse(BaseModel):
@@ -89,6 +102,7 @@ class SessionResponse(BaseModel):
     id: str
     title: str
     model_profile: str
+    mode: SessionMode = "solo"
     pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -105,6 +119,45 @@ class ToolTraceItem(BaseModel):
     status: str
 
 
+class SubagentRunResponse(BaseModel):
+    id: str
+    batch_id: str
+    session_id: str
+    slot_index: int
+    role: str
+    goal: str
+    connectors: list[str] = Field(default_factory=list)
+    model_profile: str = ""
+    provider_id: str | None = None
+    key_id: str | None = None
+    key_label: str | None = None
+    status: str
+    pending_approval_id: str | None = None
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    summary: str | None = None
+    error: str | None = None
+    duration_ms: int | None = None
+    created_at: str
+    updated_at: str
+
+
+class SubagentBatchResponse(BaseModel):
+    id: str
+    session_id: str
+    parent_turn_user_message_id: str | None = None
+    coordinator_tool_call_id: str
+    coordinator_model_profile: str
+    status: str
+    runs: list[SubagentRunResponse] = Field(default_factory=list)
+    created_at: str
+    updated_at: str
+
+
+class SessionSubagentsResponse(BaseModel):
+    session_id: str
+    batches: list[SubagentBatchResponse] = Field(default_factory=list)
+
+
 class MessageResponse(BaseModel):
     id: str
     session_id: str
@@ -114,6 +167,7 @@ class MessageResponse(BaseModel):
     tool_calls_json: str | None = None
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list)
+    subagent_batches: list[SubagentBatchResponse] = Field(default_factory=list)
     stopped: bool = False
     created_at: str
 
@@ -124,6 +178,7 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1)
     model_profile: str | None = None
     reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    mode: SessionMode | None = None
     attachments: list[str] = Field(default_factory=list, max_length=4)
     active_skills: list[str] = Field(default_factory=list, max_length=6)
     connectors: list[str] = Field(default_factory=list, max_length=8)
@@ -155,6 +210,10 @@ class ApprovalResponse(BaseModel):
     payload_preview: dict[str, Any] = Field(default_factory=dict)
     requires_send_pin: bool = False
     consumed_at: str | None = None
+    batch_id: str | None = None
+    subagent_id: str | None = None
+    subagent_role: str | None = None
+    subagent_model: str | None = None
 
 
 class ContextUsageResponse(BaseModel):
@@ -189,6 +248,7 @@ class SessionContextResponse(BaseModel):
 class SessionDetailResponse(SessionResponse):
     context_usage: ContextUsageResponse
     compactions: list[CompactionRecordResponse] = Field(default_factory=list)
+    subagent_batches: list[SubagentBatchResponse] = Field(default_factory=list)
 
 
 class CompactSessionRequest(BaseModel):
@@ -218,6 +278,7 @@ class ChatResponse(BaseModel):
     tool_events: list[ToolEventResponse]
     pending_approvals: list[ApprovalResponse]
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    subagent_batches: list[SubagentBatchResponse] = Field(default_factory=list)
     compaction: CompactSessionResponse | None = None
     connector_warnings: list[str] = Field(default_factory=list)
 
@@ -244,6 +305,7 @@ class SessionRunResponse(BaseModel):
     partial_content: str = ""
     partial_reasoning: str = ""
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    subagent_batches: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -271,6 +333,7 @@ class EditMessageRequest(BaseModel):
     connectors: list[str] = Field(default_factory=list, max_length=8)
     model_profile: str | None = None
     reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    mode: SessionMode | None = None
 
     @field_validator("content")
     @classmethod
@@ -286,15 +349,17 @@ class RegenerateMessageRequest(BaseModel):
 
     model_profile: str | None = None
     reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    mode: SessionMode | None = None
 
 
 class ResolveApprovalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["approved", "denied"]
+    decision: Literal["approved", "denied", "approve", "deny", "request_changes"]
     approved_by: str = Field(default="user", min_length=1, max_length=64)
     send_pin: str | None = Field(default=None, max_length=128)
     payload_sha256: str | None = Field(default=None, max_length=128)
+    feedback: str | None = Field(default=None, max_length=4000)
 
 
 class ExternalSendSecurityResponse(BaseModel):
@@ -336,6 +401,10 @@ class ResolveApprovalResponse(BaseModel):
     status: Literal["completed", "awaiting_approval"] = "completed"
     pending_approvals: list[ApprovalResponse] = Field(default_factory=list)
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    batch_id: str | None = None
+    batch_status: str | None = None
+    batch_remaining_approvals: int | None = None
+    subagent_batches: list[SubagentBatchResponse] = Field(default_factory=list)
 
 
 class AuditEventResponse(BaseModel):

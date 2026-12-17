@@ -62,6 +62,7 @@ class ManagedRun:
     partial_content: str = ""
     partial_reasoning: str = ""
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    subagent_batches: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
@@ -84,6 +85,7 @@ class ManagedRun:
             "partial_content": self.partial_content,
             "partial_reasoning": self.partial_reasoning,
             "tool_trace": list(self.tool_trace),
+            "subagent_batches": list(self.subagent_batches),
         }
         if include_events:
             data["events"] = list(self.events)
@@ -151,6 +153,59 @@ class ManagedRun:
                     break
             if not replaced:
                 self.tool_trace.append(finished_entry)
+        elif event_type == "subagent_batch_started":
+            batch_id = str(payload.get("batch_id") or "")
+            raw_tasks = payload.get("tasks")
+            runs_list = (
+                [dict(item) for item in raw_tasks if isinstance(item, dict)]
+                if isinstance(raw_tasks, list)
+                else []
+            )
+            self.subagent_batches.append(
+                {
+                    "batch_id": batch_id,
+                    "status": "running",
+                    "runs": runs_list,
+                }
+            )
+        elif event_type == "subagent_status":
+            batch_id = str(payload.get("batch_id") or "")
+            subagent_id = str(payload.get("subagent_id") or "")
+            for batch in self.subagent_batches:
+                if batch.get("batch_id") != batch_id:
+                    continue
+                runs = batch.setdefault("runs", [])
+                updated_run = {
+                    "subagent_id": subagent_id,
+                    "slot_index": payload.get("slot_index"),
+                    "role": payload.get("role"),
+                    "status": payload.get("status"),
+                    "model": payload.get("model"),
+                    "provider_id": payload.get("provider_id"),
+                    "key_id": payload.get("key_id"),
+                    "key_label": payload.get("key_label"),
+                    "pending_approval_id": payload.get("pending_approval_id"),
+                    "summary": payload.get("summary"),
+                    "error": payload.get("error"),
+                    "duration_ms": payload.get("duration_ms"),
+                }
+                replaced = False
+                for idx, existing in enumerate(runs):
+                    if subagent_id and existing.get("subagent_id") == subagent_id:
+                        merged = dict(existing)
+                        merged.update({k: v for k, v in updated_run.items() if v is not None})
+                        runs[idx] = merged
+                        replaced = True
+                        break
+                if not replaced:
+                    runs.append(updated_run)
+                break
+        elif event_type == "subagent_batch_completed":
+            batch_id = str(payload.get("batch_id") or "")
+            for batch in self.subagent_batches:
+                if batch.get("batch_id") == batch_id:
+                    batch["status"] = str(payload.get("status") or "completed")
+                    break
 
         for queue in list(self._subscribers):
             queue.put_nowait(event)

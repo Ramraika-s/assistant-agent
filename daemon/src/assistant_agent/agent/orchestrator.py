@@ -70,7 +70,7 @@ from assistant_agent.storage import (
     Database,
     MessageRecord,
 )
-from assistant_agent.storage.db import CompactionRecord
+from assistant_agent.storage.db import CompactionRecord, SubagentBatchRecord, SubagentRunRecord
 from assistant_agent.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -95,6 +95,7 @@ from .prompts import (
     DEFAULT_PROMPT_SECTIONS,
     compose_system_prompt,
     format_jit_micro_rules_block,
+    format_orchestrator_coordinator_directive,
     format_priority_connectors_block,
 )
 
@@ -417,6 +418,62 @@ CLOUD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+SUBAGENT_DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "subagent__delegate",
+        "description": (
+            "Delegate 1 to 8 independent subtasks to parallel bounded subagents (max_depth=1). "
+            "At most 4 run concurrently; specify exact connector namespaces for each task."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": {
+                                "type": "string",
+                                "description": "Short 2-5 word role title (e.g. 'Gmail Analyst').",
+                            },
+                            "goal": {
+                                "type": "string",
+                                "description": "Clear, self-contained goal and expected output.",
+                            },
+                            "context": {
+                                "type": "string",
+                                "description": "Optional relevant context for this subtask.",
+                            },
+                            "connectors": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "Optional connector/toolset namespaces to pre-load "
+                                    "(e.g. ['google'], ['github'], ['browser'], ['dev_ops'])."
+                                ),
+                            },
+                            "require_vision": {
+                                "type": "boolean",
+                                "description": "True if subtask needs a vision-capable model.",
+                            },
+                            "prefer_cloud": {
+                                "type": "boolean",
+                                "description": "Prefer cloud workers when healthy (default true).",
+                            },
+                        },
+                        "required": ["role", "goal"],
+                    },
+                },
+            },
+            "required": ["tasks"],
+        },
+    },
+}
+
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
@@ -446,6 +503,7 @@ class TurnResult:
     tool_trace: tuple[dict[str, Any], ...] = ()
     compaction: CompactionOutcome | None = None
     connector_warnings: tuple[str, ...] = ()
+    subagent_batches: tuple[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +518,10 @@ class ApprovalResolutionResult:
     status: Literal["completed", "awaiting_approval"] = "completed"
     pending_approvals: tuple[ApprovalRecord, ...] = ()
     tool_trace: tuple[dict[str, Any], ...] = ()
+    batch_id: str | None = None
+    batch_status: str | None = None
+    batch_remaining_approvals: int | None = None
+    subagent_batches: tuple[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]], ...] = ()
 
 
 def _truncate_summary(text: str, limit: int = 1000) -> str:
@@ -1063,6 +1125,9 @@ class AgentOrchestrator:
         self._summarizing_sessions: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.max_steps = max_steps
+        from .subagents import SubagentExecutor
+
+        self.subagent_executor = SubagentExecutor(self)
 
     def _google_credentials_dir(self) -> Path:
         raw = Path(self.config.google_credentials_dir)
@@ -1218,6 +1283,7 @@ class AgentOrchestrator:
     def _compose_system_prompt(
         self,
         *,
+        mode: str = "solo",
         priority_connectors_block: str = "",
         tool_catalog_block: str = "",
         jit_micro_rules_block: str = "",
@@ -1236,6 +1302,7 @@ class AgentOrchestrator:
             skills_block = self.skill_registry.format_skills_index_block()
         except Exception as exc:  # pragma: no cover - defensive fallback
             logger.warning("Failed to load skills index: %s", exc)
+        coordinator_directive_block = format_orchestrator_coordinator_directive(mode)
         return compose_system_prompt(
             sections,
             user_display_name=display_name,
@@ -1244,6 +1311,7 @@ class AgentOrchestrator:
             priority_connectors_block=priority_connectors_block,
             tool_catalog_block=tool_catalog_block,
             jit_micro_rules_block=jit_micro_rules_block,
+            coordinator_directive_block=coordinator_directive_block,
         )
 
     def _build_active_skills_context(
@@ -1379,6 +1447,7 @@ class AgentOrchestrator:
         self,
         session_id: str,
         *,
+        mode: str = "solo",
         turn_memory_context: str = "",
         turn_skills_context: str = "",
         turn_workspace_context: str = "",
@@ -1388,6 +1457,7 @@ class AgentOrchestrator:
         jit_micro_rules_block: str = "",
     ) -> list[dict[str, Any]]:
         system_prompt = self._compose_system_prompt(
+            mode=mode,
             priority_connectors_block=priority_connectors_block,
             tool_catalog_block=tool_catalog_block,
             jit_micro_rules_block=jit_micro_rules_block,
@@ -1630,6 +1700,8 @@ class AgentOrchestrator:
 
     def _discover_catalog_tools(
         self,
+        *,
+        allow_subagent_delegate: bool = False,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, list[tuple[str, str, dict[str, Any]]]]]:
         """Collect policy-allowed OpenAI tool schemas grouped by canonical name and namespace."""
         allowed_names = self.policy.registered_tool_names()
@@ -1658,6 +1730,8 @@ class AgentOrchestrator:
             *DATA_TOOL_SCHEMAS,
             *CLOUD_TOOL_SCHEMAS,
         ]
+        if allow_subagent_delegate:
+            builtin_schemas.append(SUBAGENT_DELEGATE_TOOL_SCHEMA)
         existing_wires = {(item.get("function") or {}).get("name") for item in filtered}
         for schema in builtin_schemas:
             wire = (schema.get("function") or {}).get("name")
@@ -1666,6 +1740,8 @@ class AgentOrchestrator:
             try:
                 canonical = wire_to_canonical_name(wire)
             except ValueError:
+                continue
+            if not allow_subagent_delegate and canonical == "subagent.delegate":
                 continue
             if canonical in allowed_names:
                 filtered.append(schema)
@@ -1680,6 +1756,8 @@ class AgentOrchestrator:
             try:
                 canonical = wire_to_canonical_name(wire)
             except ValueError:
+                continue
+            if not allow_subagent_delegate and canonical.startswith("subagent."):
                 continue
             if canonical not in allowed_names:
                 continue
@@ -1722,7 +1800,7 @@ class AgentOrchestrator:
         """Format compact server + tool-name catalog (zero parameter schemas)."""
         lines: list[str] = []
         for ns, entries in by_namespace.items():
-            if ns in {"tools", "memory", "skills"} or not entries:
+            if ns in {"tools", "memory", "skills", "subagent"} or not entries:
                 continue
             if ns in active_namespaces:
                 lines.append(f"- {ns} ({len(entries)}, loaded)")
@@ -1744,7 +1822,7 @@ class AgentOrchestrator:
         by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
     ) -> str:
         """Activate 1..3 toolset namespaces for the remainder of the current turn."""
-        available = [ns for ns in by_namespace if ns != "tools"]
+        available = [ns for ns in by_namespace if ns not in {"tools", "subagent"}]
         discoverable = [ns for ns in available if ns not in {"memory", "skills"}]
 
         raw_servers = arguments.get("servers")
@@ -1766,7 +1844,7 @@ class AgentOrchestrator:
             if token in seen_req:
                 continue
             seen_req.add(token)
-            if token in by_namespace and token != "tools":
+            if token in by_namespace and token not in {"tools", "subagent"}:
                 normalized_servers.append(token)
             else:
                 unknown_servers.append(raw.strip())
@@ -2288,6 +2366,7 @@ class AgentOrchestrator:
         *,
         model_profile: str | None = None,
         reasoning_effort: ThinkingLevel | None = None,
+        mode: Literal["solo", "orchestrator"] | None = None,
         attachments: list[str] | None = None,
         active_skills: list[str] | None = None,
         connectors: list[str] | None = None,
@@ -2296,6 +2375,15 @@ class AgentOrchestrator:
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
         session = self._get_session(session_id)
+        effective_mode: Literal["solo", "orchestrator"] = (
+            mode
+            if mode in {"solo", "orchestrator"}
+            else (
+                session.mode  # type: ignore[assignment]
+                if getattr(session, "mode", "solo") in {"solo", "orchestrator"}
+                else "solo"
+            )
+        )
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
         user_default_effort = user_profile.get("default_reasoning_effort")
@@ -2387,27 +2475,31 @@ class AgentOrchestrator:
                 },
             )
 
+        parent_turn_user_message_id: str | None = None
         if not skip_user_message_append:
-            self.db.add_message(
+            user_msg = self.db.add_message(
                 session_id,
                 "user",
                 user_content,
                 attachments=clean_attachments or None,
             )
-        elif not clean_attachments:
+            parent_turn_user_message_id = user_msg.id
+        else:
             existing_msgs = self.db.get_messages(session_id)
             for m in reversed(existing_msgs):
-                if m.role == "user" and m.attachments_json:
-                    try:
-                        parsed_atts = json.loads(m.attachments_json)
-                        if isinstance(parsed_atts, list):
-                            clean_attachments = [
-                                str(a).strip()
-                                for a in parsed_atts
-                                if isinstance(a, str) and a.strip()
-                            ][:4]
-                    except ValueError:
-                        pass
+                if m.role == "user":
+                    parent_turn_user_message_id = m.id
+                    if not clean_attachments and m.attachments_json:
+                        try:
+                            parsed_atts = json.loads(m.attachments_json)
+                            if isinstance(parsed_atts, list):
+                                clean_attachments = [
+                                    str(a).strip()
+                                    for a in parsed_atts
+                                    if isinstance(a, str) and a.strip()
+                                ][:4]
+                        except ValueError:
+                            pass
                     break
         await _emit(
             on_event,
@@ -2416,6 +2508,7 @@ class AgentOrchestrator:
                 "session_id": session_id,
                 "model_profile": profile_name,
                 "reasoning_effort": resolved_effort,
+                "mode": effective_mode,
             },
         )
 
@@ -2485,6 +2578,8 @@ class AgentOrchestrator:
                     )
 
         active_namespaces: set[str] = set(BASE_TOOL_NAMESPACES)
+        if effective_mode == "orchestrator" and profile.supports_tools:
+            active_namespaces.add("subagent")
         if clean_attachments:
             active_namespaces.add("vision")
         for ns in preloaded_connector_namespaces:
@@ -2518,6 +2613,8 @@ class AgentOrchestrator:
         try:
             return await self._run_turn_loop(
                 session_id=session_id,
+                mode=effective_mode,
+                parent_turn_user_message_id=parent_turn_user_message_id,
                 profile=profile,
                 profile_name=profile_name,
                 resolved_effort=resolved_effort,
@@ -2557,10 +2654,15 @@ class AgentOrchestrator:
         session_id: str,
         *,
         extra_tool_name: str | None = None,
+        include_subagent: bool = False,
     ) -> set[str]:
         """Reconstruct active_namespaces for the current user turn before approval resume."""
         active: set[str] = set(BASE_TOOL_NAMESPACES)
-        _, catalog_by_namespace = self._discover_catalog_tools()
+        if include_subagent:
+            active.add("subagent")
+        _, catalog_by_namespace = self._discover_catalog_tools(
+            allow_subagent_delegate=include_subagent
+        )
 
         msgs = self.db.get_messages(session_id)
         last_user_idx = 0
@@ -2664,6 +2766,9 @@ class AgentOrchestrator:
         self,
         *,
         session_id: str,
+        mode: str = "solo",
+        parent_turn_user_message_id: str | None = None,
+        turn_batches: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] | None = None,
         profile: ModelProfile,
         profile_name: str,
         resolved_effort: str | None,
@@ -2687,10 +2792,16 @@ class AgentOrchestrator:
         on_event: EventCallback | None,
         ephemeral_step0_user_message: str | None = None,
     ) -> TurnResult:
+        batches_acc: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] = (
+            list(turn_batches) if turn_batches is not None else []
+        )
+        allow_subagent = mode == "orchestrator"
         xml_recovery_count = 0
         ephemeral_nudge: str | None = None
         for _step in range(self.max_steps):
-            catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools()
+            catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools(
+                allow_subagent_delegate=allow_subagent
+            )
             if profile.supports_tools:
                 tools_schema = self._filter_tools_for_namespaces(
                     catalog_by_namespace, active_namespaces
@@ -2706,6 +2817,7 @@ class AgentOrchestrator:
 
             messages = self._build_openai_messages(
                 session_id,
+                mode=mode,
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
                 turn_workspace_context=turn_workspace_context,
@@ -2831,6 +2943,7 @@ class AgentOrchestrator:
                     pending_approvals=tuple(pending_approvals),
                     tool_trace=tuple(tool_trace),
                     connector_warnings=tuple(connector_warnings),
+                    subagent_batches=tuple(batches_acc),
                 )
 
             self.db.add_message(
@@ -3096,21 +3209,84 @@ class AgentOrchestrator:
                     )
                     t0 = time.perf_counter()
                     try:
-                        if canonical_name == "tools.activate":
+                        if canonical_name == "subagent.delegate":
+                            if not allow_subagent:
+                                raise ValueError(
+                                    "subagent.delegate is only available when session "
+                                    "mode is 'orchestrator'."
+                                )
+                            batch_outcome = await self.subagent_executor.run_batch(
+                                session_id=session_id,
+                                coordinator_tool_call_id=tc.id,
+                                coordinator_model_profile=profile_name,
+                                parent_turn_user_message_id=parent_turn_user_message_id,
+                                raw_tasks=args.get("tasks"),
+                                on_event=on_event,
+                            )
+                            batches_acc.append((batch_outcome.batch, batch_outcome.runs))
+                            tool_output = batch_outcome.combined_output_json
+                            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                            summary = _truncate_summary(tool_output)
+                            if batch_outcome.status == "awaiting_approval":
+                                self.db.update_audit_result(
+                                    audit.id,
+                                    result_summary=summary,
+                                    duration_ms=elapsed_ms,
+                                )
+                                self._append_tool_message(
+                                    session_id,
+                                    tool_call_id=tc.id,
+                                    wire_name=tc.name,
+                                    content=tool_output,
+                                )
+                                responded_call_ids.add(tc.id)
+                                pending_approvals.extend(batch_outcome.pending_approvals)
+                                event = ToolEvent(
+                                    audit_id=audit.id,
+                                    tool_name=canonical_name,
+                                    policy_tier=tier_label,
+                                    decision=evaluation.decision.value,
+                                    approval_status="auto_allowed",
+                                    result_summary=summary,
+                                    duration_ms=elapsed_ms,
+                                )
+                                trace_entry = {
+                                    "call_id": tc.id,
+                                    "tool_name": canonical_name,
+                                    "arguments": safe_args,
+                                    "output": summary,
+                                    "tier": tier_label,
+                                    "decision": evaluation.decision.value,
+                                    "duration_ms": elapsed_ms,
+                                    "status": "awaiting_approval",
+                                }
+                                tool_events.append(event)
+                                tool_trace.append(trace_entry)
+                                await _emit(
+                                    on_event,
+                                    "tool_call_finished",
+                                    {"session_id": session_id, **trace_entry},
+                                )
+                                await _emit(on_event, "tool_event", asdict(event))
+                                continue
+                        elif canonical_name == "tools.activate":
                             raw_output = self._execute_tools_activate(
                                 args,
                                 active_namespaces=active_namespaces,
                                 by_namespace=catalog_by_namespace,
                             )
+                            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+                            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                            summary = _truncate_summary(tool_output)
                         else:
                             raw_output = await self._execute_tool(
                                 canonical_name,
                                 args,
                                 session_id=session_id,
                             )
-                        tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
-                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                        summary = _truncate_summary(tool_output)
+                            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+                            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                            summary = _truncate_summary(tool_output)
                         self.db.update_audit_result(
                             audit.id,
                             result_summary=summary,
@@ -3485,6 +3661,7 @@ class AgentOrchestrator:
                     pending_approvals=(),
                     tool_trace=tuple(tool_trace),
                     connector_warnings=tuple(connector_warnings),
+                    subagent_batches=tuple(batches_acc),
                 )
 
             if pending_approvals:
@@ -3496,6 +3673,7 @@ class AgentOrchestrator:
                     pending_approvals=tuple(pending_approvals),
                     tool_trace=tuple(tool_trace),
                     connector_warnings=tuple(connector_warnings),
+                    subagent_batches=tuple(batches_acc),
                 )
 
         combined_reasoning = "\n\n".join(accumulated_reasoning) or None
@@ -3525,6 +3703,7 @@ class AgentOrchestrator:
             pending_approvals=(),
             tool_trace=tuple(tool_trace),
             connector_warnings=tuple(connector_warnings),
+            subagent_batches=tuple(batches_acc),
         )
 
     def _get_approval_record(self, approval_id: str) -> ApprovalRecord:
@@ -3665,14 +3844,25 @@ class AgentOrchestrator:
     async def resolve_approval(
         self,
         approval_id: str,
-        decision: Literal["approved", "denied"],
+        decision: Literal["approved", "denied", "approve", "deny", "request_changes"],
         *,
         approved_by: str = "user",
         send_pin: str | None = None,
         expected_payload_sha256: str | None = None,
+        feedback: str | None = None,
         on_event: EventCallback | None = None,
     ) -> ApprovalResolutionResult:
         """Resolve a pending approval and execute with dry_run=False if approved."""
+        norm_decision: Literal["approved", "denied", "request_changes"]
+        if decision in {"approved", "approve"}:
+            norm_decision = "approved"
+        elif decision in {"denied", "deny"}:
+            norm_decision = "denied"
+        elif decision == "request_changes":
+            norm_decision = "request_changes"
+        else:
+            raise ValueError(f"Unsupported approval decision: {decision!r}")
+
         existing = self._get_approval_record(approval_id)
         # Layer 2: Single-Use Replay Guard
         if existing.consumed_at is not None:
@@ -3684,7 +3874,18 @@ class AgentOrchestrator:
                 f"Approval {approval_id!r} is already {existing.status.value!r}; cannot be resolved"
             )
 
-        if decision == "denied":
+        if existing.subagent_id is not None and existing.batch_id is not None:
+            return await self._resolve_subagent_approval(
+                existing=existing,
+                decision=norm_decision,
+                approved_by=approved_by,
+                send_pin=send_pin,
+                expected_payload_sha256=expected_payload_sha256,
+                feedback=feedback,
+                on_event=on_event,
+            )
+
+        if norm_decision == "denied":
             resolved = self.db.resolve_approval(
                 approval_id,
                 ApprovalStatus.DENIED,
@@ -3706,6 +3907,101 @@ class AgentOrchestrator:
                 },
             )
             return ApprovalResolutionResult(approval=resolved, assistant_message=None)
+
+        if norm_decision == "request_changes":
+            clean_fb = (feedback or "").strip() or "Please revise the proposed action."
+            resolved = self.db.resolve_approval(
+                approval_id,
+                ApprovalStatus.DENIED,
+                resolved_by=f"{approved_by}:request_changes",
+            )
+            self.db.update_audit_result(
+                existing.audit_id,
+                error_text=f"Changes requested by {approved_by}: {clean_fb}",
+            )
+            await _emit(
+                on_event,
+                "approval_resolved",
+                {
+                    "approval_id": resolved.id,
+                    "status": resolved.status.value,
+                    "decision": "request_changes",
+                    "feedback": clean_fb,
+                    "tool_name": resolved.tool_name,
+                },
+            )
+            assistant_msg: MessageRecord | None = None
+            resume_status: Literal["completed", "awaiting_approval"] = "completed"
+            resume_pending: tuple[ApprovalRecord, ...] = ()
+            resume_trace: tuple[dict[str, Any], ...] = ()
+            if resolved.session_id is not None:
+                try:
+                    wire_name = canonical_to_wire_name(resolved.tool_name)
+                except ValueError:
+                    wire_name = resolved.tool_name
+                self._append_tool_message(
+                    resolved.session_id,
+                    tool_call_id=f"approval_{resolved.id}",
+                    wire_name=wire_name,
+                    content=json.dumps(
+                        {
+                            "ok": False,
+                            "changes_requested": True,
+                            "feedback": clean_fb,
+                        }
+                    ),
+                )
+                session = self._get_session(resolved.session_id)
+                user_profile = self.db.get_user_profile()
+                profile, resolved_effort = self.resolve_model_profile(
+                    session.model_profile,
+                    user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+                )
+                active_namespaces = self._reconstruct_turn_active_namespaces(
+                    resolved.session_id,
+                    extra_tool_name=resolved.tool_name,
+                    include_subagent=(getattr(session, "mode", "solo") == "orchestrator"),
+                )
+                turn_res = await self._run_turn_loop(
+                    session_id=resolved.session_id,
+                    mode=getattr(session, "mode", "solo"),
+                    profile=profile,
+                    profile_name=session.model_profile,
+                    resolved_effort=resolved_effort,
+                    user_profile=user_profile,
+                    clean_attachments=[],
+                    multimodal_uris=[],
+                    active_namespaces=active_namespaces,
+                    turn_memory_context="",
+                    turn_skills_context="",
+                    turn_workspace_context="",
+                    turn_connectors_context="",
+                    priority_connectors_block="",
+                    connector_warnings=[],
+                    tool_events=[],
+                    tool_trace=[],
+                    pending_approvals=[],
+                    accumulated_reasoning=[],
+                    sanity_retries_by_tool={},
+                    active_batch_calls=[],
+                    responded_call_ids=set(),
+                    on_event=on_event,
+                    ephemeral_step0_user_message=(
+                        f"The user requested changes to `{resolved.tool_name}`: {clean_fb}. "
+                        "Revise your proposed action accordingly."
+                    ),
+                )
+                assistant_msg = turn_res.assistant_message
+                resume_status = turn_res.status
+                resume_pending = turn_res.pending_approvals
+                resume_trace = turn_res.tool_trace
+            return ApprovalResolutionResult(
+                approval=resolved,
+                assistant_message=assistant_msg,
+                status=resume_status,
+                pending_approvals=resume_pending,
+                tool_trace=resume_trace,
+            )
 
         args = json.loads(existing.arguments_json)
         is_tier3 = bool(
@@ -3862,3 +4158,272 @@ class AgentOrchestrator:
             pending_approvals=resume_pending,
             tool_trace=resume_trace,
         )
+
+    async def _resolve_subagent_approval(
+        self,
+        *,
+        existing: ApprovalRecord,
+        decision: Literal["approved", "denied", "request_changes"],
+        approved_by: str,
+        send_pin: str | None,
+        expected_payload_sha256: str | None,
+        feedback: str | None,
+        on_event: EventCallback | None,
+    ) -> ApprovalResolutionResult:
+        """Surgical partial resolution for one subagent's pending approval inside a batch."""
+        from .subagents import build_batch_combined_output
+
+        assert existing.batch_id is not None
+        assert existing.subagent_id is not None
+        batch_id = existing.batch_id
+
+        async with self.subagent_executor.get_batch_lock(batch_id):
+            result_summary: str | None = None
+            error_text: str | None = None
+            elapsed_ms: int | None = None
+
+            if decision == "denied":
+                resolved = self.db.resolve_approval(
+                    existing.id,
+                    ApprovalStatus.DENIED,
+                    resolved_by=approved_by,
+                )
+                self.db.update_audit_result(
+                    existing.audit_id,
+                    error_text=f"Denied by {approved_by}.",
+                )
+                await _emit(
+                    on_event,
+                    "approval_resolved",
+                    {
+                        "approval_id": resolved.id,
+                        "status": resolved.status.value,
+                        "tool_name": resolved.tool_name,
+                        "batch_id": batch_id,
+                        "subagent_id": existing.subagent_id,
+                    },
+                )
+                await self.subagent_executor.finalize_after_denial(
+                    approval=resolved,
+                    approved_by=approved_by,
+                    on_event=on_event,
+                )
+            elif decision == "request_changes":
+                clean_fb = (feedback or "").strip() or "Please revise the proposed action."
+                resolved = self.db.resolve_approval(
+                    existing.id,
+                    ApprovalStatus.DENIED,
+                    resolved_by=f"{approved_by}:request_changes",
+                )
+                self.db.update_audit_result(
+                    existing.audit_id,
+                    error_text=f"Changes requested by {approved_by}: {clean_fb}",
+                )
+                await _emit(
+                    on_event,
+                    "approval_resolved",
+                    {
+                        "approval_id": resolved.id,
+                        "status": resolved.status.value,
+                        "decision": "request_changes",
+                        "feedback": clean_fb,
+                        "tool_name": resolved.tool_name,
+                        "batch_id": batch_id,
+                        "subagent_id": existing.subagent_id,
+                    },
+                )
+                await self.subagent_executor.resume_with_changes(
+                    approval=resolved,
+                    feedback=clean_fb,
+                    on_event=on_event,
+                )
+            else:
+                args = json.loads(existing.arguments_json)
+                is_tier3 = bool(
+                    existing.requires_send_pin
+                    or existing.policy_tier == PolicyTier.TIER_3_EXTERNAL_SEND_WRITE.value
+                )
+                if is_tier3:
+                    self._verify_tier3_approval_guards(
+                        existing,
+                        args,
+                        send_pin=send_pin,
+                        expected_payload_sha256=expected_payload_sha256,
+                    )
+                evaluation = self._evaluate_policy(existing.tool_name, args)
+                if evaluation.decision is PolicyDecision.DENY:
+                    if is_tier3 and evaluation.tier is PolicyTier.TIER_3_EXTERNAL_SEND_WRITE:
+                        raise ExternalSendDisabledError(evaluation.reason)
+                    self.db.resolve_approval(
+                        existing.id,
+                        ApprovalStatus.DENIED,
+                        resolved_by="policy",
+                    )
+                    self.db.update_audit_result(existing.audit_id, error_text=evaluation.reason)
+                    raise ValueError(f"Policy denied approved execution: {evaluation.reason}")
+
+                _, _, account_guard_err, guard_provider = self._precheck_external_write_account(
+                    existing.tool_name, args
+                )
+                if account_guard_err is not None:
+                    self.db.resolve_approval(
+                        existing.id,
+                        ApprovalStatus.DENIED,
+                        resolved_by="policy",
+                    )
+                    self.db.update_audit_result(existing.audit_id, error_text=account_guard_err)
+                    raise ValueError(
+                        f"{guard_provider or 'External'} account guard denied approved "
+                        f"execution: {account_guard_err}"
+                    )
+
+                if not self.db.mark_approval_consumed(existing.id):
+                    raise ApprovalAlreadyConsumedError(
+                        f"Approval {existing.id!r} has already been consumed; replay rejected."
+                    )
+
+                extra_secrets = self.memory_manager._extra_secrets()
+                exec_args = (
+                    {**args, "dry_run": False} if evaluation.tool_supports_dry_run else dict(args)
+                )
+                t0 = time.perf_counter()
+                try:
+                    raw_output = await self._execute_tool(existing.tool_name, exec_args)
+                    tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    result_summary = _truncate_summary(tool_output)
+                except Exception as exc:
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    error_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                    tool_output = json.dumps({"ok": False, "error": error_text})
+
+                resolved = self.db.resolve_approval(
+                    existing.id,
+                    ApprovalStatus.APPROVED,
+                    resolved_by=approved_by,
+                )
+                self.db.update_audit_result(
+                    existing.audit_id,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                )
+                await _emit(
+                    on_event,
+                    "approval_resolved",
+                    {
+                        "approval_id": resolved.id,
+                        "status": resolved.status.value,
+                        "tool_name": resolved.tool_name,
+                        "result_summary": result_summary,
+                        "error_text": error_text,
+                        "duration_ms": elapsed_ms,
+                        "batch_id": batch_id,
+                        "subagent_id": existing.subagent_id,
+                    },
+                )
+                await self.subagent_executor.resume_after_approval(
+                    approval=resolved,
+                    tool_output=tool_output,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    on_event=on_event,
+                )
+
+            # Batch Barrier Check
+            pending_for_batch = self.db.list_pending_approvals_for_batch(batch_id)
+            runs = self.db.list_subagent_runs(batch_id)
+            remaining = len(pending_for_batch)
+            if remaining > 0 or any(
+                r.status in {"awaiting_approval", "running", "queued"} for r in runs
+            ):
+                batch = self.db.update_subagent_batch_status(batch_id, "awaiting_approval")
+                return ApprovalResolutionResult(
+                    approval=resolved,
+                    assistant_message=None,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    status="awaiting_approval",
+                    pending_approvals=tuple(pending_for_batch),
+                    batch_id=batch.id,
+                    batch_status=batch.status,
+                    batch_remaining_approvals=remaining,
+                    subagent_batches=((batch, tuple(runs)),),
+                )
+
+            batch = self.db.update_subagent_batch_status(batch_id, "completed")
+            await _emit(
+                on_event,
+                "subagent_batch_completed",
+                {
+                    "session_id": batch.session_id,
+                    "batch_id": batch.id,
+                    "status": "completed",
+                },
+            )
+            extra_secrets = self.memory_manager._extra_secrets()
+            combined_json = build_batch_combined_output(batch, runs, extra_secrets=extra_secrets)
+            self.db.update_tool_message_content_by_call_id(
+                batch.session_id,
+                batch.coordinator_tool_call_id,
+                combined_json,
+            )
+
+            session = self._get_session(batch.session_id)
+            user_profile = self.db.get_user_profile()
+            coord_profile_name = batch.coordinator_model_profile or session.model_profile
+            profile, resolved_effort = self.resolve_model_profile(
+                coord_profile_name,
+                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+            )
+            active_namespaces = self._reconstruct_turn_active_namespaces(
+                batch.session_id,
+                include_subagent=True,
+            )
+            turn_res = await self._run_turn_loop(
+                session_id=batch.session_id,
+                mode="orchestrator",
+                parent_turn_user_message_id=batch.parent_turn_user_message_id,
+                turn_batches=[(batch, tuple(runs))],
+                profile=profile,
+                profile_name=coord_profile_name,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                clean_attachments=[],
+                multimodal_uris=[],
+                active_namespaces=active_namespaces,
+                turn_memory_context="",
+                turn_skills_context="",
+                turn_workspace_context="",
+                turn_connectors_context="",
+                priority_connectors_block="",
+                connector_warnings=[],
+                tool_events=[],
+                tool_trace=[],
+                pending_approvals=[],
+                accumulated_reasoning=[],
+                sanity_retries_by_tool={},
+                active_batch_calls=[],
+                responded_call_ids=set(),
+                on_event=on_event,
+                ephemeral_step0_user_message=(
+                    "All delegated subagent tasks in the batch have now completed. "
+                    "Synthesize their outcomes into a clear, concise final response."
+                ),
+            )
+            return ApprovalResolutionResult(
+                approval=resolved,
+                assistant_message=turn_res.assistant_message,
+                result_summary=result_summary,
+                error_text=error_text,
+                duration_ms=elapsed_ms,
+                status=turn_res.status,
+                pending_approvals=turn_res.pending_approvals,
+                tool_trace=turn_res.tool_trace,
+                batch_id=batch.id,
+                batch_status=batch.status,
+                batch_remaining_approvals=0,
+                subagent_batches=turn_res.subagent_batches,
+            )

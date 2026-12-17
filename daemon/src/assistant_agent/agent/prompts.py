@@ -191,6 +191,23 @@ def format_jit_micro_rules_block(active_namespaces: Iterable[str]) -> str:
     return "Active toolset rules:\n" + "\n".join(lines)
 
 
+def format_orchestrator_coordinator_directive(mode: str) -> str:
+    """Return concise Coordinator instructions only in orchestrator mode (empty in solo mode)."""
+    if mode != "orchestrator":
+        return ""
+    return (
+        "Orchestrator Mode (Coordinator):\n"
+        "- For multi-part, multi-source, or parallelizable requests, break the work into focused "
+        "subtasks and call `subagent__delegate(tasks=[...])` (1 to 8 tasks; at most 4 run "
+        "concurrently; max_depth=1).\n"
+        "- Give each task a clear `role`, self-contained `goal`, optional `context`, and exact "
+        '`connectors` (such as `["google"]`, `["github"]`, `["browser"]`, `["dev_ops"]`, '
+        '`["fedora_sys"]`, `["web_search"]`, `["files_rag"]`, `["data"]`).\n'
+        "- Once the subagent batch completes, synthesize all returned subagent outcomes into one "
+        "concise, unified response."
+    )
+
+
 def compose_system_prompt(
     sections: Mapping[str, str],
     user_display_name: str = "",
@@ -200,6 +217,7 @@ def compose_system_prompt(
     priority_connectors_block: str = "",
     tool_catalog_block: str = "",
     jit_micro_rules_block: str = "",
+    coordinator_directive_block: str = "",
 ) -> str:
     """Compose static core prefix followed by dynamic per-session/per-turn suffix."""
     parts: list[str] = []
@@ -214,6 +232,7 @@ def compose_system_prompt(
     for dynamic_block in (
         core_memories_block,
         skills_index_block,
+        coordinator_directive_block,
         priority_connectors_block,
         tool_catalog_block,
         jit_micro_rules_block,

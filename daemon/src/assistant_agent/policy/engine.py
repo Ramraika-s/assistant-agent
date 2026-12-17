@@ -525,6 +525,13 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Activate up to 3 toolsets for the current turn by server name or keyword.",
         requires_dry_run=False,
     ),
+    # Phase 11.3: Parallel Subagent Delegation (Tier 0 — Read-Only Coordinator Gate)
+    ToolPolicyRule(
+        tool_name="subagent.delegate",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Delegate 1 to 8 focused subtasks to bounded parallel subagents (max_depth=1).",
+        requires_dry_run=False,
+    ),
     # Phase 11: Cloud Gateway Consultation & Status (Tier 0 — Monitored & Budget-Gated)
     ToolPolicyRule(
         tool_name="cloud.consult",
@@ -1262,6 +1269,7 @@ _RESERVED_BUILTIN_SERVERS = frozenset(
         "skills",
         "tools",
         "cloud",
+        "subagent",
     }
 )
 

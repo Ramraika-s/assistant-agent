@@ -46,6 +46,7 @@ from assistant_agent.agent.orchestrator import (
     DATA_TOOL_SCHEMAS,
     MEMORY_TOOL_SCHEMAS,
     SKILL_TOOL_SCHEMAS,
+    SUBAGENT_DELEGATE_TOOL_SCHEMA,
     VISION_INSPECT_TOOL_SCHEMA,
     TurnResult,
 )
@@ -138,6 +139,8 @@ from assistant_agent.storage.db import (
     ExternalSendSecurityState,
     SessionAttachmentRecord,
     SessionRecord,
+    SubagentBatchRecord,
+    SubagentRunRecord,
     WorkspaceRepoRecord,
 )
 from assistant_agent.vision import (
@@ -268,6 +271,7 @@ from .schemas import (
     SessionResponse,
     SessionRunResponse,
     SessionSkillsResponse,
+    SessionSubagentsResponse,
     SessionWorkspaceResponse,
     SetSendPinRequest,
     SkillDetailResponse,
@@ -278,6 +282,8 @@ from .schemas import (
     StartGoogleOAuthRequest,
     StartGoogleOAuthResponse,
     StopRunResponse,
+    SubagentBatchResponse,
+    SubagentRunResponse,
     SummarizeSessionResponse,
     SwapGitHubTokenRequest,
     SystemToolItem,
@@ -524,10 +530,13 @@ def _record_custom_mcp_audit(
 
 
 def _to_session_response(rec: SessionRecord) -> SessionResponse:
+    raw_mode = getattr(rec, "mode", "solo")
+    mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
     return SessionResponse(
         id=rec.id,
         title=rec.title,
         model_profile=rec.model_profile,
+        mode=mode,
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
@@ -683,6 +692,116 @@ def _parse_attachments(raw: str | None) -> list[str]:
     return [str(item) for item in parsed if isinstance(item, str) and item.strip()]
 
 
+def _to_subagent_run_response(run: SubagentRunRecord) -> SubagentRunResponse:
+    try:
+        raw_conns = json.loads(run.connectors_json or "[]")
+        connectors = (
+            [str(c) for c in raw_conns if isinstance(c, str)] if isinstance(raw_conns, list) else []
+        )
+    except ValueError:
+        connectors = []
+    return SubagentRunResponse(
+        id=run.id,
+        batch_id=run.batch_id,
+        session_id=run.session_id,
+        slot_index=run.slot_index,
+        role=run.role,
+        goal=run.goal,
+        connectors=connectors,
+        model_profile=run.model_profile,
+        provider_id=run.provider_id,
+        key_id=run.key_id,
+        key_label=run.key_label,
+        status=run.status,
+        pending_approval_id=run.pending_approval_id,
+        tool_trace=_parse_tool_trace(run.tool_trace_json),
+        summary=run.summary,
+        error=run.error,
+        duration_ms=run.duration_ms,
+        created_at=run.created_at,
+        updated_at=run.updated_at,
+    )
+
+
+def _to_subagent_batch_response(
+    batch: SubagentBatchRecord,
+    runs: list[SubagentRunRecord] | tuple[SubagentRunRecord, ...],
+) -> SubagentBatchResponse:
+    return SubagentBatchResponse(
+        id=batch.id,
+        session_id=batch.session_id,
+        parent_turn_user_message_id=batch.parent_turn_user_message_id,
+        coordinator_tool_call_id=batch.coordinator_tool_call_id,
+        coordinator_model_profile=batch.coordinator_model_profile,
+        status=batch.status,
+        runs=[_to_subagent_run_response(r) for r in sorted(runs, key=lambda x: x.slot_index)],
+        created_at=batch.created_at,
+        updated_at=batch.updated_at,
+    )
+
+
+def _load_session_subagent_batches(db: Database, session_id: str) -> list[SubagentBatchResponse]:
+    batches = db.list_subagent_batches(session_id)
+    if not batches:
+        return []
+    runs = db.list_session_subagent_runs(session_id)
+    runs_by_batch: dict[str, list[SubagentRunRecord]] = {}
+    for run in runs:
+        runs_by_batch.setdefault(run.batch_id, []).append(run)
+    return [_to_subagent_batch_response(b, runs_by_batch.get(b.id, [])) for b in batches]
+
+
+def _attach_subagent_batches_to_messages(
+    msgs: list[MessageRecord],
+    batches: list[SubagentBatchResponse],
+) -> list[MessageResponse]:
+    responses = [_to_message_response(m) for m in msgs]
+    if not batches or not responses:
+        return responses
+
+    # Map each message index to its enclosing turn's user_message_id
+    turn_user_id_by_idx: list[str | None] = []
+    current_user_id: str | None = None
+    for m in msgs:
+        if m.role == "user":
+            current_user_id = m.id
+        turn_user_id_by_idx.append(current_user_id)
+
+    for batch in batches:
+        target_idx: int | None = None
+        if batch.parent_turn_user_message_id:
+            # Prefer final assistant message in that user turn
+            for idx in range(len(msgs) - 1, -1, -1):
+                if (
+                    turn_user_id_by_idx[idx] == batch.parent_turn_user_message_id
+                    and msgs[idx].role == "assistant"
+                ):
+                    target_idx = idx
+                    break
+        if target_idx is None:
+            for idx, m in enumerate(msgs):
+                if (
+                    m.role == "assistant"
+                    and m.tool_calls_json
+                    and batch.coordinator_tool_call_id in m.tool_calls_json
+                ):
+                    target_idx = idx
+                    # Advance to final assistant message of same turn if present
+                    turn_uid = turn_user_id_by_idx[idx]
+                    for later_idx in range(len(msgs) - 1, idx, -1):
+                        if (
+                            turn_user_id_by_idx[later_idx] == turn_uid
+                            and msgs[later_idx].role == "assistant"
+                        ):
+                            target_idx = later_idx
+                            break
+                    break
+        if target_idx is not None:
+            responses[target_idx].subagent_batches.append(batch)
+
+    return responses
+
+
 def _to_message_response(msg: MessageRecord) -> MessageResponse:
     return MessageResponse(
         id=msg.id,
@@ -710,6 +829,7 @@ def _turn_result_to_chat_response(turn: TurnResult) -> ChatResponse:
         tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
         pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
         tool_trace=[ToolTraceItem(**entry) for entry in turn.tool_trace],
+        subagent_batches=[_to_subagent_batch_response(b, rs) for b, rs in turn.subagent_batches],
         compaction=(
             CompactSessionResponse(
                 session_id=turn.session_id,
@@ -747,6 +867,7 @@ def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> Ses
         partial_content=run.partial_content,
         partial_reasoning=run.partial_reasoning,
         tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
+        subagent_batches=list(run.subagent_batches),
         events=list(run.events),
     )
 
@@ -935,6 +1056,10 @@ def _to_approval_response(rec: ApprovalRecord) -> ApprovalResponse:
         payload_preview=_parse_payload_preview_json(rec.payload_preview_json),
         requires_send_pin=rec.requires_send_pin,
         consumed_at=rec.consumed_at,
+        batch_id=rec.batch_id,
+        subagent_id=rec.subagent_id,
+        subagent_role=rec.subagent_role,
+        subagent_model=rec.subagent_model,
     )
 
 
@@ -1494,7 +1619,7 @@ def create_app(
             st.orchestrator.resolve_model_profile(profile_name)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        rec = st.db.create_session(title=req.title, model_profile=profile_name)
+        rec = st.db.create_session(title=req.title, model_profile=profile_name, mode=req.mode)
         return _to_session_response(rec)
 
     @app.get(
@@ -1513,7 +1638,7 @@ def create_app(
     )
     async def rename_session(session_id: str, req: RenameSessionRequest) -> SessionResponse:
         st = _state()
-        updated = st.db.rename_session(session_id, req.title)
+        updated = st.db.update_session(session_id, title=req.title, mode=req.mode)
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         return _to_session_response(updated)
@@ -1582,15 +1707,22 @@ def create_app(
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         usage, compactions = st.orchestrator.get_session_context(session_id)
+        batches = _load_session_subagent_batches(st.db, session_id)
+        raw_mode = getattr(rec, "mode", "solo")
+        mode: Literal["solo", "orchestrator"] = (
+            "orchestrator" if raw_mode == "orchestrator" else "solo"
+        )
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
             model_profile=rec.model_profile,
+            mode=mode,
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,
             context_usage=ContextUsageResponse(**asdict(usage)),
             compactions=[CompactionRecordResponse(**asdict(c)) for c in compactions],
+            subagent_batches=batches,
         )
 
     @app.get(
@@ -1666,10 +1798,25 @@ def create_app(
     )
     async def list_session_messages(session_id: str) -> list[MessageResponse]:
         st = _state()
-        sessions = {s.id for s in st.db.list_sessions(limit=1000)}
-        if session_id not in sessions:
+        if st.db.get_session(session_id) is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
-        return [_to_message_response(m) for m in st.db.get_messages(session_id)]
+        msgs = st.db.get_messages(session_id)
+        batches = _load_session_subagent_batches(st.db, session_id)
+        return _attach_subagent_batches_to_messages(msgs, batches)
+
+    @app.get(
+        "/sessions/{session_id}/subagents",
+        response_model=SessionSubagentsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_session_subagents(session_id: str) -> SessionSubagentsResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        return SessionSubagentsResponse(
+            session_id=session_id,
+            batches=_load_session_subagent_batches(st.db, session_id),
+        )
 
     @app.get(
         "/runs/active",
@@ -1741,6 +1888,7 @@ def create_app(
                 req.content,
                 model_profile=req.model_profile,
                 reasoning_effort=req.reasoning_effort,
+                mode=req.mode,
                 attachments=req.attachments,
                 active_skills=req.active_skills,
                 connectors=req.connectors,
@@ -1823,6 +1971,7 @@ def create_app(
                 req.content,
                 model_profile=req.model_profile,
                 reasoning_effort=req.reasoning_effort,
+                mode=req.mode,
                 connectors=req.connectors,
                 on_event=on_event,
             )
@@ -1889,6 +2038,7 @@ def create_app(
                 user_msg.content,
                 model_profile=payload.model_profile,
                 reasoning_effort=payload.reasoning_effort,
+                mode=payload.mode,
                 on_event=on_event,
                 skip_user_message_append=True,
             )
@@ -1973,6 +2123,7 @@ def create_app(
                 approved_by=req.approved_by,
                 send_pin=req.send_pin,
                 expected_payload_sha256=req.payload_sha256,
+                feedback=req.feedback,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -2003,6 +2154,10 @@ def create_app(
             status=res.status,
             pending_approvals=[_to_approval_response(ap) for ap in res.pending_approvals],
             tool_trace=[ToolTraceItem(**entry) for entry in res.tool_trace],
+            batch_id=res.batch_id,
+            batch_status=res.batch_status,
+            batch_remaining_approvals=res.batch_remaining_approvals,
+            subagent_batches=[_to_subagent_batch_response(b, rs) for b, rs in res.subagent_batches],
         )
 
     @app.get(
@@ -2668,6 +2823,7 @@ def create_app(
         raw_tools.extend(SKILL_TOOL_SCHEMAS)
         raw_tools.extend(DATA_TOOL_SCHEMAS)
         raw_tools.extend(CLOUD_TOOL_SCHEMAS)
+        raw_tools.append(SUBAGENT_DELEGATE_TOOL_SCHEMA)
 
         tier_counts: dict[str, int] = {}
         for entry in raw_tools:
@@ -5069,6 +5225,13 @@ def create_app(
                         continue
                     model_profile = data.get("model_profile")
                     reasoning_effort = data.get("reasoning_effort")
+                    ws_mode = data.get("mode")
+                    if ws_mode is not None and ws_mode not in {"solo", "orchestrator"}:
+                        await _send_event(
+                            "error",
+                            {"detail": "mode must be 'solo' or 'orchestrator'"},
+                        )
+                        continue
                     if reasoning_effort is not None and reasoning_effort not in {
                         "low",
                         "medium",
@@ -5132,6 +5295,7 @@ def create_app(
                         _content: str = content,
                         _model_profile: Any = model_profile,
                         _reasoning_effort: Any = reasoning_effort,
+                        _mode: Any = ws_mode,
                         _attachments: Any = raw_attachments,
                         _active_skills: Any = raw_active_skills,
                         _connectors: Any = raw_connectors,
@@ -5141,6 +5305,7 @@ def create_app(
                             _content,
                             model_profile=_model_profile,
                             reasoning_effort=_reasoning_effort,
+                            mode=_mode,
                             attachments=_attachments,
                             active_skills=_active_skills,
                             connectors=_connectors,
@@ -5171,7 +5336,14 @@ def create_app(
                     approved_by = data.get("approved_by", "user")
                     raw_send_pin = data.get("send_pin")
                     raw_payload_sha256 = data.get("payload_sha256")
-                    if not isinstance(approval_id, str) or decision not in {"approved", "denied"}:
+                    raw_feedback = data.get("feedback")
+                    if not isinstance(approval_id, str) or decision not in {
+                        "approved",
+                        "denied",
+                        "approve",
+                        "deny",
+                        "request_changes",
+                    }:
                         await _send_event(
                             "error",
                             {"detail": "resolve_approval requires approval_id and decision"},
@@ -5183,6 +5355,9 @@ def create_app(
                     if raw_payload_sha256 is not None and not isinstance(raw_payload_sha256, str):
                         await _send_event("error", {"detail": "payload_sha256 must be a string"})
                         continue
+                    if raw_feedback is not None and not isinstance(raw_feedback, str):
+                        await _send_event("error", {"detail": "feedback must be a string"})
+                        continue
                     try:
                         await st.orchestrator.resolve_approval(
                             approval_id,
@@ -5190,6 +5365,7 @@ def create_app(
                             approved_by=str(approved_by),
                             send_pin=raw_send_pin,
                             expected_payload_sha256=raw_payload_sha256,
+                            feedback=raw_feedback,
                             on_event=_send_event,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:

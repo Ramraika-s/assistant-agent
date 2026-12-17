@@ -35,6 +35,9 @@ _TERMINAL_APPROVAL_STATUSES = frozenset(
 )
 
 
+ALLOWED_SESSION_MODES: frozenset[str] = frozenset({"solo", "orchestrator"})
+
+
 @dataclass(frozen=True, slots=True)
 class SessionRecord:
     """Persisted conversation session metadata."""
@@ -44,6 +47,7 @@ class SessionRecord:
     model_profile: str
     created_at: str
     updated_at: str
+    mode: str = "solo"
     pinned_skills_json: str | None = None
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
@@ -210,6 +214,50 @@ class ApprovalRecord:
     payload_preview_json: str = "{}"
     requires_send_pin: bool = False
     consumed_at: str | None = None
+    batch_id: str | None = None
+    subagent_id: str | None = None
+    subagent_role: str | None = None
+    subagent_model: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentBatchRecord:
+    """Persisted orchestrator subagent delegation batch."""
+
+    id: str
+    session_id: str
+    parent_turn_user_message_id: str | None
+    coordinator_tool_call_id: str
+    coordinator_model_profile: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentRunRecord:
+    """Persisted individual subagent execution state and trace."""
+
+    id: str
+    batch_id: str
+    session_id: str
+    slot_index: int
+    role: str
+    goal: str
+    connectors_json: str
+    model_profile: str
+    provider_id: str | None
+    key_id: str | None
+    key_label: str | None
+    status: str
+    pending_approval_id: str | None
+    messages_json: str
+    tool_trace_json: str
+    summary: str | None
+    error: str | None
+    duration_ms: int | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +312,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     model_profile TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'solo',
     pinned_skills_json TEXT,
     last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
     last_completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -348,11 +397,65 @@ CREATE TABLE IF NOT EXISTS approvals (
     payload_sha256 TEXT NOT NULL DEFAULT '',
     payload_preview_json TEXT NOT NULL DEFAULT '{}',
     requires_send_pin INTEGER NOT NULL DEFAULT 0,
-    consumed_at TEXT
+    consumed_at TEXT,
+    batch_id TEXT,
+    subagent_id TEXT,
+    subagent_role TEXT,
+    subagent_model TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status_created
     ON approvals (status, created_at);
+
+CREATE TABLE IF NOT EXISTS subagent_batches (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_turn_user_message_id TEXT,
+    coordinator_tool_call_id TEXT NOT NULL,
+    coordinator_model_profile TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('running', 'awaiting_approval', 'completed', 'failed', 'cancelled')
+    ),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_batches_session_created
+    ON subagent_batches (session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS subagent_runs (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES subagent_batches(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slot_index INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    connectors_json TEXT NOT NULL DEFAULT '[]',
+    model_profile TEXT NOT NULL DEFAULT '',
+    provider_id TEXT,
+    key_id TEXT,
+    key_label TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN (
+            'queued', 'running', 'awaiting_approval', 'completed',
+            'denied', 'failed', 'cancelled'
+        )
+    ),
+    pending_approval_id TEXT,
+    messages_json TEXT NOT NULL DEFAULT '[]',
+    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+    summary TEXT,
+    error TEXT,
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_batch_slot
+    ON subagent_runs (batch_id, slot_index);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_session_created
+    ON subagent_runs (session_id, created_at);
 
 CREATE TABLE IF NOT EXISTS security_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -514,6 +617,8 @@ class Database:
         session_cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(sessions);").fetchall()
         }
+        if "mode" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'solo';")
         if "pinned_skills_json" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN pinned_skills_json TEXT;")
         if "last_prompt_tokens" not in session_cols:
@@ -588,6 +693,17 @@ class Database:
             )
         if "consumed_at" not in approval_cols:
             self._conn.execute("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")
+        if "batch_id" not in approval_cols:
+            self._conn.execute("ALTER TABLE approvals ADD COLUMN batch_id TEXT;")
+        if "subagent_id" not in approval_cols:
+            self._conn.execute("ALTER TABLE approvals ADD COLUMN subagent_id TEXT;")
+        if "subagent_role" not in approval_cols:
+            self._conn.execute("ALTER TABLE approvals ADD COLUMN subagent_role TEXT;")
+        if "subagent_model" not in approval_cols:
+            self._conn.execute("ALTER TABLE approvals ADD COLUMN subagent_model TEXT;")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_approvals_batch_status ON approvals (batch_id, status);"
+        )
         cloud_usage_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(cloud_usage_log);").fetchall()
@@ -626,12 +742,15 @@ class Database:
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
         keys = row.keys()
+        raw_mode = row["mode"] if "mode" in keys else "solo"
+        mode = raw_mode if raw_mode in ALLOWED_SESSION_MODES else "solo"
         return SessionRecord(
             id=row["id"],
             title=row["title"],
             model_profile=row["model_profile"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            mode=mode,
             pinned_skills_json=row["pinned_skills_json"] if "pinned_skills_json" in keys else None,
             last_prompt_tokens=(
                 int(row["last_prompt_tokens"] or 0) if "last_prompt_tokens" in keys else 0
@@ -702,7 +821,8 @@ class Database:
     _APPROVAL_COLUMNS: str = (
         "id, audit_id, session_id, tool_name, arguments_json, policy_tier, "
         "dry_run_preview, status, created_at, resolved_at, payload_sha256, "
-        "payload_preview_json, requires_send_pin, consumed_at"
+        "payload_preview_json, requires_send_pin, consumed_at, "
+        "batch_id, subagent_id, subagent_role, subagent_model"
     )
 
     @staticmethod
@@ -727,6 +847,10 @@ class Database:
                 bool(row["requires_send_pin"]) if "requires_send_pin" in keys else False
             ),
             consumed_at=row["consumed_at"] if "consumed_at" in keys else None,
+            batch_id=row["batch_id"] if "batch_id" in keys else None,
+            subagent_id=row["subagent_id"] if "subagent_id" in keys else None,
+            subagent_role=row["subagent_role"] if "subagent_role" in keys else None,
+            subagent_model=row["subagent_model"] if "subagent_model" in keys else None,
         )
 
     def create_session(
@@ -735,17 +859,20 @@ class Database:
         model_profile: str = "primary",
         *,
         session_id: str | None = None,
+        mode: str = "solo",
     ) -> SessionRecord:
         """Create and persist a new conversation session."""
+        if mode not in ALLOWED_SESSION_MODES:
+            raise ValueError(f"Unsupported session mode: {mode!r}")
         sid = session_id or str(uuid.uuid4())
         now = _utc_now_iso()
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO sessions (id, title, model_profile, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO sessions (id, title, model_profile, mode, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (sid, title, model_profile, now, now),
+                (sid, title, model_profile, mode, now, now),
             )
         return SessionRecord(
             id=sid,
@@ -753,13 +880,14 @@ class Database:
             model_profile=model_profile,
             created_at=now,
             updated_at=now,
+            mode=mode,
         )
 
     def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
         """List sessions ordered by most recently updated first."""
         rows = self._conn.execute(
             """
-            SELECT id, title, model_profile, pinned_skills_json,
+            SELECT id, title, model_profile, mode, pinned_skills_json,
                    last_prompt_tokens, last_completion_tokens, last_context_window,
                    created_at, updated_at
             FROM sessions
@@ -774,7 +902,7 @@ class Database:
         """Fetch a single session by ID, or return None if missing."""
         row = self._conn.execute(
             """
-            SELECT id, title, model_profile, pinned_skills_json,
+            SELECT id, title, model_profile, mode, pinned_skills_json,
                    last_prompt_tokens, last_completion_tokens, last_context_window,
                    created_at, updated_at
             FROM sessions
@@ -955,7 +1083,7 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, pinned_skills_json,
+                SELECT id, title, model_profile, mode, pinned_skills_json,
                        last_prompt_tokens, last_completion_tokens, last_context_window,
                        created_at, updated_at
                 FROM sessions
@@ -967,21 +1095,42 @@ class Database:
 
     def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
         """Update a session's title and updated_at timestamp, or return None if missing."""
+        return self.update_session(session_id, title=title)
+
+    def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        mode: str | None = None,
+    ) -> SessionRecord | None:
+        """Update a session's title and/or execution mode, or return None if missing."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if title is not None:
+            updates.append("title = ?")
+            params.append(title)
+        if mode is not None:
+            if mode not in ALLOWED_SESSION_MODES:
+                raise ValueError(f"Unsupported session mode: {mode!r}")
+            updates.append("mode = ?")
+            params.append(mode)
+        if not updates:
+            return self.get_session(session_id)
         now = _utc_now_iso()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.append(session_id)
         with self._conn:
             cursor = self._conn.execute(
-                """
-                UPDATE sessions
-                SET title = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (title, now, session_id),
+                f"UPDATE sessions SET {', '.join(updates)} WHERE id = ?",
+                params,
             )
             if cursor.rowcount == 0:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, pinned_skills_json,
+                SELECT id, title, model_profile, mode, pinned_skills_json,
                        last_prompt_tokens, last_completion_tokens, last_context_window,
                        created_at, updated_at
                 FROM sessions
@@ -1194,6 +1343,13 @@ class Database:
                 """,
                 (session_id, ApprovalStatus.PENDING.value, target_msg.created_at),
             )
+            self._conn.execute(
+                """
+                DELETE FROM subagent_batches
+                WHERE session_id = ? AND created_at >= ?
+                """,
+                (session_id, target_msg.created_at),
+            )
             msg_cur = self._conn.execute(
                 f"""
                 DELETE FROM messages
@@ -1264,16 +1420,17 @@ class Database:
             self._conn.execute(
                 """
                 INSERT INTO sessions (
-                    id, title, model_profile, pinned_skills_json,
+                    id, title, model_profile, mode, pinned_skills_json,
                     last_prompt_tokens, last_completion_tokens, last_context_window,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                 """,
                 (
                     new_sid,
                     branch_title,
                     session.model_profile,
+                    session.mode,
                     session.pinned_skills_json,
                     session.last_context_window,
                     now,
@@ -1319,6 +1476,7 @@ class Database:
             model_profile=session.model_profile,
             created_at=now,
             updated_at=now,
+            mode=session.mode,
             pinned_skills_json=session.pinned_skills_json,
             last_prompt_tokens=0,
             last_completion_tokens=0,
@@ -1854,6 +2012,10 @@ class Database:
         payload_sha256: str = "",
         payload_preview: Mapping[str, Any] | str | None = None,
         requires_send_pin: bool = False,
+        batch_id: str | None = None,
+        subagent_id: str | None = None,
+        subagent_role: str | None = None,
+        subagent_model: str | None = None,
     ) -> ApprovalRecord:
         """Create a pending approval record and mark the linked audit entry pending."""
         apid = approval_id or str(uuid.uuid4())
@@ -1866,9 +2028,10 @@ class Database:
                 INSERT INTO approvals (
                     id, audit_id, session_id, tool_name, arguments_json,
                     policy_tier, dry_run_preview, status, created_at, resolved_at,
-                    payload_sha256, payload_preview_json, requires_send_pin, consumed_at
+                    payload_sha256, payload_preview_json, requires_send_pin, consumed_at,
+                    batch_id, subagent_id, subagent_role, subagent_model
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
                 (
                     apid,
@@ -1883,6 +2046,10 @@ class Database:
                     payload_sha256,
                     preview_json,
                     1 if requires_send_pin else 0,
+                    batch_id,
+                    subagent_id,
+                    subagent_role,
+                    subagent_model,
                 ),
             )
             self._conn.execute(
@@ -1904,6 +2071,10 @@ class Database:
             payload_preview_json=preview_json,
             requires_send_pin=bool(requires_send_pin),
             consumed_at=None,
+            batch_id=batch_id,
+            subagent_id=subagent_id,
+            subagent_role=subagent_role,
+            subagent_model=subagent_model,
         )
 
     def get_approval(self, approval_id: str) -> ApprovalRecord | None:
@@ -2030,6 +2201,346 @@ class Database:
             [*params, limit],
         ).fetchall()
         return [self._row_to_approval(row) for row in rows]
+
+    def list_pending_approvals_for_batch(self, batch_id: str) -> list[ApprovalRecord]:
+        """List all pending approvals belonging to a specific subagent batch."""
+        rows = self._conn.execute(
+            f"""
+            SELECT {self._APPROVAL_COLUMNS}
+            FROM approvals
+            WHERE status = ? AND batch_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (ApprovalStatus.PENDING.value, batch_id),
+        ).fetchall()
+        return [self._row_to_approval(row) for row in rows]
+
+    @staticmethod
+    def _row_to_subagent_batch(row: sqlite3.Row) -> SubagentBatchRecord:
+        return SubagentBatchRecord(
+            id=row["id"],
+            session_id=row["session_id"],
+            parent_turn_user_message_id=row["parent_turn_user_message_id"],
+            coordinator_tool_call_id=row["coordinator_tool_call_id"],
+            coordinator_model_profile=row["coordinator_model_profile"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_subagent_run(row: sqlite3.Row) -> SubagentRunRecord:
+        return SubagentRunRecord(
+            id=row["id"],
+            batch_id=row["batch_id"],
+            session_id=row["session_id"],
+            slot_index=int(row["slot_index"]),
+            role=row["role"],
+            goal=row["goal"],
+            connectors_json=row["connectors_json"] or "[]",
+            model_profile=row["model_profile"] or "",
+            provider_id=row["provider_id"],
+            key_id=row["key_id"],
+            key_label=row["key_label"],
+            status=row["status"],
+            pending_approval_id=row["pending_approval_id"],
+            messages_json=row["messages_json"] or "[]",
+            tool_trace_json=row["tool_trace_json"] or "[]",
+            summary=row["summary"],
+            error=row["error"],
+            duration_ms=int(row["duration_ms"]) if row["duration_ms"] is not None else None,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_subagent_batch(
+        self,
+        *,
+        session_id: str,
+        coordinator_tool_call_id: str,
+        coordinator_model_profile: str,
+        parent_turn_user_message_id: str | None = None,
+        status: str = "running",
+        batch_id: str | None = None,
+    ) -> SubagentBatchRecord:
+        """Create and persist a subagent delegation batch."""
+        bid = batch_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO subagent_batches (
+                    id, session_id, parent_turn_user_message_id, coordinator_tool_call_id,
+                    coordinator_model_profile, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bid,
+                    session_id,
+                    parent_turn_user_message_id,
+                    coordinator_tool_call_id,
+                    coordinator_model_profile,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+        return SubagentBatchRecord(
+            id=bid,
+            session_id=session_id,
+            parent_turn_user_message_id=parent_turn_user_message_id,
+            coordinator_tool_call_id=coordinator_tool_call_id,
+            coordinator_model_profile=coordinator_model_profile,
+            status=status,
+            created_at=now,
+            updated_at=now,
+        )
+
+    def get_subagent_batch(self, batch_id: str) -> SubagentBatchRecord | None:
+        """Fetch a subagent batch by ID."""
+        row = self._conn.execute(
+            "SELECT * FROM subagent_batches WHERE id = ?",
+            (batch_id,),
+        ).fetchone()
+        return self._row_to_subagent_batch(row) if row is not None else None
+
+    def update_subagent_batch_status(self, batch_id: str, status: str) -> SubagentBatchRecord:
+        """Update status and updated_at on a subagent batch."""
+        now = _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE subagent_batches SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, batch_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Subagent batch not found: {batch_id!r}")
+        rec = self.get_subagent_batch(batch_id)
+        assert rec is not None
+        return rec
+
+    def list_subagent_batches(self, session_id: str) -> list[SubagentBatchRecord]:
+        """List all subagent batches for a session in chronological order."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM subagent_batches
+            WHERE session_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_subagent_batch(row) for row in rows]
+
+    def create_subagent_run(
+        self,
+        *,
+        batch_id: str,
+        session_id: str,
+        slot_index: int,
+        role: str,
+        goal: str,
+        connectors: list[str] | tuple[str, ...] = (),
+        model_profile: str = "",
+        provider_id: str | None = None,
+        key_id: str | None = None,
+        key_label: str | None = None,
+        status: str = "queued",
+        subagent_id: str | None = None,
+    ) -> SubagentRunRecord:
+        """Create and persist a single subagent run row."""
+        sid = subagent_id or str(uuid.uuid4())
+        now = _utc_now_iso()
+        connectors_json = json.dumps(list(connectors), separators=(",", ":"))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO subagent_runs (
+                    id, batch_id, session_id, slot_index, role, goal, connectors_json,
+                    model_profile, provider_id, key_id, key_label, status,
+                    pending_approval_id, messages_json, tool_trace_json, summary, error,
+                    duration_ms, created_at, updated_at
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    NULL, '[]', '[]', NULL, NULL, NULL, ?, ?
+                )
+                """,
+                (
+                    sid,
+                    batch_id,
+                    session_id,
+                    int(slot_index),
+                    role,
+                    goal,
+                    connectors_json,
+                    model_profile,
+                    provider_id,
+                    key_id,
+                    key_label,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+        return SubagentRunRecord(
+            id=sid,
+            batch_id=batch_id,
+            session_id=session_id,
+            slot_index=int(slot_index),
+            role=role,
+            goal=goal,
+            connectors_json=connectors_json,
+            model_profile=model_profile,
+            provider_id=provider_id,
+            key_id=key_id,
+            key_label=key_label,
+            status=status,
+            pending_approval_id=None,
+            messages_json="[]",
+            tool_trace_json="[]",
+            summary=None,
+            error=None,
+            duration_ms=None,
+            created_at=now,
+            updated_at=now,
+        )
+
+    def get_subagent_run(self, subagent_id: str) -> SubagentRunRecord | None:
+        """Fetch a single subagent run by ID."""
+        row = self._conn.execute(
+            "SELECT * FROM subagent_runs WHERE id = ?",
+            (subagent_id,),
+        ).fetchone()
+        return self._row_to_subagent_run(row) if row is not None else None
+
+    def update_subagent_run(
+        self,
+        subagent_id: str,
+        *,
+        status: str | None = None,
+        model_profile: str | None = None,
+        provider_id: str | None = None,
+        key_id: str | None = None,
+        key_label: str | None = None,
+        pending_approval_id: str | None = None,
+        clear_pending_approval_id: bool = False,
+        messages: list[dict[str, Any]] | None = None,
+        tool_trace: list[dict[str, Any]] | None = None,
+        summary: str | None = None,
+        error: str | None = None,
+        duration_ms: int | None = None,
+    ) -> SubagentRunRecord:
+        """Update execution state, messages, and trace fields for a subagent run."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if model_profile is not None:
+            updates.append("model_profile = ?")
+            params.append(model_profile)
+        if provider_id is not None:
+            updates.append("provider_id = ?")
+            params.append(provider_id)
+        if key_id is not None:
+            updates.append("key_id = ?")
+            params.append(key_id)
+        if key_label is not None:
+            updates.append("key_label = ?")
+            params.append(key_label)
+        if clear_pending_approval_id:
+            updates.append("pending_approval_id = NULL")
+        elif pending_approval_id is not None:
+            updates.append("pending_approval_id = ?")
+            params.append(pending_approval_id)
+        if messages is not None:
+            updates.append("messages_json = ?")
+            params.append(json.dumps(messages, separators=(",", ":")))
+        if tool_trace is not None:
+            updates.append("tool_trace_json = ?")
+            params.append(json.dumps(tool_trace, separators=(",", ":")))
+        if summary is not None:
+            updates.append("summary = ?")
+            params.append(summary)
+        if error is not None:
+            updates.append("error = ?")
+            params.append(error)
+        if duration_ms is not None:
+            updates.append("duration_ms = ?")
+            params.append(int(duration_ms))
+
+        now = _utc_now_iso()
+        updates.append("updated_at = ?")
+        params.append(now)
+        params.append(subagent_id)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE subagent_runs SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Subagent run not found: {subagent_id!r}")
+        rec = self.get_subagent_run(subagent_id)
+        assert rec is not None
+        return rec
+
+    def list_subagent_runs(self, batch_id: str) -> list[SubagentRunRecord]:
+        """List all subagent runs in a batch ordered by slot_index."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM subagent_runs
+            WHERE batch_id = ?
+            ORDER BY slot_index ASC, created_at ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+        return [self._row_to_subagent_run(row) for row in rows]
+
+    def list_session_subagent_runs(self, session_id: str) -> list[SubagentRunRecord]:
+        """List all subagent runs for a session ordered chronologically."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM subagent_runs
+            WHERE session_id = ?
+            ORDER BY created_at ASC, slot_index ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_subagent_run(row) for row in rows]
+
+    def update_tool_message_content_by_call_id(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        content: str,
+    ) -> bool:
+        """Update the persisted tool message content for a specific tool_call_id."""
+        rows = self._conn.execute(
+            """
+            SELECT id, tool_calls_json
+            FROM messages
+            WHERE session_id = ? AND role = 'tool' AND tool_calls_json IS NOT NULL
+            ORDER BY rowid DESC
+            """,
+            (session_id,),
+        ).fetchall()
+        target_msg_id: str | None = None
+        for row in rows:
+            try:
+                meta = json.loads(row["tool_calls_json"])
+            except ValueError:
+                continue
+            if isinstance(meta, Mapping) and meta.get("tool_call_id") == tool_call_id:
+                target_msg_id = str(row["id"])
+                break
+        if target_msg_id is None:
+            return False
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE messages SET content = ? WHERE id = ?",
+                (content, target_msg_id),
+            )
+        return cur.rowcount == 1
 
     def _ensure_security_settings_row(self) -> sqlite3.Row:
         row = self._conn.execute(
