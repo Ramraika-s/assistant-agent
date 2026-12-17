@@ -37,7 +37,9 @@ import {
   extractInlineFileConnectors,
   type AutocompleteOption,
 } from "./ComposerAutocomplete";
+import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
 import { GitHubCloneModal } from "./GitHubCloneModal";
+import { MarkdownContent } from "./MarkdownContent";
 import { PolicyBadge } from "./PolicyBadge";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
@@ -71,7 +73,7 @@ interface ConsoleViewProps {
   onResolveApproval: (
     approvalId: string,
     decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string },
+    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
   ) => Promise<void>;
   onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
@@ -249,22 +251,60 @@ function extractPayloadSummary(approval: ApprovalResponse): {
   return { summaryFields, fullSha256, shortFingerprint };
 }
 
+function renderUserPromptPlainText(content: string) {
+  const parts: Array<{ text: string; isConnector: boolean }> = [];
+  const pattern = /(^|\s)(@[a-zA-Z0-9_-]+(?::[^\s]+)?)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(content)) !== null) {
+    const lead = match[1];
+    const token = match[2];
+    const tokenStart = match.index + lead.length;
+    if (tokenStart > lastIndex) {
+      parts.push({ text: content.slice(lastIndex, tokenStart), isConnector: false });
+    }
+    parts.push({ text: token, isConnector: true });
+    lastIndex = tokenStart + token.length;
+  }
+
+  if (lastIndex === 0) {
+    return content;
+  }
+  if (lastIndex < content.length) {
+    parts.push({ text: content.slice(lastIndex), isConnector: false });
+  }
+
+  return parts.map((part, idx) =>
+    part.isConnector ? (
+      <span key={idx} className="msg-connector-mention">
+        {part.text}
+      </span>
+    ) : (
+      <Fragment key={idx}>{part.text}</Fragment>
+    ),
+  );
+}
+
 function Tier3ApprovalCard({
   approval,
   onResolve,
+  onRequestChanges,
 }: {
   approval: ApprovalResponse;
   onResolve: (
     approvalId: string,
     decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string },
+    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
   ) => Promise<void>;
+  onRequestChanges?: (approval: ApprovalResponse) => void;
 }) {
   const [sendPin, setSendPin] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [shaExpanded, setShaExpanded] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const isDraftCard = isDraftPreviewTool(approval.tool_name);
   const { summaryFields, fullSha256, shortFingerprint } = extractPayloadSummary(approval);
   const summaryEntries = Object.entries(summaryFields);
   const pinValid = sendPin.length >= 6 && Boolean(sendPin.trim());
@@ -325,6 +365,26 @@ function Tier3ApprovalCard({
     }
   };
 
+  const handleRequestChanges = async () => {
+    if (submitting) {
+      return;
+    }
+    setSendPin("");
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      await onResolve(approval.id, "denied", {
+        approved_by: "web-ui: User requested changes to draft",
+        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
+      });
+      onRequestChanges?.(approval);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <section
       className="approval-card approval-tier3"
@@ -360,30 +420,34 @@ function Tier3ApprovalCard({
         </pre>
       )}
 
-      <div className="tier3-preview-section">
-        <div className="preview-label">Outbound Payload Preview (Verify Every Field)</div>
-        {summaryEntries.length > 0 ? (
-          <dl className="payload-preview-grid">
-            {summaryEntries.map(([field, value]) => (
-              <div key={field} className="payload-preview-row">
-                <dt className="payload-preview-key">{field}</dt>
-                <dd className="payload-preview-val">{formatPreviewValue(value)}</dd>
-              </div>
-            ))}
-          </dl>
-        ) : (
-          <p className="muted-note">
-            No structured outbound summary fields; inspect raw preview below.
-          </p>
-        )}
+      {isDraftCard ? (
+        <DraftApprovalPreview approval={approval} showRawDrawer={true} />
+      ) : (
+        <div className="tier3-preview-section">
+          <div className="preview-label">Outbound Payload Preview (Verify Every Field)</div>
+          {summaryEntries.length > 0 ? (
+            <dl className="payload-preview-grid">
+              {summaryEntries.map(([field, value]) => (
+                <div key={field} className="payload-preview-row">
+                  <dt className="payload-preview-key">{field}</dt>
+                  <dd className="payload-preview-val">{formatPreviewValue(value)}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <p className="muted-note">
+              No structured outbound summary fields; inspect raw preview below.
+            </p>
+          )}
 
-        <details className="tier3-raw-preview">
-          <summary>Raw Dry-Run Preview &amp; Arguments</summary>
-          <pre className="mono-preview">
-            {approval.dry_run_preview ?? approval.arguments_json}
-          </pre>
-        </details>
-      </div>
+          <details className="tier3-raw-preview">
+            <summary>Raw Payload &amp; SHA-256</summary>
+            <pre className="mono-preview">
+              {approval.dry_run_preview ?? approval.arguments_json}
+            </pre>
+          </details>
+        </div>
+      )}
 
       <div className="tier3-pin-auth-box">
         <label className="field-label" htmlFor={`approval-send-pin-${approval.id}`}>
@@ -417,6 +481,16 @@ function Tier3ApprovalCard({
         >
           {submitting ? "Verifying & Sending..." : "Approve & Send"}
         </button>
+        {isDraftCard && (
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={submitting}
+            onClick={() => void handleRequestChanges()}
+          >
+            Request Changes
+          </button>
+        )}
         <button
           type="button"
           className="btn-deny"
@@ -520,6 +594,7 @@ export function ConsoleView({
   const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
+  const [changeRequestNote, setChangeRequestNote] = useState<string | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSelectionRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -899,6 +974,7 @@ export function ConsoleView({
       setAttachments([]);
     }
     setUploadError(null);
+    setChangeRequestNote(null);
     await onSendMessage(cleanedText, outgoingAttachments, {
       activeSkills: outgoingSkills,
       connectors: outgoingConnectors,
@@ -1062,7 +1138,16 @@ export function ConsoleView({
                     <ToolCallsDropdown toolTrace={msgTrace} />
                   )}
 
-                  {msg.content && <div className="msg-body">{msg.content}</div>}
+                  {msg.content &&
+                    (msg.role === "assistant" ? (
+                      <div className="msg-body msg-body-assistant">
+                        <MarkdownContent content={msg.content} />
+                      </div>
+                    ) : (
+                      <div className="msg-body msg-body-user">
+                        {renderUserPromptPlainText(msg.content)}
+                      </div>
+                    ))}
 
                   {msg.role === "user" && msg.attachments && msg.attachments.length > 0 && (
                     <div className="message-attachments">
@@ -1126,21 +1211,29 @@ export function ConsoleView({
           </section>
         )}
 
-        {pendingApprovals.map((approval) =>
-          approval.requires_send_pin || approval.policy_tier === "tier_3_external_send" ? (
+        {pendingApprovals.map((approval) => {
+          const handleDraftChangeRequest = (reqApproval: ApprovalResponse) => {
+            setChangeRequestNote(
+              `Changes requested for ${reqApproval.tool_name} — describe the edits below to generate a revised draft.`,
+            );
+            composerInputRef.current?.focus();
+          };
+          return approval.requires_send_pin || approval.policy_tier === "tier_3_external_send" ? (
             <Tier3ApprovalCard
               key={approval.id}
               approval={approval}
               onResolve={onResolveApproval}
+              onRequestChanges={handleDraftChangeRequest}
             />
           ) : (
             <ApprovalCard
               key={approval.id}
               approval={approval}
               onResolve={onResolveApproval}
+              onRequestChanges={handleDraftChangeRequest}
             />
-          ),
-        )}
+          );
+        })}
       </div>
 
       {visionOpen && (
@@ -1149,6 +1242,20 @@ export function ConsoleView({
           onPrefillComposer={(text) => setDraft(text)}
           onClose={() => setVisionOpen(false)}
         />
+      )}
+
+      {changeRequestNote && (
+        <div className="change-request-banner" role="status">
+          <span>{changeRequestNote}</span>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            aria-label="Dismiss change request notice"
+            onClick={() => setChangeRequestNote(null)}
+          >
+            ×
+          </button>
+        </div>
       )}
 
       <form

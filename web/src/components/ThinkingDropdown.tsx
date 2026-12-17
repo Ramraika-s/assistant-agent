@@ -1,5 +1,7 @@
 import { useState } from "react";
 
+import { MarkdownContent } from "./MarkdownContent";
+
 interface ThinkingDropdownProps {
   reasoningContent: string | null;
   isStreaming?: boolean;
@@ -37,9 +39,11 @@ export function ThinkingDropdown({
 
       {expanded && (
         <div className="thinking-body">
-          <pre className="mono-preview thinking-pre">
-            {trimmed || "Reasoning in progress..."}
-          </pre>
+          {trimmed ? (
+            <MarkdownContent content={trimmed} variant="thinking" />
+          ) : (
+            <p className="thinking-placeholder">Reasoning in progress...</p>
+          )}
         </div>
       )}
     </div>

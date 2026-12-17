@@ -1,15 +1,22 @@
 import { useState } from "react";
 
 import type { ApprovalResponse } from "../types";
+import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
 import { PolicyBadge } from "./PolicyBadge";
 
 interface ApprovalCardProps {
   approval: ApprovalResponse;
-  onResolve: (approvalId: string, decision: "approved" | "denied") => Promise<void>;
+  onResolve: (
+    approvalId: string,
+    decision: "approved" | "denied",
+    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
+  ) => Promise<void>;
+  onRequestChanges?: (approval: ApprovalResponse) => void;
 }
 
-export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
+export function ApprovalCard({ approval, onResolve, onRequestChanges }: ApprovalCardProps) {
   const [submitting, setSubmitting] = useState(false);
+  const isDraftCard = isDraftPreviewTool(approval.tool_name);
 
   const handleDecision = async (decision: "approved" | "denied") => {
     if (submitting) {
@@ -18,6 +25,22 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
     setSubmitting(true);
     try {
       await onResolve(approval.id, decision);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRequestChanges = async () => {
+    if (submitting) {
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onResolve(approval.id, "denied", {
+        approved_by: "web-ui: User requested changes to draft",
+        ...(approval.payload_sha256 ? { payload_sha256: approval.payload_sha256 } : {}),
+      });
+      onRequestChanges?.(approval);
     } finally {
       setSubmitting(false);
     }
@@ -44,12 +67,16 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
         </div>
       )}
 
-      <div className="approval-preview-block">
-        <div className="preview-label">Dry-Run Preview / Command Diff</div>
-        <pre className="mono-preview">
-          {approval.dry_run_preview ?? approval.arguments_json}
-        </pre>
-      </div>
+      {isDraftCard ? (
+        <DraftApprovalPreview approval={approval} showRawDrawer={true} />
+      ) : (
+        <div className="approval-preview-block">
+          <div className="preview-label">Dry-Run Preview / Command Diff</div>
+          <pre className="mono-preview">
+            {approval.dry_run_preview ?? approval.arguments_json}
+          </pre>
+        </div>
+      )}
 
       <div className="approval-actions">
         <button
@@ -60,6 +87,16 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
         >
           {submitting ? "Executing..." : "Approve & Execute"}
         </button>
+        {isDraftCard && (
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={submitting}
+            onClick={() => void handleRequestChanges()}
+          >
+            Request Changes
+          </button>
+        )}
         <button
           type="button"
           className="btn-deny"

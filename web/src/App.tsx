@@ -639,13 +639,13 @@ export function App({ client: injectedClient }: AppProps) {
   const handleResolveApproval = async (
     approvalId: string,
     decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string },
+    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
   ) => {
     setDiagnosticError(null);
     try {
       await client.resolveApproval(approvalId, {
         decision,
-        approved_by: "web-ui",
+        approved_by: options?.approved_by ?? "web-ui",
         ...(options?.send_pin !== undefined ? { send_pin: options.send_pin } : {}),
         ...(options?.payload_sha256 !== undefined
           ? { payload_sha256: options.payload_sha256 }

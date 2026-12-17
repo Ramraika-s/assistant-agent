@@ -27,14 +27,116 @@ function formatPrettyJson(value: unknown): string {
   }
 }
 
+function parseObjectSafe(value: unknown): Record<string, unknown> | null {
+  if (!value) {
+    return null;
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractActivatedToolsets(item: ToolTraceItem): {
+  label: string;
+} {
+  const outObj = parseObjectSafe(item.output);
+  const argObj = parseObjectSafe(item.arguments);
+
+  const activated: string[] = [];
+  const pushUnique = (vals: unknown) => {
+    if (Array.isArray(vals)) {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim() && !activated.includes(v.trim())) {
+          activated.push(v.trim());
+        }
+      }
+    } else if (typeof vals === "string" && vals.trim() && !activated.includes(vals.trim())) {
+      activated.push(vals.trim());
+    }
+  };
+
+  if (outObj) {
+    pushUnique(outObj.activated);
+    pushUnique(outObj.already_active);
+  }
+  if (activated.length === 0 && argObj) {
+    pushUnique(argObj.servers);
+  }
+
+  if (activated.length > 0) {
+    return { label: `Loaded toolsets: ${activated.join(", ")}` };
+  }
+  const query = typeof argObj?.query === "string" ? argObj.query.trim() : "";
+  if (query) {
+    return { label: `Discovering toolsets: ${query}` };
+  }
+  return { label: item.status === "running" ? "Loading toolsets..." : "Loaded toolsets" };
+}
+
 interface SingleToolCallRowProps {
   item: ToolTraceItem;
+}
+
+function ToolActivateChip({ item }: SingleToolCallRowProps) {
+  const [open, setOpen] = useState(false);
+  const { label } = extractActivatedToolsets(item);
+  const isRunning = item.status === "running";
+
+  return (
+    <div className="tool-activate-wrap">
+      <button
+        type="button"
+        className="tool-activate-chip"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span
+          className={isRunning ? "thinking-dot thinking-dot-pulse" : "tool-activate-dot"}
+          aria-hidden="true"
+        />
+        <span className="tool-activate-label">{label}</span>
+        {item.duration_ms !== null && (
+          <span className="tool-activate-duration">{item.duration_ms} ms</span>
+        )}
+        <span className="tool-chevron" aria-hidden="true">
+          {open ? "▾" : "▸"}
+        </span>
+      </button>
+
+      {open && (
+        <div className="tool-call-nested">
+          <pre className="mono-preview">
+            {formatPrettyJson({
+              tool_name: item.tool_name,
+              arguments: item.arguments,
+              output: parseObjectSafe(item.output) ?? item.output,
+            })}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function SingleToolCallRow({ item }: SingleToolCallRowProps) {
   const [open, setOpen] = useState(false);
   const [reqOpen, setReqOpen] = useState(false);
   const [outOpen, setOutOpen] = useState(false);
+
+  if (item.tool_name === "tools.activate") {
+    return <ToolActivateChip item={item} />;
+  }
 
   const isRunning = item.status === "running";
 
