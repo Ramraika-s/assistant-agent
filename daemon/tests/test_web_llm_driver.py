@@ -264,12 +264,16 @@ class _FakeBrowserContext:
     def __init__(self, site_behaviors: dict[str, Any], launch_kwargs: dict[str, Any]) -> None:
         self.site_behaviors = site_behaviors
         self.launch_kwargs = launch_kwargs
+        self.init_scripts: list[str] = []
         self.pages: list[_FakePage] = []
         self.all_created_pages: list[_FakePage] = []
         self.closed = False
         initial = _FakePage(self, site_behaviors)
         self.pages.append(initial)
         self.all_created_pages.append(initial)
+
+    async def add_init_script(self, script: str) -> None:
+        self.init_scripts.append(script)
 
     async def new_page(self) -> _FakePage:
         page = _FakePage(self, self.site_behaviors)
@@ -475,11 +479,15 @@ async def test_driver_direct_nav_anti_stale_streaming_scroll_anchor_and_idle_clo
     assert "viewport" not in launch
     assert launch["executable_path"] == str(fake_chrome)
     assert launch["user_data_dir"] == str((runtime_dir / "browser-profiles" / "web_llm").resolve())
-    assert "--no-sandbox" not in launch["args"]
-    assert "--disable-blink-features=AutomationControlled" in launch["args"]
+    launch_args = launch.get("args") or []
+    assert "--no-sandbox" not in launch_args
+    assert "--disable-blink-features=AutomationControlled" not in launch_args
     assert "--enable-automation" in launch["ignore_default_args"]
 
     ctx = runtimes[0].contexts[0]
+    assert len(ctx.init_scripts) == 1
+    assert "navigator.webdriver === true" in ctx.init_scripts[0]
+    assert "undefined" in ctx.init_scripts[0]
     # Anchor page + 1 closed query page
     anchor_page, query_page = ctx.all_created_pages[0], ctx.all_created_pages[1]
     assert anchor_page.url == "about:blank"
@@ -714,7 +722,7 @@ async def test_open_init_window_opens_and_reuses_setup_tabs_and_complete_init_cl
         idle_check_interval_seconds=60.0,
     )
 
-    # First open_init_window() opens Gemini + ChatGPT tabs (keeping anchor) and focuses default
+    # First open_init_window() reuses the anchor tab for default (ChatGPT) and opens Gemini
     profile_dir = await driver.open_init_window()
     assert profile_dir == driver.profile_dir
     assert reg.get_config().needs_chrome_init is True
@@ -722,36 +730,43 @@ async def test_open_init_window_opens_and_reuses_setup_tabs_and_complete_init_cl
     launch = runtimes[0].launch_calls[0]
     assert launch["no_viewport"] is True
     assert launch["chromium_sandbox"] is True
-    assert "--no-sandbox" not in launch["args"]
-    assert "--disable-blink-features=AutomationControlled" in launch["args"]
+    assert "viewport" not in launch
+    launch_args = launch.get("args") or []
+    assert "--no-sandbox" not in launch_args
+    assert "--disable-blink-features=AutomationControlled" not in launch_args
     assert "--enable-automation" in launch["ignore_default_args"]
 
     ctx = runtimes[0].contexts[0]
-    # Anchor + Gemini + ChatGPT = 3 open pages
-    assert len(ctx.pages) == 3
-    anchor, gem_tab, gpt_tab = ctx.pages[0], ctx.pages[1], ctx.pages[2]
-    assert anchor.url == "about:blank"
-    assert gem_tab.visited_urls == ["https://gemini.google.com/app"]
+    assert len(ctx.init_scripts) == 1
+    # Zero about:blank tab remains open during setup: only ChatGPT + Gemini tabs exist
+    assert len(ctx.pages) == 2
+    assert all(p.url != "about:blank" for p in ctx.pages)
+    gpt_tab, gem_tab = ctx.pages[0], ctx.pages[1]
     assert gpt_tab.visited_urls == ["https://chatgpt.com"]
+    assert gem_tab.visited_urls == ["https://gemini.google.com/app"]
     assert gpt_tab.brought_to_front == 1
     assert gem_tab.brought_to_front == 0
     assert driver.active_tabs == 2
 
-    # Repeat open_init_window() reuses existing setup tabs without duplicating them
-    await driver.open_init_window()
-    assert len(ctx.pages) == 3
-    assert len(ctx.all_created_pages) == 3
+    # focus_window() focuses the default setup tab (never a phantom about:blank)
+    assert await driver.focus_window() is True
     assert gpt_tab.brought_to_front == 2
 
-    # complete_init() marks initialized and closes setup tabs, leaving anchor warm
+    # Repeat open_init_window() reuses both setup tabs without duplicating them
+    await driver.open_init_window()
+    assert len(ctx.pages) == 2
+    assert len(ctx.all_created_pages) == 2
+    assert gpt_tab.brought_to_front == 3
+
+    # complete_init() closes extra setup tab and navigates surviving tab back to about:blank
     await driver.complete_init()
     cfg = reg.get_config()
     assert cfg.chrome_initialized is True
     assert cfg.needs_chrome_init is False
     assert gem_tab.is_closed()
-    assert gpt_tab.is_closed()
-    assert not anchor.is_closed()
-    assert ctx.pages == [anchor]
+    assert not gpt_tab.is_closed()
+    assert gpt_tab.url == "about:blank"
+    assert ctx.pages == [gpt_tab]
     assert driver.active_tabs == 0
     assert driver.is_browser_open is True
 

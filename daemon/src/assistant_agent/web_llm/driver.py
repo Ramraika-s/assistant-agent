@@ -227,7 +227,7 @@ class WebLlmDriver:
         """Return number of currently running query tabs plus open handoff/setup tabs."""
         open_extra: set[int] = set()
         for p in (*self._handoff_pages.values(), *self._init_pages.values()):
-            if p is not None and p is not self._anchor_page and not self._is_page_closed(p):
+            if p is not None and not self._is_page_closed(p):
                 open_extra.add(id(p))
         return self._active_queries + len(open_extra)
 
@@ -301,13 +301,20 @@ class WebLlmDriver:
                     headless=False,
                     no_viewport=True,
                     chromium_sandbox=True,
-                    args=["--disable-blink-features=AutomationControlled"],
                     ignore_default_args=["--enable-automation"],
                 )
             except Exception:
                 with contextlib.suppress(Exception):
                     await pw.stop()
                 raise
+
+            add_init_fn = getattr(ctx, "add_init_script", None)
+            if callable(add_init_fn):
+                await add_init_fn(
+                    "if (navigator.webdriver === true) {"
+                    " Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+                    " }"
+                )
 
             self._playwright = pw
             self._context = ctx
@@ -350,11 +357,41 @@ class WebLlmDriver:
         return None
 
     async def _close_init_pages(self) -> None:
-        pages = list(self._init_pages.values())
+        init_map = dict(self._init_pages)
         self._init_pages.clear()
+        if not init_map:
+            return
+
+        cfg = self.registry.get_config()
         handoff_ids = {id(p) for p in self._handoff_pages.values()}
-        for page in pages:
-            if page is None or page is self._anchor_page or id(page) in handoff_ids:
+
+        survivor: Any = None
+        if (
+            self._anchor_page is not None
+            and not self._is_page_closed(self._anchor_page)
+            and id(self._anchor_page) not in handoff_ids
+        ):
+            survivor = self._anchor_page
+        else:
+            other_site: WebLlmSiteId = "chatgpt" if cfg.default_provider == "gemini" else "gemini"
+            for site in (cfg.default_provider, other_site):
+                candidate = init_map.get(site)
+                if (
+                    candidate is not None
+                    and not self._is_page_closed(candidate)
+                    and id(candidate) not in handoff_ids
+                ):
+                    survivor = candidate
+                    break
+
+        if survivor is not None and not self._is_page_closed(survivor):
+            if (await _safe_page_url(survivor)) != "about:blank":
+                with contextlib.suppress(Exception):
+                    await survivor.goto("about:blank")
+            self._anchor_page = survivor
+
+        for page in init_map.values():
+            if page is None or page is survivor or id(page) in handoff_ids:
                 continue
             if not self._is_page_closed(page):
                 with contextlib.suppress(Exception):
@@ -370,31 +407,43 @@ class WebLlmDriver:
         self.registry.mark_open_init()
         ctx = await self._ensure_context()
         cfg = self.registry.get_config()
-        setup_targets: tuple[tuple[WebLlmSiteId, str], ...] = (
-            (
-                "gemini",
+        default_site: WebLlmSiteId = cfg.default_provider
+        other_site: WebLlmSiteId = "chatgpt" if default_site == "gemini" else "gemini"
+        url_by_site: dict[WebLlmSiteId, str] = {
+            "gemini": (
                 cfg.providers["gemini"].url
                 if "gemini" in cfg.providers
-                else "https://gemini.google.com/app",
+                else "https://gemini.google.com/app"
             ),
-            (
-                "chatgpt",
+            "chatgpt": (
                 cfg.providers["chatgpt"].url
                 if "chatgpt" in cfg.providers
-                else "https://chatgpt.com",
+                else "https://chatgpt.com"
             ),
-        )
-        for site, target_url in setup_targets:
+        }
+
+        for site in (default_site, other_site):
+            target_url = url_by_site[site]
             existing = await self._find_existing_setup_page(ctx, site, target_url)
             if existing is not None:
                 self._init_pages[site] = existing
                 continue
-            page = await ctx.new_page()
+
+            if (
+                site == default_site
+                and self._anchor_page is not None
+                and not self._is_page_closed(self._anchor_page)
+                and (await _safe_page_url(self._anchor_page)) == "about:blank"
+            ):
+                page = self._anchor_page
+            else:
+                page = await ctx.new_page()
+
             self._init_pages[site] = page
             with contextlib.suppress(Exception):
                 await page.goto(target_url, wait_until="domcontentloaded")
 
-        default_page = self._init_pages.get(cfg.default_provider)
+        default_page = self._init_pages.get(default_site)
         if default_page is not None and not self._is_page_closed(default_page):
             with contextlib.suppress(Exception):
                 await default_page.bring_to_front()
