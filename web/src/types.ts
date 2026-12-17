@@ -14,6 +14,13 @@ export interface HealthResponse {
 
 export type CloudModelCapability = "text" | "text+vision";
 export type CloudModelSource = "discovered" | "manual";
+export type CloudMetadataSource =
+  | "openrouter_api"
+  | "gemini_api"
+  | "ngc_catalog"
+  | "models_dev"
+  | "heuristic"
+  | "manual";
 
 export interface ModelProfileSummary {
   name: string;
@@ -47,6 +54,13 @@ export interface ModelProfileSummary {
   health_status?: CloudHealthStatus | string | null;
   capability?: CloudModelCapability | null;
   quality_score?: number | null;
+  effective_quality_score?: number | null;
+  reliability_penalty?: number;
+  reliability_sample_count?: number;
+  reliability_success_rate?: number | null;
+  user_overridden_score?: boolean;
+  auto_quality_score?: number | null;
+  metadata_source?: CloudMetadataSource | null;
   is_meta_router?: boolean;
   provider_may_log?: boolean;
   supports_reasoning?: boolean;
@@ -1368,6 +1382,7 @@ export interface CloudProviderResponse {
   redact_pii: boolean;
   anthropic_version: string;
   extra_headers: Record<string, string>;
+  catalog_pipeline?: string;
   rpm_current: number;
   rpm_limit_effective: number | null;
   created_at: string;
@@ -1435,12 +1450,19 @@ export interface CloudModelResponse {
   capability?: CloudModelCapability;
   supports_reasoning?: boolean;
   quality_score?: number;
+  effective_quality_score?: number;
+  reliability_penalty?: number;
+  reliability_sample_count?: number;
+  reliability_success_rate?: number | null;
   is_meta_router?: boolean;
   provider_may_log?: boolean;
   deprecated?: boolean;
   deprecated_at?: string | null;
   source?: CloudModelSource;
+  metadata_source?: CloudMetadataSource;
   priority_override?: boolean;
+  user_overridden_score?: boolean;
+  auto_quality_score?: number;
   temperature?: number | null;
   top_p?: number | null;
   top_k?: number | null;
@@ -1496,6 +1518,7 @@ export interface UpdateCloudModelRequest {
   capability?: CloudModelCapability | null;
   supports_reasoning?: boolean | null;
   quality_score?: number | null;
+  reset_score_override?: boolean;
 }
 
 export interface DeleteCloudModelResponse {
@@ -1580,11 +1603,19 @@ export interface CloudTodayUsageResponse {
   remaining_paid_tokens: number;
 }
 
+export interface ModelsDevCacheSummary {
+  available: boolean;
+  fetched_at: string | null;
+  provider_count: number;
+  model_count: number;
+}
+
 export interface CloudOverviewResponse {
   providers: CloudProviderResponse[];
   models: CloudModelResponse[];
   budgets: CloudBudgetResponse;
   sync_settings?: CloudSyncSettings;
+  models_dev_cache?: ModelsDevCacheSummary;
   paid_within_budget: boolean;
   today_usage: CloudTodayUsageResponse;
 }

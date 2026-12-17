@@ -3947,13 +3947,50 @@ body,
   min-width: 0;
 }
 
-.cloud-model-top,
+.cloud-model-top {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.cloud-model-top .connector-title-line {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cloud-model-top .connector-title-line .tool-name {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.cloud-model-top .connector-actions-row {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
 .cloud-model-mid {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.cloud-score-edit-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-warm);
+  background: var(--bg-surface);
 }
 
 .cloud-model-id-line {

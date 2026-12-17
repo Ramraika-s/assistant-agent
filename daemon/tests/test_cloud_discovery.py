@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,11 @@ from typing import Any
 import httpx
 import pytest
 
-from assistant_agent.cloud.discovery import CloudCatalogSyncService, score_model_quality
+from assistant_agent.cloud.discovery import (
+    CloudCatalogSyncService,
+    classify_capability,
+    score_model_quality,
+)
 from assistant_agent.cloud.registry import CloudProviderRegistry, CloudValidationError
 from assistant_agent.memory.dlp import clear_runtime_secrets
 
@@ -213,8 +218,9 @@ async def test_gemini_native_v1beta_discovery_filters_generate_content_only(
     assert res.added == 2
 
     # Must call native /v1beta/models (NOT /openai/models) with x-goog-api-key
-    assert len(seen_requests) == 1
-    url, hdrs = seen_requests[0]
+    gemini_requests = [(u, h) for u, h in seen_requests if "googleapis.com" in u]
+    assert len(gemini_requests) == 1
+    url, hdrs = gemini_requests[0]
     assert url == "https://generativelanguage.googleapis.com/v1beta/models"
     assert hdrs["x-goog-api-key"] == "AIzaSyTestGeminiKey1234567890"
 
@@ -354,3 +360,206 @@ def test_quality_score_tiers() -> None:
     assert 65 <= score_model_quality("google/gemini-2.5-flash")[0] <= 84
     assert 40 <= score_model_quality("google/gemma-4-26b")[0] <= 64
     assert 10 <= score_model_quality("qwen/qwen3-1.7b")[0] <= 39
+    assert 84 <= score_model_quality("moonshotai/kimi-k3.1-pro")[0] <= 94
+    assert 84 <= score_model_quality("stepfun-ai/step-5-preview")[0] <= 94
+    assert 84 <= score_model_quality("nvidia/nemotron-3.5-super-vl-120b-a12b")[0] <= 88
+    assert 66 <= score_model_quality("qwen/qwen4-35b-a3b")[0] <= 74
+    assert 66 <= score_model_quality("z-ai/glm-5.3-flash")[0] <= 74
+    assert 66 <= score_model_quality("minimaxai/minimax-m3.1-flash")[0] <= 74
+    assert 30 <= score_model_quality("nvidia/nemotron-3.5-bolt-e4b")[0] <= 46
+    assert classify_capability("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning") == "text+vision"
+    assert (
+        classify_capability("vendor/model", input_modalities=["text", "image/*"]) == "text+vision"
+    )
+
+
+@pytest.mark.anyio
+async def test_models_dev_etag_304_ngc_fallback_and_tightened_filter(tmp_path: Path) -> None:
+    reg = CloudProviderRegistry(tmp_path / "credentials" / "cloud_providers.json")
+    prov = reg.create_provider(preset="nvidia_nim", api_key="nvapi-models-dev-1234567890")
+    cache_path = tmp_path / "cache" / "models_dev.json"
+
+    models_dev_payload = {
+        "nvidia": {
+            "id": "nvidia",
+            "name": "Nvidia",
+            "models": {
+                "moonshotai/kimi-k3.1-pro": {
+                    "id": "moonshotai/kimi-k3.1-pro",
+                    "tool_call": True,
+                    "reasoning": True,
+                    "modalities": {"input": ["text", "image/*"], "output": ["text"]},
+                    "limit": {"context": 262144, "output": 16384},
+                },
+                "qwen/qwen4-35b-a3b": {
+                    "id": "qwen/qwen4-35b-a3b",
+                    "tool_call": True,
+                    "reasoning": True,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                    "limit": {"context": 131072, "output": 8192},
+                },
+                "nvidia/nemotron-3.5-super-vl-120b-a12b": {
+                    "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "tool_call": True,
+                    "reasoning": True,
+                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                    "limit": {"context": 258048, "output": 16384},
+                },
+                "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+                    "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                    "tool_call": True,
+                    "reasoning": True,
+                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                    "limit": {"context": 131072, "output": 8192},
+                },
+                "vendor/non-chat-via-output-modality": {
+                    "id": "vendor/non-chat-via-output-modality",
+                    "tool_call": False,
+                    "reasoning": False,
+                    "modalities": {"input": ["text"], "output": ["embeddings"]},
+                    "limit": {"context": 8192, "output": 1024},
+                },
+            },
+        },
+        "zhipuai": {
+            "id": "zhipuai",
+            "models": {
+                "glm-5.3-flash": {
+                    "id": "glm-5.3-flash",
+                    "tool_call": True,
+                    "reasoning": False,
+                    "modalities": {"input": ["text"], "output": ["text"]},
+                    "limit": {"context": 131072, "output": 4096},
+                }
+            },
+        },
+    }
+
+    nim_models = [
+        {"id": "moonshotai/kimi-k3.1-pro"},
+        {"id": "stepfun-ai/step-5-preview"},
+        {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+        {"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"},
+        {"id": "qwen/qwen4-35b-a3b"},
+        {"id": "z-ai/glm-5.3-flash"},
+        {"id": "minimaxai/minimax-m3.1-flash"},
+        {"id": "nvidia/nemotron-3.5-bolt-e4b"},
+        # Tightened Layer 3 non-chat exclusions:
+        {"id": "nvidia/ai-synthetic-video-detector"},
+        {"id": "fastino/gliner2-pii"},
+        {"id": "perplexity-ai/pplx-decider-v1.3"},
+        {"id": "nvidia/ising-calibration-1.5-31b"},
+        {"id": "bigcode/starcoder2-15b"},
+        {"id": "vendor/non-chat-via-output-modality"},
+    ]
+
+    md_requests: list[str | None] = []
+    ngc_mode = {"status": 404}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "models.dev/api.json" in url:
+            if_none = request.headers.get("if-none-match")
+            md_requests.append(if_none)
+            if if_none == '"etag-v1"':
+                return httpx.Response(304)
+            return httpx.Response(
+                200,
+                headers={"ETag": '"etag-v1"'},
+                json=models_dev_payload,
+            )
+        if "api.ngc.nvidia.com" in url:
+            if ngc_mode["status"] == 200:
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": "stepfun-ai/step-5-preview",
+                                "contextLength": 200000,
+                                "maxOutputTokens": 12288,
+                                "inputModalities": ["text", "image"],
+                                "supports_tools": True,
+                                "supports_reasoning": True,
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(ngc_mode["status"], json={"error": "unavailable"})
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": nim_models})
+        return httpx.Response(404)
+
+    svc = CloudCatalogSyncService(
+        registry=reg,
+        transport=httpx.MockTransport(handler),
+        models_dev_cache_path=cache_path,
+    )
+
+    # First sync: NGC returns 404 (non-fatal!), models.dev returns 200 + writes atomic cache
+    res1 = await svc.sync_provider(prov.id)
+    assert res1.error is None
+    assert res1.added == 8
+    assert md_requests == [None]
+    assert cache_path.is_file()
+    saved_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert saved_cache["etag"] == '"etag-v1"'
+    assert saved_cache["fetched_at"]
+
+    summary = svc.get_models_dev_cache_summary()
+    assert summary.available is True
+    assert summary.provider_count == 2
+    assert summary.model_count == 6
+
+    prov_after_1 = reg.get_provider(prov.id)
+    assert prov_after_1.catalog_pipeline == "NVIDIA NIM /models + models.dev"
+
+    by_mid = {m.model_id: m for m in reg.list_models(provider_id=prov.id)}
+    for excluded in (
+        "nvidia/ai-synthetic-video-detector",
+        "fastino/gliner2-pii",
+        "perplexity-ai/pplx-decider-v1.3",
+        "nvidia/ising-calibration-1.5-31b",
+        "bigcode/starcoder2-15b",
+        "vendor/non-chat-via-output-modality",
+    ):
+        assert excluded not in by_mid
+
+    kimi = by_mid["moonshotai/kimi-k3.1-pro"]
+    assert kimi.context_window == 262144
+    assert kimi.max_output_tokens == 16384
+    assert kimi.supports_vision is True
+    assert kimi.supports_tools is True
+    assert kimi.supports_reasoning is True
+    assert kimi.metadata_source == "models_dev"
+    assert 84 <= kimi.quality_score <= 94
+
+    glm = by_mid["z-ai/glm-5.3-flash"]
+    assert glm.metadata_source == "models_dev"
+    assert glm.context_window == 131072
+    assert 66 <= glm.quality_score <= 74
+
+    omni = by_mid["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"]
+    assert omni.capability == "text+vision"
+    assert omni.supports_vision is True
+    assert omni.supports_reasoning is True
+
+    bolt = by_mid["nvidia/nemotron-3.5-bolt-e4b"]
+    assert bolt.metadata_source == "heuristic"
+    assert 30 <= bolt.quality_score <= 46
+
+    # Second sync: models.dev sends If-None-Match -> 304 Not Modified reuses local cache,
+    # and NGC returns 200 enriching step-5-preview with ngc_catalog!
+    ngc_mode["status"] = 200
+    res2 = await svc.sync_provider(prov.id)
+    assert res2.error is None
+    assert md_requests == [None, '"etag-v1"']
+
+    prov_after_2 = reg.get_provider(prov.id)
+    assert prov_after_2.catalog_pipeline == "NVIDIA NIM /models + NGC Catalog + models.dev"
+
+    step5 = reg.get_model(by_mid["stepfun-ai/step-5-preview"].id)
+    assert step5.metadata_source == "ngc_catalog"
+    assert step5.context_window == 200000
+    assert step5.supports_vision is True
+    assert step5.supports_reasoning is True

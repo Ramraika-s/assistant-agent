@@ -926,4 +926,255 @@ describe("ApisView — Cloud APIs & Model Control Plane", () => {
     await user.click(screen.getByRole("button", { name: "Confirm prune deprecated models" }));
     expect(await screen.findByText("Pruned 1 deprecated cloud model(s).")).toBeInTheDocument();
   });
+
+  it("renders catalog_pipeline, models.dev cache status, spec/source pills, penalized Q badge, inline P/Q editing, and Reset to Auto", async () => {
+    const user = userEvent.setup();
+
+    let providers: CloudProviderResponse[] = [
+      {
+        id: "nvidia_nim",
+        name: "NVIDIA NIM",
+        preset: "nvidia_nim",
+        adapter: "openai_compatible",
+        base_url: "https://integrate.api.nvidia.com/v1",
+        api_key_set: true,
+        api_key_masked: "nvapi-...99ab",
+        enabled: true,
+        rpm_limit_enabled: true,
+        rpm_limit: 40,
+        rpd_limit_enabled: false,
+        rpd_limit: null,
+        redact_pii: true,
+        anthropic_version: "2023-06-01",
+        extra_headers: {},
+        catalog_pipeline: "NVIDIA NIM /models + NGC Catalog + models.dev",
+        rpm_current: 0,
+        rpm_limit_effective: 40,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+    ];
+
+    let models: CloudModelResponse[] = [
+      {
+        id: "cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b",
+        provider_id: "nvidia_nim",
+        display_name: "Nemotron 3.5 Super VL",
+        model_id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        pool: "free",
+        priority: 100,
+        enabled: true,
+        context_window: 258048,
+        max_output_tokens: 16384,
+        input_cost_per_1m_usd: 0,
+        output_cost_per_1m_usd: 0,
+        supports_tools: true,
+        supports_vision: true,
+        supports_reasoning: true,
+        allow_in_chat: true,
+        allow_in_consult: true,
+        capability: "text+vision",
+        quality_score: 90,
+        effective_quality_score: 84,
+        reliability_penalty: 6,
+        reliability_sample_count: 10,
+        reliability_success_rate: 0.4,
+        source: "discovered",
+        metadata_source: "models_dev",
+        priority_override: false,
+        user_overridden_score: false,
+        auto_quality_score: 90,
+        health_status: "healthy",
+        last_error: null,
+        last_status_code: null,
+        last_error_at: null,
+        retry_after_seconds: null,
+        consecutive_failures: 0,
+        rpm_current: 0,
+        rpm_limit: 40,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: SAMPLE_PRESETS });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers,
+          models,
+          budgets: {
+            daily_usd_cap: 2.0,
+            daily_token_cap: 200000,
+            auto_spillover_to_paid: false,
+          },
+          sync_settings: {
+            auto_sync_interval_hours: 6,
+            last_sync_at: "2026-12-17T10:00:00Z",
+          },
+          models_dev_cache: {
+            available: true,
+            fetched_at: "2026-12-17T10:00:00Z",
+            provider_count: 12,
+            model_count: 420,
+          },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
+      if (
+        url.endsWith("/cloud/models/cloud%3Anvidia_nim%3Anemotron-3.5-super-vl-120b-a12b") &&
+        method === "PATCH"
+      ) {
+        const body = JSON.parse(String(init?.body)) as {
+          priority?: number;
+          quality_score?: number;
+          reset_score_override?: boolean;
+        };
+        if (body.reset_score_override) {
+          models = models.map((m) => ({
+            ...m,
+            priority: 100,
+            quality_score: m.auto_quality_score ?? 90,
+            effective_quality_score: 84,
+            user_overridden_score: false,
+            priority_override: false,
+          }));
+        } else {
+          models = models.map((m) => ({
+            ...m,
+            priority: body.priority ?? m.priority,
+            quality_score: body.quality_score ?? m.quality_score,
+            effective_quality_score: (body.quality_score ?? m.quality_score ?? 90) - 6,
+            user_overridden_score: true,
+            priority_override: body.priority !== undefined,
+          }));
+        }
+        return jsonResponse(models[0]);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "nim-tok");
+    const { container } = render(<ApisView client={client} />);
+
+    // Provider catalog pipeline & models.dev cache status
+    expect(
+      await screen.findByText("Catalog: NVIDIA NIM /models + NGC Catalog + models.dev"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Specs cache: models\.dev \(synced/i)).toBeInTheDocument();
+
+    const nimCard = within(screen.getByRole("article", { name: "Cloud Provider NVIDIA NIM" }));
+    // Per-model metadata source + real spec pills + penalized Q badge
+    expect(nimCard.getByText("models.dev")).toBeInTheDocument();
+    expect(nimCard.getByText("252K ctx")).toBeInTheDocument();
+    expect(nimCard.getByText("Tools")).toBeInTheDocument();
+    expect(nimCard.getByText("Reasoning")).toBeInTheDocument();
+    expect(nimCard.getByText("Q84 (base 90, -6)")).toBeInTheDocument();
+    expect(nimCard.getByText("P100")).toBeInTheDocument();
+
+    // Open inline P/Q editor & verify unique form ids/names
+    await user.click(
+      nimCard.getByRole("button", {
+        name: "Edit P/Q for cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b",
+      }),
+    );
+    assertUniqueFormIdsAndNames(container);
+
+    const priorityInput = nimCard.getByLabelText("Priority (1–999)");
+    const qualityInput = nimCard.getByLabelText("Quality (1–100)");
+    await user.clear(priorityInput);
+    await user.type(priorityInput, "3");
+    await user.clear(qualityInput);
+    await user.type(qualityInput, "96");
+    await user.click(nimCard.getByRole("button", { name: "Save P/Q" }));
+
+    expect(
+      await nimCard.findByText(
+        "Saved custom P3 / Q96 for cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b.",
+      ),
+    ).toBeInTheDocument();
+    expect(nimCard.getByText("P3")).toBeInTheDocument();
+    expect(nimCard.getByText("Custom")).toBeInTheDocument();
+    expect(nimCard.getByText("Q90 (base 96, -6)")).toBeInTheDocument();
+
+    // Reset to Auto
+    await user.click(
+      nimCard.getByRole("button", {
+        name: "Edit P/Q for cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b",
+      }),
+    );
+    await user.click(
+      nimCard.getByRole("button", {
+        name: "Reset to Auto for cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b",
+      }),
+    );
+    expect(
+      await nimCard.findByText(
+        "Reset cloud:nvidia_nim:nemotron-3.5-super-vl-120b-a12b to Auto (P100 / Q90).",
+      ),
+    ).toBeInTheDocument();
+    expect(nimCard.getByText("P100")).toBeInTheDocument();
+    expect(nimCard.queryByText("Custom")).not.toBeInTheDocument();
+  });
 });

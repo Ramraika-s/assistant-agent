@@ -94,6 +94,8 @@ const TEST_MODELS: ModelProfileSummary[] = [
     health_status: "rate_limited",
     capability: "text",
     quality_score: 91,
+    effective_quality_score: 88,
+    supports_reasoning: true,
     is_meta_router: false,
     provider_may_log: false,
     deprecated: false,
@@ -193,7 +195,8 @@ describe("ModelPicker — Searchable Grouped Local/Cloud Picker", () => {
 
     // Check badges
     expect(within(freeGroup).getAllByText("May Log")).toHaveLength(2);
-    expect(within(freeGroup).getByText("Q91")).toBeInTheDocument();
+    expect(within(freeGroup).getByText("Q88")).toBeInTheDocument();
+    expect(within(freeGroup).getByText("Reasoning")).toBeInTheDocument();
     expect(within(freeGroup).getByText("Meta-Router")).toBeInTheDocument();
     expect(within(freeGroup).getByText("Vision")).toBeInTheDocument();
 
@@ -260,14 +263,16 @@ describe("ModelPicker — Searchable Grouped Local/Cloud Picker", () => {
     expect(onSelect).toHaveBeenCalledWith("vision");
     expect(screen.queryByRole("listbox", { name: "Available models" })).not.toBeInTheDocument();
 
-    // Re-open and press Escape -> closes without selecting
+    // Re-open, type query, and press Escape -> closes and clears search query
     await user.click(trigger);
     expect(screen.getByRole("listbox", { name: "Available models" })).toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText(/Search models/i), "claude");
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("listbox", { name: "Available models" })).not.toBeInTheDocument();
 
-    // Re-open and click outside -> closes
+    // Re-open -> search query was reset and all options are visible again
     await user.click(trigger);
+    expect(screen.getByPlaceholderText(/Search models/i)).toHaveValue("");
     expect(screen.getByRole("listbox", { name: "Available models" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Outside" }));
     expect(screen.queryByRole("listbox", { name: "Available models" })).not.toBeInTheDocument();

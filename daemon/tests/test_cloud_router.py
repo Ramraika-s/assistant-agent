@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -783,6 +784,204 @@ async def test_background_recovery_prober_recovers_and_marks_unusable_after_exha
 
     await asyncio.sleep(0.10)
     assert router.get_model_health(m_dead.id).status == "unusable"
+
+    await router.aclose()
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_rolling_24h_bayesian_penalty_only_reliability_and_recovery(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "reliability.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    prov = reg.create_provider(
+        preset="nvidia_nim",
+        api_key="nvapi-rel-1234567890",
+        rpm_limit_enabled=False,
+    )
+    m_big = reg.create_model(
+        provider_id=prov.id,
+        model_id="big/frontier-90",
+        display_name="Big Frontier",
+        quality_score=90,
+    )
+    m_mid = reg.create_model(
+        provider_id=prov.id,
+        model_id="mid/solid-85",
+        display_name="Mid Solid",
+        quality_score=85,
+    )
+    m_small = reg.create_model(
+        provider_id=prov.id,
+        model_id="small/tiny-40",
+        display_name="Small Tiny",
+        quality_score=40,
+    )
+
+    now = datetime.now(UTC)
+
+    # 1) < 5 calls -> 0 penalty (1/2 big model stays untouched at Q90)
+    db.record_cloud_usage(
+        caller="chat",
+        session_id=None,
+        provider_id=prov.id,
+        model_slug=m_big.id,
+        upstream_model_id=m_big.model_id,
+        pool="free",
+        status="ok",
+        created_at=(now - timedelta(minutes=30)).isoformat(),
+    )
+    db.record_cloud_usage(
+        caller="cloud.consult",
+        session_id=None,
+        provider_id=prov.id,
+        model_slug=m_big.id,
+        upstream_model_id=m_big.model_id,
+        pool="free",
+        status="error",
+        error_summary="HTTP 502 Bad Gateway",
+        created_at=(now - timedelta(minutes=29)).isoformat(),
+    )
+
+    # Also add 10 HTTP 429 & 401 errors -> MUST NOT penalize m_big!
+    for idx in range(5):
+        db.record_cloud_usage(
+            caller="chat",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_big.id,
+            upstream_model_id=m_big.model_id,
+            pool="free",
+            status="rate_limited",
+            error_summary="HTTP 429 rate limited",
+            created_at=(now - timedelta(minutes=25 - idx)).isoformat(),
+        )
+        db.record_cloud_usage(
+            caller="cloud.consult",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_big.id,
+            upstream_model_id=m_big.model_id,
+            pool="free",
+            status="error",
+            error_summary="NVIDIA NIM returned HTTP 401: invalid api key",
+            created_at=(now - timedelta(minutes=20 - idx)).isoformat(),
+        )
+
+    # 2) 10/10 passes on small Q40 model -> ZERO bonus, stays Q40
+    for idx in range(10):
+        db.record_cloud_usage(
+            caller="chat",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_small.id,
+            upstream_model_id=m_small.model_id,
+            pool="free",
+            status="ok",
+            created_at=(now - timedelta(minutes=15 - idx)).isoformat(),
+        )
+
+    # 3) Old failures > 24h ago must NOT count against m_mid
+    for _ in range(10):
+        db.record_cloud_usage(
+            caller="cloud.consult",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_mid.id,
+            upstream_model_id=m_mid.model_id,
+            pool="free",
+            status="error",
+            error_summary="HTTP 503",
+            created_at=(now - timedelta(hours=30)).isoformat(),
+        )
+
+    called_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        called_models.append(body["model"])
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        enable_background_probes=False,
+    )
+
+    big_rel_1 = router.get_model_reliability_dict(m_big.id, m_big.quality_score)
+    assert big_rel_1["reliability_sample_count"] == 2
+    assert big_rel_1["reliability_penalty"] == 0
+    assert big_rel_1["effective_quality_score"] == 90
+
+    small_rel = router.get_model_reliability_dict(m_small.id, m_small.quality_score)
+    assert small_rel["reliability_sample_count"] == 10
+    assert small_rel["reliability_penalty"] == 0
+    assert small_rel["effective_quality_score"] == 40  # zero bonus!
+
+    mid_rel = router.get_model_reliability_dict(m_mid.id, m_mid.quality_score)
+    assert mid_rel["reliability_sample_count"] == 0
+    assert mid_rel["effective_quality_score"] == 85
+
+    # 4) Make m_big flaky (total 3/10 real outcomes -> 2 ok + 6 503s), penalty <= 8
+    for _ in range(2):
+        db.record_cloud_usage(
+            caller="cloud.consult",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_big.id,
+            upstream_model_id=m_big.model_id,
+            pool="free",
+            status="ok",
+            created_at=(now - timedelta(minutes=10)).isoformat(),
+        )
+    for _ in range(6):
+        db.record_cloud_usage(
+            caller="cloud.consult",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_big.id,
+            upstream_model_id=m_big.model_id,
+            pool="free",
+            status="error",
+            error_summary="HTTP 503 Service Unavailable",
+            created_at=(now - timedelta(minutes=9)).isoformat(),
+        )
+
+    big_rel_flaky = router.get_model_reliability_dict(m_big.id, m_big.quality_score)
+    assert big_rel_flaky["reliability_sample_count"] == 10
+    assert 1 <= big_rel_flaky["reliability_penalty"] <= 8
+    assert big_rel_flaky["effective_quality_score"] == 90 - big_rel_flaky["reliability_penalty"]
+    assert big_rel_flaky["effective_quality_score"] < 85
+
+    # CloudRouter.consult() now prefers healthy Q85 m_mid over penalized Q83 m_big!
+    res = await router.consult(task="Route based on effective quality")
+    assert res["model_slug"] == m_mid.id
+
+    # 5) Subsequent passing calls recover m_big back up to base 90 (never > 90)
+    for _ in range(80):
+        db.record_cloud_usage(
+            caller="chat",
+            session_id=None,
+            provider_id=prov.id,
+            model_slug=m_big.id,
+            upstream_model_id=m_big.model_id,
+            pool="free",
+            status="ok",
+            created_at=datetime.now(UTC).isoformat(),
+        )
+    big_rel_recovered = router.get_model_reliability_dict(m_big.id, m_big.quality_score)
+    assert big_rel_recovered["reliability_penalty"] == 0
+    assert big_rel_recovered["effective_quality_score"] == 90
 
     await router.aclose()
     db.close()

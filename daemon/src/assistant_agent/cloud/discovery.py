@@ -9,10 +9,20 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from assistant_agent.cloud.catalog import (
+    MODELS_DEV_API_URL,
+    NGC_NIM_CATALOG_URL,
+    CatalogIndex,
+    CatalogModelSpec,
+    ModelsDevCacheSummary,
+    ModelsDevCatalogClient,
+    fetch_ngc_nim_catalog,
+)
 from assistant_agent.cloud.registry import (
     DEFAULT_ANTHROPIC_VERSION,
     CloudApiKey,
@@ -39,6 +49,7 @@ _EXCLUDED_NON_CHAT_TOKENS: tuple[str, ...] = (
     "transcrib",
     "moderation",
     "guard",
+    "safety",
     "shield",
     "safeguard",
     "imagen",
@@ -56,6 +67,7 @@ _EXCLUDED_NON_CHAT_TOKENS: tuple[str, ...] = (
     "aqa",
     "nvclip",
     "nemoretriever",
+    "retriever",
     "bge-",
     "e5-",
     "deplot",
@@ -66,10 +78,31 @@ _EXCLUDED_NON_CHAT_TOKENS: tuple[str, ...] = (
     "robotics",
     "paddleocr",
     "nemotron-parse",
+    "detector",
+    "classifier",
+    "gliner",
+    "pii",
+    "decider",
+    "calibration",
+    "reward",
+    "starcoder",
+    "vila-video",
+    "proteus",
 )
 
 _LIVE_ONLY_RE = re.compile(r"(?:^|[-_/])live(?:$|[-_/])")
+_PARSE_ONLY_RE = re.compile(r"(?:^|[-_/.:\s])parse(?:r)?(?:$|[-_/.:\s])")
+_OCR_ONLY_RE = re.compile(r"(?:^|[-_/.:\s])ocr(?:$|[-_/.:\s])")
+_OMNI_RE = re.compile(r"(?:^|[-_/.:\s])omni(?:$|[-_/.:\s])")
 _PARAM_SIZE_RE = re.compile(r"(?:^|[-_/:\s])(\d+(?:\.\d+)?)\s*b(?:$|[-_/:\s])")
+_EDGE_PARAM_RE = re.compile(r"(?:^|[-_/:\s])e(\d+(?:\.\d+)?)b(?:$|[-_/:\s])")
+_ACTIVE_PARAM_RE = re.compile(r"(?:^|[-_/:\s])a(\d+(?:\.\d+)?)b(?:$|[-_/:\s])")
+_XS_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])xs(?:$|[-_/.:\s])")
+_MINI_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])mini(?:$|[-_/.:\s])")
+_NANO_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])(?:nano|tiny)(?:$|[-_/.:\s])")
+_FLASH_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])flash(?:$|[-_/.:\s])")
+_PRO_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])pro(?:$|[-_/.:\s])")
+_SMALL_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])small(?:$|[-_/.:\s])")
 
 
 def _utc_now_iso() -> str:
@@ -96,11 +129,26 @@ def _is_excluded_non_chat_model(model_id: str, display_name: str = "") -> bool:
     hay = f"{model_id} {display_name}".lower()
     if any(tok in hay for tok in _EXCLUDED_NON_CHAT_TOKENS):
         return True
+    if _PARSE_ONLY_RE.search(hay) or _OCR_ONLY_RE.search(hay):
+        return True
     return bool(_LIVE_ONLY_RE.search(model_id.lower()))
 
 
 def _extract_param_billions(text: str) -> float | None:
     matches = _PARAM_SIZE_RE.findall(text.lower())
+    if not matches:
+        return None
+    nums: list[float] = []
+    for raw in matches:
+        try:
+            nums.append(float(raw))
+        except ValueError:
+            continue
+    return max(nums) if nums else None
+
+
+def _extract_tagged_billions(pattern: re.Pattern[str], text: str) -> float | None:
+    matches = pattern.findall(text.lower())
     if not matches:
         return None
     nums: list[float] = []
@@ -120,12 +168,14 @@ def classify_capability(
 ) -> CloudCapabilityKind:
     """Classify a chat model as 'text' or 'text+vision'."""
     mods = {str(m).strip().lower() for m in input_modalities if isinstance(m, str)}
-    if "image" in mods or "vision" in mods:
+    if any(m == "image" or m == "vision" or m.startswith("image/") for m in mods):
         return "text+vision"
     if mods and mods == {"text"}:
         return "text"
 
     hay = f"{model_id} {display_name}".lower()
+    if _OMNI_RE.search(hay):
+        return "text+vision"
     vision_markers = (
         "-vl",
         "_vl",
@@ -179,6 +229,29 @@ def score_model_quality(
         return 5, True
 
     param_b = _extract_param_billions(hay)
+    edge_b = _extract_tagged_billions(_EDGE_PARAM_RE, hay)
+    active_b = _extract_tagged_billions(_ACTIVE_PARAM_RE, hay)
+
+    # Explicit lightweight variants before family / flagship matches
+    if any(tok in hay for tok in ("flash-lite", "haiku", "lightning")):
+        return 52, False
+
+    if edge_b is not None and edge_b <= 6.0:
+        return (26 if edge_b <= 2.5 else 36), False
+
+    if _XS_TOKEN_RE.search(hay) and (param_b is None or param_b <= 12.0):
+        return 34, False
+
+    if _MINI_TOKEN_RE.search(hay) and (param_b is None or param_b <= 12.0):
+        return 42, False
+
+    if param_b is not None and param_b <= 9.5:
+        if param_b <= 2.5:
+            return 18, False
+        return 30, False
+
+    if _NANO_TOKEN_RE.search(hay) and param_b is None:
+        return 24, False
 
     # Tier S (85-100): flagship reasoning & frontier models
     if any(
@@ -213,11 +286,43 @@ def score_model_quality(
     ) or (param_b is not None and param_b >= 350):
         return 90, False
 
-    # Tier B check for explicit flash-lite BEFORE general gemini-flash Tier A match
-    if any(tok in hay for tok in ("flash-lite", "haiku", "lightning")):
-        return 52, False
+    # Modern frontier families (kimi-k*, step-5/step-4, nemotron-3.5-super, glm-5/4, minimax-m*)
+    if "kimi" in hay:
+        if _FLASH_TOKEN_RE.search(hay):
+            return 70, False
+        if (
+            _PRO_TOKEN_RE.search(hay)
+            or any(tok in hay for tok in ("ultra", "max", "thinking", "reasoning"))
+            or supports_reasoning
+        ):
+            return 91, False
+        return 86, False
 
-    # Tier A (65-84): large strong general / coding / VLM models
+    if "step-5" in hay or "step-4" in hay:
+        if _FLASH_TOKEN_RE.search(hay):
+            return 68, False
+        if "step-5" in hay:
+            return 88, False
+        return 85, False
+
+    if "nemotron-3.5-super" in hay or (
+        "nemotron" in hay and "super" in hay and (param_b is None or param_b >= 65)
+    ):
+        return 86, False
+
+    if "glm-5" in hay or "glm-4" in hay:
+        if _FLASH_TOKEN_RE.search(hay) or any(tok in hay for tok in ("air", "lite")):
+            return 70, False
+        if "glm-5" in hay:
+            return 85, False
+        return 76, False
+
+    if "minimax-m" in hay:
+        if _FLASH_TOKEN_RE.search(hay) or "lite" in hay:
+            return 70, False
+        return 84, False
+
+    # Tier A (65-84): large strong general / coding / VLM / modern MoE models
     if any(
         tok in hay
         for tok in (
@@ -242,23 +347,33 @@ def score_model_quality(
         if supports_vision:
             score = min(84, score + 2)
         return score, False
+    if active_b is not None and active_b >= 45:
+        return 78, False
+    if "qwen4" in hay and (param_b is None or 12 <= param_b < 65):
+        score = 68
+        if supports_reasoning:
+            score += 2
+        if supports_vision:
+            score += 2
+        return min(74, score), False
 
-    # Tier B (40-64): mid-size fast models (14b-32b, mini, etc.)
-    if any(tok in hay for tok in ("gemma-4-26b", "mini", "llama-4-scout")):
+    # Tier B (40-64): mid-size fast models (12b-64b, small, etc.)
+    if any(tok in hay for tok in ("gemma-4-26b", "llama-4-scout")):
         return 50, False
     if param_b is not None and 12 <= param_b < 65:
         score = 44 + min(18, int((param_b - 12) / 2))
         if "coder" in hay or supports_reasoning:
             score = min(64, score + 3)
+        if supports_vision:
+            score = min(64, score + 2)
         return score, False
 
-    # Tier C (10-39): small edge models (<= 9b, nano, tiny, 1.7b)
-    if any(tok in hay for tok in ("nano", "tiny")) or (param_b is not None and param_b <= 9.5):
-        if param_b is not None and param_b <= 2.5:
-            return 18, False
-        if "nano" in hay or "tiny" in hay:
-            return 22, False
-        return 30, False
+    if _FLASH_TOKEN_RE.search(hay):
+        return 68, False
+    if _PRO_TOKEN_RE.search(hay):
+        return 84, False
+    if _SMALL_TOKEN_RE.search(hay):
+        return 52, False
 
     base = 50
     if supports_reasoning:
@@ -391,6 +506,8 @@ def _parse_openrouter_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]
                 "context_window": context_window,
                 "max_output_tokens": max_output_tokens,
                 "quality_score": quality_score,
+                "auto_quality_score": quality_score,
+                "metadata_source": "openrouter_api",
                 "is_meta_router": is_meta_router,
                 "provider_may_log": True,
             }
@@ -398,7 +515,11 @@ def _parse_openrouter_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]
     return out
 
 
-def _parse_gemini_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _parse_gemini_models(
+    payload: Mapping[str, Any],
+    *,
+    models_dev_index: CatalogIndex | None = None,
+) -> list[dict[str, Any]]:
     raw_items = payload.get("models")
     if not isinstance(raw_items, list):
         return []
@@ -421,15 +542,44 @@ def _parse_gemini_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         if _is_excluded_non_chat_model(mid, display_name):
             continue
 
-        capability = classify_capability(mid, display_name=display_name)
-        supports_vision = capability == "text+vision"
-        mid_low = mid.lower()
-        supports_tools = "gemma" not in mid_low or "gemma-4" in mid_low
-        supports_reasoning = bool(item.get("thinking")) or any(
-            tok in mid_low for tok in ("thinking", "2.5", "3-", "4-", "carbon", "neon", "pro")
+        spec = models_dev_index.lookup(mid, preset="gemini") if models_dev_index else None
+        if spec is not None and spec.output_modalities and "text" not in spec.output_modalities:
+            continue
+
+        in_mods = spec.input_modalities if spec else ()
+        capability = classify_capability(mid, display_name=display_name, input_modalities=in_mods)
+        supports_vision = (
+            spec.supports_vision
+            if spec is not None and spec.supports_vision is not None
+            else (capability == "text+vision")
         )
-        context_window = max(1024, int(item.get("inputTokenLimit") or 128000))
-        max_output_tokens = max(1, int(item.get("outputTokenLimit") or 8192))
+        if supports_vision:
+            capability = "text+vision"
+        mid_low = mid.lower()
+        supports_tools = (
+            spec.supports_tools
+            if spec is not None and spec.supports_tools is not None
+            else ("gemma" not in mid_low or "gemma-4" in mid_low)
+        )
+        supports_reasoning = (
+            spec.supports_reasoning
+            if spec is not None and spec.supports_reasoning is not None
+            else (
+                bool(item.get("thinking"))
+                or any(
+                    tok in mid_low
+                    for tok in ("thinking", "2.5", "3-", "4-", "carbon", "neon", "pro")
+                )
+            )
+        )
+        context_window = max(
+            1024,
+            int(item.get("inputTokenLimit") or (spec.context_window if spec else None) or 128000),
+        )
+        max_output_tokens = max(
+            1,
+            int(item.get("outputTokenLimit") or (spec.max_output_tokens if spec else None) or 8192),
+        )
         quality_score, is_meta_router = score_model_quality(
             mid,
             display_name=display_name,
@@ -447,6 +597,8 @@ def _parse_gemini_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "context_window": context_window,
                 "max_output_tokens": max_output_tokens,
                 "quality_score": quality_score,
+                "auto_quality_score": quality_score,
+                "metadata_source": "gemini_api",
                 "is_meta_router": is_meta_router,
                 "provider_may_log": False,
             }
@@ -454,10 +606,31 @@ def _parse_gemini_models(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _pick_spec_field(
+    native_val: Any,
+    primary_spec: CatalogModelSpec | None,
+    secondary_spec: CatalogModelSpec | None,
+    attr: str,
+) -> Any:
+    if native_val is not None:
+        return native_val
+    if primary_spec is not None:
+        val = getattr(primary_spec, attr)
+        if val is not None:
+            return val
+    if secondary_spec is not None:
+        val = getattr(secondary_spec, attr)
+        if val is not None:
+            return val
+    return None
+
+
 def _parse_openai_compatible_models(
     payload: Mapping[str, Any],
     *,
     preset: str,
+    ngc_index: CatalogIndex | None = None,
+    models_dev_index: CatalogIndex | None = None,
 ) -> list[dict[str, Any]]:
     raw_items = payload.get("data")
     if not isinstance(raw_items, list):
@@ -475,18 +648,117 @@ def _parse_openai_compatible_models(
         if preset == "groq" and "whisper" in mid.lower():
             continue
 
-        raw_mods = item.get("input_modalities") or item.get("modalities") or []
-        in_mods = [str(m).strip().lower() for m in raw_mods if isinstance(m, str)]
-        capability = classify_capability(mid, display_name=display_name, input_modalities=in_mods)
-        supports_vision = capability == "text+vision"
-        mid_low = mid.lower()
-        supports_reasoning = any(
-            tok in mid_low for tok in ("r1", "qwq", "thinking", "reasoner", "ultra", "o3", "o4")
+        ngc_spec = ngc_index.lookup(mid, preset=preset) if ngc_index else None
+        md_spec = models_dev_index.lookup(mid, preset=preset) if models_dev_index else None
+
+        # Layer 1/2 output modality filter: non-chat models without text output must be dropped
+        native_out_raw = item.get("output_modalities")
+        native_out_mods = (
+            [str(m).strip().lower() for m in native_out_raw if isinstance(m, str)]
+            if isinstance(native_out_raw, list)
+            else []
         )
-        supports_tools = True
-        raw_ctx = item.get("context_length") or item.get("context_window") or 128000
-        context_window = max(1024, int(raw_ctx))
-        max_output_tokens = max(1, int(item.get("max_output_tokens") or 4096))
+        if native_out_mods and "text" not in native_out_mods:
+            continue
+        if (
+            md_spec is not None
+            and md_spec.output_modalities
+            and "text" not in md_spec.output_modalities
+        ):
+            continue
+        if (
+            ngc_spec is not None
+            and ngc_spec.output_modalities
+            and "text" not in ngc_spec.output_modalities
+        ):
+            continue
+
+        raw_mods = item.get("input_modalities") or item.get("modalities") or []
+        native_in_mods = [str(m).strip().lower() for m in raw_mods if isinstance(m, str)]
+        merged_in_mods: Sequence[str] = (
+            native_in_mods
+            or (ngc_spec.input_modalities if ngc_spec and ngc_spec.input_modalities else ())
+            or (md_spec.input_modalities if md_spec and md_spec.input_modalities else ())
+        )
+        if (
+            merged_in_mods
+            and "text" not in merged_in_mods
+            and not any(
+                m == "image" or m.startswith("image/") or m == "vision" for m in merged_in_mods
+            )
+        ):
+            continue
+
+        capability = classify_capability(
+            mid,
+            display_name=display_name,
+            input_modalities=merged_in_mods,
+        )
+        if native_in_mods:
+            supports_vision = capability == "text+vision"
+        else:
+            spec_vision = _pick_spec_field(None, ngc_spec, md_spec, "supports_vision")
+            supports_vision = (
+                bool(spec_vision) if spec_vision is not None else (capability == "text+vision")
+            )
+        if supports_vision:
+            capability = "text+vision"
+
+        mid_low = mid.lower()
+        spec_reasoning = _pick_spec_field(
+            item.get("supports_reasoning")
+            if isinstance(item.get("supports_reasoning"), bool)
+            else None,
+            ngc_spec,
+            md_spec,
+            "supports_reasoning",
+        )
+        supports_reasoning = (
+            bool(spec_reasoning)
+            if spec_reasoning is not None
+            else any(
+                tok in mid_low
+                for tok in ("r1", "qwq", "thinking", "reasoner", "reasoning", "ultra", "o3", "o4")
+            )
+        )
+
+        spec_tools = _pick_spec_field(
+            item.get("supports_tools") if isinstance(item.get("supports_tools"), bool) else None,
+            ngc_spec,
+            md_spec,
+            "supports_tools",
+        )
+        supports_tools = bool(spec_tools) if spec_tools is not None else True
+
+        raw_native_ctx = item.get("context_length") or item.get("context_window")
+        native_ctx = (
+            int(raw_native_ctx)
+            if isinstance(raw_native_ctx, (int, float))
+            and not isinstance(raw_native_ctx, bool)
+            and int(raw_native_ctx) >= 1024
+            else None
+        )
+        resolved_ctx = _pick_spec_field(native_ctx, ngc_spec, md_spec, "context_window")
+        context_window = max(1024, int(resolved_ctx or 128000))
+
+        raw_native_out_tok = item.get("max_output_tokens")
+        native_out_tok = (
+            int(raw_native_out_tok)
+            if isinstance(raw_native_out_tok, (int, float))
+            and not isinstance(raw_native_out_tok, bool)
+            and int(raw_native_out_tok) >= 1
+            else None
+        )
+        resolved_out_tok = _pick_spec_field(native_out_tok, ngc_spec, md_spec, "max_output_tokens")
+        max_output_tokens = max(1, int(resolved_out_tok or 4096))
+
+        if ngc_spec is not None:
+            metadata_source = "ngc_catalog"
+        elif md_spec is not None:
+            metadata_source = "models_dev"
+        else:
+            metadata_source = "heuristic"
+
         quality_score, is_meta_router = score_model_quality(
             mid,
             display_name=display_name,
@@ -504,6 +776,8 @@ def _parse_openai_compatible_models(
                 "context_window": context_window,
                 "max_output_tokens": max_output_tokens,
                 "quality_score": quality_score,
+                "auto_quality_score": quality_score,
+                "metadata_source": metadata_source,
                 "is_meta_router": is_meta_router,
                 "provider_may_log": False,
             }
@@ -535,13 +809,31 @@ class CloudCatalogSyncService:
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
         poll_interval_seconds: float = AUTO_SYNC_POLL_INTERVAL_SECONDS,
+        models_dev_cache_path: Path | str | None = None,
+        models_dev_url: str = MODELS_DEV_API_URL,
+        ngc_catalog_url: str = NGC_NIM_CATALOG_URL,
     ) -> None:
         self.registry = registry
         self.transport = transport
         self.timeout = timeout
         self.poll_interval_seconds = poll_interval_seconds
+        self.ngc_catalog_url = ngc_catalog_url
+        if models_dev_cache_path is not None:
+            resolved_cache = Path(models_dev_cache_path)
+        elif registry.path.parent.name == "credentials":
+            resolved_cache = registry.path.parent.parent / "cache" / "models_dev.json"
+        else:
+            resolved_cache = registry.path.parent / "cache" / "models_dev.json"
+        self.models_dev = ModelsDevCatalogClient(
+            cache_path=resolved_cache,
+            url=models_dev_url,
+        )
         self._sync_lock = asyncio.Lock()
         self._auto_task: asyncio.Task[None] | None = None
+
+    def get_models_dev_cache_summary(self) -> ModelsDevCacheSummary:
+        """Return summary metadata of the local ETag-cached models.dev catalog."""
+        return self.models_dev.get_cache_summary()
 
     def _safe_error(self, text: str) -> str:
         return redact_secrets(text, extra_secrets=self.registry.get_extra_secrets())
@@ -685,16 +977,55 @@ class CloudCatalogSyncService:
                 error=f"Unexpected catalog shape from {provider.name}.",
             )
 
+        ngc_index = CatalogIndex()
+        models_dev_index = CatalogIndex()
+        if provider.preset != "openrouter":
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout),
+                transport=self.transport,
+            ) as enrich_client:
+                models_dev_index, _ = await self.models_dev.load_index(client=enrich_client)
+                if provider.preset == "nvidia_nim":
+                    ngc_index = await fetch_ngc_nim_catalog(
+                        client=enrich_client,
+                        url=self.ngc_catalog_url,
+                    )
+
         if provider.preset == "openrouter":
             discovered = _parse_openrouter_models(payload)
+            catalog_pipeline = "OpenRouter Native API"
         elif provider.preset == "gemini":
-            discovered = _parse_gemini_models(payload)
+            discovered = _parse_gemini_models(payload, models_dev_index=models_dev_index)
+            catalog_pipeline = (
+                "Gemini Native API + models.dev"
+                if not models_dev_index.is_empty
+                else "Gemini Native API"
+            )
         else:
-            discovered = _parse_openai_compatible_models(payload, preset=provider.preset)
+            discovered = _parse_openai_compatible_models(
+                payload,
+                preset=provider.preset,
+                ngc_index=ngc_index,
+                models_dev_index=models_dev_index,
+            )
+            if provider.preset == "nvidia_nim":
+                parts = ["NVIDIA NIM /models"]
+                if not ngc_index.is_empty:
+                    parts.append("NGC Catalog")
+                if not models_dev_index.is_empty:
+                    parts.append("models.dev")
+                if len(parts) == 1:
+                    parts.append("Heuristics")
+                catalog_pipeline = " + ".join(parts)
+            else:
+                prefix = "Groq /models" if provider.preset == "groq" else f"{provider.name} /models"
+                suffix = "models.dev" if not models_dev_index.is_empty else "Heuristics"
+                catalog_pipeline = f"{prefix} + {suffix}"
 
         added, updated, deprecated = self.registry.upsert_discovered_models(
             provider.id,
             discovered,
+            catalog_pipeline=catalog_pipeline,
         )
         return CloudProviderSyncResult(
             provider_id=provider.id,

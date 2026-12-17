@@ -14,16 +14,18 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from assistant_agent.memory.dlp import (
-    MIN_RUNTIME_SECRET_LENGTH,
-    register_runtime_secret,
-    unregister_runtime_secret,
-)
-
 CloudAdapterKind = Literal["openai_compatible", "anthropic"]
 CloudPoolKind = Literal["free", "paid"]
 CloudCapabilityKind = Literal["text", "text+vision"]
 CloudModelSource = Literal["discovered", "manual"]
+CloudMetadataSource = Literal[
+    "openrouter_api",
+    "gemini_api",
+    "ngc_catalog",
+    "models_dev",
+    "heuristic",
+    "manual",
+]
 CloudPresetId = Literal[
     "nvidia_nim",
     "openrouter",
@@ -34,6 +36,27 @@ CloudPresetId = Literal[
     "anthropic",
     "custom",
 ]
+
+_ALLOWED_METADATA_SOURCES = frozenset(
+    {"openrouter_api", "gemini_api", "ngc_catalog", "models_dev", "heuristic", "manual"}
+)
+
+
+def default_catalog_pipeline_for_preset(preset: str, provider_name: str = "") -> str:
+    """Return human-readable catalog enrichment pipeline label for a provider preset."""
+    if preset == "openrouter":
+        return "OpenRouter Native API"
+    if preset == "gemini":
+        return "Gemini Native API + models.dev"
+    if preset == "nvidia_nim":
+        return "NVIDIA NIM /models + NGC Catalog + models.dev"
+    if preset == "groq":
+        return "Groq /models + models.dev"
+    if preset in {"openai", "deepseek", "anthropic"}:
+        return "Manual Registry"
+    label = provider_name.strip() or "Provider"
+    return f"{label} /models + models.dev"
+
 
 DEFAULT_ANTHROPIC_VERSION = "2026-10-21"
 DEFAULT_DAILY_USD_CAP = 2.00
@@ -290,6 +313,7 @@ class CloudProviderRecord:
     redact_pii: bool = True
     anthropic_version: str = DEFAULT_ANTHROPIC_VERSION
     extra_headers: dict[str, str] = field(default_factory=dict)
+    catalog_pipeline: str = ""
     created_at: str = ""
     updated_at: str = ""
 
@@ -333,6 +357,9 @@ class CloudProviderRecord:
             "redact_pii": self.redact_pii,
             "anthropic_version": self.anthropic_version,
             "extra_headers": dict(sorted(self.extra_headers.items())),
+            "catalog_pipeline": (
+                self.catalog_pipeline or default_catalog_pipeline_for_preset(self.preset, self.name)
+            ),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -357,6 +384,9 @@ class CloudProviderRecord:
             "redact_pii": self.redact_pii,
             "anthropic_version": self.anthropic_version,
             "extra_headers": dict(sorted(self.extra_headers.items())),
+            "catalog_pipeline": (
+                self.catalog_pipeline or default_catalog_pipeline_for_preset(self.preset, self.name)
+            ),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -390,7 +420,10 @@ class CloudModelRecord:
     deprecated_at: str | None = None
     last_error: str | None = None
     source: CloudModelSource = "manual"
+    metadata_source: CloudMetadataSource = "manual"
     priority_override: bool = False
+    user_overridden_score: bool = False
+    auto_quality_score: int = 50
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -424,7 +457,10 @@ class CloudModelRecord:
             "deprecated_at": self.deprecated_at,
             "last_error": self.last_error,
             "source": self.source,
+            "metadata_source": self.metadata_source,
             "priority_override": self.priority_override,
+            "user_overridden_score": self.user_overridden_score,
+            "auto_quality_score": self.auto_quality_score,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
@@ -707,6 +743,12 @@ class CloudProviderRegistry:
         self.load()
 
     def _sync_dlp_locked(self) -> None:
+        from assistant_agent.memory.dlp import (
+            MIN_RUNTIME_SECRET_LENGTH,
+            register_runtime_secret,
+            unregister_runtime_secret,
+        )
+
         current_keys: set[str] = set()
         for provider in self._providers.values():
             for key_rec in provider.api_keys:
@@ -857,6 +899,12 @@ class CloudProviderRegistry:
                     extra_headers={
                         str(k): str(v) for k, v in (item.get("extra_headers") or {}).items()
                     },
+                    catalog_pipeline=str(
+                        item.get("catalog_pipeline")
+                        or default_catalog_pipeline_for_preset(
+                            preset.id, str(item.get("name") or preset.name)
+                        )
+                    ),
                     created_at=str(item.get("created_at") or ""),
                     updated_at=str(item.get("updated_at") or ""),
                 )
@@ -880,10 +928,19 @@ class CloudProviderRegistry:
                 source: CloudModelSource = (
                     raw_source if raw_source in {"discovered", "manual"} else "manual"
                 )
+                raw_meta_source = item.get("metadata_source")
+                metadata_source: CloudMetadataSource = (
+                    raw_meta_source
+                    if raw_meta_source in _ALLOWED_METADATA_SOURCES
+                    else ("heuristic" if source == "discovered" else "manual")
+                )
                 priority_val = int(item.get("priority", 100))
                 priority_override = bool(
                     item.get("priority_override", source == "manual" and priority_val != 100)
                 )
+                quality_val = int(item.get("quality_score", 50))
+                user_overridden_score = bool(item.get("user_overridden_score", priority_override))
+                auto_quality_val = int(item.get("auto_quality_score", quality_val))
                 rec = CloudModelRecord(
                     id=str(item["id"]),
                     provider_id=pid,
@@ -904,7 +961,7 @@ class CloudProviderRegistry:
                     allow_in_consult=bool(item.get("allow_in_consult", True)),
                     capability=capability,
                     supports_reasoning=bool(item.get("supports_reasoning", False)),
-                    quality_score=int(item.get("quality_score", 50)),
+                    quality_score=quality_val,
                     is_meta_router=bool(item.get("is_meta_router", False)),
                     provider_may_log=bool(item.get("provider_may_log", False)),
                     deprecated=bool(item.get("deprecated", False)),
@@ -917,7 +974,10 @@ class CloudProviderRegistry:
                         str(item["last_error"]) if item.get("last_error") is not None else None
                     ),
                     source=source,
+                    metadata_source=metadata_source,
                     priority_override=priority_override,
+                    user_overridden_score=user_overridden_score,
+                    auto_quality_score=max(0, min(100, auto_quality_val)),
                     temperature=(
                         float(item["temperature"]) if item.get("temperature") is not None else None
                     ),
@@ -1144,6 +1204,7 @@ class CloudProviderRegistry:
                 redact_pii=validated["redact_pii"],
                 anthropic_version=validated["anthropic_version"],
                 extra_headers=validated["extra_headers"],
+                catalog_pipeline=default_catalog_pipeline_for_preset(spec.id, validated["name"]),
                 created_at=now,
                 updated_at=now,
             )
@@ -1269,6 +1330,10 @@ class CloudProviderRegistry:
                 redact_pii=validated["redact_pii"],
                 anthropic_version=validated["anthropic_version"],
                 extra_headers=validated["extra_headers"],
+                catalog_pipeline=(
+                    existing.catalog_pipeline
+                    or default_catalog_pipeline_for_preset(existing.preset, validated["name"])
+                ),
                 created_at=existing.created_at,
                 updated_at=_utc_now_iso(),
             )
@@ -1505,7 +1570,10 @@ class CloudProviderRegistry:
         is_meta_router: bool = False,
         provider_may_log: bool = False,
         source: str = "manual",
+        metadata_source: str | None = None,
         priority_override: bool | None = None,
+        user_overridden_score: bool | None = None,
+        auto_quality_score: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -1557,6 +1625,21 @@ class CloudProviderRegistry:
             source=source,
         )
         now = _utc_now_iso()
+        resolved_meta_source: CloudMetadataSource = (
+            metadata_source  # type: ignore[assignment]
+            if metadata_source in _ALLOWED_METADATA_SOURCES
+            else ("heuristic" if validated["source"] == "discovered" else "manual")
+        )
+        resolved_auto_q = (
+            max(0, min(100, int(auto_quality_score)))
+            if auto_quality_score is not None
+            else validated["quality_score"]
+        )
+        resolved_user_overridden = (
+            bool(user_overridden_score)
+            if user_overridden_score is not None
+            else bool(resolved_override)
+        )
         return CloudModelRecord(
             id=validated["id"],
             provider_id=provider.id,
@@ -1582,7 +1665,10 @@ class CloudProviderRegistry:
             deprecated_at=None,
             last_error=None,
             source=validated["source"],
+            metadata_source=resolved_meta_source,
             priority_override=bool(resolved_override),
+            user_overridden_score=resolved_user_overridden,
+            auto_quality_score=resolved_auto_q,
             temperature=float(temperature) if temperature is not None else None,
             top_p=float(top_p) if top_p is not None else None,
             top_k=int(top_k) if top_k is not None else None,
@@ -1614,7 +1700,10 @@ class CloudProviderRegistry:
         is_meta_router: bool = False,
         provider_may_log: bool = False,
         source: str = "manual",
+        metadata_source: str | None = None,
         priority_override: bool | None = None,
+        user_overridden_score: bool | None = None,
+        auto_quality_score: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -1644,7 +1733,10 @@ class CloudProviderRegistry:
                 is_meta_router=is_meta_router,
                 provider_may_log=provider_may_log,
                 source=source,
+                metadata_source=metadata_source,
                 priority_override=priority_override,
+                user_overridden_score=user_overridden_score,
+                auto_quality_score=auto_quality_score,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
@@ -1680,6 +1772,10 @@ class CloudProviderRegistry:
         last_error: str | None = None,
         clear_deprecated: bool = False,
         priority_override: bool | None = None,
+        reset_score_override: bool = False,
+        metadata_source: str | None = None,
+        user_overridden_score: bool | None = None,
+        auto_quality_score: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -1698,12 +1794,30 @@ class CloudProviderRegistry:
             else:
                 next_cap = existing.capability
 
-            next_priority = priority if priority is not None else existing.priority
-            next_override = (
-                priority_override
-                if priority_override is not None
-                else (True if priority is not None else existing.priority_override)
-            )
+            if reset_score_override:
+                next_priority = 100
+                next_override = False
+                next_quality = existing.auto_quality_score
+                next_user_overridden = False
+            else:
+                next_priority = priority if priority is not None else existing.priority
+                next_override = (
+                    priority_override
+                    if priority_override is not None
+                    else (True if priority is not None else existing.priority_override)
+                )
+                next_quality = (
+                    quality_score if quality_score is not None else existing.quality_score
+                )
+                next_user_overridden = (
+                    bool(user_overridden_score)
+                    if user_overridden_score is not None
+                    else (
+                        True
+                        if (priority is not None or quality_score is not None)
+                        else existing.user_overridden_score
+                    )
+                )
 
             next_enabled = existing.enabled if enabled is None else bool(enabled)
             if (
@@ -1752,10 +1866,18 @@ class CloudProviderRegistry:
                     else existing.output_cost_per_1m_usd
                 ),
                 capability=next_cap,
-                quality_score=(
-                    quality_score if quality_score is not None else existing.quality_score
-                ),
+                quality_score=next_quality,
                 source=existing.source,
+            )
+            resolved_meta_source: CloudMetadataSource = (
+                metadata_source  # type: ignore[assignment]
+                if metadata_source in _ALLOWED_METADATA_SOURCES
+                else existing.metadata_source
+            )
+            resolved_auto_q = (
+                max(0, min(100, int(auto_quality_score)))
+                if auto_quality_score is not None
+                else existing.auto_quality_score
             )
             updated = CloudModelRecord(
                 id=existing.id,
@@ -1800,7 +1922,10 @@ class CloudProviderRegistry:
                 deprecated_at=next_deprecated_at,
                 last_error=next_last_error,
                 source=existing.source,
+                metadata_source=resolved_meta_source,
                 priority_override=next_override,
+                user_overridden_score=next_user_overridden,
+                auto_quality_score=resolved_auto_q,
                 temperature=existing.temperature if temperature is None else float(temperature),
                 top_p=existing.top_p if top_p is None else float(top_p),
                 top_k=existing.top_k if top_k is None else int(top_k),
@@ -1844,10 +1969,12 @@ class CloudProviderRegistry:
         self,
         provider_id: str,
         discovered: Sequence[Mapping[str, Any]],
+        *,
+        catalog_pipeline: str | None = None,
     ) -> tuple[int, int, int]:
         """Atomically reconcile discovered free models for provider_id.
 
-        Preserves user manual enabled/priority overrides on existing models, updates
+        Preserves user manual enabled/priority/quality overrides on existing models, updates
         metadata on discovered models, and marks vanished discovered models deprecated
         without ever touching source='manual' models.
         Returns (added, updated, deprecated).
@@ -1863,6 +1990,13 @@ class CloudProviderRegistry:
             deprecated_count = 0
             now = _utc_now_iso()
 
+            if catalog_pipeline is not None and catalog_pipeline.strip():
+                self._providers[provider.id] = replace(
+                    provider,
+                    catalog_pipeline=catalog_pipeline.strip(),
+                    updated_at=now,
+                )
+
             for item in discovered:
                 mid = str(item["model_id"]).strip()
                 if not mid or mid in seen_mids:
@@ -1877,6 +2011,15 @@ class CloudProviderRegistry:
                 context_window = max(1024, int(item.get("context_window") or 128000))
                 max_output_tokens = max(1, int(item.get("max_output_tokens") or 4096))
                 quality_score = max(0, min(100, int(item.get("quality_score") or 50)))
+                auto_quality_score = max(
+                    0, min(100, int(item.get("auto_quality_score", quality_score)))
+                )
+                raw_meta_src = str(item.get("metadata_source") or "heuristic")
+                metadata_source: CloudMetadataSource = (
+                    raw_meta_src  # type: ignore[assignment]
+                    if raw_meta_src in _ALLOWED_METADATA_SOURCES
+                    else "heuristic"
+                )
                 is_meta_router = bool(item.get("is_meta_router", False))
                 provider_may_log = bool(item.get("provider_may_log", False))
                 display_name = str(item.get("display_name") or mid).strip() or mid
@@ -1886,6 +2029,7 @@ class CloudProviderRegistry:
                     was_deprecated_discovered = (
                         existing.deprecated and existing.source == "discovered"
                     )
+                    keep_score = existing.user_overridden_score or existing.priority_override
                     next_rec = replace(
                         existing,
                         display_name=(
@@ -1899,7 +2043,13 @@ class CloudProviderRegistry:
                         supports_vision=supports_vision,
                         capability=cap,  # type: ignore[arg-type]
                         supports_reasoning=supports_reasoning,
-                        quality_score=quality_score,
+                        quality_score=(existing.quality_score if keep_score else quality_score),
+                        auto_quality_score=auto_quality_score,
+                        metadata_source=(
+                            metadata_source
+                            if existing.source == "discovered"
+                            else existing.metadata_source
+                        ),
                         is_meta_router=is_meta_router,
                         provider_may_log=provider_may_log,
                         enabled=True if was_deprecated_discovered else existing.enabled,
@@ -1934,7 +2084,10 @@ class CloudProviderRegistry:
                         is_meta_router=is_meta_router,
                         provider_may_log=provider_may_log,
                         source="discovered",
+                        metadata_source=metadata_source,
                         priority_override=False,
+                        user_overridden_score=False,
+                        auto_quality_score=auto_quality_score,
                     )
                     self._models[rec.id] = rec
                     added += 1

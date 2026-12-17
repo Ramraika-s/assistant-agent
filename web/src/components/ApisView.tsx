@@ -324,6 +324,7 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
     auto_sync_interval_hours: 6,
     last_sync_at: null,
   };
+  const modelsDevCache = overview?.models_dev_cache;
 
   const usdPct = clampPercent(paidTotals.total_cost_usd, budgets.daily_usd_cap);
   const tokenPct = clampPercent(paidTotals.total_tokens, budgets.daily_token_cap);
@@ -429,6 +430,18 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
             <span className="muted-note">
               Last synced:{" "}
               <code className="tool-name">{syncSettings.last_sync_at || "Never"}</code>
+            </span>
+            <span
+              className="pill pill-neutral"
+              title={
+                modelsDevCache?.available
+                  ? `ETag-cached models.dev catalog (${modelsDevCache.provider_count} providers, ${modelsDevCache.model_count} models)`
+                  : "ETag-cached models.dev catalog will populate on next provider sync"
+              }
+            >
+              {modelsDevCache?.available
+                ? `Specs cache: models.dev (synced ${modelsDevCache.fetched_at || "cached"} · ${modelsDevCache.model_count.toLocaleString()} models)`
+                : "Specs cache: models.dev (ready on next sync)"}
             </span>
           </div>
 

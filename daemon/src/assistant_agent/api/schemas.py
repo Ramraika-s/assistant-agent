@@ -9,6 +9,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
 from assistant_agent.mcp.custom_registry import CustomMcpDefaultTier
 
+CloudMetadataSource = Literal[
+    "openrouter_api",
+    "gemini_api",
+    "ngc_catalog",
+    "models_dev",
+    "heuristic",
+    "manual",
+]
+
 
 class HealthResponse(BaseModel):
     status: str
@@ -52,6 +61,13 @@ class ModelProfileSummary(BaseModel):
     health_status: str | None = None
     capability: Literal["text", "text+vision"] | None = None
     quality_score: int | None = None
+    effective_quality_score: int | None = None
+    reliability_penalty: int = 0
+    reliability_sample_count: int = 0
+    reliability_success_rate: float | None = None
+    user_overridden_score: bool = False
+    auto_quality_score: int | None = None
+    metadata_source: CloudMetadataSource | None = None
     is_meta_router: bool = False
     provider_may_log: bool = False
     supports_reasoning: bool = False
@@ -1358,6 +1374,7 @@ class CloudProviderResponse(BaseModel):
     redact_pii: bool
     anthropic_version: str
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    catalog_pipeline: str = ""
     rpm_current: int = 0
     rpm_limit_effective: int | None = None
     created_at: str
@@ -1427,12 +1444,19 @@ class CloudModelResponse(BaseModel):
     capability: Literal["text", "text+vision"] = "text"
     supports_reasoning: bool = False
     quality_score: int = 50
+    effective_quality_score: int = 50
+    reliability_penalty: int = 0
+    reliability_sample_count: int = 0
+    reliability_success_rate: float | None = None
     is_meta_router: bool = False
     provider_may_log: bool = False
     deprecated: bool = False
     deprecated_at: str | None = None
     source: Literal["discovered", "manual"] = "manual"
+    metadata_source: CloudMetadataSource = "manual"
     priority_override: bool = False
+    user_overridden_score: bool = False
+    auto_quality_score: int = 50
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -1480,7 +1504,7 @@ class UpdateCloudModelRequest(BaseModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=160)
     model_id: str | None = Field(default=None, min_length=1, max_length=200)
     pool: Literal["free", "paid"] | None = None
-    priority: int | None = Field(default=None, ge=0, le=100000)
+    priority: int | None = Field(default=None, ge=1, le=999)
     enabled: bool | None = None
     context_window: int | None = Field(default=None, ge=1024, le=4000000)
     max_output_tokens: int | None = Field(default=None, ge=1, le=512000)
@@ -1492,7 +1516,8 @@ class UpdateCloudModelRequest(BaseModel):
     allow_in_consult: bool | None = None
     capability: Literal["text", "text+vision"] | None = None
     supports_reasoning: bool | None = None
-    quality_score: int | None = Field(default=None, ge=0, le=100)
+    quality_score: int | None = Field(default=None, ge=1, le=100)
+    reset_score_override: bool = False
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, gt=0.0, le=1.0)
     top_k: int | None = Field(default=None, ge=1, le=1000)
@@ -1582,11 +1607,21 @@ class CloudTodayUsageResponse(BaseModel):
     remaining_paid_tokens: int
 
 
+class ModelsDevCacheSummaryResponse(BaseModel):
+    available: bool = False
+    fetched_at: str | None = None
+    provider_count: int = 0
+    model_count: int = 0
+
+
 class CloudOverviewResponse(BaseModel):
     providers: list[CloudProviderResponse] = Field(default_factory=list)
     models: list[CloudModelResponse] = Field(default_factory=list)
     budgets: CloudBudgetResponse
     sync_settings: CloudSyncSettingsResponse = Field(default_factory=CloudSyncSettingsResponse)
+    models_dev_cache: ModelsDevCacheSummaryResponse = Field(
+        default_factory=ModelsDevCacheSummaryResponse
+    )
     paid_within_budget: bool
     today_usage: CloudTodayUsageResponse
 

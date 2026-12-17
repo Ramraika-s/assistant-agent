@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from collections.abc import Mapping
@@ -3443,3 +3444,80 @@ class Database:
             "today_paid": today_paid,
             "daily_breakdown": daily_breakdown,
         }
+
+    def get_cloud_model_reliability_stats(
+        self,
+        *,
+        window_hours: int = 24,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Aggregate rolling N-hour real execution outcomes per model_slug.
+
+        Counts only caller IN ('chat', 'cloud.consult') and excludes rate-limit (429/RPM/RPD)
+        and auth/billing key errors (401/402/403) so key throttling never penalizes model Q.
+        """
+        ref_now = now if now is not None else datetime.now(UTC)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=UTC)
+        bounded_hours = max(1, min(168, int(window_hours)))
+        cutoff_dt = ref_now - timedelta(hours=bounded_hours)
+        sql_prefilter = (cutoff_dt - timedelta(hours=2)).date().isoformat()
+
+        rows = self._conn.execute(
+            """
+            SELECT model_slug, status, error_summary, created_at
+            FROM cloud_usage_log
+            WHERE caller IN ('chat', 'cloud.consult')
+              AND created_at >= ?
+            """,
+            (sql_prefilter,),
+        ).fetchall()
+
+        excluded_err_re = re.compile(
+            r"(?:\bhttp\s*(?:429|401|402|403)\b|rate[\s_-]*limit|rpm limit|rpd limit|"
+            r"unauthorized|forbidden|invalid[\s_-]*api[\s_-]*key)",
+            re.IGNORECASE,
+        )
+
+        counts: dict[str, list[int]] = {}
+        for row in rows:
+            raw_ts = str(row["created_at"] or "").strip()
+            if not raw_ts:
+                continue
+            try:
+                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=UTC)
+            except ValueError:
+                continue
+            if ts < cutoff_dt or ts > ref_now + timedelta(minutes=5):
+                continue
+
+            slug = str(row["model_slug"] or "").strip().lower()
+            if not slug:
+                continue
+            status_val = str(row["status"] or "").strip().lower()
+            if status_val == "rate_limited":
+                continue
+
+            bucket = counts.setdefault(slug, [0, 0])
+            if status_val in {"ok", "success"}:
+                bucket[0] += 1
+            else:
+                err_text = str(row["error_summary"] or "")
+                if excluded_err_re.search(err_text):
+                    continue
+                bucket[1] += 1
+
+        out: dict[str, dict[str, Any]] = {}
+        for slug, (passes, failures) in counts.items():
+            calls = passes + failures
+            if calls <= 0:
+                continue
+            out[slug] = {
+                "passes": passes,
+                "failures": failures,
+                "calls": calls,
+                "success_rate": round(passes / float(calls), 4),
+            }
+        return out

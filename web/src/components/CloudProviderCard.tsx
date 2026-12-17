@@ -58,6 +58,64 @@ function formatAdapterLabel(adapter: CloudProviderResponse["adapter"]): string {
   return adapter === "anthropic" ? "Anthropic Messages" : "OpenAI-Compatible";
 }
 
+function defaultCatalogPipeline(provider: CloudProviderResponse): string {
+  if (provider.catalog_pipeline && provider.catalog_pipeline.trim()) {
+    return provider.catalog_pipeline;
+  }
+  switch (provider.preset) {
+    case "openrouter":
+      return "OpenRouter Native API";
+    case "gemini":
+      return "Gemini Native API + models.dev";
+    case "nvidia_nim":
+      return "NVIDIA NIM /models + NGC Catalog + models.dev";
+    case "groq":
+      return "Groq /models + models.dev";
+    case "openai":
+    case "deepseek":
+    case "anthropic":
+      return "Manual Registry";
+    default:
+      return `${provider.name} /models + models.dev`;
+  }
+}
+
+function formatMetadataSourceLabel(model: CloudModelResponse): string {
+  switch (model.metadata_source) {
+    case "openrouter_api":
+      return "OpenRouter API";
+    case "gemini_api":
+      return "Gemini API";
+    case "ngc_catalog":
+      return "NGC Catalog";
+    case "models_dev":
+      return "models.dev";
+    case "heuristic":
+      return "Heuristic";
+    case "manual":
+      return "Manual";
+    default:
+      return model.source === "discovered" ? "Heuristic" : "Manual";
+  }
+}
+
+function formatContextWindow(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return "";
+  }
+  if (tokens % 1024 === 0) {
+    const k = tokens / 1024;
+    if (k >= 1024 && k % 1024 === 0) {
+      return `${k / 1024}M ctx`;
+    }
+    return `${k}K ctx`;
+  }
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1)}M ctx`;
+  }
+  return `${Math.round(tokens / 1000)}K ctx`;
+}
+
 export function CloudProviderCard({
   client,
   provider,
@@ -122,6 +180,9 @@ export function CloudProviderCard({
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [editModelIdDraft, setEditModelIdDraft] = useState("");
+  const [editingScoreModelId, setEditingScoreModelId] = useState<string | null>(null);
+  const [editPriorityDraft, setEditPriorityDraft] = useState("100");
+  const [editQualityDraft, setEditQualityDraft] = useState("50");
   const [confirmDeleteModelId, setConfirmDeleteModelId] = useState<string | null>(null);
   const [testToast, setTestToast] = useState<{
     ok: boolean;
@@ -577,6 +638,54 @@ export function CloudProviderCard({
     }
   };
 
+  const handleSaveScoreOverride = async (event: FormEvent, model: CloudModelResponse) => {
+    event.preventDefault();
+    const parsedPriority = Number.parseInt(editPriorityDraft, 10);
+    const parsedQuality = Number.parseInt(editQualityDraft, 10);
+    if (!Number.isFinite(parsedPriority) || parsedPriority < 1 || parsedPriority > 999) {
+      setErrorMsg("Priority must be an integer between 1 and 999.");
+      return;
+    }
+    if (!Number.isFinite(parsedQuality) || parsedQuality < 1 || parsedQuality > 100) {
+      setErrorMsg("Quality score must be an integer between 1 and 100.");
+      return;
+    }
+    setBusyModelId(model.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await client.updateCloudModel(model.id, {
+        priority: parsedPriority,
+        quality_score: parsedQuality,
+      });
+      setEditingScoreModelId(null);
+      setNotice(`Saved custom P${parsedPriority} / Q${parsedQuality} for ${model.id}.`);
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyModelId(null);
+    }
+  };
+
+  const handleResetScoreOverride = async (model: CloudModelResponse) => {
+    setBusyModelId(model.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const updated = await client.updateCloudModel(model.id, { reset_score_override: true });
+      setEditingScoreModelId(null);
+      setNotice(
+        `Reset ${model.id} to Auto (P${updated.priority} / Q${updated.quality_score ?? updated.auto_quality_score ?? 50}).`,
+      );
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyModelId(null);
+    }
+  };
+
   const handleTestModel = async (modelSlug: string) => {
     setBusyModelId(modelSlug);
     setNotice(null);
@@ -640,6 +749,9 @@ export function CloudProviderCard({
             <h3 className="panel-title">{provider.name}</h3>
             <code className="tool-name">{provider.id}</code>
             <span className="pill pill-mcp">{formatAdapterLabel(provider.adapter)}</span>
+            <span className="pill pill-neutral" title="Active catalog & metadata enrichment pipeline">
+              Catalog: {defaultCatalogPipeline(provider)}
+            </span>
             <span className="pill pill-neutral" title="Stored write-only key fingerprint">
               {provider.api_key_masked || "Key Set"}
             </span>
@@ -1579,10 +1691,25 @@ export function CloudProviderCard({
               const health = getHealthBadge(model);
               const isModelBusy = busyModelId === model.id;
               const isEditingId = editingModelId === model.id;
+              const isEditingScore = editingScoreModelId === model.id;
               const isConfirmingDelete = confirmDeleteModelId === model.id;
               const isUnhealthy = model.health_status !== "healthy";
               const cap = getModelCapability(model);
-              const qualityScore = model.quality_score ?? 50;
+              const baseQuality = model.quality_score ?? 50;
+              const effectiveQuality = model.effective_quality_score ?? baseQuality;
+              const penalty = model.reliability_penalty ?? 0;
+              const sampleCount = model.reliability_sample_count ?? 0;
+              const isScoreOverridden = Boolean(
+                model.user_overridden_score || model.priority_override,
+              );
+              const ctxLabel = formatContextWindow(model.context_window);
+              const metaSourceLabel = formatMetadataSourceLabel(model);
+              const qualityTooltip =
+                penalty > 0
+                  ? `Rolling 24h reliability penalty (-${penalty} from ${sampleCount} calls); auto-recovers up to base Q${baseQuality} as recent calls succeed.`
+                  : sampleCount > 0
+                    ? `Base Q${baseQuality} · ${sampleCount} recent 24h calls (no penalty)`
+                    : `Base Q${baseQuality} (from ${metaSourceLabel})`;
 
               return (
                 <div
@@ -1601,9 +1728,36 @@ export function CloudProviderCard({
                       <span className="pill pill-neutral">
                         {cap === "text+vision" ? "Vision" : "Text"}
                       </span>
-                      <span className="pill pill-neutral" title="Quality heuristic score">
-                        Q{qualityScore}
+                      {ctxLabel && (
+                        <span
+                          className="pill pill-neutral"
+                          title={`Context window: ${model.context_window.toLocaleString()} tokens · Max output: ${model.max_output_tokens.toLocaleString()} tokens`}
+                        >
+                          {ctxLabel}
+                        </span>
+                      )}
+                      {model.supports_tools && (
+                        <span className="pill pill-neutral">Tools</span>
+                      )}
+                      {model.supports_reasoning && (
+                        <span className="pill pill-mcp">Reasoning</span>
+                      )}
+                      <span
+                        className={`pill ${penalty > 0 ? "pill-amber" : "pill-neutral"}`}
+                        title={qualityTooltip}
+                      >
+                        {penalty > 0
+                          ? `Q${effectiveQuality} (base ${baseQuality}, -${penalty})`
+                          : `Q${effectiveQuality}`}
                       </span>
+                      {isScoreOverridden && (
+                        <span
+                          className="pill pill-mcp"
+                          title="Custom P/Q override protected from auto-sync"
+                        >
+                          Custom
+                        </span>
+                      )}
                       {model.is_meta_router && (
                         <span className="pill pill-mcp">Meta-Router</span>
                       )}
@@ -1615,8 +1769,11 @@ export function CloudProviderCard({
                           Free · Provider May Log
                         </span>
                       )}
-                      <span className="pill pill-neutral">
-                        {model.source === "discovered" ? "Auto-discovered" : "Manual"}
+                      <span
+                        className="pill pill-neutral"
+                        title={`Metadata enriched via ${metaSourceLabel}`}
+                      >
+                        {metaSourceLabel}
                       </span>
                       {model.deprecated && (
                         <span className="pill pill-err">Deprecated</span>
@@ -1744,6 +1901,24 @@ export function CloudProviderCard({
                     </div>
 
                     <div className="service-checkbox-row">
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        aria-label={`Edit P/Q for ${model.id}`}
+                        disabled={isModelBusy}
+                        onClick={() => {
+                          if (isEditingScore) {
+                            setEditingScoreModelId(null);
+                          } else {
+                            setEditingScoreModelId(model.id);
+                            setEditPriorityDraft(String(model.priority));
+                            setEditQualityDraft(String(baseQuality));
+                          }
+                        }}
+                      >
+                        {isEditingScore ? "Close P/Q" : "Edit P/Q"}
+                      </button>
+
                       <label
                         className="cloud-inline-toggle"
                         htmlFor={`cloud-model-enabled-${model.id}`}
@@ -1808,6 +1983,77 @@ export function CloudProviderCard({
                       </label>
                     </div>
                   </div>
+
+                  {isEditingScore && (
+                    <form
+                      className="cloud-score-edit-form"
+                      aria-label={`Edit P/Q Form ${model.id}`}
+                      onSubmit={(e) => void handleSaveScoreOverride(e, model)}
+                    >
+                      <div className="cloud-limit-group">
+                        <label
+                          className="field-label"
+                          htmlFor={`cloud-model-edit-priority-${model.id}`}
+                        >
+                          Priority (1–999)
+                        </label>
+                        <input
+                          id={`cloud-model-edit-priority-${model.id}`}
+                          name={`cloud_model_edit_priority_${model.id}`}
+                          type="number"
+                          min={1}
+                          max={999}
+                          className="text-input cloud-num-input"
+                          value={editPriorityDraft}
+                          onChange={(e) => setEditPriorityDraft(e.target.value)}
+                          disabled={isModelBusy}
+                        />
+                      </div>
+
+                      <div className="cloud-limit-group">
+                        <label
+                          className="field-label"
+                          htmlFor={`cloud-model-edit-quality-${model.id}`}
+                        >
+                          Quality (1–100)
+                        </label>
+                        <input
+                          id={`cloud-model-edit-quality-${model.id}`}
+                          name={`cloud_model_edit_quality_${model.id}`}
+                          type="number"
+                          min={1}
+                          max={100}
+                          className="text-input cloud-num-input"
+                          value={editQualityDraft}
+                          onChange={(e) => setEditQualityDraft(e.target.value)}
+                          disabled={isModelBusy}
+                        />
+                      </div>
+
+                      <button type="submit" className="btn-primary btn-xs" disabled={isModelBusy}>
+                        Save P/Q
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={isModelBusy}
+                        onClick={() => setEditingScoreModelId(null)}
+                      >
+                        Cancel
+                      </button>
+                      {isScoreOverridden && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          aria-label={`Reset to Auto for ${model.id}`}
+                          disabled={isModelBusy}
+                          onClick={() => void handleResetScoreOverride(model)}
+                        >
+                          Reset to Auto
+                        </button>
+                      )}
+                    </form>
+                  )}
 
                   {isUnhealthy && (
                     <div

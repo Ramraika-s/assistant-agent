@@ -8,7 +8,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -165,6 +165,38 @@ def estimate_cost_usd(
     in_cost = (max(0, prompt_tokens) / 1_000_000.0) * model.input_cost_per_1m_usd
     out_cost = (max(0, completion_tokens) / 1_000_000.0) * model.output_cost_per_1m_usd
     return round(in_cost + out_cost, 6)
+
+
+def compute_bayesian_reliability(
+    base_quality_score: int,
+    stats: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute rolling 24h penalty-only Bayesian effective_quality_score (auto-recovers to base)."""
+    base_q = int(base_quality_score)
+    if not stats:
+        return {
+            "effective_quality_score": max(1, base_q) if base_q > 0 else 0,
+            "reliability_penalty": 0,
+            "reliability_sample_count": 0,
+            "reliability_success_rate": None,
+        }
+    calls = int(stats.get("calls") or 0)
+    passes = int(stats.get("passes") or 0)
+    success_rate = stats.get("success_rate")
+    if calls < 5:
+        penalty = 0
+    else:
+        smoothed_rate = (passes + 8.0) / (calls + 10.0)
+        penalty = min(8, max(0, round((0.90 - smoothed_rate) * 20)))
+    effective_q = max(1, base_q - penalty)
+    return {
+        "effective_quality_score": effective_q,
+        "reliability_penalty": penalty,
+        "reliability_sample_count": calls,
+        "reliability_success_rate": (
+            round(float(success_rate), 4) if success_rate is not None else None
+        ),
+    }
 
 
 class CloudRouter:
@@ -327,6 +359,22 @@ class CloudRouter:
         with self._lock:
             now = self._clock()
             return self._derive_effective_model_health_locked(model, now).to_dict(now)
+
+    def get_model_reliability_dict(
+        self,
+        model_slug: str,
+        base_quality_score: int,
+        *,
+        stats_by_slug: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return rolling 24h penalty-only Bayesian reliability fields for a model."""
+        clean_slug = model_slug.strip().lower()
+        stats_map = (
+            stats_by_slug
+            if stats_by_slug is not None
+            else self.db.get_cloud_model_reliability_stats(window_hours=24)
+        )
+        return compute_bayesian_reliability(base_quality_score, stats_map.get(clean_slug))
 
     def get_key_health_dict(self, provider_id: str, key_id: str) -> dict[str, Any]:
         """Return serialized live health dictionary for a single provider API key."""
@@ -1104,6 +1152,7 @@ class CloudRouter:
             for m in self.registry.list_models(enabled_only=True)
             if m.allow_in_consult and m.pool == pool and not m.deprecated
         ]
+        reliability_stats = self.db.get_cloud_model_reliability_stats(window_hours=24)
         scored: list[
             tuple[tuple[Any, ...], CloudProviderRecord, CloudApiKey, CloudModelRecord]
         ] = []
@@ -1175,8 +1224,12 @@ class CloudRouter:
                             key.id,
                         )
                     else:
+                        eff_q = compute_bayesian_reliability(
+                            model.quality_score,
+                            reliability_stats.get(model.id),
+                        )["effective_quality_score"]
                         composite = (
-                            float(model.quality_score)
+                            float(eff_q)
                             + (eff_headroom * 8.0)
                             - (prov_active * 5.0)
                             - (key_active * 5.0)
@@ -1380,12 +1433,19 @@ class CloudRouter:
             pdata["api_keys"] = enriched_keys
             providers_out.append(pdata)
 
+        reliability_stats = self.db.get_cloud_model_reliability_stats(window_hours=24)
         models_out: list[dict[str, Any]] = []
         for model in self.registry.list_models():
             health_dict = self.get_model_health_dict(model.id)
+            rel_dict = self.get_model_reliability_dict(
+                model.id,
+                model.quality_score,
+                stats_by_slug=reliability_stats,
+            )
             rpm_current, rpm_limit = self.get_provider_rpm_status(model.provider_id)
             mdata = model.to_dict()
             mdata.update(health_dict)
+            mdata.update(rel_dict)
             mdata["rpm_current"] = rpm_current
             mdata["rpm_limit"] = rpm_limit
             models_out.append(mdata)

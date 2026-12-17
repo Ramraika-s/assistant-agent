@@ -489,3 +489,101 @@ def test_cloud_multi_key_crud_sync_settings_and_prune_endpoints(tmp_path: Path) 
         assert len(ov2["models"]) == 1
         assert ov2["models"][0]["model_id"] == "qwen/qwen3-coder-480b-a35b-instruct"
         assert ov2["sync_settings"]["last_sync_at"] is not None
+        assert "catalog_pipeline" in ov2["providers"][0]
+        assert "models_dev_cache" in ov2
+
+
+def test_patch_model_priority_quality_override_sync_protection_and_reset_to_auto(
+    tmp_path: Path,
+) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "runtime" / "daemon.db")
+
+    def cloud_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "qwen/qwen4-35b-a3b",
+                            "context_length": 131072,
+                            "max_output_tokens": 8192,
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    app = create_app(
+        config=cfg,
+        repo_root=tmp_path,
+        policy=PolicyEngine(home_dir=tmp_path, repo_root=tmp_path),
+        llm_client=_ScriptedLocalLLM([]),  # type: ignore[arg-type]
+        mcp_hub=_EmptyStubHub(),  # type: ignore[arg-type]
+        cloud_transport=httpx.MockTransport(cloud_handler),
+        api_token=TEST_API_TOKEN,
+    )
+
+    with TestClient(app) as client:
+        client.post(
+            "/cloud/providers",
+            headers=AUTH_HEADERS,
+            json={"preset": "nvidia_nim", "api_key": "nvapi-override-key-1234567890"},
+        )
+        sync_res = client.post("/cloud/sync", headers=AUTH_HEADERS)
+        assert sync_res.status_code == 200
+
+        ov1 = client.get("/cloud/overview", headers=AUTH_HEADERS).json()
+        assert len(ov1["models"]) == 1
+        m = ov1["models"][0]
+        slug = m["id"]
+        auto_q = m["auto_quality_score"]
+        assert m["user_overridden_score"] is False
+        assert m["priority"] == 100
+        assert m["quality_score"] == auto_q
+        assert m["effective_quality_score"] == auto_q
+        assert m["metadata_source"] == "heuristic"
+
+        # Edit P & Q via PATCH /cloud/models/{slug}
+        patch_res = client.patch(
+            f"/cloud/models/{slug}",
+            headers=AUTH_HEADERS,
+            json={"priority": 5, "quality_score": 93},
+        )
+        assert patch_res.status_code == 200
+        patched = patch_res.json()
+        assert patched["priority"] == 5
+        assert patched["quality_score"] == 93
+        assert patched["effective_quality_score"] == 93
+        assert patched["user_overridden_score"] is True
+        assert patched["auto_quality_score"] == auto_q
+
+        # Subsequent sync MUST NOT overwrite manual priority or quality_score
+        sync_res2 = client.post("/cloud/sync", headers=AUTH_HEADERS)
+        assert sync_res2.status_code == 200
+        ov2 = client.get("/cloud/overview", headers=AUTH_HEADERS).json()
+        after_sync = ov2["models"][0]
+        assert after_sync["priority"] == 5
+        assert after_sync["quality_score"] == 93
+        assert after_sync["user_overridden_score"] is True
+        assert after_sync["auto_quality_score"] == auto_q
+
+        # Reset to Auto restores auto_quality_score + P100
+        reset_res = client.patch(
+            f"/cloud/models/{slug}",
+            headers=AUTH_HEADERS,
+            json={"reset_score_override": True},
+        )
+        assert reset_res.status_code == 200
+        reset_model = reset_res.json()
+        assert reset_model["priority"] == 100
+        assert reset_model["quality_score"] == auto_q
+        assert reset_model["user_overridden_score"] is False
+        assert reset_model["priority_override"] is False
+
+        # /models exposes enriched metadata fields
+        models_list = client.get("/models", headers=AUTH_HEADERS).json()
+        cloud_entry = next(item for item in models_list if item["name"] == slug)
+        assert cloud_entry["effective_quality_score"] == auto_q
+        assert cloud_entry["metadata_source"] == "heuristic"
+        assert cloud_entry["user_overridden_score"] is False

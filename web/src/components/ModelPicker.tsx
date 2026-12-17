@@ -42,8 +42,8 @@ function sortCloudModels(models: ModelProfileSummary[]): ModelProfileSummary[] {
     if (aMeta !== bMeta) {
       return aMeta - bMeta;
     }
-    const aQuality = a.quality_score ?? 50;
-    const bQuality = b.quality_score ?? 50;
+    const aQuality = a.effective_quality_score ?? a.quality_score ?? 50;
+    const bQuality = b.effective_quality_score ?? b.quality_score ?? 50;
     if (aQuality !== bQuality) {
       return bQuality - aQuality;
     }
@@ -76,6 +76,7 @@ function matchesQuery(model: ModelProfileSummary, query: string): boolean {
     model.provider_id ?? "",
     model.capability ?? "",
     capabilityLabel,
+    model.supports_reasoning ? "reasoning" : "",
     poolLabel,
   ]
     .join(" ")
@@ -140,6 +141,14 @@ export function ModelPicker({
     setHighlightedIndex(selectedIdx >= 0 ? selectedIdx : 0);
   }, [open, query, flatOptions, selectedProfile]);
 
+  const closePicker = (focusTrigger = false) => {
+    setOpen(false);
+    setQuery("");
+    if (focusTrigger) {
+      triggerRef.current?.focus();
+    }
+  };
+
   useEffect(() => {
     if (!open) {
       return;
@@ -148,13 +157,12 @@ export function ModelPicker({
 
     const onDocMouseDown = (event: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
+        closePicker(false);
       }
     };
     const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
-        setOpen(false);
-        triggerRef.current?.focus();
+        closePicker(true);
       }
     };
     document.addEventListener("mousedown", onDocMouseDown);
@@ -167,16 +175,13 @@ export function ModelPicker({
 
   const handleSelect = (profileName: string) => {
     onSelectProfile(profileName);
-    setOpen(false);
-    setQuery("");
-    triggerRef.current?.focus();
+    closePicker(true);
   };
 
   const handlePopoverKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      setOpen(false);
-      triggerRef.current?.focus();
+      closePicker(true);
       return;
     }
     if (flatOptions.length === 0) {
@@ -263,9 +268,13 @@ export function ModelPicker({
               </div>
               <div className="model-picker-option-badges">
                 {hasVision && <span className="pill pill-mcp">Vision</span>}
-                {model.quality_score !== undefined && model.quality_score !== null && (
-                  <span className="pill pill-neutral">Q{model.quality_score}</span>
-                )}
+                {model.supports_reasoning && <span className="pill pill-mcp">Reasoning</span>}
+                {(model.effective_quality_score ?? model.quality_score) !== undefined &&
+                  (model.effective_quality_score ?? model.quality_score) !== null && (
+                    <span className="pill pill-neutral">
+                      Q{model.effective_quality_score ?? model.quality_score}
+                    </span>
+                  )}
                 {model.provider_may_log && (
                   <span className="pill pill-amber">May Log</span>
                 )}
@@ -291,7 +300,7 @@ export function ModelPicker({
         aria-haspopup="listbox"
         aria-expanded={open}
         disabled={disabled}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => (open ? closePicker(false) : setOpen(true))}
       >
         <span className={getHealthDotClass(activeModel)} aria-hidden="true" />
         <span className="model-picker-trigger-name">{triggerLabel}</span>

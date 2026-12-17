@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -252,6 +252,7 @@ from .schemas import (
     MemoryListResponse,
     MessageResponse,
     ModelProfileSummary,
+    ModelsDevCacheSummaryResponse,
     OpsDoctorResponse,
     OpsStatusResponse,
     PolkitResetSendPinRequest,
@@ -905,11 +906,19 @@ def _to_cloud_provider_response(
 def _to_cloud_model_response(
     model: CloudModelRecord,
     router: CloudRouter,
+    *,
+    reliability_stats: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> CloudModelResponse:
     health_dict = router.get_model_health_dict(model.id)
+    rel_dict = router.get_model_reliability_dict(
+        model.id,
+        model.quality_score,
+        stats_by_slug=reliability_stats,
+    )
     rpm_current, rpm_limit = router.get_provider_rpm_status(model.provider_id)
     data = model.to_dict()
     data.update(health_dict)
+    data.update(rel_dict)
     data["rpm_current"] = rpm_current
     data["rpm_limit"] = rpm_limit
     return CloudModelResponse(**data)
@@ -1564,10 +1573,21 @@ def create_app(
             )
             for name, profile in st.config.model_profiles.items()
         ]
-        for cmodel in st.cloud_registry.list_models(enabled_only=True):
-            if not cmodel.allow_in_chat:
-                continue
+        cloud_models = [
+            cmodel
+            for cmodel in st.cloud_registry.list_models(enabled_only=True)
+            if cmodel.allow_in_chat
+        ]
+        reliability_stats = (
+            st.db.get_cloud_model_reliability_stats(window_hours=24) if cloud_models else {}
+        )
+        for cmodel in cloud_models:
             health = st.cloud_router.get_model_health_dict(cmodel.id)
+            rel = st.cloud_router.get_model_reliability_dict(
+                cmodel.id,
+                cmodel.quality_score,
+                stats_by_slug=reliability_stats,
+            )
             items.append(
                 ModelProfileSummary(
                     name=cmodel.id,
@@ -1597,6 +1617,13 @@ def create_app(
                     health_status=str(health["health_status"]),
                     capability=cmodel.capability,
                     quality_score=cmodel.quality_score,
+                    effective_quality_score=rel["effective_quality_score"],
+                    reliability_penalty=rel["reliability_penalty"],
+                    reliability_sample_count=rel["reliability_sample_count"],
+                    reliability_success_rate=rel["reliability_success_rate"],
+                    user_overridden_score=cmodel.user_overridden_score,
+                    auto_quality_score=cmodel.auto_quality_score,
+                    metadata_source=cmodel.metadata_source,
                     is_meta_router=cmodel.is_meta_router,
                     provider_may_log=cmodel.provider_may_log,
                     supports_reasoning=cmodel.supports_reasoning,
@@ -3661,17 +3688,20 @@ def create_app(
         within_budget, today_usage = _build_cloud_today_usage(st)
         budgets = st.cloud_registry.get_budgets()
         sync_settings = st.cloud_registry.get_sync_settings()
+        reliability_stats = st.db.get_cloud_model_reliability_stats(window_hours=24)
+        cache_summary = st.cloud_discovery.get_models_dev_cache_summary()
         return CloudOverviewResponse(
             providers=[
                 _to_cloud_provider_response(p, st.cloud_router)
                 for p in st.cloud_registry.list_providers()
             ],
             models=[
-                _to_cloud_model_response(m, st.cloud_router)
+                _to_cloud_model_response(m, st.cloud_router, reliability_stats=reliability_stats)
                 for m in st.cloud_registry.list_models()
             ],
             budgets=CloudBudgetResponse(**budgets.to_dict()),
             sync_settings=CloudSyncSettingsResponse(**sync_settings.to_dict()),
+            models_dev_cache=ModelsDevCacheSummaryResponse(**cache_summary.to_dict()),
             paid_within_budget=within_budget,
             today_usage=today_usage,
         )
@@ -4045,6 +4075,7 @@ def create_app(
                 capability=req.capability,
                 supports_reasoning=req.supports_reasoning,
                 quality_score=req.quality_score,
+                reset_score_override=req.reset_score_override,
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
