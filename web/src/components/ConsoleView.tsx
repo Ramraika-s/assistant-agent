@@ -30,6 +30,7 @@ import type {
   UploadImageRequest,
   UploadImageResponse,
   VisionInspectResponse,
+  WebLlmProviderStatus,
   WebLlmSiteId,
   WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
@@ -56,7 +57,7 @@ import { SubagentBatchPanel } from "./SubagentBatchPanel";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
 import { VisionInspectPanel } from "./VisionInspectPanel";
-import { WebLlmLoginAlertBanner } from "./WebLlmSection";
+import { getNeedsHumanLoginProviders } from "./WebLlmSection";
 import { useSpeechRecognition } from "../hooks/useSpeechRecognition";
 
 interface ConsoleViewProps {
@@ -133,6 +134,8 @@ interface ConsoleViewProps {
   connectorWarnings?: string[];
   onDismissConnectorWarnings?: () => void;
   webLlmStatus?: WebLlmStatusResponse | null;
+  dismissedWebLlmAlerts?: ReadonlySet<string>;
+  onDismissWebLlmAlerts?: (fingerprints: string[]) => void;
   onFocusWebLlm?: () => Promise<void>;
   onResumeWebLlm?: (site: WebLlmSiteId) => Promise<void>;
   onOpenApis?: () => void;
@@ -395,6 +398,266 @@ function parseJsonSafe(raw: string | null | undefined): unknown {
   } catch {
     return null;
   }
+}
+
+export interface ConsultProviderBadge {
+  label: string;
+  providerId: string | null;
+  modelSlug: string | null;
+  hasFailover: boolean;
+  failoverAttempts: string[];
+  tooltip: string;
+}
+
+export function getWebLlmAlertFingerprint(prov: WebLlmProviderStatus): string {
+  return `${prov.id}:${prov.last_error_at ?? prov.last_error ?? "active"}`;
+}
+
+function decodeJsonStringFragment(fragment: string): string {
+  try {
+    return JSON.parse(`"${fragment}"`) as string;
+  } catch {
+    return fragment;
+  }
+}
+
+function extractTruncatedJsonStringField(raw: string, fieldName: string): string | null {
+  const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`"${escaped}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`);
+  const match = raw.match(re);
+  if (!match) {
+    return null;
+  }
+  const value = decodeJsonStringFragment(match[1]).trim();
+  return value || null;
+}
+
+function extractTruncatedFailoverAttempts(raw: string): string[] {
+  const startMatch = raw.match(/"failover_attempts"\s*:\s*\[/);
+  if (!startMatch || startMatch.index === undefined) {
+    return [];
+  }
+  const startIdx = startMatch.index + startMatch[0].length;
+  let inString = false;
+  let escaped = false;
+  let endIdx = -1;
+
+  for (let i = startIdx; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString && ch === "]") {
+      endIdx = i;
+      break;
+    }
+  }
+
+  if (endIdx !== -1) {
+    const arrayText = `[${raw.slice(startIdx, endIdx)}]`;
+    try {
+      const parsed = JSON.parse(arrayText) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((entry) => (typeof entry === "string" ? entry.trim() : String(entry ?? "").trim()))
+          .filter(Boolean);
+      }
+    } catch {
+      /* fall through to token extraction */
+    }
+  }
+
+  const tail = raw.slice(startIdx, endIdx === -1 ? raw.length : endIdx);
+  const attempts: string[] = [];
+  const itemRe = /"((?:[^"\\]|\\.)*)"/g;
+  let match: RegExpExecArray | null;
+  let lastMatchedEnd = 0;
+  while ((match = itemRe.exec(tail)) !== null) {
+    const val = decodeJsonStringFragment(match[1]).trim();
+    if (val) {
+      attempts.push(val);
+    }
+    lastMatchedEnd = match.index + match[0].length;
+  }
+
+  if (endIdx === -1) {
+    const remainder = tail.slice(lastMatchedEnd);
+    const partialMatch = remainder.match(/"([^"]*)$/);
+    if (partialMatch) {
+      const cleaned = partialMatch[1]
+        .replace(/\.\.\.\s*\[truncated\]$/i, "")
+        .replace(/…\s*\(truncated\)$/i, "")
+        .trim();
+      if (cleaned) {
+        attempts.push(cleaned);
+      }
+    }
+  }
+
+  return attempts;
+}
+
+function parseConsultOutput(output: unknown): {
+  ok: boolean | null;
+  providerId: string | null;
+  modelSlug: string | null;
+  failoverAttempts: string[];
+} | null {
+  if (output === null || output === undefined) {
+    return null;
+  }
+
+  if (typeof output === "object" && !Array.isArray(output)) {
+    const obj = output as Record<string, unknown>;
+    const ok = typeof obj.ok === "boolean" ? obj.ok : null;
+    const providerId =
+      typeof obj.provider_id === "string" && obj.provider_id.trim()
+        ? obj.provider_id.trim()
+        : null;
+    const modelSlug =
+      typeof obj.model_slug === "string" && obj.model_slug.trim()
+        ? obj.model_slug.trim()
+        : null;
+    const failoverAttempts = Array.isArray(obj.failover_attempts)
+      ? obj.failover_attempts
+          .map((entry) => (typeof entry === "string" ? entry.trim() : String(entry ?? "").trim()))
+          .filter(Boolean)
+      : [];
+    return { ok, providerId, modelSlug, failoverAttempts };
+  }
+
+  if (typeof output === "string") {
+    const trimmed = output.trim();
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parseConsultOutput(parsed);
+      }
+      return null;
+    } catch {
+      const okFalse = /"ok"\s*:\s*false\b/.test(trimmed);
+      const okTrue = /"ok"\s*:\s*true\b/.test(trimmed);
+      const providerId = extractTruncatedJsonStringField(trimmed, "provider_id");
+      const modelSlug = extractTruncatedJsonStringField(trimmed, "model_slug");
+      const failoverAttempts = extractTruncatedFailoverAttempts(trimmed);
+      if (!providerId && !modelSlug) {
+        return null;
+      }
+      return {
+        ok: okFalse ? false : okTrue ? true : null,
+        providerId,
+        modelSlug,
+        failoverAttempts,
+      };
+    }
+  }
+
+  return null;
+}
+
+/** Extract provider and failover badge metadata from the last completed cloud.consult call. */
+export function extractConsultProviderBadge(
+  toolTraces: ToolTraceItem[] | null | undefined,
+): ConsultProviderBadge | null {
+  if (!Array.isArray(toolTraces) || toolTraces.length === 0) {
+    return null;
+  }
+
+  for (let i = toolTraces.length - 1; i >= 0; i -= 1) {
+    const item = toolTraces[i];
+    if (!item || normalizeToolName(item.tool_name) !== "cloud.consult") {
+      continue;
+    }
+    if (item.status !== "completed") {
+      continue;
+    }
+    const parsed = parseConsultOutput(item.output);
+    if (!parsed || parsed.ok === false) {
+      continue;
+    }
+
+    const { providerId, modelSlug, failoverAttempts } = parsed;
+    let label: string | null = null;
+    if (modelSlug && modelSlug.startsWith("web_llm:")) {
+      label = modelSlug;
+    } else if (providerId) {
+      label = providerId;
+    } else if (modelSlug) {
+      if (modelSlug.startsWith("cloud:")) {
+        const parts = modelSlug.split(":");
+        label = parts[1] || modelSlug;
+      } else {
+        label = modelSlug;
+      }
+    }
+
+    if (!label) {
+      continue;
+    }
+
+    const hasFailover = failoverAttempts.length > 0;
+    const baseTooltip = modelSlug ? `Model: ${modelSlug}` : `Provider: ${label}`;
+    const tooltip = hasFailover
+      ? `${baseTooltip} · Failover (${failoverAttempts.length}): ${failoverAttempts.join("; ")}`
+      : baseTooltip;
+
+    return {
+      label,
+      providerId,
+      modelSlug,
+      hasFailover,
+      failoverAttempts,
+      tooltip,
+    };
+  }
+
+  return null;
+}
+
+function ToolCallsRow({ toolTrace }: { toolTrace: ToolTraceItem[] }) {
+  const consultBadge = extractConsultProviderBadge(toolTrace);
+  if (!consultBadge) {
+    return <ToolCallsDropdown toolTrace={toolTrace} />;
+  }
+  return (
+    <div
+      className="tool-calls-row"
+      style={{
+        display: "flex",
+        alignItems: "flex-start",
+        gap: "8px",
+        flexWrap: "wrap",
+      }}
+    >
+      <div style={{ flex: "0 1 auto", minWidth: 0, maxWidth: "100%" }}>
+        <ToolCallsDropdown toolTrace={toolTrace} />
+      </div>
+      <span
+        className={consultBadge.hasFailover ? "pill pill-amber" : "pill pill-mcp"}
+        title={consultBadge.tooltip}
+        style={{
+          marginTop: "3px",
+          fontSize: "11px",
+          padding: "2px 8px",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {consultBadge.hasFailover ? `${consultBadge.label} · failover` : consultBadge.label}
+      </span>
+    </div>
+  );
 }
 
 interface TimelineEntry {
@@ -680,6 +943,8 @@ export function ConsoleView({
   connectorWarnings = [],
   onDismissConnectorWarnings,
   webLlmStatus = null,
+  dismissedWebLlmAlerts,
+  onDismissWebLlmAlerts,
   onFocusWebLlm,
   onResumeWebLlm,
   onOpenApis,
@@ -1087,6 +1352,14 @@ export function ConsoleView({
     [draft, activeConnectors],
   );
 
+  const blockedWebLlmProviders = useMemo(
+    () =>
+      getNeedsHumanLoginProviders(webLlmStatus).filter(
+        (prov) => !dismissedWebLlmAlerts?.has(getWebLlmAlertFingerprint(prov)),
+      ),
+    [dismissedWebLlmAlerts, webLlmStatus],
+  );
+
   const autocompleteOpen =
     Boolean(activeTrigger) &&
     autocompleteOptions.length > 0 &&
@@ -1382,7 +1655,7 @@ export function ConsoleView({
                   )}
 
                   {entry.kind === "assistant" && entry.toolTrace.length > 0 && (
-                    <ToolCallsDropdown toolTrace={entry.toolTrace} />
+                    <ToolCallsRow toolTrace={entry.toolTrace} />
                   )}
 
                   {entry.kind === "assistant" && entry.subagentBatches.length > 0 && (
@@ -1468,7 +1741,7 @@ export function ConsoleView({
               <span className="pill pill-generating">Generating...</span>
             </div>
             <ThinkingDropdown reasoningContent={liveReasoning} isStreaming={true} />
-            {liveToolTrace.length > 0 && <ToolCallsDropdown toolTrace={liveToolTrace} />}
+            {liveToolTrace.length > 0 && <ToolCallsRow toolTrace={liveToolTrace} />}
             {unattachedBatches.length > 0 && (
               <SubagentBatchPanel
                 batches={unattachedBatches}
@@ -1539,30 +1812,75 @@ export function ConsoleView({
         />
       )}
 
-      {webLlmStatus && onFocusWebLlm && onResumeWebLlm && (
-        <WebLlmLoginAlertBanner
-          status={webLlmStatus}
-          compact={true}
-          busyAction={webLlmAlertBusy}
-          onFocus={async () => {
-            setWebLlmAlertBusy("focus");
-            try {
-              await onFocusWebLlm();
-            } finally {
-              setWebLlmAlertBusy(null);
-            }
-          }}
-          onResume={async (site) => {
-            setWebLlmAlertBusy(`resume:${site}`);
-            try {
-              await onResumeWebLlm(site);
-            } finally {
-              setWebLlmAlertBusy(null);
-            }
-          }}
-          onOpenApis={onOpenApis}
-        />
-      )}
+      {webLlmStatus &&
+        onFocusWebLlm &&
+        onResumeWebLlm &&
+        blockedWebLlmProviders.length > 0 && (
+          <div className="web-llm-alert-banner is-compact" role="alert">
+            <div className="web-llm-alert-text">
+              <strong>Action Needed: Solve CAPTCHA / Sign in</strong>
+              <span>
+                {" "}
+                ({blockedWebLlmProviders.map((p) => p.label).join(" & ")}) — complete login or
+                verification in the Chrome window, then click Resume.
+              </span>
+            </div>
+            <div className="web-llm-alert-actions">
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={Boolean(webLlmAlertBusy)}
+                onClick={() => {
+                  setWebLlmAlertBusy("focus");
+                  void Promise.resolve(onFocusWebLlm()).finally(() =>
+                    setWebLlmAlertBusy(null),
+                  );
+                }}
+              >
+                {webLlmAlertBusy === "focus" ? "Focusing..." : "Bring Window to Front"}
+              </button>
+              {blockedWebLlmProviders.map((prov) => (
+                <button
+                  key={prov.id}
+                  type="button"
+                  className="btn-primary btn-xs"
+                  disabled={Boolean(webLlmAlertBusy)}
+                  onClick={() => {
+                    setWebLlmAlertBusy(`resume:${prov.id}`);
+                    void Promise.resolve(onResumeWebLlm(prov.id)).finally(() =>
+                      setWebLlmAlertBusy(null),
+                    );
+                  }}
+                >
+                  {webLlmAlertBusy === `resume:${prov.id}`
+                    ? "Resuming..."
+                    : blockedWebLlmProviders.length === 1
+                      ? "Resume / Mark Ready"
+                      : `Resume / Mark Ready (${prov.label})`}
+                </button>
+              ))}
+              {onOpenApis && (
+                <button type="button" className="btn-ghost btn-xs" onClick={onOpenApis}>
+                  APIs
+                </button>
+              )}
+              {onDismissWebLlmAlerts && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={Boolean(webLlmAlertBusy)}
+                  onClick={() =>
+                    onDismissWebLlmAlerts(
+                      blockedWebLlmProviders.map(getWebLlmAlertFingerprint),
+                    )
+                  }
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {effectiveLocalGpuBusyNotice && (
         <div className="local-gpu-busy-banner" role="status">

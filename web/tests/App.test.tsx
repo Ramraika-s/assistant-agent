@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,6 +12,7 @@ import type {
   MessageResponse,
   ModelProfileSummary,
   SessionResponse,
+  WebLlmStatusResponse,
 } from "../src/types";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1528,6 +1529,432 @@ describe("Operator Console App", () => {
     expect(screen.getByText("Web-LLM Priority · ChatGPT")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Enable Web-LLM in APIs" }),
+    ).toBeInTheDocument();
+  });
+
+  it("dismisses Action Needed banner by fingerprint, stays hidden for same last_error_at, reappears on newer error or after healthy reset", async () => {
+    const user = userEvent.setup();
+    let webLlmStatus: WebLlmStatusResponse = {
+      enabled: true,
+      default_provider: "gemini",
+      idle_close_seconds: 300,
+      max_concurrent_tabs: 2,
+      redact_pii: true,
+      chrome_installed: true,
+      chrome_path: "/usr/bin/google-chrome-stable",
+      chrome_initialized: true,
+      needs_chrome_init: false,
+      downloaded_by_daemon: false,
+      browser_open: true,
+      active_tabs: 1,
+      profile_path: "runtime/browser-profiles/web_llm",
+      providers: {
+        gemini: {
+          id: "gemini",
+          label: "Google Gemini",
+          url: "https://gemini.google.com/app",
+          enabled: true,
+          status: "needs_human_login",
+          last_error: "CAPTCHA gate",
+          last_error_at: "2026-12-18T01:00:00Z",
+          retry_after_seconds: null,
+        },
+        chatgpt: {
+          id: "chatgpt",
+          label: "ChatGPT",
+          url: "https://chatgpt.com",
+          enabled: true,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+        },
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/web-llm/status")) return jsonResponse(webLlmStatus);
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
+      if (url.includes("/sessions")) return jsonResponse([]);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // Banner appears with Dismiss button next to APIs
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent(/Action Needed: Solve CAPTCHA \/ Sign in/i);
+    const apisBtn = within(banner).getByRole("button", { name: "APIs" });
+    const dismissBtn = within(banner).getByRole("button", { name: "Dismiss" });
+    expect(apisBtn).toBeInTheDocument();
+    expect(dismissBtn).toBeInTheDocument();
+
+    // Clicking Dismiss hides the banner immediately
+    await user.click(dismissBtn);
+    expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
+
+    // Subsequent status poll with the SAME last_error_at keeps it hidden
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      const statusCalls = fetchMock.mock.calls.filter(([u]) =>
+        String(u).endsWith("/web-llm/status"),
+      );
+      expect(statusCalls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
+
+    // Status poll with a NEWER last_error_at brings the banner back
+    webLlmStatus = {
+      ...webLlmStatus,
+      providers: {
+        ...webLlmStatus.providers,
+        gemini: {
+          ...webLlmStatus.providers.gemini,
+          last_error_at: "2026-12-18T01:05:00Z",
+        },
+      },
+    };
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(
+      await screen.findByText(/Action Needed: Solve CAPTCHA \/ Sign in/i),
+    ).toBeInTheDocument();
+
+    // Dismiss again, then provider returns to healthy (clears dismissed fingerprints), then hits same error again
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
+
+    webLlmStatus = {
+      ...webLlmStatus,
+      providers: {
+        ...webLlmStatus.providers,
+        gemini: {
+          ...webLlmStatus.providers.gemini,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+        },
+      },
+    };
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      const statusCalls = fetchMock.mock.calls.filter(([u]) =>
+        String(u).endsWith("/web-llm/status"),
+      );
+      expect(statusCalls.length).toBeGreaterThanOrEqual(4);
+    });
+
+    webLlmStatus = {
+      ...webLlmStatus,
+      providers: {
+        ...webLlmStatus.providers,
+        gemini: {
+          ...webLlmStatus.providers.gemini,
+          status: "needs_human_login",
+          last_error: "CAPTCHA gate",
+          last_error_at: "2026-12-18T01:05:00Z",
+        },
+      },
+    };
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(
+      await screen.findByText(/Action Needed: Solve CAPTCHA \/ Sign in/i),
+    ).toBeInTheDocument();
+  });
+
+  it("auto-clears Console Action Needed banner on successful cloud.consult failover while preserving real status in APIs", async () => {
+    const user = userEvent.setup();
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+
+    class MockWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-failover",
+        title: "Failover Session",
+        model_profile: "primary",
+        created_at: "2026-12-18T00:00:00Z",
+        updated_at: "2026-12-18T00:00:00Z",
+      },
+    ];
+    let messages: MessageResponse[] = [];
+    let webLlmStatus: WebLlmStatusResponse = {
+      enabled: true,
+      default_provider: "chatgpt",
+      idle_close_seconds: 300,
+      max_concurrent_tabs: 2,
+      redact_pii: true,
+      chrome_installed: true,
+      chrome_path: "/usr/bin/google-chrome-stable",
+      chrome_initialized: true,
+      needs_chrome_init: false,
+      downloaded_by_daemon: false,
+      browser_open: true,
+      active_tabs: 1,
+      profile_path: "runtime/browser-profiles/web_llm",
+      providers: {
+        gemini: {
+          id: "gemini",
+          label: "Google Gemini",
+          url: "https://gemini.google.com/app",
+          enabled: true,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+        },
+        chatgpt: {
+          id: "chatgpt",
+          label: "ChatGPT",
+          url: "https://chatgpt.com",
+          enabled: true,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+        },
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/web-llm/status")) return jsonResponse(webLlmStatus);
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: [] });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers: [],
+          models: [],
+          budgets: { daily_usd_cap: 5, daily_token_cap: 100000, auto_spillover_to_paid: false },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-18",
+            free: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 5,
+            remaining_paid_tokens: 100000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-18",
+            free: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 5,
+            remaining_paid_tokens: 100000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
+      if (url.endsWith("/sessions/s-failover/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Failover Session"));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    const ws = sockets[0];
+    act(() => {
+      ws.onopen?.();
+    });
+
+    // During the run, chatgpt hits a login wall and fails over to gemini which succeeds
+    webLlmStatus = {
+      ...webLlmStatus,
+      providers: {
+        ...webLlmStatus.providers,
+        chatgpt: {
+          ...webLlmStatus.providers.chatgpt,
+          status: "needs_human_login",
+          last_error: "Login required on ChatGPT",
+          last_error_at: "2026-12-18T02:00:00Z",
+        },
+      },
+    };
+
+    const consultOutput = JSON.stringify({
+      ok: true,
+      provider_id: "web_llm",
+      model_slug: "web_llm:gemini",
+      failover_attempts: ["chatgpt: Login required on ChatGPT"],
+      content: "Solved via Gemini failover.",
+    });
+
+    messages = [
+      {
+        id: "m-u1",
+        session_id: "s-failover",
+        role: "user",
+        content: "@web_llm hello",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-18T02:00:00Z",
+      },
+      {
+        id: "m-a1",
+        session_id: "s-failover",
+        role: "assistant",
+        content: "Solved via Gemini failover.",
+        reasoning_content: null,
+        tool_calls_json: null,
+        tool_trace: [
+          {
+            call_id: "call_w1",
+            tool_name: "cloud.consult",
+            arguments: { task: "hello" },
+            output: consultOutput,
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 500,
+            status: "completed",
+          },
+        ],
+        created_at: "2026-12-18T02:00:01Z",
+      },
+    ];
+
+    await act(async () => {
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "turn_started",
+            session_id: "s-failover",
+            model_profile: "primary",
+          }),
+        }),
+      );
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "tool_call_finished",
+            session_id: "s-failover",
+            call_id: "call_w1",
+            tool_name: "cloud.consult",
+            arguments: { task: "hello" },
+            output: consultOutput,
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 500,
+            status: "completed",
+          }),
+        }),
+      );
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "assistant_message",
+            session_id: "s-failover",
+            message_id: "m-a1",
+            content: "Solved via Gemini failover.",
+            reasoning_content: null,
+            tool_trace: messages[1].tool_trace,
+          }),
+        }),
+      );
+    });
+
+    // Assistant answer + failover badge visible, and global amber banner auto-cleared
+    expect(await screen.findByText("Solved via Gemini failover.")).toBeInTheDocument();
+    expect(screen.getByText(/web_llm:gemini · failover/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
+
+    // Navigating to APIs still shows ChatGPT's real needs_human_login status and Resume button
+    const sidebarNav = screen.getByRole("navigation", { name: "Workspace pages" });
+    await user.click(within(sidebarNav).getByRole("button", { name: /APIs/i }));
+    const webLlmSection = await screen.findByRole("region", {
+      name: "Web-LLM Browser Fallback (Tier 3)",
+    });
+    expect(within(webLlmSection).getByText("Needs Human Login")).toBeInTheDocument();
+    expect(
+      within(webLlmSection).getByRole("button", { name: "Resume / Mark Ready" }),
     ).toBeInTheDocument();
   });
 });

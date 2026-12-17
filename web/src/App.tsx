@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ActivityView } from "./components/ActivityView";
 import { ApisView } from "./components/ApisView";
-import { ConsoleView } from "./components/ConsoleView";
+import { ConsoleView, getWebLlmAlertFingerprint } from "./components/ConsoleView";
 import { McpsView } from "./components/McpsView";
 import { OperationsView } from "./components/OperationsView";
 import { ProfileView } from "./components/ProfileView";
@@ -12,6 +12,7 @@ import { SkillsView } from "./components/SkillsView";
 import { StatusBar, type ActiveView } from "./components/StatusBar";
 import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
 import { SystemView } from "./components/SystemView";
+import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import type {
   ActiveRunResponse,
@@ -97,6 +98,64 @@ function reconcileThinkingLevel(
   return fallback && options.includes(fallback) ? fallback : options[0];
 }
 
+function isSuccessfulConsultOutput(output: unknown): boolean {
+  if (!output) {
+    return false;
+  }
+  if (typeof output === "object" && !Array.isArray(output)) {
+    return (output as Record<string, unknown>).ok === true;
+  }
+  if (typeof output === "string") {
+    const trimmed = output.trim();
+    if (!trimmed) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return Boolean(
+        parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          (parsed as Record<string, unknown>).ok === true,
+      );
+    } catch {
+      return /"ok"\s*:\s*true\b/.test(trimmed);
+    }
+  }
+  return false;
+}
+
+function isCloudConsultToolName(rawName: string | undefined): boolean {
+  const trimmed = (rawName ?? "").trim();
+  return trimmed === "cloud.consult" || trimmed === "cloud__consult";
+}
+
+function hasSuccessfulCloudConsult(toolTrace: ToolTraceItem[] | null | undefined): boolean {
+  if (!Array.isArray(toolTrace) || toolTrace.length === 0) {
+    return false;
+  }
+  return toolTrace.some(
+    (item) =>
+      item &&
+      isCloudConsultToolName(item.tool_name) &&
+      item.status === "completed" &&
+      isSuccessfulConsultOutput(item.output),
+  );
+}
+
+function hasSuccessfulCloudConsultEvents(toolEvents: ToolEventResponse[] | null | undefined): boolean {
+  if (!Array.isArray(toolEvents) || toolEvents.length === 0) {
+    return false;
+  }
+  return toolEvents.some(
+    (ev) =>
+      ev &&
+      isCloudConsultToolName(ev.tool_name) &&
+      !ev.error_text &&
+      isSuccessfulConsultOutput(ev.result_summary),
+  );
+}
+
 interface AppProps {
   client?: DaemonApiClient;
 }
@@ -149,6 +208,7 @@ export function App({ client: injectedClient }: AppProps) {
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
   const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
+  const [dismissedWebLlmAlerts, setDismissedWebLlmAlerts] = useState<Set<string>>(() => new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
@@ -160,6 +220,10 @@ export function App({ client: injectedClient }: AppProps) {
   inFlightSessionsRef.current = inFlightSessions;
   const messagesRef = useRef<MessageResponse[]>(messages);
   messagesRef.current = messages;
+  const webLlmStatusRef = useRef<WebLlmStatusResponse | null>(null);
+  webLlmStatusRef.current = webLlmStatus;
+  const liveToolTraceRef = useRef<ToolTraceItem[]>([]);
+  liveToolTraceRef.current = liveToolTrace;
   const optimisticMessagesBySessionRef = useRef<
     Record<string, Array<{ message: MessageResponse; baselineUserIds: Set<string> }>>
   >({});
@@ -275,34 +339,110 @@ export function App({ client: injectedClient }: AppProps) {
     });
   }, []);
 
-  const refreshWebLlmStatus = useCallback(async () => {
-    try {
-      const next = await client.getWebLlmStatus();
+  const applyWebLlmStatus = useCallback(
+    (next: WebLlmStatusResponse, options?: { autoDismiss?: boolean }) => {
       setWebLlmStatus(next);
-    } catch {
-      /* ignore when /web-llm/status is unavailable */
+      setDismissedWebLlmAlerts((prev) => {
+        const updated = new Set(prev);
+        let changed = false;
+
+        for (const [site, prov] of Object.entries(next.providers ?? {})) {
+          if (prov && prov.status === "healthy") {
+            for (const fp of Array.from(updated)) {
+              if (fp.startsWith(`${site}:`)) {
+                updated.delete(fp);
+                changed = true;
+              }
+            }
+          }
+        }
+
+        if (options?.autoDismiss) {
+          for (const prov of getNeedsHumanLoginProviders(next)) {
+            const fp = getWebLlmAlertFingerprint(prov);
+            if (!updated.has(fp)) {
+              updated.add(fp);
+              changed = true;
+            }
+          }
+        }
+
+        return changed ? updated : prev;
+      });
+    },
+    [],
+  );
+
+  const dismissWebLlmAlertsForStatus = useCallback((status: WebLlmStatusResponse | null) => {
+    if (!status) {
+      return;
     }
-  }, [client]);
+    const active = getNeedsHumanLoginProviders(status);
+    if (active.length === 0) {
+      return;
+    }
+    setDismissedWebLlmAlerts((prev) => {
+      const updated = new Set(prev);
+      let changed = false;
+      for (const prov of active) {
+        const fp = getWebLlmAlertFingerprint(prov);
+        if (!updated.has(fp)) {
+          updated.add(fp);
+          changed = true;
+        }
+      }
+      return changed ? updated : prev;
+    });
+  }, []);
+
+  const handleDismissWebLlmAlerts = useCallback((fingerprints: string[]) => {
+    if (fingerprints.length === 0) {
+      return;
+    }
+    setDismissedWebLlmAlerts((prev) => {
+      const updated = new Set(prev);
+      let changed = false;
+      for (const fp of fingerprints) {
+        if (!updated.has(fp)) {
+          updated.add(fp);
+          changed = true;
+        }
+      }
+      return changed ? updated : prev;
+    });
+  }, []);
+
+  const refreshWebLlmStatus = useCallback(
+    async (options?: { autoDismiss?: boolean }) => {
+      try {
+        const next = await client.getWebLlmStatus();
+        applyWebLlmStatus(next, options);
+      } catch {
+        /* ignore when /web-llm/status is unavailable */
+      }
+    },
+    [applyWebLlmStatus, client],
+  );
 
   const handleFocusWebLlm = useCallback(async () => {
     try {
       const res = await client.focusWebLlmBrowser();
-      setWebLlmStatus(res.status);
+      applyWebLlmStatus(res.status);
     } catch (err) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
     }
-  }, [client]);
+  }, [applyWebLlmStatus, client]);
 
   const handleResumeWebLlm = useCallback(
     async (site: WebLlmSiteId) => {
       try {
         const res = await client.resumeWebLlmProvider(site);
-        setWebLlmStatus(res.status);
+        applyWebLlmStatus(res.status);
       } catch (err) {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
-    [client],
+    [applyWebLlmStatus, client],
   );
 
   const refreshModels = useCallback(async () => {
@@ -338,25 +478,26 @@ export function App({ client: injectedClient }: AppProps) {
     [client],
   );
 
-  const refreshGlobals = useCallback(async () => {
-    try {
-      const [h, m, s, approvals, prof, runs, webLlm] = await Promise.all([
-        client.getHealth(),
-        client.getModels(),
-        client.listSessions(),
-        client.listApprovals("pending"),
-        client.getProfile().catch(() => null),
-        client.getActiveRuns().catch(() => null),
-        client.getWebLlmStatus().catch(() => null),
-      ]);
-      setHealth(h);
-      setDaemonError(null);
-      setModels(m);
-      setSessions(s);
-      setPendingApprovals(approvals);
-      if (webLlm) {
-        setWebLlmStatus(webLlm);
-      }
+  const refreshGlobals = useCallback(
+    async (options?: { autoDismissWebLlm?: boolean }) => {
+      try {
+        const [h, m, s, approvals, prof, runs, webLlm] = await Promise.all([
+          client.getHealth(),
+          client.getModels(),
+          client.listSessions(),
+          client.listApprovals("pending"),
+          client.getProfile().catch(() => null),
+          client.getActiveRuns().catch(() => null),
+          client.getWebLlmStatus().catch(() => null),
+        ]);
+        setHealth(h);
+        setDaemonError(null);
+        setModels(m);
+        setSessions(s);
+        setPendingApprovals(approvals);
+        if (webLlm) {
+          applyWebLlmStatus(webLlm, { autoDismiss: Boolean(options?.autoDismissWebLlm) });
+        }
       if (Array.isArray(runs)) {
         setActiveRuns(runs);
         if (!initialActiveRunAttachedRef.current) {
@@ -397,7 +538,7 @@ export function App({ client: injectedClient }: AppProps) {
       setDaemonError(detail);
       setDiagnosticError(`Daemon unreachable at ${client.baseUrl}: ${detail}`);
     }
-  }, [client, markSessionInFlight]);
+  }, [applyWebLlmStatus, client, markSessionInFlight]);
 
   const loadSessionContext = useCallback(
     async (sessionId: string, modelProfile?: string, effort?: ThinkingLevel) => {
@@ -720,23 +861,31 @@ export function App({ client: injectedClient }: AppProps) {
             },
           ]);
         } else if (event.type === "tool_call_finished") {
+          const updatedItem: ToolTraceItem = {
+            call_id: event.call_id,
+            tool_name: event.tool_name,
+            arguments: event.arguments,
+            output: event.output,
+            tier: event.tier,
+            decision: event.decision,
+            duration_ms: event.duration_ms,
+            status: event.status,
+          };
           setLiveToolTrace((prev) => {
-            const updatedItem: ToolTraceItem = {
-              call_id: event.call_id,
-              tool_name: event.tool_name,
-              arguments: event.arguments,
-              output: event.output,
-              tier: event.tier,
-              decision: event.decision,
-              duration_ms: event.duration_ms,
-              status: event.status,
-            };
             const idx = prev.findIndex((t) => t.call_id === event.call_id);
             if (idx === -1) {
               return [...prev, updatedItem];
             }
             return prev.map((t) => (t.call_id === event.call_id ? updatedItem : t));
           });
+          if (
+            isCloudConsultToolName(updatedItem.tool_name) &&
+            updatedItem.status === "completed" &&
+            isSuccessfulConsultOutput(updatedItem.output)
+          ) {
+            dismissWebLlmAlertsForStatus(webLlmStatusRef.current);
+            void refreshWebLlmStatus({ autoDismiss: true });
+          }
         } else if (event.type === "tool_event") {
           setToolEvents((prev) => [...prev, event]);
         } else if (event.type === "approval_required") {
@@ -772,6 +921,12 @@ export function App({ client: injectedClient }: AppProps) {
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
         } else if (event.type === "assistant_message") {
+          const consultSucceeded =
+            hasSuccessfulCloudConsult(event.tool_trace) ||
+            hasSuccessfulCloudConsult(liveToolTraceRef.current);
+          if (consultSucceeded) {
+            dismissWebLlmAlertsForStatus(webLlmStatusRef.current);
+          }
           clearSessionInFlight(event.session_id);
           setLiveContent("");
           setLiveReasoning(null);
@@ -784,7 +939,7 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
-          void refreshGlobals();
+          void refreshGlobals({ autoDismissWebLlm: consultSucceeded });
         } else if (event.type === "run_stopped") {
           clearSessionInFlight(event.session_id);
           setLiveContent("");
@@ -843,6 +998,7 @@ export function App({ client: injectedClient }: AppProps) {
     activeSessionId,
     clearSessionInFlight,
     client,
+    dismissWebLlmAlertsForStatus,
     loadSessionContext,
     loadSessionMessages,
     loadSessionSubagents,
@@ -851,6 +1007,7 @@ export function App({ client: injectedClient }: AppProps) {
     reattachSessionRun,
     reasoningEffort,
     refreshGlobals,
+    refreshWebLlmStatus,
     rollbackOptimisticUserMessages,
     selectedProfile,
     syncActiveRuns,
@@ -1228,6 +1385,13 @@ export function App({ client: injectedClient }: AppProps) {
           return Array.from(byId.values());
         });
       }
+      const consultSucceeded =
+        hasSuccessfulCloudConsult(resp.tool_trace) ||
+        hasSuccessfulCloudConsult(resp.assistant_message?.tool_trace) ||
+        hasSuccessfulCloudConsultEvents(resp.tool_events);
+      if (consultSucceeded) {
+        dismissWebLlmAlertsForStatus(webLlmStatusRef.current);
+      }
       clearSessionInFlight(sid);
       setLiveContent("");
       setLiveReasoning(null);
@@ -1239,10 +1403,11 @@ export function App({ client: injectedClient }: AppProps) {
         await loadSessionSubagents(sid);
         await loadSessionContext(sid, selectedProfile, reasoningEffort);
       }
-      await refreshGlobals();
+      await refreshGlobals({ autoDismissWebLlm: consultSucceeded });
     },
     [
       clearSessionInFlight,
+      dismissWebLlmAlertsForStatus,
       loadSessionContext,
       loadSessionMessages,
       loadSessionSubagents,
@@ -1556,11 +1721,17 @@ export function App({ client: injectedClient }: AppProps) {
       if (res.batch_remaining_approvals === 0 || res.assistant_message !== null) {
         setLiveSubagentBatches([]);
       }
+      const consultSucceeded =
+        hasSuccessfulCloudConsult(res.tool_trace) ||
+        hasSuccessfulCloudConsult(res.assistant_message?.tool_trace);
+      if (consultSucceeded) {
+        dismissWebLlmAlertsForStatus(webLlmStatusRef.current);
+      }
       if (activeSessionId) {
         await loadSessionMessages(activeSessionId);
         await loadSessionSubagents(activeSessionId);
       }
-      await refreshGlobals();
+      await refreshGlobals({ autoDismissWebLlm: consultSucceeded });
     } catch (err) {
       if (err instanceof DaemonApiError && err.isLlmUnavailable) {
         setDiagnosticError(`Local LLM unavailable (HTTP 503): ${err.detail}`);
@@ -1727,6 +1898,8 @@ export function App({ client: injectedClient }: AppProps) {
             connectorWarnings={connectorWarnings}
             onDismissConnectorWarnings={() => setConnectorWarnings([])}
             webLlmStatus={webLlmStatus}
+            dismissedWebLlmAlerts={dismissedWebLlmAlerts}
+            onDismissWebLlmAlerts={handleDismissWebLlmAlerts}
             onFocusWebLlm={handleFocusWebLlm}
             onResumeWebLlm={handleResumeWebLlm}
             onOpenApis={() => setActiveView("apis")}
@@ -1768,7 +1941,7 @@ export function App({ client: injectedClient }: AppProps) {
             client={client}
             onCloudChanged={() => void refreshModels()}
             webLlmStatus={webLlmStatus}
-            onWebLlmChanged={setWebLlmStatus}
+            onWebLlmChanged={applyWebLlmStatus}
           />
         )}
         {activeView === "system" && (

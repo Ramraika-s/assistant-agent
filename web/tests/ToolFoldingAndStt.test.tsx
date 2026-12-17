@@ -2,9 +2,14 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ConsoleView } from "../src/components/ConsoleView";
+import { ConsoleView, extractConsultProviderBadge } from "../src/components/ConsoleView";
 import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
-import type { ApprovalResponse, MessageResponse, ModelProfileSummary } from "../src/types";
+import type {
+  ApprovalResponse,
+  MessageResponse,
+  ModelProfileSummary,
+  ToolTraceItem,
+} from "../src/types";
 
 const TEST_MODELS: ModelProfileSummary[] = [
   {
@@ -405,5 +410,266 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
       expect(el.getAttribute("name")).toBeTruthy();
     }
     expect(within(document.body).queryByText(/Microphone permission denied/i)).not.toBeInTheDocument();
+  });
+});
+
+describe("extractConsultProviderBadge & ConsoleView cloud.consult provider badge", () => {
+  it("extracts web_llm:chatgpt, truncated failover JSON for web_llm:gemini, cloud provider_id, and parsed object outputs", () => {
+    const chatgptBadge = extractConsultProviderBadge([
+      {
+        call_id: "c1",
+        tool_name: "cloud.consult",
+        arguments: { task: "hi" },
+        output: JSON.stringify({
+          ok: true,
+          provider_id: "web_llm",
+          model_slug: "web_llm:chatgpt",
+          failover_attempts: [],
+          content: "Hello",
+        }),
+        tier: "tier_0_read_only",
+        decision: "auto_allow",
+        duration_ms: 120,
+        status: "completed",
+      },
+    ]);
+    expect(chatgptBadge).toEqual({
+      label: "web_llm:chatgpt",
+      providerId: "web_llm",
+      modelSlug: "web_llm:chatgpt",
+      hasFailover: false,
+      failoverAttempts: [],
+      tooltip: "Model: web_llm:chatgpt",
+    });
+
+    const truncatedGeminiOutput =
+      '{"ok":true,"provider_id":"web_llm","model_slug":"web_llm:gemini","pool":"free",' +
+      '"failover_attempts":["chatgpt: needs_human_login (CAPTCHA wall)","openrouter: 429 rate limit"],' +
+      '"content":"Very long answer body that gets clipped right here... [truncated]';
+    const geminiTruncatedBadge = extractConsultProviderBadge([
+      {
+        call_id: "c2",
+        tool_name: "cloud.consult",
+        arguments: { task: "solve" },
+        output: truncatedGeminiOutput,
+        tier: "tier_0_read_only",
+        decision: "auto_allow",
+        duration_ms: 340,
+        status: "completed",
+      },
+    ]);
+    expect(geminiTruncatedBadge).not.toBeNull();
+    expect(geminiTruncatedBadge?.label).toBe("web_llm:gemini");
+    expect(geminiTruncatedBadge?.hasFailover).toBe(true);
+    expect(geminiTruncatedBadge?.failoverAttempts).toEqual([
+      "chatgpt: needs_human_login (CAPTCHA wall)",
+      "openrouter: 429 rate limit",
+    ]);
+    expect(geminiTruncatedBadge?.tooltip).toContain("web_llm:gemini");
+    expect(geminiTruncatedBadge?.tooltip).toContain("chatgpt: needs_human_login (CAPTCHA wall)");
+
+    // Parsed object output + picking the last completed cloud.consult entry
+    const nvidiaObjTrace = [
+      {
+        call_id: "c-old",
+        tool_name: "cloud.consult",
+        arguments: {},
+        output: JSON.stringify({
+          ok: true,
+          provider_id: "web_llm",
+          model_slug: "web_llm:chatgpt",
+          failover_attempts: [],
+        }),
+        tier: "tier_0_read_only",
+        decision: "auto_allow",
+        duration_ms: 100,
+        status: "completed",
+      },
+      {
+        call_id: "c-new",
+        tool_name: "cloud__consult",
+        arguments: {},
+        output: {
+          ok: true,
+          provider_id: "nvidia_nim",
+          model_slug: "cloud:nvidia_nim:nemotron-3-ultra-550b-a55b",
+          failover_attempts: [],
+        } as unknown as string,
+        tier: "tier_0_read_only",
+        decision: "auto_allow",
+        duration_ms: 210,
+        status: "completed",
+      },
+    ] satisfies ToolTraceItem[];
+
+    const nvidiaBadge = extractConsultProviderBadge(nvidiaObjTrace);
+    expect(nvidiaBadge).toEqual({
+      label: "nvidia_nim",
+      providerId: "nvidia_nim",
+      modelSlug: "cloud:nvidia_nim:nemotron-3-ultra-550b-a55b",
+      hasFailover: false,
+      failoverAttempts: [],
+      tooltip: "Model: cloud:nvidia_nim:nemotron-3-ultra-550b-a55b",
+    });
+  });
+
+  it("renders compact provider & failover badges next to Tool Calls (N) for both persisted messages and live streaming runs", () => {
+    const messages: MessageResponse[] = [
+      {
+        id: "m-u1",
+        session_id: "sess-1",
+        role: "user",
+        content: "Question 1",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-18T00:00:00Z",
+      },
+      {
+        id: "m-a1",
+        session_id: "sess-1",
+        role: "assistant",
+        content: "Answer from ChatGPT",
+        reasoning_content: null,
+        tool_calls_json: null,
+        tool_trace: [
+          {
+            call_id: "c-chatgpt",
+            tool_name: "cloud.consult",
+            arguments: { task: "Question 1" },
+            output: JSON.stringify({
+              ok: true,
+              provider_id: "web_llm",
+              model_slug: "web_llm:chatgpt",
+              failover_attempts: [],
+              content: "Answer from ChatGPT",
+            }),
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 150,
+            status: "completed",
+          },
+        ],
+        created_at: "2026-12-18T00:00:01Z",
+      },
+      {
+        id: "m-u2",
+        session_id: "sess-1",
+        role: "user",
+        content: "Question 2",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-18T00:00:02Z",
+      },
+      {
+        id: "m-a2",
+        session_id: "sess-1",
+        role: "assistant",
+        content: "Answer from Gemini after failover",
+        reasoning_content: null,
+        tool_calls_json: null,
+        tool_trace: [
+          {
+            call_id: "c-gemini",
+            tool_name: "cloud.consult",
+            arguments: { task: "Question 2" },
+            output:
+              '{"ok":true,"provider_id":"web_llm","model_slug":"web_llm:gemini",' +
+              '"failover_attempts":["chatgpt: needs_human_login"],"content":"Long... [truncated]',
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 420,
+            status: "completed",
+          },
+        ],
+        created_at: "2026-12-18T00:00:03Z",
+      },
+      {
+        id: "m-u3",
+        session_id: "sess-1",
+        role: "user",
+        content: "Question 3",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-18T00:00:04Z",
+      },
+      {
+        id: "m-a3",
+        session_id: "sess-1",
+        role: "assistant",
+        content: "Answer from Nemotron",
+        reasoning_content: null,
+        tool_calls_json: null,
+        tool_trace: [
+          {
+            call_id: "c-nim",
+            tool_name: "cloud.consult",
+            arguments: { task: "Question 3" },
+            output: JSON.stringify({
+              ok: true,
+              provider_id: "nvidia_nim",
+              model_slug: "cloud:nvidia_nim:nemotron-3-ultra-550b-a55b",
+              failover_attempts: [],
+              content: "Answer from Nemotron",
+            }),
+            tier: "tier_0_read_only",
+            decision: "auto_allow",
+            duration_ms: 210,
+            status: "completed",
+          },
+        ],
+        created_at: "2026-12-18T00:00:05Z",
+      },
+    ];
+
+    const liveToolTrace: ToolTraceItem[] = [
+      {
+        call_id: "c-live-failover",
+        tool_name: "cloud.consult",
+        arguments: { task: "Live question" },
+        output: JSON.stringify({
+          ok: true,
+          provider_id: "web_llm",
+          model_slug: "web_llm:gemini",
+          failover_attempts: ["chatgpt: login wall"],
+          content: "Streaming answer",
+        }),
+        tier: "tier_0_read_only",
+        decision: "auto_allow",
+        duration_ms: 300,
+        status: "completed",
+      },
+    ];
+
+    render(
+      <ConsoleView
+        {...makeBaseConsoleProps()}
+        messages={messages}
+        sending={true}
+        liveToolTrace={liveToolTrace}
+      />,
+    );
+
+    const chatgptBadge = screen.getByText("web_llm:chatgpt");
+    expect(chatgptBadge).toBeInTheDocument();
+    expect(chatgptBadge.textContent).not.toMatch(/failover/i);
+
+    const geminiFailoverBadges = screen.getAllByText(/web_llm:gemini · failover/i);
+    // One from persisted m-a2 and one from liveToolTrace
+    expect(geminiFailoverBadges).toHaveLength(2);
+    expect(geminiFailoverBadges[0]).toHaveAttribute(
+      "title",
+      expect.stringContaining("chatgpt: needs_human_login"),
+    );
+    expect(geminiFailoverBadges[1]).toHaveAttribute(
+      "title",
+      expect.stringContaining("chatgpt: login wall"),
+    );
+
+    const nimBadge = screen.getByText("nvidia_nim");
+    expect(nimBadge).toBeInTheDocument();
+    expect(nimBadge).toHaveAttribute(
+      "title",
+      expect.stringContaining("cloud:nvidia_nim:nemotron-3-ultra-550b-a55b"),
+    );
   });
 });
