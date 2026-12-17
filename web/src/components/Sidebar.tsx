@@ -237,6 +237,14 @@ export function Sidebar({
                       >
                         <span className="session-title-row">
                           <span className="session-title">{session.title}</span>
+                          {session.mode === "orchestrator" && (
+                            <span
+                              className="pill pill-orch"
+                              title="Orchestrator mode"
+                            >
+                              Orch
+                            </span>
+                          )}
                           {isGenerating && (
                             <span
                               className="session-run-dot"

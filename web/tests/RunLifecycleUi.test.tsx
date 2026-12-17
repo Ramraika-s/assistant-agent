@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -687,5 +687,135 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(cloudChatRequests[0]?.model_profile).toBe("cloud:nvidia_nim:llama-3.3");
     // Local GPU session remains active in sidebar while cloud chat ran
     expect(screen.getByLabelText("Generating")).toBeInTheDocument();
+  });
+
+  it("reattaches buffered subagent_batches from WebSocket run_snapshot and disables mode toggle while running", async () => {
+    const user = userEvent.setup();
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+
+    class MockWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-snap-sub",
+        title: "Snapshot Subagents",
+        model_profile: "primary",
+        mode: "orchestrator",
+        created_at: "2026-12-17T10:00:00Z",
+        updated_at: "2026-12-17T10:00:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) return jsonResponse([]);
+      if (url.endsWith("/sessions/s-snap-sub/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-snap-sub",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/sessions/s-snap-sub/subagents")) {
+        return jsonResponse({ session_id: "s-snap-sub", batches: [] });
+      }
+      if (url.endsWith("/sessions/s-snap-sub/messages")) return jsonResponse([]);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Snapshot Subagents"));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    const ws = sockets[0];
+    act(() => {
+      ws.onopen?.();
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "run_snapshot",
+            run_id: "r-snap-sub",
+            session_id: "s-snap-sub",
+            resource_pool: "local_gpu",
+            status: "running",
+            started_at: "2026-12-17T10:00:01Z",
+            finished_at: null,
+            partial_content: "Coordinating...",
+            partial_reasoning: "",
+            tool_trace: [],
+            subagent_batches: [
+              {
+                batch_id: "b-snap-1",
+                status: "running",
+                runs: [
+                  {
+                    subagent_id: "sub-snap-1",
+                    slot_index: 0,
+                    role: "Calendar Subagent",
+                    status: "running",
+                    model: "primary",
+                  },
+                  {
+                    subagent_id: "sub-snap-2",
+                    slot_index: 1,
+                    role: "Repo Subagent",
+                    status: "completed",
+                    model: "cloud:nvidia_nim:llama-3.3",
+                    key_label: "Key A",
+                    duration_ms: 900,
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      );
+    });
+
+    expect(
+      await screen.findByRole("button", {
+        name: /Subagents \(2\) · Running 1\/2 · 1 Completed/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Calendar Subagent")).toBeInTheDocument();
+    expect(screen.getByText("Repo Subagent")).toBeInTheDocument();
+    expect(screen.getByText("llama-3.3 · Key A")).toBeInTheDocument();
+
+    // Execution mode segmented control is disabled while streaming
+    expect(screen.getByRole("button", { name: "Solo" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Orchestrator" })).toBeDisabled();
   });
 });

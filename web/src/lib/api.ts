@@ -88,6 +88,7 @@ import type {
   SessionResponse,
   SessionRunResponse,
   SessionSkillsResponse,
+  SessionSubagentsResponse,
   SessionWsEvent,
   SessionWorkspaceResponse,
   SkillDetailResponse,
@@ -110,6 +111,7 @@ import type {
   UpdateGitHubAccountPayload,
   UpdateGoogleAccountPayload,
   UpdateMemoryRequest,
+  UpdateSessionRequest,
   UpdateSkillRequest,
   UpdateUserProfileRequest,
   UploadImageRequest,
@@ -410,11 +412,15 @@ export class DaemonApiClient {
     });
   }
 
-  renameSession(sessionId: string, title: string): Promise<SessionResponse> {
+  updateSession(sessionId: string, payload: UpdateSessionRequest): Promise<SessionResponse> {
     return this.requestJson<SessionResponse>(`/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",
-      body: JSON.stringify({ title }),
+      body: JSON.stringify(payload),
     });
+  }
+
+  renameSession(sessionId: string, title: string): Promise<SessionResponse> {
+    return this.updateSession(sessionId, { title });
   }
 
   deleteSession(sessionId: string): Promise<DeleteSessionResponse> {
@@ -465,6 +471,12 @@ export class DaemonApiClient {
   getMessages(sessionId: string): Promise<MessageResponse[]> {
     return this.requestJson<MessageResponse[]>(
       `/sessions/${encodeURIComponent(sessionId)}/messages`,
+    );
+  }
+
+  getSessionSubagents(sessionId: string): Promise<SessionSubagentsResponse> {
+    return this.requestJson<SessionSubagentsResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/subagents`,
     );
   }
 
@@ -581,6 +593,7 @@ export class DaemonApiClient {
       ...(payload.approved_by !== undefined ? { approved_by: payload.approved_by } : {}),
       ...(payload.send_pin !== undefined ? { send_pin: payload.send_pin } : {}),
       ...(payload.payload_sha256 !== undefined ? { payload_sha256: payload.payload_sha256 } : {}),
+      ...(payload.feedback !== undefined ? { feedback: payload.feedback } : {}),
     };
     return this.requestJson<ResolveApprovalResponse>(
       `/approvals/${encodeURIComponent(approvalId)}/resolve`,

@@ -1466,4 +1466,140 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       auto_sync_interval_hours: 12,
     });
   });
+
+  it("supports updateSession, getSessionSubagents, mode payloads, and resolveApproval request_changes + feedback", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      const url = String(input);
+      if (url.endsWith("/sessions/s-orch/subagents")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session_id: "s-orch",
+              batches: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/approvals/ap-sub-1/resolve")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              approval: {
+                id: "ap-sub-1",
+                audit_id: "aud-1",
+                session_id: "s-orch",
+                tool_name: "google.gmail_send",
+                arguments_json: "{}",
+                policy_tier: "tier_3_external_send",
+                dry_run_preview: null,
+                status: "denied",
+                created_at: "2026-12-17T10:00:00Z",
+                resolved_at: "2026-12-17T10:01:00Z",
+                batch_id: "batch-1",
+                subagent_id: "sub-1",
+              },
+              assistant_message: null,
+              result_summary: null,
+              error_text: null,
+              duration_ms: null,
+              status: "awaiting_approval",
+              pending_approvals: [],
+              batch_id: "batch-1",
+              batch_status: "awaiting_approval",
+              batch_remaining_approvals: 1,
+              subagent_batches: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/sessions/s-orch/chat")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              session_id: "s-orch",
+              status: "completed",
+              assistant_message: null,
+              tool_events: [],
+              pending_approvals: [],
+              subagent_batches: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: "s-orch",
+            title: "Orch Session",
+            model_profile: "primary",
+            mode: "orchestrator",
+            created_at: "2026-12-17T10:00:00Z",
+            updated_at: "2026-12-17T10:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "orch-tok");
+
+    const created = await client.createSession({
+      title: "Orch Session",
+      model_profile: "primary",
+      mode: "orchestrator",
+    });
+    expect(created.mode).toBe("orchestrator");
+
+    const updated = await client.updateSession("s-orch", { mode: "orchestrator" });
+    expect(updated.mode).toBe("orchestrator");
+
+    const subagents = await client.getSessionSubagents("s-orch");
+    expect(subagents.session_id).toBe("s-orch");
+    expect(subagents.batches).toEqual([]);
+
+    await client.chat("s-orch", { content: "Run parallel", mode: "orchestrator" });
+    const resolved = await client.resolveApproval("ap-sub-1", {
+      decision: "request_changes",
+      approved_by: "web-ui",
+      feedback: "Use friendlier subject line",
+      payload_sha256: "f".repeat(64),
+    });
+    expect(resolved.batch_remaining_approvals).toBe(1);
+
+    expect(calls.every((c) => c.auth === "Bearer orch-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "POST /sessions",
+      "PATCH /sessions/s-orch",
+      "GET /sessions/s-orch/subagents",
+      "POST /sessions/s-orch/chat",
+      "POST /approvals/ap-sub-1/resolve",
+    ]);
+    expect(JSON.parse(calls[0]?.body ?? "{}")).toEqual({
+      title: "Orch Session",
+      model_profile: "primary",
+      mode: "orchestrator",
+    });
+    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({ mode: "orchestrator" });
+    expect(JSON.parse(calls[3]?.body ?? "{}")).toEqual({
+      content: "Run parallel",
+      mode: "orchestrator",
+    });
+    expect(JSON.parse(calls[4]?.body ?? "{}")).toEqual({
+      decision: "request_changes",
+      approved_by: "web-ui",
+      payload_sha256: "f".repeat(64),
+      feedback: "Use friendlier subject line",
+    });
+  });
 });

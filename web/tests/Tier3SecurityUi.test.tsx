@@ -335,10 +335,14 @@ describe("ConsoleView Tier 3 Multi-Layer Approval Card (Task 9.1B)", () => {
       screen.getByText("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
     ).toBeInTheDocument();
 
-    // Tier 1 card remains unaffected side-by-side
+    // Switch to Card #2 in ApprovalDeck -> Tier 1 card remains unaffected
+    await user.click(screen.getByRole("tab", { name: /2 · dev_ops · git_commit/i }));
     expect(screen.getByText("Tier 1 Local Write")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Approve & Execute" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+
+    // Switch back to Card #1 -> Tier 3 state and controls remain intact
+    await user.click(screen.getByRole("tab", { name: /1 · google · gmail_send/i }));
 
     // Unique form ids/names including Tier 3 PIN input
     assertUniqueFormIdsAndNames(container);

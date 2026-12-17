@@ -2,6 +2,7 @@ import {
   Fragment,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -9,8 +10,8 @@ import {
   type KeyboardEvent,
 } from "react";
 
-import { DaemonApiError } from "../lib/api";
 import type {
+  ApprovalDecision,
   ApprovalResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
@@ -19,9 +20,10 @@ import type {
   EditImpactResponse,
   MessageResponse,
   ModelProfileSummary,
-  PayloadPreview,
+  SessionMode,
   SkillSummaryResponse,
   SlashCommandItem,
+  SubagentBatchResponse,
   ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
@@ -31,14 +33,13 @@ import type {
   WorkspaceAttachmentResponse,
   WorkspaceRepoResponse,
 } from "../types";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalDeck } from "./ApprovalDeck";
 import {
   ComposerAutocomplete,
   detectActiveTrigger,
   extractInlineFileConnectors,
   type AutocompleteOption,
 } from "./ComposerAutocomplete";
-import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
 import { GitHubCloneModal } from "./GitHubCloneModal";
 import { MarkdownContent } from "./MarkdownContent";
 import {
@@ -49,6 +50,7 @@ import {
 } from "./MessageActions";
 import { PolicyBadge } from "./PolicyBadge";
 import { ModelPicker } from "./ModelPicker";
+import { SubagentBatchPanel } from "./SubagentBatchPanel";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
 import { VisionInspectPanel } from "./VisionInspectPanel";
@@ -56,6 +58,9 @@ import { useSpeechRecognition } from "../hooks/useSpeechRecognition";
 
 interface ConsoleViewProps {
   activeSessionId: string | null;
+  sessionMode?: SessionMode;
+  updatingMode?: boolean;
+  onChangeSessionMode?: (mode: SessionMode) => Promise<void> | void;
   messages: MessageResponse[];
   toolEvents: ToolEventResponse[];
   pendingApprovals: ApprovalResponse[];
@@ -73,6 +78,8 @@ interface ConsoleViewProps {
   onCompactSession?: () => Promise<void>;
   liveReasoning: string | null;
   liveToolTrace: ToolTraceItem[];
+  liveSubagentBatches?: SubagentBatchResponse[];
+  persistedSubagentBatches?: SubagentBatchResponse[];
   liveContent?: string;
   stopping?: boolean;
   onStopRun?: (sessionId?: string) => Promise<void>;
@@ -94,8 +101,13 @@ interface ConsoleViewProps {
   ) => Promise<void>;
   onResolveApproval: (
     approvalId: string,
-    decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
+    decision: ApprovalDecision,
+    options?: {
+      send_pin?: string;
+      payload_sha256?: string;
+      approved_by?: string;
+      feedback?: string;
+    },
   ) => Promise<void>;
   onInspectVision: (path: string, prompt?: string) => Promise<VisionInspectResponse>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
@@ -216,63 +228,6 @@ function formatSizeShort(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-function formatPreviewValue(val: unknown): string {
-  if (val === null || val === undefined) {
-    return "";
-  }
-  if (typeof val === "string") {
-    return val;
-  }
-  if (Array.isArray(val)) {
-    return val.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join(", ");
-  }
-  if (typeof val === "object") {
-    return JSON.stringify(val, null, 2);
-  }
-  return String(val);
-}
-
-function extractPayloadSummary(approval: ApprovalResponse): {
-  summaryFields: Record<string, unknown>;
-  fullSha256: string;
-  shortFingerprint: string;
-} {
-  const preview = approval.payload_preview as Partial<PayloadPreview> | Record<string, unknown> | null | undefined;
-  let summaryFields: Record<string, unknown> = {};
-  let fullSha256 = approval.payload_sha256 ?? "";
-  let shortFingerprint = "";
-
-  if (preview && typeof preview === "object") {
-    if ("payload_sha256" in preview && typeof preview.payload_sha256 === "string" && !fullSha256) {
-      fullSha256 = preview.payload_sha256;
-    }
-    if ("short_fingerprint" in preview && typeof preview.short_fingerprint === "string") {
-      shortFingerprint = preview.short_fingerprint;
-    }
-    if (
-      "summary_fields" in preview &&
-      preview.summary_fields &&
-      typeof preview.summary_fields === "object" &&
-      !Array.isArray(preview.summary_fields)
-    ) {
-      summaryFields = preview.summary_fields as Record<string, unknown>;
-    } else {
-      const ignored = new Set(["tool_name", "payload_sha256", "short_fingerprint"]);
-      for (const [key, val] of Object.entries(preview)) {
-        if (!ignored.has(key)) {
-          summaryFields[key] = val;
-        }
-      }
-    }
-  }
-
-  if (!shortFingerprint && fullSha256) {
-    shortFingerprint = fullSha256.slice(0, 12);
-  }
-
-  return { summaryFields, fullSha256, shortFingerprint };
-}
-
 function renderUserPromptPlainText(content: string) {
   const parts: Array<{ text: string; isConnector: boolean }> = [];
   const pattern = /(^|\s)(@[a-zA-Z0-9_-]+(?::[^\s]+)?)/g;
@@ -305,224 +260,6 @@ function renderUserPromptPlainText(content: string) {
     ) : (
       <Fragment key={idx}>{part.text}</Fragment>
     ),
-  );
-}
-
-function Tier3ApprovalCard({
-  approval,
-  onResolve,
-  onRequestChanges,
-}: {
-  approval: ApprovalResponse;
-  onResolve: (
-    approvalId: string,
-    decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
-  ) => Promise<void>;
-  onRequestChanges?: (approval: ApprovalResponse) => void;
-}) {
-  const [sendPin, setSendPin] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [shaExpanded, setShaExpanded] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const isDraftCard = isDraftPreviewTool(approval.tool_name);
-  const { summaryFields, fullSha256, shortFingerprint } = extractPayloadSummary(approval);
-  const summaryEntries = Object.entries(summaryFields);
-  const pinValid = sendPin.length >= 6 && Boolean(sendPin.trim());
-
-  const handleApproveAndSend = async () => {
-    if (submitting || !pinValid) {
-      return;
-    }
-    const pinToSend = sendPin;
-    setSendPin("");
-    setErrorMsg(null);
-    setSubmitting(true);
-    try {
-      await onResolve(approval.id, "approved", {
-        send_pin: pinToSend,
-        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
-      });
-    } catch (err) {
-      if (err instanceof DaemonApiError) {
-        if (err.status === 403 && err.code === "invalid_send_pin") {
-          const attemptsNote =
-            err.remaining_attempts !== null && !err.detail.toLowerCase().includes("attempt")
-              ? ` (${err.remaining_attempts} attempt(s) remaining)`
-              : "";
-          setErrorMsg(`${err.detail}${attemptsNote}`);
-        } else if (err.status === 429 || err.code === "send_pin_locked") {
-          const retryNote =
-            err.retry_after_seconds !== null && !err.detail.includes(`${err.retry_after_seconds}`)
-              ? ` Retry in ${err.retry_after_seconds}s.`
-              : "";
-          setErrorMsg(`${err.detail}${retryNote}`);
-        } else {
-          setErrorMsg(err.detail);
-        }
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleReject = async () => {
-    if (submitting) {
-      return;
-    }
-    setSendPin("");
-    setErrorMsg(null);
-    setSubmitting(true);
-    try {
-      await onResolve(approval.id, "denied", {
-        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
-      });
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleRequestChanges = async () => {
-    if (submitting) {
-      return;
-    }
-    setSendPin("");
-    setErrorMsg(null);
-    setSubmitting(true);
-    try {
-      await onResolve(approval.id, "denied", {
-        approved_by: "web-ui: User requested changes to draft",
-        ...(fullSha256 ? { payload_sha256: fullSha256 } : {}),
-      });
-      onRequestChanges?.(approval);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <section
-      className="approval-card approval-tier3"
-      aria-label={`Pending Tier 3 external send approval for ${approval.tool_name}`}
-    >
-      <div className="approval-header">
-        <div className="approval-title-group">
-          <span className="approval-kicker approval-kicker-tier3">External Send Authorization</span>
-          <code className="tool-name">{approval.tool_name}</code>
-        </div>
-        <span className="badge badge-tier3">Tier 3 · External Send / Write</span>
-      </div>
-
-      <div className="tier3-fingerprint-bar">
-        <span className="sha-fingerprint-pill">
-          SHA-256 Fingerprint: <code>{shortFingerprint || "unavailable"}</code>
-        </span>
-        {fullSha256 && (
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            aria-expanded={shaExpanded}
-            onClick={() => setShaExpanded((prev) => !prev)}
-          >
-            {shaExpanded ? "Hide Full SHA-256" : "Inspect Full SHA-256"}
-          </button>
-        )}
-      </div>
-
-      {shaExpanded && fullSha256 && (
-        <pre className="mono-preview sha-full-pre" aria-label="Full SHA-256 payload digest">
-          {fullSha256}
-        </pre>
-      )}
-
-      {isDraftCard ? (
-        <DraftApprovalPreview approval={approval} showRawDrawer={true} />
-      ) : (
-        <div className="tier3-preview-section">
-          <div className="preview-label">Outbound Payload Preview (Verify Every Field)</div>
-          {summaryEntries.length > 0 ? (
-            <dl className="payload-preview-grid">
-              {summaryEntries.map(([field, value]) => (
-                <div key={field} className="payload-preview-row">
-                  <dt className="payload-preview-key">{field}</dt>
-                  <dd className="payload-preview-val">{formatPreviewValue(value)}</dd>
-                </div>
-              ))}
-            </dl>
-          ) : (
-            <p className="muted-note">
-              No structured outbound summary fields; inspect raw preview below.
-            </p>
-          )}
-
-          <details className="tier3-raw-preview">
-            <summary>Raw Payload &amp; SHA-256</summary>
-            <pre className="mono-preview">
-              {approval.dry_run_preview ?? approval.arguments_json}
-            </pre>
-          </details>
-        </div>
-      )}
-
-      <div className="tier3-pin-auth-box">
-        <label className="field-label" htmlFor={`approval-send-pin-${approval.id}`}>
-          Step-Up Send PIN
-        </label>
-        <input
-          id={`approval-send-pin-${approval.id}`}
-          name={`approval_send_pin_${approval.id}`}
-          type="password"
-          autoComplete="off"
-          className="text-input tier3-pin-input"
-          placeholder="Enter 6+ char Send PIN to authorize"
-          value={sendPin}
-          onChange={(e) => setSendPin(e.target.value)}
-          disabled={submitting}
-        />
-      </div>
-
-      {errorMsg && (
-        <div className="status-banner status-err tier3-security-alert" role="alert">
-          {errorMsg}
-        </div>
-      )}
-
-      <div className="approval-actions">
-        <button
-          type="button"
-          className="btn-approve"
-          disabled={submitting || !pinValid}
-          onClick={() => void handleApproveAndSend()}
-        >
-          {submitting ? "Verifying & Sending..." : "Approve & Send"}
-        </button>
-        {isDraftCard && (
-          <button
-            type="button"
-            className="btn-ghost"
-            disabled={submitting}
-            onClick={() => void handleRequestChanges()}
-          >
-            Request Changes
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn-deny"
-          disabled={submitting}
-          onClick={() => void handleReject()}
-        >
-          Reject
-        </button>
-      </div>
-    </section>
   );
 }
 
@@ -584,14 +321,33 @@ interface TimelineEntry {
   kind: "user" | "assistant";
   message: MessageResponse;
   toolTrace: ToolTraceItem[];
+  subagentBatches: SubagentBatchResponse[];
   reasoningContent: string | null;
   foldedMessageIds: string[];
   isIntermediateOnly: boolean;
 }
 
+function mergeBatchLists(
+  existing: SubagentBatchResponse[],
+  incoming: SubagentBatchResponse[],
+): SubagentBatchResponse[] {
+  if (incoming.length === 0) {
+    return existing;
+  }
+  const byId = new Map<string, SubagentBatchResponse>();
+  for (const batch of existing) {
+    byId.set(batch.id, batch);
+  }
+  for (const batch of incoming) {
+    byId.set(batch.id, batch);
+  }
+  return Array.from(byId.values());
+}
+
 function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
   let pendingCalls: ToolTraceItem[] = [];
+  let pendingBatches: SubagentBatchResponse[] = [];
   let pendingReasonings: string[] = [];
   let foldedIds: string[] = [];
   let lastIntermediateStub: MessageResponse | null = null;
@@ -599,6 +355,7 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
   const flushIntermediate = () => {
     if (
       pendingCalls.length === 0 &&
+      pendingBatches.length === 0 &&
       pendingReasonings.length === 0 &&
       !lastIntermediateStub
     ) {
@@ -618,12 +375,14 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
       kind: "assistant",
       message: anchor,
       toolTrace: pendingCalls,
+      subagentBatches: pendingBatches,
       reasoningContent:
         pendingReasonings.length > 0 ? pendingReasonings.join("\n\n") : null,
       foldedMessageIds: [...foldedIds],
       isIntermediateOnly: true,
     });
     pendingCalls = [];
+    pendingBatches = [];
     pendingReasonings = [];
     foldedIds = [];
     lastIntermediateStub = null;
@@ -637,6 +396,7 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
         kind: "user",
         message: msg,
         toolTrace: [],
+        subagentBatches: [],
         reasoningContent: null,
         foldedMessageIds: [msg.id],
         isIntermediateOnly: false,
@@ -646,6 +406,9 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
 
     if (msg.role === "tool") {
       foldedIds.push(msg.id);
+      if (Array.isArray(msg.subagent_batches) && msg.subagent_batches.length > 0) {
+        pendingBatches = mergeBatchLists(pendingBatches, msg.subagent_batches);
+      }
       const meta = parseJsonSafe(msg.tool_calls_json);
       const metaObj =
         meta && typeof meta === "object" && !Array.isArray(meta)
@@ -689,6 +452,9 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
     if (isIntermediateStub) {
       foldedIds.push(msg.id);
       lastIntermediateStub = msg;
+      if (Array.isArray(msg.subagent_batches) && msg.subagent_batches.length > 0) {
+        pendingBatches = mergeBatchLists(pendingBatches, msg.subagent_batches);
+      }
       if (msg.reasoning_content && msg.reasoning_content.trim()) {
         pendingReasonings.push(msg.reasoning_content.trim());
       }
@@ -746,6 +512,10 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
       Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0
         ? msg.tool_trace
         : pendingCalls;
+    const authoritativeBatches = mergeBatchLists(
+      pendingBatches,
+      Array.isArray(msg.subagent_batches) ? msg.subagent_batches : [],
+    );
     const effectiveReasoning =
       msg.reasoning_content && msg.reasoning_content.trim()
         ? msg.reasoning_content
@@ -758,11 +528,13 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
       kind: "assistant",
       message: msg,
       toolTrace: authoritativeTrace,
+      subagentBatches: authoritativeBatches,
       reasoningContent: effectiveReasoning,
       foldedMessageIds: [...foldedIds],
       isIntermediateOnly: false,
     });
     pendingCalls = [];
+    pendingBatches = [];
     pendingReasonings = [];
     foldedIds = [];
     lastIntermediateStub = null;
@@ -774,6 +546,9 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
 
 export function ConsoleView({
   activeSessionId,
+  sessionMode = "solo",
+  updatingMode = false,
+  onChangeSessionMode,
   messages,
   toolEvents,
   pendingApprovals,
@@ -791,6 +566,8 @@ export function ConsoleView({
   onCompactSession,
   liveReasoning,
   liveToolTrace,
+  liveSubagentBatches = [],
+  persistedSubagentBatches = [],
   liveContent = "",
   stopping = false,
   onStopRun,
@@ -841,8 +618,10 @@ export function ConsoleView({
   const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
-  const [changeRequestNote, setChangeRequestNote] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [focusedApprovalId, setFocusedApprovalId] = useState<string | null>(null);
+  const [focusRequestNonce, setFocusRequestNonce] = useState(0);
+  const approvalDeckRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSelectionRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -904,7 +683,108 @@ export function ConsoleView({
   const localGpuLocked = Boolean(effectiveLocalGpuBusyNotice);
   const actionLocked = sending || localGpuLocked;
 
-  const timelineEntries = buildTimelineEntries(messages);
+  const rawTimelineEntries = buildTimelineEntries(messages);
+  const timelineEntries = useMemo(() => {
+    if (!persistedSubagentBatches || persistedSubagentBatches.length === 0) {
+      return rawTimelineEntries;
+    }
+    const result = rawTimelineEntries.map((entry) => ({
+      ...entry,
+      subagentBatches: [...entry.subagentBatches],
+    }));
+    const attachedIds = new Set<string>();
+    for (const entry of result) {
+      for (const b of entry.subagentBatches) {
+        attachedIds.add(b.id);
+      }
+    }
+    for (const batch of persistedSubagentBatches) {
+      if (attachedIds.has(batch.id) || !batch.parent_turn_user_message_id) {
+        continue;
+      }
+      const userIdx = result.findIndex(
+        (e) => e.kind === "user" && e.message.id === batch.parent_turn_user_message_id,
+      );
+      if (userIdx === -1) {
+        continue;
+      }
+      // Attach to the assistant entry in the same user turn (before the next user message).
+      let targetIdx: number | null = null;
+      for (let idx = userIdx + 1; idx < result.length; idx += 1) {
+        if (result[idx].kind === "user") {
+          break;
+        }
+        if (result[idx].kind === "assistant") {
+          targetIdx = idx;
+        }
+      }
+      if (targetIdx !== null) {
+        result[targetIdx].subagentBatches = mergeBatchLists(
+          result[targetIdx].subagentBatches,
+          [batch],
+        );
+        attachedIds.add(batch.id);
+      }
+    }
+    return result;
+  }, [persistedSubagentBatches, rawTimelineEntries]);
+
+  const attachedBatchIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of timelineEntries) {
+      for (const b of entry.subagentBatches) {
+        ids.add(b.id);
+      }
+    }
+    return ids;
+  }, [timelineEntries]);
+
+  const unattachedBatches = useMemo(() => {
+    const combined = new Map<string, SubagentBatchResponse>();
+    for (const b of persistedSubagentBatches) {
+      if (!attachedBatchIds.has(b.id)) {
+        combined.set(b.id, b);
+      }
+    }
+    for (const b of liveSubagentBatches) {
+      if (!attachedBatchIds.has(b.id)) {
+        const existing = combined.get(b.id);
+        if (existing) {
+          // Merge richer persisted goal/connectors/tool_trace with live status updates
+          const existingRunMap = new Map(existing.runs.map((r) => [r.id, r]));
+          const mergedRuns = b.runs.map((r) => {
+            const prev = existingRunMap.get(r.id);
+            if (!prev) {
+              return r;
+            }
+            return {
+              ...prev,
+              ...r,
+              goal: r.goal || prev.goal,
+              connectors: r.connectors.length > 0 ? r.connectors : prev.connectors,
+              tool_trace: r.tool_trace.length > 0 ? r.tool_trace : prev.tool_trace,
+            };
+          });
+          combined.set(b.id, { ...existing, ...b, runs: mergedRuns });
+        } else {
+          combined.set(b.id, b);
+        }
+      }
+    }
+    return Array.from(combined.values());
+  }, [attachedBatchIds, liveSubagentBatches, persistedSubagentBatches]);
+
+  const pendingApprovalIdSet = useMemo(
+    () => new Set(pendingApprovals.map((a) => a.id)),
+    [pendingApprovals],
+  );
+
+  const handleReviewApproval = (approvalId: string) => {
+    setFocusedApprovalId(approvalId);
+    setFocusRequestNonce((n) => n + 1);
+    approvalDeckRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  };
+
   const hasStructuredToolTrace = timelineEntries.some((entry) => entry.toolTrace.length > 0);
   const compactionsByMessageId = new Map<string, CompactionRecord[]>();
   for (const c of compactions) {
@@ -1249,7 +1129,6 @@ export function ConsoleView({
       setAttachments([]);
     }
     setUploadError(null);
-    setChangeRequestNote(null);
     await onSendMessage(cleanedText, outgoingAttachments, {
       activeSkills: outgoingSkills,
       connectors: outgoingConnectors,
@@ -1405,6 +1284,14 @@ export function ConsoleView({
                     <ToolCallsDropdown toolTrace={entry.toolTrace} />
                   )}
 
+                  {entry.kind === "assistant" && entry.subagentBatches.length > 0 && (
+                    <SubagentBatchPanel
+                      batches={entry.subagentBatches}
+                      pendingApprovalIds={pendingApprovalIdSet}
+                      onReviewApproval={handleReviewApproval}
+                    />
+                  )}
+
                   {isEditingUser && onFetchEditImpact && onEditMessage ? (
                     <UserMessageEditor
                       messageId={msg.id}
@@ -1481,12 +1368,29 @@ export function ConsoleView({
             </div>
             <ThinkingDropdown reasoningContent={liveReasoning} isStreaming={true} />
             {liveToolTrace.length > 0 && <ToolCallsDropdown toolTrace={liveToolTrace} />}
+            {unattachedBatches.length > 0 && (
+              <SubagentBatchPanel
+                batches={unattachedBatches}
+                pendingApprovalIds={pendingApprovalIdSet}
+                onReviewApproval={handleReviewApproval}
+                defaultExpanded={true}
+              />
+            )}
             {liveContent && (
               <div className="msg-body msg-body-assistant">
                 <MarkdownContent content={liveContent} />
               </div>
             )}
           </article>
+        )}
+
+        {!sending && unattachedBatches.length > 0 && (
+          <SubagentBatchPanel
+            batches={unattachedBatches}
+            pendingApprovalIds={pendingApprovalIdSet}
+            onReviewApproval={handleReviewApproval}
+            defaultExpanded={true}
+          />
         )}
 
         {!hasStructuredToolTrace && liveToolTrace.length === 0 && toolEvents.length > 0 && (
@@ -1514,29 +1418,16 @@ export function ConsoleView({
           </section>
         )}
 
-        {pendingApprovals.map((approval) => {
-          const handleDraftChangeRequest = (reqApproval: ApprovalResponse) => {
-            setChangeRequestNote(
-              `Changes requested for ${reqApproval.tool_name} — describe the edits below to generate a revised draft.`,
-            );
-            composerInputRef.current?.focus();
-          };
-          return approval.requires_send_pin || approval.policy_tier === "tier_3_external_send" ? (
-            <Tier3ApprovalCard
-              key={approval.id}
-              approval={approval}
+        {pendingApprovals.length > 0 && (
+          <div ref={approvalDeckRef} className="approval-deck-anchor">
+            <ApprovalDeck
+              approvals={pendingApprovals}
               onResolve={onResolveApproval}
-              onRequestChanges={handleDraftChangeRequest}
+              focusedApprovalId={focusedApprovalId}
+              focusRequestNonce={focusRequestNonce}
             />
-          ) : (
-            <ApprovalCard
-              key={approval.id}
-              approval={approval}
-              onResolve={onResolveApproval}
-              onRequestChanges={handleDraftChangeRequest}
-            />
-          );
-        })}
+          </div>
+        )}
       </div>
 
       {visionOpen && (
@@ -1545,20 +1436,6 @@ export function ConsoleView({
           onPrefillComposer={(text) => setDraft(text)}
           onClose={() => setVisionOpen(false)}
         />
-      )}
-
-      {changeRequestNote && (
-        <div className="change-request-banner" role="status">
-          <span>{changeRequestNote}</span>
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            aria-label="Dismiss change request notice"
-            onClick={() => setChangeRequestNote(null)}
-          >
-            ×
-          </button>
-        </div>
       )}
 
       {effectiveLocalGpuBusyNotice && (
@@ -2068,6 +1945,31 @@ export function ConsoleView({
               onSelectProfile={onSelectProfile}
               disabled={sending}
             />
+
+            <div className="mode-segmented-control" role="group" aria-label="Execution mode">
+              <button
+                type="button"
+                className={sessionMode === "solo" ? "mode-seg-btn is-active" : "mode-seg-btn"}
+                aria-pressed={sessionMode === "solo"}
+                title="Solo: direct execution + cloud.consult"
+                disabled={sending || updatingMode}
+                onClick={() => void onChangeSessionMode?.("solo")}
+              >
+                Solo
+              </button>
+              <button
+                type="button"
+                className={
+                  sessionMode === "orchestrator" ? "mode-seg-btn is-active" : "mode-seg-btn"
+                }
+                aria-pressed={sessionMode === "orchestrator"}
+                title="Orchestrator: delegates up to 4 parallel subagents"
+                disabled={sending || updatingMode}
+                onClick={() => void onChangeSessionMode?.("orchestrator")}
+              >
+                Orchestrator
+              </button>
+            </div>
 
             {thinkingOptions.length > 0 && (
               <div className="reasoning-control">

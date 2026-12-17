@@ -10,10 +10,12 @@ import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { SkillsView } from "./components/SkillsView";
 import { StatusBar, type ActiveView } from "./components/StatusBar";
+import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
 import { SystemView } from "./components/SystemView";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import type {
   ActiveRunResponse,
+  ApprovalDecision,
   ApprovalResponse,
   ChatResponse,
   CloneWorkspaceRepoRequest,
@@ -23,10 +25,12 @@ import type {
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
+  SessionMode,
   SessionResponse,
   SessionWsEvent,
   SkillSummaryResponse,
   SlashCommandItem,
+  SubagentBatchResponse,
   ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
@@ -108,11 +112,17 @@ export function App({ client: injectedClient }: AppProps) {
   const profileInitializedRef = useRef(false);
   const [sessions, setSessions] = useState<SessionResponse[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>("solo");
+  const [updatingMode, setUpdatingMode] = useState(false);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
   const [liveContent, setLiveContent] = useState<string>("");
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
+  const [liveSubagentBatches, setLiveSubagentBatches] = useState<SubagentBatchResponse[]>([]);
+  const [persistedSubagentBatches, setPersistedSubagentBatches] = useState<SubagentBatchResponse[]>(
+    [],
+  );
   const [activeRuns, setActiveRuns] = useState<ActiveRunResponse[]>([]);
   const [inFlightSessions, setInFlightSessions] = useState<Record<string, string>>({});
   const [stoppingRun, setStoppingRun] = useState(false);
@@ -140,6 +150,7 @@ export function App({ client: injectedClient }: AppProps) {
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
   const initialActiveRunAttachedRef = useRef(false);
+  const wsEventSeqRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
   const inFlightSessionsRef = useRef<Record<string, string>>({});
@@ -214,6 +225,10 @@ export function App({ client: injectedClient }: AppProps) {
           initialActiveRunAttachedRef.current = true;
           const running = runs.find((r) => r.status === "running");
           if (running && activeSessionIdRef.current === null) {
+            const matchedSess = s.find((item) => item.id === running.session_id);
+            if (matchedSess?.mode) {
+              setDraftSessionMode(matchedSess.mode);
+            }
             setActiveSessionId(running.session_id);
             setActiveView("console");
             markSessionInFlight(running.session_id, running.resource_pool || "local_gpu");
@@ -274,6 +289,20 @@ export function App({ client: injectedClient }: AppProps) {
     [client],
   );
 
+  const loadSessionSubagents = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await client.getSessionSubagents(sessionId);
+        if (activeSessionIdRef.current === sessionId) {
+          setPersistedSubagentBatches(Array.isArray(res.batches) ? res.batches : []);
+        }
+      } catch {
+        /* ignore when /subagents is unavailable in minimal test mocks */
+      }
+    },
+    [client],
+  );
+
   const loadSessionWorkspace = useCallback(
     async (sessionId: string) => {
       try {
@@ -303,9 +332,10 @@ export function App({ client: injectedClient }: AppProps) {
 
   const reattachSessionRun = useCallback(
     async (sessionId: string) => {
+      const seqAtStart = wsEventSeqRef.current;
       try {
         const run = await client.getSessionRun(sessionId);
-        if (activeSessionIdRef.current !== sessionId) {
+        if (activeSessionIdRef.current !== sessionId || wsEventSeqRef.current !== seqAtStart) {
           return;
         }
         if (run.active) {
@@ -313,11 +343,15 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveContent(run.partial_content ?? "");
           setLiveReasoning(run.partial_reasoning || null);
           setLiveToolTrace(run.tool_trace ?? []);
+          if (Array.isArray(run.subagent_batches) && run.subagent_batches.length > 0) {
+            setLiveSubagentBatches(normalizeLiveSubagentBatches(sessionId, run.subagent_batches));
+          }
         } else if (sessionId in inFlightSessionsRef.current) {
           clearSessionInFlight(sessionId);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
         }
       } catch {
         /* ignore when /sessions/{id}/run is unavailable in minimal test mocks */
@@ -339,6 +373,7 @@ export function App({ client: injectedClient }: AppProps) {
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      setPersistedSubagentBatches([]);
       setContextUsage(null);
       setCompactions([]);
       setCompactionNotice(null);
@@ -347,14 +382,18 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
+      setLiveSubagentBatches([]);
       return;
     }
+    setPersistedSubagentBatches([]);
     if (!(activeSessionId in inFlightSessionsRef.current)) {
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
+      setLiveSubagentBatches([]);
     }
     void loadSessionMessages(activeSessionId);
+    void loadSessionSubagents(activeSessionId);
     void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
     void loadSessionWorkspace(activeSessionId);
     void reattachSessionRun(activeSessionId);
@@ -369,18 +408,26 @@ export function App({ client: injectedClient }: AppProps) {
       onClose: () => setWsReady(false),
       onError: () => setWsReady(false),
       onEvent: (event: SessionWsEvent) => {
+        wsEventSeqRef.current += 1;
         if (event.type === "run_snapshot") {
           if (event.status === "running") {
             markSessionInFlight(event.session_id, event.resource_pool || "local_gpu");
             setLiveContent(event.partial_content ?? "");
             setLiveReasoning(event.partial_reasoning || null);
             setLiveToolTrace(event.tool_trace ?? []);
+            if (Array.isArray(event.subagent_batches)) {
+              setLiveSubagentBatches(
+                normalizeLiveSubagentBatches(event.session_id, event.subagent_batches),
+              );
+            }
           } else {
             clearSessionInFlight(event.session_id);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
+            setLiveSubagentBatches([]);
             void loadSessionMessages(activeSessionId);
+            void loadSessionSubagents(activeSessionId);
             void syncActiveRuns();
           }
         } else if (event.type === "turn_started") {
@@ -391,7 +438,123 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
           void syncActiveRuns();
+        } else if (event.type === "subagent_batch_started") {
+          const startedBatch: SubagentBatchResponse = {
+            id: event.batch_id,
+            session_id: event.session_id,
+            parent_turn_user_message_id: null,
+            coordinator_tool_call_id: "",
+            coordinator_model_profile: "",
+            status: "running",
+            runs: event.tasks.map((task, idx) => ({
+              id: task.subagent_id,
+              batch_id: event.batch_id,
+              session_id: event.session_id,
+              slot_index: typeof task.slot_index === "number" ? task.slot_index : idx,
+              role: task.role,
+              goal: task.goal ?? "",
+              connectors: Array.isArray(task.connectors) ? task.connectors : [],
+              model_profile: task.model ?? "",
+              provider_id: task.provider_id ?? null,
+              key_id: task.key_id ?? null,
+              key_label: task.key_label ?? null,
+              status: task.status || "queued",
+              pending_approval_id: null,
+              tool_trace: [],
+              summary: null,
+              error: null,
+              duration_ms: null,
+              created_at: "",
+              updated_at: "",
+            })),
+            created_at: "",
+            updated_at: "",
+          };
+          setLiveSubagentBatches((prev) =>
+            prev.some((b) => b.id === event.batch_id)
+              ? prev.map((b) => (b.id === event.batch_id ? startedBatch : b))
+              : [...prev, startedBatch],
+          );
+        } else if (event.type === "subagent_status") {
+          const applyStatusUpdate = (prev: SubagentBatchResponse[]): SubagentBatchResponse[] => {
+            const batchIdx = prev.findIndex((b) => b.id === event.batch_id);
+            const clearApproval = event.status !== "awaiting_approval";
+            const buildNextRun = (existing?: SubagentBatchResponse["runs"][number]) => ({
+              id: event.subagent_id,
+              batch_id: event.batch_id,
+              session_id: event.session_id,
+              slot_index:
+                typeof event.slot_index === "number"
+                  ? event.slot_index
+                  : (existing?.slot_index ?? 0),
+              role: event.role || existing?.role || "Subagent",
+              goal: existing?.goal ?? "",
+              connectors: existing?.connectors ?? [],
+              model_profile: event.model ?? existing?.model_profile ?? "",
+              provider_id:
+                event.provider_id !== undefined ? event.provider_id : (existing?.provider_id ?? null),
+              key_id: event.key_id !== undefined ? event.key_id : (existing?.key_id ?? null),
+              key_label:
+                event.key_label !== undefined ? event.key_label : (existing?.key_label ?? null),
+              status: event.status,
+              pending_approval_id: clearApproval
+                ? null
+                : (event.pending_approval_id ?? existing?.pending_approval_id ?? null),
+              tool_trace: Array.isArray(event.tool_trace)
+                ? event.tool_trace
+                : (existing?.tool_trace ?? []),
+              summary: event.summary !== undefined ? event.summary : (existing?.summary ?? null),
+              error: event.error !== undefined ? event.error : (existing?.error ?? null),
+              duration_ms:
+                event.duration_ms !== undefined ? event.duration_ms : (existing?.duration_ms ?? null),
+              created_at: existing?.created_at ?? "",
+              updated_at: existing?.updated_at ?? "",
+            });
+
+            if (batchIdx === -1) {
+              return [
+                ...prev,
+                {
+                  id: event.batch_id,
+                  session_id: event.session_id,
+                  parent_turn_user_message_id: null,
+                  coordinator_tool_call_id: "",
+                  coordinator_model_profile: "",
+                  status: event.status === "awaiting_approval" ? "awaiting_approval" : "running",
+                  runs: [buildNextRun()],
+                  created_at: "",
+                  updated_at: "",
+                },
+              ];
+            }
+            return prev.map((batch) => {
+              if (batch.id !== event.batch_id) {
+                return batch;
+              }
+              const exists = batch.runs.some((r) => r.id === event.subagent_id);
+              const nextRuns = exists
+                ? batch.runs.map((r) => (r.id === event.subagent_id ? buildNextRun(r) : r))
+                : [...batch.runs, buildNextRun()];
+              return {
+                ...batch,
+                runs: nextRuns,
+              };
+            });
+          };
+          setLiveSubagentBatches(applyStatusUpdate);
+          setPersistedSubagentBatches((prev) =>
+            prev.some((b) => b.id === event.batch_id) ? applyStatusUpdate(prev) : prev,
+          );
+        } else if (event.type === "subagent_batch_completed") {
+          const markBatchCompleted = (prev: SubagentBatchResponse[]) =>
+            prev.map((b) =>
+              b.id === event.batch_id ? { ...b, status: event.status || "completed" } : b,
+            );
+          setLiveSubagentBatches(markBatchCompleted);
+          setPersistedSubagentBatches(markBatchCompleted);
+          void loadSessionSubagents(activeSessionId);
         } else if (event.type === "content_chunk") {
           setLiveContent((prev) => `${prev}${event.text}`);
         } else if (event.type === "reasoning_chunk") {
@@ -448,6 +611,10 @@ export function App({ client: injectedClient }: AppProps) {
               payload_sha256: event.payload_sha256,
               payload_preview: event.payload_preview ?? null,
               requires_send_pin: event.requires_send_pin,
+              batch_id: event.batch_id ?? null,
+              subagent_id: event.subagent_id ?? null,
+              subagent_role: event.subagent_role ?? null,
+              subagent_model: event.subagent_model ?? null,
             };
             if (prev.some((a) => a.id === event.approval_id)) {
               return prev.map((a) => (a.id === event.approval_id ? nextApproval : a));
@@ -457,6 +624,7 @@ export function App({ client: injectedClient }: AppProps) {
           clearSessionInFlight(event.session_id);
           setLiveContent("");
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
+          void loadSessionSubagents(activeSessionId);
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
         } else if (event.type === "assistant_message") {
@@ -464,11 +632,13 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           if (event.connector_warnings && event.connector_warnings.length > 0) {
             setConnectorWarnings(event.connector_warnings);
           }
           void loadSessionMessages(activeSessionId);
+          void loadSessionSubagents(activeSessionId);
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
         } else if (event.type === "run_stopped") {
@@ -476,8 +646,10 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           void loadSessionMessages(activeSessionId);
+          void loadSessionSubagents(activeSessionId);
           void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
           void refreshGlobals();
         } else if (event.type === "context_compacted") {
@@ -494,12 +666,14 @@ export function App({ client: injectedClient }: AppProps) {
         } else if (event.type === "approval_resolved") {
           setPendingApprovals((prev) => prev.filter((a) => a.id !== event.approval_id));
           void loadSessionMessages(activeSessionId);
+          void loadSessionSubagents(activeSessionId);
           void refreshGlobals();
         } else if (event.type === "error") {
           clearSessionInFlight(activeSessionId);
           setLiveContent("");
           setLiveReasoning(null);
           setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
           if (event.code === "local_model_busy" && event.active_session_id) {
             setBusyConflict({
               activeSessionId: event.active_session_id,
@@ -526,6 +700,7 @@ export function App({ client: injectedClient }: AppProps) {
     client,
     loadSessionContext,
     loadSessionMessages,
+    loadSessionSubagents,
     loadSessionWorkspace,
     markSessionInFlight,
     reattachSessionRun,
@@ -563,13 +738,18 @@ export function App({ client: injectedClient }: AppProps) {
               setLiveContent(run.partial_content ?? "");
               setLiveReasoning(run.partial_reasoning || null);
               setLiveToolTrace(run.tool_trace ?? []);
+              if (Array.isArray(run.subagent_batches) && run.subagent_batches.length > 0) {
+                setLiveSubagentBatches(normalizeLiveSubagentBatches(sid, run.subagent_batches));
+              }
             } else {
               clearSessionInFlight(sid);
               setLiveContent("");
               setLiveReasoning(null);
               setLiveToolTrace([]);
+              setLiveSubagentBatches([]);
               await Promise.all([
                 loadSessionMessages(sid),
+                loadSessionSubagents(sid),
                 loadSessionContext(sid, selectedProfile, reasoningEffort),
                 refreshGlobals(),
               ]);
@@ -588,12 +768,19 @@ export function App({ client: injectedClient }: AppProps) {
     client,
     loadSessionContext,
     loadSessionMessages,
+    loadSessionSubagents,
     markSessionInFlight,
     reasoningEffort,
     refreshGlobals,
     selectedProfile,
     syncActiveRuns,
   ]);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [activeSessionId, sessions],
+  );
+  const activeSessionMode: SessionMode = activeSession?.mode ?? draftSessionMode;
 
   const handleCreateSession = async () => {
     setCreatingSession(true);
@@ -602,9 +789,11 @@ export function App({ client: injectedClient }: AppProps) {
       const created = await client.createSession({
         title: `Session ${sessions.length + 1}`,
         model_profile: selectedProfile,
+        mode: activeSessionMode,
       });
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
+      setDraftSessionMode(created.mode ?? activeSessionMode);
       setActiveView("console");
       setMessages([]);
       setToolEvents([]);
@@ -636,6 +825,7 @@ export function App({ client: injectedClient }: AppProps) {
       if (activeSessionId === sessionId) {
         const nextSession = remaining[0] ?? null;
         setActiveSessionId(nextSession?.id ?? null);
+        setDraftSessionMode(nextSession?.mode ?? "solo");
         if (nextSession?.model_profile) {
           const targetModel = models.find((m) => m.name === nextSession.model_profile);
           if (targetModel || nextSession.model_profile.startsWith("cloud:")) {
@@ -670,9 +860,11 @@ export function App({ client: injectedClient }: AppProps) {
     const created = await client.createSession({
       title: defaultTitle,
       model_profile: selectedProfile,
+      mode: activeSessionMode,
     });
     setSessions((prev) => [created, ...prev]);
     setActiveSessionId(created.id);
+    setDraftSessionMode(created.mode ?? activeSessionMode);
     return created.id;
   };
 
@@ -775,6 +967,11 @@ export function App({ client: injectedClient }: AppProps) {
   const syncProfileForSession = useCallback(
     (sessionId: string) => {
       const sess = sessions.find((s) => s.id === sessionId);
+      if (sess?.mode) {
+        setDraftSessionMode(sess.mode);
+      } else {
+        setDraftSessionMode("solo");
+      }
       if (!sess?.model_profile) {
         return;
       }
@@ -792,6 +989,27 @@ export function App({ client: injectedClient }: AppProps) {
       (activeSessionId in inFlightSessions ||
         activeRuns.some((r) => r.status === "running" && r.session_id === activeSessionId)),
   );
+
+  const handleChangeSessionMode = async (nextMode: SessionMode) => {
+    if (isCurrentSessionRunning || updatingMode || nextMode === activeSessionMode) {
+      return;
+    }
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftSessionMode(nextMode);
+      return;
+    }
+    setUpdatingMode(true);
+    try {
+      const updated = await client.updateSession(activeSessionId, { mode: nextMode });
+      setSessions((prev) => prev.map((s) => (s.id === activeSessionId ? updated : s)));
+      setDraftSessionMode(updated.mode ?? nextMode);
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingMode(false);
+    }
+  };
 
   const handleCompactSession = async () => {
     if (!activeSessionId || compacting || isCurrentSessionRunning) {
@@ -855,13 +1073,24 @@ export function App({ client: injectedClient }: AppProps) {
           return [...prev, ...fresh];
         });
       }
+      if (Array.isArray(resp.subagent_batches) && resp.subagent_batches.length > 0) {
+        setPersistedSubagentBatches((prev) => {
+          const byId = new Map(prev.map((b) => [b.id, b]));
+          for (const b of resp.subagent_batches ?? []) {
+            byId.set(b.id, b);
+          }
+          return Array.from(byId.values());
+        });
+      }
       clearSessionInFlight(sid);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
+      setLiveSubagentBatches([]);
       setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
       if (activeSessionIdRef.current === sid) {
         await loadSessionMessages(sid);
+        await loadSessionSubagents(sid);
         await loadSessionContext(sid, selectedProfile, reasoningEffort);
       }
       await refreshGlobals();
@@ -870,6 +1099,7 @@ export function App({ client: injectedClient }: AppProps) {
       clearSessionInFlight,
       loadSessionContext,
       loadSessionMessages,
+      loadSessionSubagents,
       reasoningEffort,
       refreshGlobals,
       selectedProfile,
@@ -926,10 +1156,12 @@ export function App({ client: injectedClient }: AppProps) {
         const created = await client.createSession({
           title: content.slice(0, 48),
           model_profile: selectedProfile,
+          mode: activeSessionMode,
         });
         sid = created.id;
         setSessions((prev) => [created, ...prev]);
         setActiveSessionId(sid);
+        setDraftSessionMode(created.mode ?? activeSessionMode);
       }
 
       markSessionInFlight(sid, targetPool);
@@ -940,6 +1172,7 @@ export function App({ client: injectedClient }: AppProps) {
             type: "user_message",
             content,
             model_profile: selectedProfile,
+            mode: activeSessionMode,
             ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
             ...(attachments.length > 0 ? { attachments } : {}),
             ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
@@ -952,6 +1185,7 @@ export function App({ client: injectedClient }: AppProps) {
       const resp = await client.chat(sid, {
         content,
         model_profile: selectedProfile,
+        mode: activeSessionMode,
         ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(activeSkills.length > 0 ? { active_skills: activeSkills } : {}),
@@ -976,10 +1210,12 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
+      setLiveSubagentBatches([]);
       setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
       setBusyConflict((prev) => (prev?.activeSessionId === sid ? null : prev));
       if (activeSessionIdRef.current === sid) {
         await loadSessionMessages(sid);
+        await loadSessionSubagents(sid);
         await loadSessionContext(sid, selectedProfile, reasoningEffort);
       }
       await refreshGlobals();
@@ -1027,6 +1263,7 @@ export function App({ client: injectedClient }: AppProps) {
       const resp = await client.editMessage(sid, messageId, {
         content,
         model_profile: selectedProfile,
+        mode: activeSessionMode,
         ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
       });
       settled = true;
@@ -1066,6 +1303,7 @@ export function App({ client: injectedClient }: AppProps) {
     try {
       const resp = await client.regenerateMessage(sid, messageId, {
         model_profile: selectedProfile,
+        mode: activeSessionMode,
         ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
       });
       settled = true;
@@ -1103,22 +1341,52 @@ export function App({ client: injectedClient }: AppProps) {
 
   const handleResolveApproval = async (
     approvalId: string,
-    decision: "approved" | "denied",
-    options?: { send_pin?: string; payload_sha256?: string; approved_by?: string },
+    decision: ApprovalDecision,
+    options?: {
+      send_pin?: string;
+      payload_sha256?: string;
+      approved_by?: string;
+      feedback?: string;
+    },
   ) => {
     setDiagnosticError(null);
     try {
-      await client.resolveApproval(approvalId, {
+      const res = await client.resolveApproval(approvalId, {
         decision,
         approved_by: options?.approved_by ?? "web-ui",
         ...(options?.send_pin !== undefined ? { send_pin: options.send_pin } : {}),
         ...(options?.payload_sha256 !== undefined
           ? { payload_sha256: options.payload_sha256 }
           : {}),
+        ...(options?.feedback !== undefined ? { feedback: options.feedback } : {}),
       });
-      setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+      setPendingApprovals((prev) => {
+        const withoutResolved = prev.filter((a) => a.id !== approvalId);
+        if (Array.isArray(res.pending_approvals) && res.pending_approvals.length > 0) {
+          const nonBatch = res.batch_id
+            ? withoutResolved.filter((a) => a.batch_id !== res.batch_id)
+            : withoutResolved;
+          const existingIds = new Set(nonBatch.map((a) => a.id));
+          const fresh = res.pending_approvals.filter((a) => !existingIds.has(a.id));
+          return [...nonBatch, ...fresh];
+        }
+        return withoutResolved;
+      });
+      if (Array.isArray(res.subagent_batches) && res.subagent_batches.length > 0) {
+        setPersistedSubagentBatches((prev) => {
+          const byId = new Map(prev.map((b) => [b.id, b]));
+          for (const b of res.subagent_batches ?? []) {
+            byId.set(b.id, b);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (res.batch_remaining_approvals === 0 || res.assistant_message !== null) {
+        setLiveSubagentBatches([]);
+      }
       if (activeSessionId) {
         await loadSessionMessages(activeSessionId);
+        await loadSessionSubagents(activeSessionId);
       }
       await refreshGlobals();
     } catch (err) {
@@ -1237,6 +1505,9 @@ export function App({ client: injectedClient }: AppProps) {
         {activeView === "console" && (
           <ConsoleView
             activeSessionId={activeSessionId}
+            sessionMode={activeSessionMode}
+            updatingMode={updatingMode}
+            onChangeSessionMode={handleChangeSessionMode}
             messages={messages}
             toolEvents={toolEvents}
             pendingApprovals={sessionPendingApprovals}
@@ -1263,6 +1534,8 @@ export function App({ client: injectedClient }: AppProps) {
             liveContent={liveContent}
             liveReasoning={liveReasoning}
             liveToolTrace={liveToolTrace}
+            liveSubagentBatches={liveSubagentBatches}
+            persistedSubagentBatches={persistedSubagentBatches}
             diagnosticError={diagnosticError}
             onSendMessage={handleSendMessage}
             onResolveApproval={handleResolveApproval}

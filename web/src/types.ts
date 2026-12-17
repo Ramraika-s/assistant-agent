@@ -68,13 +68,22 @@ export interface ModelProfileSummary {
   source?: CloudModelSource | null;
 }
 
+export type SessionMode = "solo" | "orchestrator";
+
 export interface CreateSessionRequest {
   title: string;
   model_profile?: string | null;
+  mode?: SessionMode;
 }
 
 export interface RenameSessionRequest {
-  title: string;
+  title?: string | null;
+  mode?: SessionMode | null;
+}
+
+export interface UpdateSessionRequest {
+  title?: string | null;
+  mode?: SessionMode | null;
 }
 
 export interface DeleteSessionResponse {
@@ -86,6 +95,7 @@ export interface SessionResponse {
   id: string;
   title: string;
   model_profile: string;
+  mode?: SessionMode;
   pinned_skills?: string[];
   created_at: string;
   updated_at: string;
@@ -102,6 +112,78 @@ export interface ToolTraceItem {
   status: string;
 }
 
+export type SubagentRunStatus =
+  | "queued"
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "denied"
+  | "failed"
+  | "cancelled";
+
+export interface SubagentRunResponse {
+  id: string;
+  batch_id: string;
+  session_id: string;
+  slot_index: number;
+  role: string;
+  goal: string;
+  connectors: string[];
+  model_profile: string;
+  provider_id: string | null;
+  key_id: string | null;
+  key_label: string | null;
+  status: SubagentRunStatus | string;
+  pending_approval_id: string | null;
+  tool_trace: ToolTraceItem[];
+  summary: string | null;
+  error: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubagentBatchResponse {
+  id: string;
+  session_id: string;
+  parent_turn_user_message_id: string | null;
+  coordinator_tool_call_id: string;
+  coordinator_model_profile: string;
+  status: string;
+  runs: SubagentRunResponse[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionSubagentsResponse {
+  session_id: string;
+  batches: SubagentBatchResponse[];
+}
+
+export interface LiveSubagentRunSnapshot {
+  subagent_id: string;
+  slot_index: number | null;
+  role: string | null;
+  goal?: string | null;
+  connectors?: string[];
+  model?: string | null;
+  provider_id?: string | null;
+  key_id?: string | null;
+  key_label?: string | null;
+  status: string | null;
+  pending_approval_id?: string | null;
+  summary?: string | null;
+  error?: string | null;
+  duration_ms?: number | null;
+  tool_trace?: ToolTraceItem[];
+}
+
+export interface LiveSubagentBatchSnapshot {
+  batch_id: string;
+  status: string;
+  runs: LiveSubagentRunSnapshot[];
+}
+
 export interface MessageResponse {
   id: string;
   session_id: string;
@@ -111,6 +193,7 @@ export interface MessageResponse {
   tool_calls_json: string | null;
   tool_trace?: ToolTraceItem[];
   attachments?: string[];
+  subagent_batches?: SubagentBatchResponse[];
   stopped?: boolean;
   created_at: string;
 }
@@ -119,6 +202,7 @@ export interface ChatRequest {
   content: string;
   model_profile?: string | null;
   reasoning_effort?: ThinkingLevel | null;
+  mode?: SessionMode | null;
   attachments?: string[];
   active_skills?: string[];
   connectors?: string[];
@@ -157,6 +241,10 @@ export interface ApprovalResponse {
   payload_preview?: PayloadPreview | Record<string, unknown> | null;
   requires_send_pin?: boolean;
   consumed_at?: string | null;
+  batch_id?: string | null;
+  subagent_id?: string | null;
+  subagent_role?: string | null;
+  subagent_model?: string | null;
 }
 
 export type ApprovalItem = ApprovalResponse;
@@ -215,6 +303,7 @@ export interface ChatResponse {
   tool_events: ToolEventResponse[];
   pending_approvals: ApprovalResponse[];
   tool_trace?: ToolTraceItem[];
+  subagent_batches?: SubagentBatchResponse[];
   compaction?: CompactSessionResponse | null;
   connector_warnings?: string[];
 }
@@ -241,6 +330,7 @@ export interface SessionRunResponse {
   partial_content: string;
   partial_reasoning: string;
   tool_trace: ToolTraceItem[];
+  subagent_batches?: LiveSubagentBatchSnapshot[];
   events: Array<Record<string, unknown>>;
 }
 
@@ -266,18 +356,28 @@ export interface EditMessageRequest {
   connectors?: string[];
   model_profile?: string | null;
   reasoning_effort?: ThinkingLevel | null;
+  mode?: SessionMode | null;
 }
 
 export interface RegenerateMessageRequest {
   model_profile?: string | null;
   reasoning_effort?: ThinkingLevel | null;
+  mode?: SessionMode | null;
 }
 
+export type ApprovalDecision =
+  | "approved"
+  | "denied"
+  | "approve"
+  | "deny"
+  | "request_changes";
+
 export interface ResolveApprovalRequest {
-  decision: "approved" | "denied";
+  decision: ApprovalDecision;
   approved_by?: string;
   send_pin?: string;
   payload_sha256?: string;
+  feedback?: string;
 }
 
 export type ResolveApprovalPayload = ResolveApprovalRequest;
@@ -299,6 +399,13 @@ export interface ResolveApprovalResponse {
   result_summary: string | null;
   error_text: string | null;
   duration_ms: number | null;
+  status?: "completed" | "awaiting_approval";
+  pending_approvals?: ApprovalResponse[];
+  tool_trace?: ToolTraceItem[];
+  batch_id?: string | null;
+  batch_status?: string | null;
+  batch_remaining_approvals?: number | null;
+  subagent_batches?: SubagentBatchResponse[];
 }
 
 export interface AuditEventResponse {
@@ -363,6 +470,7 @@ export type SessionWsEvent =
       partial_content: string;
       partial_reasoning: string;
       tool_trace: ToolTraceItem[];
+      subagent_batches?: LiveSubagentBatchSnapshot[];
       events?: Array<Record<string, unknown>>;
     }
   | {
@@ -430,6 +538,10 @@ export type SessionWsEvent =
       payload_sha256?: string;
       payload_preview?: PayloadPreview | Record<string, unknown> | null;
       requires_send_pin?: boolean;
+      batch_id?: string | null;
+      subagent_id?: string | null;
+      subagent_role?: string | null;
+      subagent_model?: string | null;
     }
   | {
       type: "assistant_message";
@@ -461,9 +573,54 @@ export type SessionWsEvent =
       approval_id: string;
       status: string;
       tool_name: string;
+      decision?: string;
+      feedback?: string;
       result_summary?: string | null;
       error_text?: string | null;
       duration_ms?: number | null;
+      batch_id?: string | null;
+      subagent_id?: string | null;
+    }
+  | {
+      type: "subagent_batch_started";
+      session_id: string;
+      batch_id: string;
+      tasks: Array<{
+        subagent_id: string;
+        slot_index: number;
+        role: string;
+        goal?: string;
+        connectors?: string[];
+        model?: string;
+        provider_id?: string | null;
+        key_id?: string | null;
+        key_label?: string | null;
+        status: string;
+      }>;
+    }
+  | {
+      type: "subagent_status";
+      session_id: string;
+      batch_id: string;
+      subagent_id: string;
+      slot_index: number;
+      role: string;
+      status: string;
+      model?: string;
+      provider_id?: string | null;
+      key_id?: string | null;
+      key_label?: string | null;
+      pending_approval_id?: string | null;
+      summary?: string | null;
+      error?: string | null;
+      duration_ms?: number | null;
+      tool_trace?: ToolTraceItem[];
+    }
+  | {
+      type: "subagent_batch_completed";
+      session_id: string;
+      batch_id: string;
+      status: string;
     }
   | {
       type: "context_compacted";

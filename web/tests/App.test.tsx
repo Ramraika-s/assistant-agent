@@ -1377,4 +1377,69 @@ describe("Operator Console App", () => {
     await user.click(cloudOption);
     expect(screen.getByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
   });
+
+  it("loads /subagents on session switch, defaults execution mode to Solo, and renders ApprovalDeck for 2+ approvals", async () => {
+    const user = userEvent.setup();
+    const subagentFetches: string[] = [];
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-mode-1",
+        title: "Mode Check",
+        model_profile: "primary",
+        mode: "solo",
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+    ];
+    const twoApprovals: ApprovalResponse[] = [
+      {
+        id: "ap-a1",
+        audit_id: "aud-a1",
+        session_id: "s-mode-1",
+        tool_name: "dev_ops.git_commit",
+        arguments_json: '{"message":"one"}',
+        policy_tier: "tier_1_local_write",
+        dry_run_preview: "git commit -m 'one'",
+        status: "pending",
+        created_at: "2026-12-17T00:00:00Z",
+        resolved_at: null,
+      },
+      {
+        id: "ap-a2",
+        audit_id: "aud-a2",
+        session_id: "s-mode-1",
+        tool_name: "dev_ops.git_push",
+        arguments_json: '{"remote":"origin"}',
+        policy_tier: "tier_1_local_write",
+        dry_run_preview: "git push origin main",
+        status: "pending",
+        created_at: "2026-12-17T00:00:01Z",
+        resolved_at: null,
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/sessions/s-mode-1/subagents")) {
+        subagentFetches.push(url);
+        return jsonResponse({ session_id: "s-mode-1", batches: [] });
+      }
+      if (url.endsWith("/sessions/s-mode-1/messages")) return jsonResponse([]);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse(twoApprovals);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Mode Check"));
+    await waitFor(() => expect(subagentFetches).toHaveLength(1));
+
+    const soloBtn = screen.getByRole("button", { name: "Solo" });
+    expect(soloBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Pending Approvals · 1 of 2")).toBeInTheDocument();
+  });
 });

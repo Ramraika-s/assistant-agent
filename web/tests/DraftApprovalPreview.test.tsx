@@ -241,7 +241,7 @@ describe("DraftApprovalPreview & Request Changes Flow (Task 10.2B)", () => {
     expect(within(markdownBodies[1] as HTMLElement).getByText("MarkdownContent")).toBeInTheDocument();
   });
 
-  it("triggers Request Changes rejection and focuses the chat composer for both Tier 3 and Tier 1 draft cards", async () => {
+  it("supports inline Request Changes feedback submission via ApprovalDeck for both Tier 3 and Tier 1 draft cards", async () => {
     const user = userEvent.setup();
     const onResolve = vi.fn().mockResolvedValue(undefined);
     const sha = "e".repeat(64);
@@ -290,6 +290,13 @@ describe("DraftApprovalPreview & Request Changes Flow (Task 10.2B)", () => {
       />,
     );
 
+    expect(screen.getByText("Pending Approvals · 1 of 2")).toBeInTheDocument();
+
+    // Open Request Changes on Card #1 (Tier 3 draft)
+    await user.click(screen.getByRole("button", { name: "Request Changes" }));
+    const feedbackBox1 = screen.getByLabelText("Requested Changes Feedback");
+    await user.type(feedbackBox1, "Change deploy time to 6 PM");
+
     const controls = Array.from(container.querySelectorAll("input, select, textarea"));
     const ids = controls.map((el) => el.getAttribute("id"));
     for (const el of controls) {
@@ -298,30 +305,25 @@ describe("DraftApprovalPreview & Request Changes Flow (Task 10.2B)", () => {
     }
     expect(new Set(ids).size).toBe(ids.length);
 
-    const reqButtons = screen.getAllByRole("button", { name: "Request Changes" });
-    expect(reqButtons).toHaveLength(2);
-
-    await user.click(reqButtons[0]);
-
+    await user.click(screen.getByRole("button", { name: "Send Change Request" }));
     await waitFor(() => {
-      expect(onResolve).toHaveBeenCalledWith("ap-req-t3", "denied", {
-        approved_by: "web-ui: User requested changes to draft",
+      expect(onResolve).toHaveBeenCalledWith("ap-req-t3", "request_changes", {
+        feedback: "Change deploy time to 6 PM",
         payload_sha256: sha,
       });
     });
 
-    const composer = screen.getByLabelText("Message");
-    expect(document.activeElement).toBe(composer);
-    expect(
-      screen.getByText(/Changes requested for google\.gmail_send/i),
-    ).toBeInTheDocument();
-
-    await user.click(reqButtons[1]);
+    // Switch to Card #2 (Tier 1 draft) and submit Request Changes
+    await user.click(screen.getByRole("tab", { name: /2 · google · gmail_create_draft/i }));
+    await user.click(screen.getByRole("button", { name: "Request Changes" }));
+    const feedbackBox2 = screen.getByLabelText("Requested Changes Feedback");
+    expect(feedbackBox2).toHaveValue("");
+    await user.type(feedbackBox2, "Use friendlier greeting");
+    await user.click(screen.getByRole("button", { name: "Send Change Request" }));
     await waitFor(() => {
-      expect(onResolve).toHaveBeenCalledWith("ap-req-t1", "denied", {
-        approved_by: "web-ui: User requested changes to draft",
+      expect(onResolve).toHaveBeenCalledWith("ap-req-t1", "request_changes", {
+        feedback: "Use friendlier greeting",
       });
     });
-    expect(document.activeElement).toBe(composer);
   });
 });
