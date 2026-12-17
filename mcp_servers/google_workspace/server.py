@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from .client import GoogleWorkspaceClient
 
@@ -21,6 +22,26 @@ def get_client() -> GoogleWorkspaceClient:
     return _client
 
 
+_COLLECTION_ACCOUNT_PARAM = Annotated[
+    str,
+    Field(
+        description=(
+            "Account id, display name, or email/@handle. "
+            "Omit for default account; pass 'all' to query all enabled accounts."
+        )
+    ),
+]
+_SINGLE_ACCOUNT_PARAM = Annotated[
+    str,
+    Field(
+        description=(
+            "Account id, display name, or email/@handle. "
+            "Omit for default account. Must target a single account ('all' is not allowed)."
+        )
+    ),
+]
+
+
 @mcp.tool()
 def list_accounts() -> dict[str, Any]:
     """List enabled Google Workspace accounts (id, name, email, default, read-only, services)."""
@@ -32,7 +53,7 @@ def gmail_list(
     query: str = "",
     max_results: int = 10,
     label: str = "INBOX",
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List Gmail messages for default, specific, or 'all' enabled accounts."""
     return get_client().gmail_list(
@@ -44,7 +65,7 @@ def gmail_list(
 
 
 @mcp.tool()
-def gmail_read(message_id: str, account: str = "") -> dict[str, Any]:
+def gmail_read(message_id: str, account: _SINGLE_ACCOUNT_PARAM = "") -> dict[str, Any]:
     """Read a full Gmail message with untrusted headers and body wrapped."""
     return get_client().gmail_read(message_id=message_id, account=account)
 
@@ -55,7 +76,7 @@ def calendar_list_events(
     time_max: str = "",
     max_results: int = 15,
     calendar_id: str = "primary",
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List Google Calendar events for default, specific, or 'all' enabled accounts."""
     return get_client().calendar_list_events(
@@ -71,7 +92,7 @@ def calendar_list_events(
 def drive_list(
     query: str = "",
     max_results: int = 15,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List Google Drive files for default, specific, or 'all' enabled accounts."""
     return get_client().drive_list(
@@ -83,7 +104,7 @@ def drive_list(
 def drive_read(
     file_id: str,
     max_chars: int = 12000,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Read or export a Google Drive document or text file with untrusted content wrapped."""
     return get_client().drive_read(
@@ -101,7 +122,7 @@ def gmail_create_draft(
     cc: str = "",
     bcc: str = "",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Create a Gmail draft on a single writable account (supports dry_run=True preview)."""
     return get_client().gmail_create_draft(
@@ -123,7 +144,7 @@ def gmail_send(
     cc: str = "",
     bcc: str = "",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Send an email via Gmail on a single writable account (Tier 3 external send)."""
     return get_client().gmail_send(
@@ -141,7 +162,7 @@ def gmail_send(
 def gmail_send_draft(
     draft_id: str,
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Send an existing Gmail draft on a single writable account (Tier 3 external send)."""
     return get_client().gmail_send_draft(
@@ -160,7 +181,7 @@ def calendar_create_event(
     attendees: list[str] | None = None,
     calendar_id: str = "primary",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Create a Google Calendar event on a single writable account (Tier 3 external write)."""
     return get_client().calendar_create_event(
@@ -184,7 +205,7 @@ def calendar_update_event(
     description: str = "",
     calendar_id: str = "primary",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Update a Google Calendar event on a single writable account (Tier 3 external write)."""
     return get_client().calendar_update_event(
@@ -205,7 +226,7 @@ def drive_share(
     email: str,
     role: str = "reader",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Share a Google Drive file on a single writable account (Tier 3 external write)."""
     return get_client().drive_share(

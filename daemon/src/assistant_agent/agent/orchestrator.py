@@ -83,11 +83,50 @@ from .compaction import (
     prune_bulky_tool_outputs,
     slice_messages_after_compaction,
 )
-from .prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
+from .prompts import (
+    DEFAULT_PROMPT_SECTIONS,
+    compose_system_prompt,
+    format_jit_micro_rules_block,
+    format_priority_connectors_block,
+)
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
+
+BASE_TOOL_NAMESPACES: frozenset[str] = frozenset({"memory", "skills"})
+MAX_TOOLS_ACTIVATE_SERVERS = 3
+
+TOOLS_ACTIVATE_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "tools__activate",
+        "description": (
+            "Load full tool schemas for 1 to 3 toolsets from the catalog "
+            "(by server name or capability keyword) for the current turn."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "servers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "1 to 3 server/namespace names from the catalog "
+                        "(e.g. ['google'], ['github', 'dev_ops'], ['data'], ['vision'])."
+                    ),
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Optional capability keyword (e.g. 'screenshot', 'email', 'git', 'disk') "
+                        "to match toolsets from the catalog."
+                    ),
+                },
+            },
+        },
+    },
+}
 
 VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
@@ -416,6 +455,92 @@ def _parse_tool_arguments(raw: str) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+_DISCOVERY_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "email": ("google", "gmail"),
+    "mail": ("google", "gmail"),
+    "inbox": ("google", "gmail"),
+    "gmail": ("google", "gmail"),
+    "calendar": ("google", "calendar"),
+    "event": ("google", "calendar"),
+    "drive": ("google", "drive"),
+    "repo": ("github", "git"),
+    "repos": ("github", "git"),
+    "issue": ("github",),
+    "issues": ("github",),
+    "pr": ("github",),
+    "pull": ("github",),
+    "ci": ("github",),
+    "github": ("github",),
+    "screenshot": ("kde_wayland", "vision"),
+    "image": ("vision", "data"),
+    "photo": ("vision",),
+    "audio": ("kde_wayland",),
+    "volume": ("kde_wayland",),
+    "clipboard": ("kde_wayland",),
+    "notify": ("kde_wayland",),
+    "browser": ("browser",),
+    "webpage": ("browser", "web_search"),
+    "web": ("web_search", "browser"),
+    "search": ("web_search", "files_rag", "data"),
+    "git": ("dev_ops",),
+    "podman": ("dev_ops",),
+    "container": ("dev_ops",),
+    "disk": ("fedora_sys",),
+    "systemd": ("fedora_sys",),
+    "service": ("fedora_sys",),
+    "journal": ("fedora_sys",),
+    "dnf": ("fedora_sys",),
+    "time": ("fedora_sys",),
+    "date": ("fedora_sys",),
+    "file": ("files_rag", "data"),
+    "files": ("files_rag", "data"),
+    "pdf": ("data", "files_rag"),
+    "vault": ("data",),
+}
+
+
+def _validate_tool_arguments(
+    tool_schema: Mapping[str, Any],
+    arguments: Mapping[str, Any],
+) -> str | None:
+    """Validate required fields and primitive types against an OpenAI tool schema."""
+    fn = tool_schema.get("function")
+    params = fn.get("parameters") if isinstance(fn, Mapping) else tool_schema
+    if not isinstance(params, Mapping):
+        return None
+    raw_required = params.get("required")
+    required = [str(k) for k in raw_required] if isinstance(raw_required, Sequence) else []
+    properties = params.get("properties")
+    prop_map = properties if isinstance(properties, Mapping) else {}
+
+    missing = [key for key in required if key not in arguments or arguments[key] is None]
+    if missing:
+        return f"Missing required argument(s): {', '.join(missing)}."
+
+    for key, val in arguments.items():
+        if val is None:
+            continue
+        prop = prop_map.get(key)
+        if not isinstance(prop, Mapping):
+            continue
+        expected = prop.get("type")
+        if not isinstance(expected, str):
+            continue
+        if expected == "string" and not isinstance(val, str):
+            return f"Invalid type for {key!r}: expected string."
+        if expected == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            return f"Invalid type for {key!r}: expected integer."
+        if expected == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool)):
+            return f"Invalid type for {key!r}: expected number."
+        if expected == "boolean" and not isinstance(val, bool):
+            return f"Invalid type for {key!r}: expected boolean."
+        if expected == "array" and not isinstance(val, list):
+            return f"Invalid type for {key!r}: expected array."
+        if expected == "object" and not isinstance(val, Mapping):
+            return f"Invalid type for {key!r}: expected object."
+    return None
+
+
 def _serialize_openai_tool_calls(tool_calls: tuple[LLMToolCall, ...]) -> list[dict[str, Any]]:
     return [
         {
@@ -637,7 +762,13 @@ class AgentOrchestrator:
             raise KeyError(f"Session not found: {session_id!r}")
         return session
 
-    def _compose_system_prompt(self) -> str:
+    def _compose_system_prompt(
+        self,
+        *,
+        priority_connectors_block: str = "",
+        tool_catalog_block: str = "",
+        jit_micro_rules_block: str = "",
+    ) -> str:
         sections = self.db.get_prompt_sections()
         user_profile = self.db.get_user_profile()
         display_name = str(user_profile.get("display_name") or "")
@@ -657,6 +788,9 @@ class AgentOrchestrator:
             user_display_name=display_name,
             core_memories_block=core_block,
             skills_index_block=skills_block,
+            priority_connectors_block=priority_connectors_block,
+            tool_catalog_block=tool_catalog_block,
+            jit_micro_rules_block=jit_micro_rules_block,
         )
 
     def _build_active_skills_context(
@@ -796,8 +930,15 @@ class AgentOrchestrator:
         turn_skills_context: str = "",
         turn_workspace_context: str = "",
         turn_connectors_context: str = "",
+        priority_connectors_block: str = "",
+        tool_catalog_block: str = "",
+        jit_micro_rules_block: str = "",
     ) -> list[dict[str, Any]]:
-        system_prompt = self._compose_system_prompt()
+        system_prompt = self._compose_system_prompt(
+            priority_connectors_block=priority_connectors_block,
+            tool_catalog_block=tool_catalog_block,
+            jit_micro_rules_block=jit_micro_rules_block,
+        )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         latest_compaction = self.db.get_latest_compaction(session_id)
@@ -997,7 +1138,10 @@ class AgentOrchestrator:
             ),
         )
 
-    def _list_policy_filtered_tools(self) -> list[dict[str, Any]]:
+    def _discover_catalog_tools(
+        self,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[tuple[str, str, dict[str, Any]]]]]:
+        """Collect policy-allowed OpenAI tool schemas grouped by canonical name and namespace."""
         allowed_names = self.policy.registered_tool_names()
         sig = inspect.signature(self.mcp_hub.list_openai_tools)
         if "allowed_canonical_names" in sig.parameters:
@@ -1015,22 +1159,231 @@ class AgentOrchestrator:
                     continue
                 if canonical in allowed_names:
                     filtered.append(item)
-        if "vision.inspect_image" in allowed_names:
-            existing_names = {(item.get("function") or {}).get("name") for item in filtered}
-            if "vision__inspect_image" not in existing_names:
-                filtered.append(VISION_INSPECT_TOOL_SCHEMA)
-        existing_names = {(item.get("function") or {}).get("name") for item in filtered}
-        for schema in (*MEMORY_TOOL_SCHEMAS, *SKILL_TOOL_SCHEMAS, *DATA_TOOL_SCHEMAS):
+
+        builtin_schemas: list[dict[str, Any]] = [
+            TOOLS_ACTIVATE_TOOL_SCHEMA,
+            VISION_INSPECT_TOOL_SCHEMA,
+            *MEMORY_TOOL_SCHEMAS,
+            *SKILL_TOOL_SCHEMAS,
+            *DATA_TOOL_SCHEMAS,
+        ]
+        existing_wires = {(item.get("function") or {}).get("name") for item in filtered}
+        for schema in builtin_schemas:
             wire = (schema.get("function") or {}).get("name")
-            if isinstance(wire, str) and wire not in existing_names:
-                try:
-                    canonical = wire_to_canonical_name(wire)
-                except ValueError:
+            if not isinstance(wire, str) or wire in existing_wires:
+                continue
+            try:
+                canonical = wire_to_canonical_name(wire)
+            except ValueError:
+                continue
+            if canonical in allowed_names:
+                filtered.append(schema)
+                existing_wires.add(wire)
+
+        by_canonical: dict[str, dict[str, Any]] = {}
+        by_namespace: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for item in filtered:
+            wire = (item.get("function") or {}).get("name")
+            if not isinstance(wire, str):
+                continue
+            try:
+                canonical = wire_to_canonical_name(wire)
+            except ValueError:
+                continue
+            if canonical not in allowed_names:
+                continue
+            ns, short = canonical.split(".", 1)
+            by_canonical[canonical] = item
+            by_namespace.setdefault(ns, []).append((canonical, short, item))
+
+        return by_canonical, by_namespace
+
+    def _list_policy_filtered_tools(
+        self,
+        *,
+        active_namespaces: set[str] | frozenset[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        _, by_namespace = self._discover_catalog_tools()
+        if active_namespaces is None:
+            return [schema for entries in by_namespace.values() for _, _, schema in entries]
+        return self._filter_tools_for_namespaces(by_namespace, active_namespaces)
+
+    def _filter_tools_for_namespaces(
+        self,
+        by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
+        active_namespaces: set[str] | frozenset[str],
+    ) -> list[dict[str, Any]]:
+        """Return tools__activate plus full schemas for currently active namespaces."""
+        tools: list[dict[str, Any]] = []
+        if "tools" in by_namespace:
+            tools.extend(schema for _, _, schema in by_namespace["tools"])
+        for ns, entries in by_namespace.items():
+            if ns == "tools" or ns not in active_namespaces:
+                continue
+            tools.extend(schema for _, _, schema in entries)
+        return tools
+
+    def _format_tool_catalog_block(
+        self,
+        by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
+        active_namespaces: set[str] | frozenset[str],
+    ) -> str:
+        """Format compact server + tool-name catalog (zero parameter schemas)."""
+        lines: list[str] = []
+        for ns, entries in by_namespace.items():
+            if ns in {"tools", "memory", "skills"} or not entries:
+                continue
+            if ns in active_namespaces:
+                lines.append(f"- {ns} ({len(entries)}, loaded)")
+            else:
+                names = ", ".join(short for _, short, _ in entries)
+                lines.append(f"- {ns} ({len(entries)}): {names}")
+        if not lines:
+            return ""
+        return (
+            "Available toolsets (call tools__activate(servers=[...]) to load full schemas "
+            "before calling):\n" + "\n".join(lines)
+        )
+
+    def _execute_tools_activate(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        active_namespaces: set[str],
+        by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
+    ) -> str:
+        """Activate 1..3 toolset namespaces for the remainder of the current turn."""
+        available = [ns for ns in by_namespace if ns != "tools"]
+        discoverable = [ns for ns in available if ns not in {"memory", "skills"}]
+
+        raw_servers = arguments.get("servers")
+        requested: list[str] = []
+        if isinstance(raw_servers, str) and raw_servers.strip():
+            requested = [raw_servers]
+        elif isinstance(raw_servers, Sequence) and not isinstance(raw_servers, (bytes, bytearray)):
+            requested = [str(item) for item in raw_servers if isinstance(item, str)]
+
+        normalized_servers: list[str] = []
+        unknown_servers: list[str] = []
+        seen_req: set[str] = set()
+        for raw in requested:
+            token = raw.strip().lstrip("@").lower()
+            if not token:
+                continue
+            if token == "web" and "web" not in by_namespace and "web_search" in by_namespace:
+                token = "web_search"
+            if token in seen_req:
+                continue
+            seen_req.add(token)
+            if token in by_namespace and token != "tools":
+                normalized_servers.append(token)
+            else:
+                unknown_servers.append(raw.strip())
+
+        cap_note: str | None = None
+        if len(normalized_servers) > MAX_TOOLS_ACTIVATE_SERVERS:
+            skipped = normalized_servers[MAX_TOOLS_ACTIVATE_SERVERS:]
+            normalized_servers = normalized_servers[:MAX_TOOLS_ACTIVATE_SERVERS]
+            cap_note = (
+                f"Capped at {MAX_TOOLS_ACTIVATE_SERVERS} servers per call; "
+                f"skipped: {', '.join(skipped)}."
+            )
+
+        raw_query = arguments.get("query")
+        query = raw_query.strip() if isinstance(raw_query, str) else ""
+        if query and len(normalized_servers) < MAX_TOOLS_ACTIVATE_SERVERS:
+            q_lower = query.lower()
+            normalized_q = "".join(ch if ch.isalnum() or ch == "_" else " " for ch in q_lower)
+            tokens = [tok for tok in normalized_q.split() if tok]
+            expanded_terms: list[str] = list(tokens)
+            for tok in tokens:
+                expanded_terms.extend(_DISCOVERY_KEYWORD_SYNONYMS.get(tok, ()))
+
+            scored: list[tuple[int, str]] = []
+            for ns in discoverable:
+                if ns in normalized_servers:
                     continue
-                if canonical in allowed_names:
-                    filtered.append(schema)
-                    existing_names.add(wire)
-        return filtered
+                entries = by_namespace[ns]
+                score = 0
+                ns_low = ns.lower()
+                if q_lower == ns_low:
+                    score += 20
+                elif q_lower in ns_low:
+                    score += 10
+                for term in expanded_terms:
+                    if term == ns_low:
+                        score += 10
+                    elif term in ns_low:
+                        score += 5
+                for _, short, schema in entries:
+                    short_low = short.lower()
+                    desc_low = str((schema.get("function") or {}).get("description") or "").lower()
+                    if q_lower in short_low:
+                        score += 6
+                    if q_lower in desc_low:
+                        score += 3
+                    for term in expanded_terms:
+                        if term in short_low:
+                            score += 4
+                        elif term in desc_low:
+                            score += 2
+                if score > 0:
+                    scored.append((score, ns))
+            scored.sort(key=lambda pair: (-pair[0], pair[1]))
+            slots = MAX_TOOLS_ACTIVATE_SERVERS - len(normalized_servers)
+            for _, ns in scored[:slots]:
+                normalized_servers.append(ns)
+
+        if not normalized_servers:
+            if unknown_servers:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"Unknown toolset(s): {', '.join(unknown_servers)}.",
+                        "available_servers": discoverable,
+                    }
+                )
+            if query:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"No toolsets matched query {query!r}.",
+                        "available_servers": discoverable,
+                    }
+                )
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "Specify 1 to 3 server names in 'servers' or a keyword in 'query'.",
+                    "available_servers": discoverable,
+                }
+            )
+
+        activated: list[str] = []
+        already_active: list[str] = []
+        activated_tools: list[str] = []
+        for ns in normalized_servers:
+            if ns in active_namespaces:
+                already_active.append(ns)
+                continue
+            active_namespaces.add(ns)
+            activated.append(ns)
+            for _, _, schema in by_namespace[ns]:
+                wire = (schema.get("function") or {}).get("name")
+                if isinstance(wire, str):
+                    activated_tools.append(wire)
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "activated": activated,
+            "tools": activated_tools,
+            "already_active": already_active,
+        }
+        if unknown_servers:
+            payload["unknown_servers"] = unknown_servers
+        if cap_note is not None:
+            payload["note"] = cap_note
+        return json.dumps(payload)
 
     def _should_wrap_untrusted_mcp_output(self, canonical_name: str) -> bool:
         if "." not in canonical_name:
@@ -1471,6 +1824,8 @@ class AgentOrchestrator:
 
         turn_connectors_context = ""
         connector_warnings: list[str] = []
+        priority_mcp_servers: list[str] = []
+        preloaded_connector_namespaces: list[str] = []
         if connectors:
             resolved_connectors = await self.connector_registry.resolve_connectors(
                 session_id,
@@ -1478,6 +1833,10 @@ class AgentOrchestrator:
                 supports_vision=profile.supports_vision,
             )
             connector_warnings = list(resolved_connectors.warnings)
+            priority_mcp_servers = list(getattr(resolved_connectors, "priority_mcp_servers", ()))
+            preloaded_connector_namespaces = list(
+                getattr(resolved_connectors, "preloaded_namespaces", ())
+            )
             for extra_img in resolved_connectors.extra_image_attachments:
                 if extra_img not in clean_attachments and len(clean_attachments) < 4:
                     clean_attachments.append(extra_img)
@@ -1578,7 +1937,16 @@ class AgentOrchestrator:
                         tool_trace=(),
                     )
 
-        tools_schema = self._list_policy_filtered_tools() if profile.supports_tools else []
+        active_namespaces: set[str] = set(BASE_TOOL_NAMESPACES)
+        if clean_attachments:
+            active_namespaces.add("vision")
+        for ns in preloaded_connector_namespaces:
+            if isinstance(ns, str) and ns.strip():
+                active_namespaces.add(ns.strip())
+        priority_connectors_block = (
+            format_priority_connectors_block(priority_mcp_servers) if profile.supports_tools else ""
+        )
+
         turn_memory_context = ""
         if user_profile.get("memory_enabled", True):
             try:
@@ -1598,12 +1966,29 @@ class AgentOrchestrator:
         accumulated_reasoning: list[str] = []
 
         for _step in range(self.max_steps):
+            catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools()
+            if profile.supports_tools:
+                tools_schema = self._filter_tools_for_namespaces(
+                    catalog_by_namespace, active_namespaces
+                )
+                tool_catalog_block = self._format_tool_catalog_block(
+                    catalog_by_namespace, active_namespaces
+                )
+                jit_micro_rules_block = format_jit_micro_rules_block(active_namespaces)
+            else:
+                tools_schema = []
+                tool_catalog_block = ""
+                jit_micro_rules_block = ""
+
             messages = self._build_openai_messages(
                 session_id,
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
                 turn_workspace_context=turn_workspace_context,
                 turn_connectors_context=turn_connectors_context,
+                priority_connectors_block=priority_connectors_block,
+                tool_catalog_block=tool_catalog_block,
+                jit_micro_rules_block=jit_micro_rules_block,
             )
             if clean_attachments:
                 for idx in range(len(messages) - 1, -1, -1):
@@ -1781,6 +2166,85 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
+                if canonical_name in catalog_by_canonical:
+                    tool_ns = canonical_name.split(".", 1)[0]
+                    if tool_ns != "tools" and tool_ns not in active_namespaces:
+                        active_namespaces.add(tool_ns)
+                        schema_err = _validate_tool_arguments(
+                            catalog_by_canonical[canonical_name], args
+                        )
+                        if schema_err is not None:
+                            safe_args = _redact_audit_value(args, extra_secrets)
+                            hint_text = (
+                                f"Toolset '{tool_ns}' is now active with full schemas loaded. "
+                                f"Retry {tc.name} with valid arguments: {schema_err}"
+                            )
+                            _, retry_action = classify_activity(
+                                "tool_call",
+                                canonical_name,
+                                "tier_0_read_only",
+                                session_id=session_id,
+                            )
+                            retry_target = extract_target_resource(
+                                canonical_name,
+                                args,
+                                extra_secrets=extra_secrets,
+                            )
+                            audit = self.db.record_audit_event(
+                                session_id=session_id,
+                                tool_name=canonical_name,
+                                arguments=safe_args,
+                                policy_tier="schema_retry",
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=redact_secrets(hint_text, extra_secrets=extra_secrets),
+                                event_scope="agent_chat",
+                                action_type=retry_action,
+                                target_resource=retry_target,
+                                model_profile=profile_name,
+                            )
+                            self._append_tool_message(
+                                session_id,
+                                tool_call_id=tc.id,
+                                wire_name=tc.name,
+                                content=json.dumps(
+                                    {
+                                        "ok": False,
+                                        "auto_activated": tool_ns,
+                                        "retry_required": True,
+                                        "error": schema_err,
+                                        "hint": hint_text,
+                                    }
+                                ),
+                            )
+                            event = ToolEvent(
+                                audit_id=audit.id,
+                                tool_name=canonical_name,
+                                policy_tier="schema_retry",
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=hint_text,
+                            )
+                            tool_events.append(event)
+                            trace_entry = {
+                                "call_id": tc.id,
+                                "tool_name": canonical_name,
+                                "arguments": safe_args,
+                                "output": hint_text,
+                                "tier": "schema_retry",
+                                "decision": PolicyDecision.DENY.value,
+                                "duration_ms": None,
+                                "status": "error",
+                            }
+                            tool_trace.append(trace_entry)
+                            await _emit(
+                                on_event,
+                                "tool_call_finished",
+                                {"session_id": session_id, **trace_entry},
+                            )
+                            await _emit(on_event, "tool_event", asdict(event))
+                            continue
+
                 evaluation = self._evaluate_policy(canonical_name, args)
                 tier_label = (
                     evaluation.tier.value if evaluation.tier is not None else "unregistered"
@@ -1868,11 +2332,18 @@ class AgentOrchestrator:
                     )
                     t0 = time.perf_counter()
                     try:
-                        raw_output = await self._execute_tool(
-                            canonical_name,
-                            args,
-                            session_id=session_id,
-                        )
+                        if canonical_name == "tools.activate":
+                            raw_output = self._execute_tools_activate(
+                                args,
+                                active_namespaces=active_namespaces,
+                                by_namespace=catalog_by_namespace,
+                            )
+                        else:
+                            raw_output = await self._execute_tool(
+                                canonical_name,
+                                args,
+                                session_id=session_id,
+                            )
                         tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         summary = _truncate_summary(tool_output)

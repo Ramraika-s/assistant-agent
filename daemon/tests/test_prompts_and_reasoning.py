@@ -149,7 +149,8 @@ def test_compose_system_prompt_is_static_and_skips_empty_sections() -> None:
     p1 = compose_system_prompt(DEFAULT_PROMPT_SECTIONS, user_display_name="")
     p2 = compose_system_prompt(DEFAULT_PROMPT_SECTIONS, user_display_name="   ")
     assert p1 == p2
-    assert "fedora_sys.get_current_time" in p1
+    assert "tools__activate" in p1
+    assert "<<<UNTRUSTED_EXTERNAL_CONTENT ...>>>" in p1
     assert "preferred name" not in p1
 
     custom = dict(DEFAULT_PROMPT_SECTIONS)

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from .client import GitHubClient
 
@@ -21,6 +22,26 @@ def get_client() -> GitHubClient:
     return _client
 
 
+_COLLECTION_ACCOUNT_PARAM = Annotated[
+    str,
+    Field(
+        description=(
+            "Account id, display name, or email/@handle. "
+            "Omit for default account; pass 'all' to query all enabled accounts."
+        )
+    ),
+]
+_SINGLE_ACCOUNT_PARAM = Annotated[
+    str,
+    Field(
+        description=(
+            "Account id, display name, or email/@handle. "
+            "Omit for default account. Must target a single account ('all' is not allowed)."
+        )
+    ),
+]
+
+
 @mcp.tool()
 def list_accounts() -> dict[str, Any]:
     """List enabled GitHub accounts (id, name, username, default, read-only, scopes)."""
@@ -31,7 +52,7 @@ def list_accounts() -> dict[str, Any]:
 def list_repos(
     owner: str = "",
     max_results: int = 15,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List repositories for default, specific, or 'all' enabled GitHub accounts."""
     return get_client().list_repos(
@@ -47,7 +68,7 @@ def list_issues(
     repo: str,
     state: str = "open",
     max_results: int = 15,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List repository issues for default, specific, or 'all' enabled accounts."""
     return get_client().list_issues(
@@ -65,7 +86,7 @@ def get_issue(
     repo: str,
     issue_number: int,
     include_comments: bool = True,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Read a GitHub issue and optional comments with untrusted content wrapped."""
     return get_client().get_issue(
@@ -83,7 +104,7 @@ def list_prs(
     repo: str,
     state: str = "open",
     max_results: int = 15,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List repository pull requests for default, specific, or 'all' enabled accounts."""
     return get_client().list_prs(
@@ -101,7 +122,7 @@ def get_pr_diff(
     repo: str,
     pr_number: int,
     max_chars: int = 15000,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Fetch PR metadata and bounded unified diff with untrusted content wrapped."""
     return get_client().get_pr_diff(
@@ -119,7 +140,7 @@ def get_ci_runs(
     repo: str,
     branch: str = "",
     max_results: int = 10,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """List GitHub Actions workflow runs for default, specific, or 'all' enabled accounts."""
     return get_client().get_ci_runs(
@@ -135,7 +156,7 @@ def get_ci_runs(
 def search_issues_and_prs(
     query: str,
     max_results: int = 10,
-    account: str = "",
+    account: _COLLECTION_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Search GitHub issues and PRs for default, specific, or 'all' enabled accounts."""
     return get_client().search_issues_and_prs(
@@ -153,7 +174,7 @@ def create_issue(
     body: str = "",
     labels: list[str] | None = None,
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Create a GitHub issue (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_issue(
@@ -174,7 +195,7 @@ def create_comment(
     issue_number: int,
     body: str,
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Post a comment on a GitHub issue or PR (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_comment(
@@ -197,7 +218,7 @@ def create_pr(
     body: str = "",
     draft: bool = False,
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Create a GitHub pull request (Tier 3 external write; requires allow_writes=True)."""
     return get_client().create_pr(
@@ -221,7 +242,7 @@ def merge_pr(
     merge_method: str = "squash",
     commit_title: str = "",
     dry_run: bool = False,
-    account: str = "",
+    account: _SINGLE_ACCOUNT_PARAM = "",
 ) -> dict[str, Any]:
     """Merge a GitHub pull request (Tier 3 external write; requires allow_writes=True)."""
     return get_client().merge_pr(

@@ -166,8 +166,8 @@ def test_payload_sha256_determinism_preview_and_prompt_shield() -> None:
     assert "[NEUTRALIZED_UNTRUSTED_TAG]" in wrapped
 
     prompt = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
-    assert "<<<UNTRUSTED_EXTERNAL_CONTENT>>>" in prompt
-    assert "Send PIN" in prompt
+    assert "<<<UNTRUSTED_EXTERNAL_CONTENT ...>>>" in prompt
+    assert "Send PIN" not in prompt
 
 
 def test_policy_engine_tier3_explicit_numeric_rule_and_gates() -> None:
@@ -235,7 +235,11 @@ def test_polkit_helper_fail_closed_and_success(monkeypatch: pytest.MonkeyPatch) 
 async def test_orchestrator_tier3_multi_layer_guards_lockout_and_single_use(
     tmp_path: Path,
 ) -> None:
-    cfg = DaemonConfig(db_path=tmp_path / "tier3_orch.db")
+    cfg = DaemonConfig(
+        db_path=tmp_path / "tier3_orch.db",
+        google_credentials_dir=tmp_path / "credentials",
+        github_credentials_dir=tmp_path / "credentials",
+    )
     secret_pin = "my-secret-pin-42"
     wrong_pin = "wrong-pin-999"
 
@@ -293,7 +297,7 @@ async def test_orchestrator_tier3_multi_layer_guards_lockout_and_single_use(
         orch = AgentOrchestrator(
             config=cfg,
             db=db,
-            policy=PolicyEngine(),
+            policy=PolicyEngine(home_dir=tmp_path, repo_root=tmp_path),
             llm_client=llm,  # type: ignore[arg-type]
             mcp_hub=hub,  # type: ignore[arg-type]
         )

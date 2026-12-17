@@ -518,6 +518,13 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Read extracted Markdown text or image metadata for a file in the data/ vault.",
         requires_dry_run=False,
     ),
+    # Phase 10: Dynamic Tool Discovery (Tier 0 — Read-Only Meta-Tool)
+    ToolPolicyRule(
+        tool_name="tools.activate",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description="Activate up to 3 toolsets for the current turn by server name or keyword.",
+        requires_dry_run=False,
+    ),
     # Phase 9 / 10: Google Workspace (Opt-in — Tier 0 Read-Only, Tier 1 Draft, Tier 3 External)
     ToolPolicyRule(
         tool_name="google.list_accounts",
@@ -1239,6 +1246,7 @@ _RESERVED_BUILTIN_SERVERS = frozenset(
         "screen",
         "vision",
         "skills",
+        "tools",
     }
 )
 

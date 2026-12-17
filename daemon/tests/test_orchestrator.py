@@ -82,7 +82,11 @@ class FakeMCPHub:
         self.started = False
 
     def list_connected_servers(self) -> dict[str, int]:
-        return {"fedora_sys": 1, "dev_ops": 1}
+        counts: dict[str, int] = {}
+        for canonical in self._tools:
+            srv = canonical.split(".", 1)[0]
+            counts[srv] = counts.get(srv, 0) + 1
+        return counts
 
     def list_openai_tools(
         self,
@@ -381,8 +385,7 @@ async def test_external_tier1_tool_skips_pre_approval_call_and_dry_run_key(tmp_p
             llm_client=llm,  # type: ignore[arg-type]
             mcp_hub=hub,  # type: ignore[arg-type]
         )
-        turn = await orch.run_turn(session.id, "Click submit")
-
+        turn = await orch.run_turn(session.id, "Click submit", connectors=["browser"])
         assert turn.status == "awaiting_approval"
         assert hub.calls == []
         # Forbidden tool must be filtered out of tools sent to LLM
@@ -574,7 +577,10 @@ async def test_vision_inspect_tier0_and_tier1_orchestrator_flow(tmp_path: Path) 
         turn1 = await orch.run_turn(session.id, "Analyze the screenshot")
         assert turn1.status == "completed"
         assert len(llm.vision_calls) == 1
-        assert "vision__inspect_image" in [t["function"]["name"] for t in llm.calls[0]["tools"]]
+        # Untagged turn without image attachment starts with lean base tools;
+        # calling vision__inspect_image auto-activates vision for step 2.
+        assert "vision__inspect_image" not in [t["function"]["name"] for t in llm.calls[0]["tools"]]
+        assert "vision__inspect_image" in [t["function"]["name"] for t in llm.calls[1]["tools"]]
         assert db.list_audit_events(session_id=session.id)[0].tool_name == "vision.inspect_image"
 
         turn2 = await orch.run_turn(session.id, "Analyze elevated pic.png")

@@ -253,7 +253,11 @@ def test_connectors_file_dlp_blocks_git_directives_and_screen_multimodal_vs_text
         assert "Safe line." in text_part
         assert "[Connector @git Snapshot (workspace)]" in text_part
         assert "## main...origin/main" in text_part
-        assert "[Connector @dev_ops]" in text_part
+        assert "[Connector @dev_ops]" not in text_part
+        assert (
+            "Priority connector for this turn: @dev_ops (schemas pre-loaded)."
+            in sent_vis[0]["content"]
+        )
         assert "[Connector @data]" in text_part
         assert any(part.get("type") == "image_url" for part in user_msg["content"])
         assert len(git_calls) == 3

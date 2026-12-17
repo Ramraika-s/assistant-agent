@@ -85,6 +85,8 @@ class ResolvedConnectorsResult:
     extra_image_attachments: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     resolved_items: list[dict[str, Any]] = field(default_factory=list)
+    priority_mcp_servers: list[str] = field(default_factory=list)
+    preloaded_namespaces: list[str] = field(default_factory=list)
 
 
 BUILTIN_SLASH_COMMANDS: tuple[SlashCommandDescriptor, ...] = (
@@ -509,6 +511,8 @@ class ConnectorRegistry:
                     "data/ knowledge vault using data__search, data__list, and data__read "
                     "(strictly respecting PolicyEngine)."
                 )
+                if "data" not in result.preloaded_namespaces:
+                    result.preloaded_namespaces.append("data")
                 result.resolved_items.append({"connector": "@data", "kind": "builtin", "ok": True})
             elif token == "memory":
                 result.context_blocks.append(
@@ -524,6 +528,8 @@ class ConnectorRegistry:
                     "web_search__web_search and web_search__fetch_page "
                     "(strictly respecting PolicyEngine DLP/SSRF guards)."
                 )
+                if "web_search" not in result.preloaded_namespaces:
+                    result.preloaded_namespaces.append("web_search")
                 result.resolved_items.append({"connector": "@web", "kind": "builtin", "ok": True})
             elif token == "file" or token.startswith("file:"):
                 raw_path = token.split(":", 1)[1] if ":" in token else ""
@@ -576,10 +582,10 @@ class ConnectorRegistry:
                     }
                 )
             elif token in connected:
-                result.context_blocks.append(
-                    f"[Connector @{token}] Prioritize tools from MCP server '{token}' "
-                    "for this turn while strictly respecting PolicyEngine approval tiers."
-                )
+                if token not in result.priority_mcp_servers:
+                    result.priority_mcp_servers.append(token)
+                if token not in result.preloaded_namespaces:
+                    result.preloaded_namespaces.append(token)
                 result.resolved_items.append({"connector": f"@{token}", "kind": "mcp", "ok": True})
             else:
                 warn = f"Unknown connector '@{token}' (not connected or registered)."

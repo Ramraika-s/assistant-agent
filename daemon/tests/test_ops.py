@@ -90,10 +90,9 @@ def _make_ops_app(
 
 def test_default_tool_guidance_forbids_reflexive_greeting_tools() -> None:
     guidance = DEFAULT_PROMPT_SECTIONS["tool_guidance"]
-    assert "Only Call Tools When Needed" in guidance
-    assert "WITHOUT calling any tools" in guidance
+    assert "Answer directly without calling tools" in guidance
+    assert "tools__activate" in guidance
     assert "Always call fedora_sys.get_current_time" not in guidance
-    assert "Call fedora_sys.get_current_time" in guidance
 
 
 def test_ops_endpoints_require_bearer_auth(tmp_path: Path) -> None:

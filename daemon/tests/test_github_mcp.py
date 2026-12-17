@@ -681,6 +681,26 @@ def test_fastmcp_exposes_all_12_github_tools() -> None:
         "create_pr",
         "merge_pr",
     }
+    tools_map = github_fastmcp._tool_manager._tools
+    for coll_tool in (
+        "list_repos",
+        "list_issues",
+        "list_prs",
+        "get_ci_runs",
+        "search_issues_and_prs",
+    ):
+        desc = tools_map[coll_tool].parameters["properties"]["account"]["description"]
+        assert "pass 'all' to query all enabled accounts" in desc
+    for single_tool in (
+        "get_issue",
+        "get_pr_diff",
+        "create_issue",
+        "create_comment",
+        "create_pr",
+        "merge_pr",
+    ):
+        desc = tools_map[single_tool].parameters["properties"]["account"]["description"]
+        assert "Must target a single account ('all' is not allowed)" in desc
 
 
 def test_opt_in_hub_registration_and_config_defaults(tmp_path: Path) -> None:

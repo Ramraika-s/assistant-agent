@@ -983,3 +983,14 @@ def test_tier4_credential_exfiltration_guard_blocks_runtime_secrets(tmp_path: Pa
     finally:
         unregister_runtime_secret(secret)
         clear_runtime_secrets()
+
+
+def test_tools_activate_is_tier_0_auto_allow() -> None:
+    engine = PolicyEngine()
+    assert "tools.activate" in engine.registered_tool_names()
+    ev = engine.evaluate("tools.activate", {"servers": ["google"]})
+    assert ev.tier is PolicyTier.TIER_0_READ_ONLY
+    assert ev.decision is PolicyDecision.AUTO_ALLOW
+    assert ev.requires_dry_run is False
+    assert ev.requires_pkexec is False
+    assert ev.requires_send_pin is False
