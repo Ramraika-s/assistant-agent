@@ -25,9 +25,11 @@ from assistant_agent.web_llm import (
 )
 from assistant_agent.web_llm.driver import (
     _EXTRACT_MAIN_BLOCKS_JS,
+    _EXTRACT_RESPONSE_MARKDOWN_JS,
     _RESPONSE_SELECTORS_BY_SITE,
     _detect_transient_site_error,
     _diff_main_blocks,
+    _extract_element_response_text,
     _is_ui_disclaimer_or_chrome,
     _parse_aria_snapshot_editables,
     create_fast_llm_aria_resolver,
@@ -1843,4 +1845,278 @@ async def test_multiline_prompt_inserted_atomically_before_single_submit(
         ("insert_text", multi_prompt),
         ("press", "Enter"),
     ]
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_chatgpt_logged_out_slow_hydration_and_transient_cloudflare_grace(
+    tmp_path: Path,
+) -> None:
+    # 1) Logged-out ChatGPT with "Log in", "Sign up for free", "Get responses tailored to you",
+    #    and "Log in or sign up" plus visible composer succeeds immediately
+    behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "title": "ChatGPT",
+            "body_text": (
+                "ChatGPT\nLog in\nSign up for free\n"
+                "Get responses tailored to you\nLog in or sign up\nAsk anything"
+            ),
+            "textboxes": [{"role": "textbox", "name": "Ask ChatGPT", "in_main": True}],
+            "stream_chunks": ["KV cache answer!", "KV cache answer!"],
+        }
+    }
+    reg, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="chatgpt")
+    res = await _run_with_clock(
+        driver.query("What is KV caching?", preferred_site="chatgpt"), clock
+    )
+    assert res.site == "chatgpt"
+    assert res.content == "KV cache answer!"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+    await driver.aclose()
+
+    # 2) Slow composer hydration + brief transient "Just a moment..." that clears within grace
+    grace_behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "title": "Just a moment...",
+            "body_text": "Checking if the site connection is secure",
+            "stream_chunks": ["Resolved after grace!", "Resolved after grace!"],
+        }
+    }
+    g_reg, g_driver, g_clock, _ = _make_driver_env(
+        tmp_path / "grace", grace_behaviors, default_provider="chatgpt"
+    )
+    orig_factory = g_driver._playwright_factory
+
+    class _TransientThenReadyPage(_FakePage):
+        def __init__(self, context: _FakeBrowserContext, site_behaviors: dict[str, Any]) -> None:
+            super().__init__(context, site_behaviors)
+            self._checks = 0
+
+        async def title(self) -> str:
+            self._checks += 1
+            if self._checks <= 4:
+                return "Just a moment..."
+            return "ChatGPT"
+
+        def locator(self, selector: str) -> _FakeLocator:
+            if selector == "body" and self._checks > 4:
+                return _FakeLocator(
+                    lambda: [
+                        _FakeElementHandle(
+                            visible=True,
+                            text=(
+                                "ChatGPT\nLog in\nSign up for free\nGet responses tailored to you"
+                            ),
+                        )
+                    ]
+                )
+            return super().locator(selector)
+
+        def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
+            if role in {"textbox", "combobox"} and self._checks <= 5:
+                # Composer hydrates slowly after Cloudflare JS check clears
+                return _FakeLocator(lambda: [])
+            return super().get_by_role(role, name=name)
+
+    async def grace_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _TransientThenReadyPage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    g_driver._playwright_factory = grace_pw_factory
+    res_grace = await _run_with_clock(
+        g_driver.query("What is KV caching?", preferred_site="chatgpt"), g_clock, steps=60
+    )
+    assert res_grace.site == "chatgpt"
+    assert res_grace.content == "Resolved after grace!"
+    assert g_reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+
+    # 3) Persistent "Just a moment..." past the grace window still raises WebLlmNeedsHumanError
+    class _StuckCloudflarePage(_FakePage):
+        async def title(self) -> str:
+            return "Just a moment..."
+
+        def get_by_role(self, role: str, name: Any = None) -> _FakeLocator:
+            if role in {"textbox", "combobox"}:
+                return _FakeLocator(lambda: [])
+            return super().get_by_role(role, name=name)
+
+    async def stuck_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _StuckCloudflarePage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    await g_driver.close_browser()
+    g_driver._playwright_factory = stuck_pw_factory
+    with pytest.raises((WebLlmNeedsHumanError, WebLlmUnavailableError)):
+        await g_driver.query("Should fail when Cloudflare never clears", preferred_site="chatgpt")
+    assert g_reg.get_effective_site_status("chatgpt")["status"] == "needs_human_login"
+    await g_driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_handoff_pages_deduplicate_and_close_stale_tabs(tmp_path: Path) -> None:
+    behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "body_text": "Sign in to continue\nCreate an account",
+            "hide_textboxes": True,
+        }
+    }
+    reg, driver, _clock, runtimes = _make_driver_env(
+        tmp_path, behaviors, default_provider="chatgpt"
+    )
+    reg.update_settings(
+        providers={
+            "gemini": {"enabled": False},
+            "chatgpt": {"enabled": True},
+        }
+    )
+
+    with pytest.raises(WebLlmNeedsHumanError):
+        await driver.query("First attempt", preferred_site="chatgpt")
+    ctx = runtimes[0].contexts[0]
+    tab1 = ctx.all_created_pages[1]
+    assert not tab1.is_closed()
+    assert driver.active_tabs == 1
+
+    # Resume and hit a second handoff: tab1 must be closed so only tab2 remains open
+    driver.resume_site("chatgpt")
+    with pytest.raises(WebLlmNeedsHumanError):
+        await driver.query("Second attempt", preferred_site="chatgpt")
+    tab2 = ctx.all_created_pages[2]
+    assert tab1.is_closed()
+    assert not tab2.is_closed()
+    assert driver.active_tabs == 1
+
+    # Direct _set_handoff_page replacement also closes prior tab
+    tab3 = await ctx.new_page()
+    await driver._set_handoff_page("chatgpt", tab3)
+    assert tab2.is_closed()
+    assert not tab3.is_closed()
+    assert driver.active_tabs == 1
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_katex_dom_to_markdown_extractor_and_contract(tmp_path: Path) -> None:
+    # 1) Verify JS serializer contract for KaTeX/MathJax, Markdown, and chrome stripping
+    assert "closest" not in _EXTRACT_RESPONSE_MARKDOWN_JS
+    for token in (
+        'annotation[encoding="application/x-tex"]',
+        "data-math",
+        "katex-display",
+        "katex-html",
+        "katex-mathml",
+        "sr-only",
+        "Opens in a new window",
+        "serializeNodeToMarkdown",
+    ):
+        assert token in _EXTRACT_RESPONSE_MARKDOWN_JS
+    assert "serializeNodeToMarkdown" in _EXTRACT_MAIN_BLOCKS_JS
+
+    # 2) Python helper prefers DOM-to-Markdown evaluate output over raw inner_text
+    class _KatexElement(_FakeElementHandle):
+        async def evaluate(self, script: str) -> Any:
+            if "serializeNodeToMarkdown" in script:
+                return (
+                    "## How KV Caching Works\n\n"
+                    "Generating token $t + 1$ projects $Q_{t+1}$:\n\n"
+                    "$$\n"
+                    "\\text{Attn}(Q_{t+1}, K_{\\le t+1}, V_{\\le t+1})\n"
+                    "$$\n\n"
+                    "```python\n"
+                    "cache.append((k_new, v_new))\n"
+                    "```"
+                )
+            return await super().evaluate(script)
+
+    katex_el = _KatexElement(
+        visible=True,
+        text=("Opens in a new window\nSource: Medium\nGenerating token t + 1 t+1 projects Q Q t+1"),
+    )
+    extracted = await _extract_element_response_text(katex_el)
+    assert "$Q_{t+1}$" in extracted
+    assert "$t + 1$" in extracted
+    assert "$$" in extracted
+    assert "## How KV Caching Works" in extracted
+    assert "```python\ncache.append((k_new, v_new))\n```" in extracted
+    assert "Q Q" not in extracted
+    assert "t + 1 t+1" not in extracted
+    assert "Opens in a new window" not in extracted
+
+    # Fallback to inner_text when evaluate returns None
+    plain_el = _FakeElementHandle(visible=True, text="Plain inner_text fallback")
+    assert await _extract_element_response_text(plain_el) == "Plain inner_text fallback"
+
+    # 3) End-to-end driver.query() picks up DOM-to-Markdown serializer output cleanly
+    behaviors: dict[str, Any] = {
+        "https://chatgpt.com": {
+            "stream_chunks": ["raw fallback unused"],
+        }
+    }
+    _, driver, clock, _ = _make_driver_env(tmp_path, behaviors, default_provider="chatgpt")
+    orig_factory = driver._playwright_factory
+
+    class _KatexPage(_FakePage):
+        def _response_items(self) -> list[_FakeElementHandle]:
+            if not self.submitted_prompts:
+                return []
+            self._poll_step += 1
+            return [_KatexElement(visible=True, text="Q Q doubled fallback")]
+
+    async def katex_pw_factory() -> _FakePlaywrightRuntime:
+        rt = await orig_factory()
+
+        async def _launch(**kwargs: Any) -> _FakeBrowserContext:
+            rt.launch_calls.append(dict(kwargs))
+            ctx = _FakeBrowserContext(rt.site_behaviors, kwargs)
+
+            async def _new_page() -> _FakePage:
+                p = _KatexPage(ctx, rt.site_behaviors)
+                ctx.pages.append(p)
+                ctx.all_created_pages.append(p)
+                return p
+
+            ctx.new_page = _new_page  # type: ignore[method-assign]
+            rt.contexts.append(ctx)
+            return ctx
+
+        rt.chromium.launch_persistent_context = _launch  # type: ignore[method-assign]
+        return rt
+
+    driver._playwright_factory = katex_pw_factory
+    res = await _run_with_clock(
+        driver.query("What is KV caching?", preferred_site="chatgpt"), clock
+    )
+    assert res.content == extracted
     await driver.aclose()

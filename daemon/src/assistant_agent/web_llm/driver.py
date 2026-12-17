@@ -78,14 +78,16 @@ _TRANSIENT_SITE_ERROR_PHRASES: tuple[str, ...] = (
     "you've reached our limit",
 )
 
-_CAPTCHA_BODY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_HARD_CAPTCHA_BODY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"verify\s+you\s+are\s+human", re.I), "Human verification challenge detected."),
+    (re.compile(r"i['’]?m\s+not\s+a\s+robot", re.I), "reCAPTCHA challenge detected."),
+    (re.compile(r"unusual\s+traffic\s+from\s+your\s+computer", re.I), "Google anti-bot check."),
+)
+_TRANSIENT_CLOUDFLARE_BODY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"checking\s+if\s+the\s+site\s+connection\s+is\s+secure", re.I),
         "Cloudflare security check detected.",
     ),
-    (re.compile(r"i['’]?m\s+not\s+a\s+robot", re.I), "reCAPTCHA challenge detected."),
-    (re.compile(r"unusual\s+traffic\s+from\s+your\s+computer", re.I), "Google anti-bot check."),
     (re.compile(r"just\s+a\s+moment\.{0,3}", re.I), "Cloudflare Turnstile challenge detected."),
 )
 
@@ -97,13 +99,17 @@ _LOGIN_URL_FRAGMENTS: tuple[str, ...] = (
 )
 
 _STRONG_LOGIN_WALL_TEXT_RE = re.compile(
-    r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue|"
-    r"create\s+an?\s+account|log\s+in\s+or\s+sign\s+up)\b",
+    r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue)\b",
     re.I,
 )
 _LOGIN_WALL_TEXT_RE = re.compile(
     r"\b(?:sign\s+in\s+to\s+continue|log\s+in\s+to\s+continue|log\s+in|sign\s+in|"
-    r"create\s+an?\s+account|welcome\s+back)\b",
+    r"sign\s+up\s+for\s+free|get\s+responses\s+tailored\s+to\s+you|"
+    r"create\s+an?\s+account|log\s+in\s+or\s+sign\s+up|welcome\s+back)\b",
+    re.I,
+)
+_DISMISSIBLE_NUDGE_RE = re.compile(
+    r"\b(?:stay\s+logged\s+out|continue\s+without\s+(?:logging|signing)\s+in)\b",
     re.I,
 )
 
@@ -126,9 +132,278 @@ _CHROME_ANCESTOR_JS = (
     '[role="banner"], [role="contentinfo"]\''
     "))"
 )
-_EXTRACT_MAIN_BLOCKS_JS = """() => {
+_DOM_TO_MARKDOWN_SERIALIZER_JS = """const serializeNodeToMarkdown = (root) => {
+  if (!root) return '';
+  const skipTags = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS',
+    'BUTTON', 'TEXTAREA', 'INPUT', 'SELECT', 'NAV', 'FOOTER', 'HEADER',
+  ]);
+  const skipClassRe = new RegExp(
+    '\\\\b(?:' + [
+      'sr-only', 'cdk-visually-hidden', 'visually-hidden',
+      'katex-html', 'katex-mathml',
+      'source-card', 'sources-carousel', 'sources-carousel-inline',
+      'source-footnote', 'link-card', 'media-card', 'citation-container',
+      'response-container-footer', 'message-actions',
+    ].join('|') + ')\\\\b',
+    'i'
+  );
+
+  const isVisuallyHidden = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (skipTags.has(el.tagName)) return true;
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'status' || role === 'progressbar') return true;
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (cls && skipClassRe.test(cls)) return true;
+    const testId = (
+      el.getAttribute('data-testid') || el.getAttribute('data-test-id') || ''
+    ).toLowerCase();
+    if (
+      testId &&
+      (testId.includes('source') || testId.includes('citation') || testId.includes('webpage'))
+    ) {
+      return true;
+    }
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return true;
+    const rect = el.getBoundingClientRect();
+    if (
+      style.position === 'absolute' &&
+      style.overflow === 'hidden' &&
+      rect.width <= 2 &&
+      rect.height <= 2
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const isPreviewCard = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (!['A', 'DIV', 'SECTION', 'ARTICLE', 'FIGURE'].includes(tag)) {
+      return false;
+    }
+    const txt = el.textContent || '';
+    const aria = el.getAttribute('aria-label') || '';
+    if (!txt.includes('Opens in a new window') && !aria.includes('Opens in a new window')) {
+      return false;
+    }
+    if (tag === 'FIGURE') return true;
+    return Boolean(el.querySelector('img') || /\\bSource:\\s*\\S+/i.test(txt));
+  };
+
+  const extractTex = (el) => {
+    const dm = (el.getAttribute('data-math') || '').trim();
+    if (dm) return dm;
+    const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+    if (ann && (ann.textContent || '').trim()) {
+      return (ann.textContent || '').trim();
+    }
+    return '';
+  };
+
+  const isMathNode = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === 'MATH' || el.hasAttribute('data-math')) return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    return /\\b(?:katex-display|katex|math-inline|math-block|MathJax)\\b/.test(cls);
+  };
+
+  const isDisplayMath = (el) => {
+    if (el.tagName === 'MATH' && el.getAttribute('display') === 'block') return true;
+    if (el.tagName === 'MATH-BLOCK' || el.getAttribute('data-math-display') === 'true') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/\\b(?:katex-display|math-block)\\b/.test(cls)) return true;
+    return Boolean(el.querySelector('math[display="block"]'));
+  };
+
+  const wrapInline = (raw, marker) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    const lead = /^\\s/.test(raw) ? ' ' : '';
+    const trail = /\\s$/.test(raw) ? ' ' : '';
+    return `${lead}${marker}${trimmed}${marker}${trail}`;
+  };
+
+  const serializeChildren = (el, ctx) => {
+    let out = '';
+    for (const child of el.childNodes) {
+      out += serialize(child, ctx);
+    }
+    return out;
+  };
+
+  const serializeList = (listEl, ordered, depth) => {
+    const items = Array.from(listEl.children).filter(
+      (c) => c.tagName === 'LI' && !isVisuallyHidden(c)
+    );
+    if (!items.length) return '';
+    const lines = [];
+    let num = parseInt(listEl.getAttribute('start') || '1', 10);
+    if (Number.isNaN(num)) num = 1;
+    const indent = '  '.repeat(depth);
+    for (const li of items) {
+      const marker = ordered ? `${num}. ` : '- ';
+      num += 1;
+      let inlineBuf = '';
+      const subParts = [];
+      for (const ch of li.childNodes) {
+        if (ch.nodeType === 1 && (ch.tagName === 'UL' || ch.tagName === 'OL')) {
+          if (inlineBuf.trim()) {
+            subParts.push(indent + marker + inlineBuf.trim().replace(/\\n+/g, ' '));
+            inlineBuf = '';
+          }
+          const nested = serializeList(ch, ch.tagName === 'OL', depth + 1);
+          if (nested.trim()) subParts.push(nested.replace(/^\\n+|\\n+$/g, ''));
+        } else {
+          inlineBuf += serialize(ch, { listDepth: depth, inPre: false });
+        }
+      }
+      if (inlineBuf.trim()) {
+        const cleanedLine = inlineBuf.trim().replace(/\\n{2,}/g, '\\n' + indent + '  ');
+        lines.push(indent + marker + cleanedLine);
+        if (subParts.length > 0) lines.push(...subParts);
+      } else if (subParts.length > 0) {
+        lines.push(indent + marker.trimEnd());
+        lines.push(...subParts);
+      }
+    }
+    return '\\n\\n' + lines.join('\\n') + '\\n\\n';
+  };
+
+  const serializeTable = (tableEl) => {
+    const rows = Array.from(tableEl.querySelectorAll('tr'));
+    if (!rows.length) return '';
+    const parsedRows = rows.map((tr) =>
+      Array.from(tr.children)
+        .filter((c) => c.tagName === 'TH' || c.tagName === 'TD')
+        .map((cell) =>
+          serializeChildren(cell, { listDepth: 0, inPre: false })
+            .replace(/\\s+/g, ' ')
+            .trim()
+            .replace(/\\|/g, '\\\\|')
+        )
+    ).filter((r) => r.length > 0);
+    if (!parsedRows.length) return '';
+    const colCount = Math.max(...parsedRows.map((r) => r.length));
+    const pad = (r) => {
+      const copy = r.slice();
+      while (copy.length < colCount) copy.push('');
+      return '| ' + copy.join(' | ') + ' |';
+    };
+    const header = pad(parsedRows[0]);
+    const sep = '| ' + Array(colCount).fill('---').join(' | ') + ' |';
+    const body = parsedRows.slice(1).map(pad);
+    return '\\n\\n' + [header, sep, ...body].join('\\n') + '\\n\\n';
+  };
+
+  const serialize = (node, ctx) => {
+    if (!node) return '';
+    if (node.nodeType === 3) {
+      const raw = (node.nodeValue || '').replace(/\\u200b/g, '');
+      if (ctx.inPre) return raw;
+      return raw.replace(/[\\r\\n\\t]+/g, ' ').replace(/ {2,}/g, ' ');
+    }
+    if (node.nodeType !== 1) return '';
+    if (isVisuallyHidden(node) || isPreviewCard(node)) return '';
+
+    if (isMathNode(node)) {
+      const tex = extractTex(node);
+      if (tex) {
+        return isDisplayMath(node) ? `\\n\\n$$\\n${tex}\\n$$\\n\\n` : `$${tex}$`;
+      }
+      const katexHtml = node.querySelector('.katex-html');
+      if (katexHtml) {
+        return (katexHtml.textContent || '').replace(/\\u200b/g, '').trim();
+      }
+      return '';
+    }
+
+    const tag = node.tagName;
+    if (/^H[1-6]$/.test(tag)) {
+      const level = parseInt(tag.slice(1), 10);
+      const inner = serializeChildren(node, ctx).trim();
+      return inner ? `\\n\\n${'#'.repeat(level)} ${inner}\\n\\n` : '';
+    }
+    if (tag === 'PRE') {
+      const codeEl = node.querySelector('code');
+      let lang = '';
+      let codeText = '';
+      if (codeEl) {
+        const m = (codeEl.className || '').match(/(?:language|lang)-([a-zA-Z0-9_+-]+)/i);
+        if (m) lang = m[1];
+        codeText = (codeEl.textContent || '').replace(/\\u200b/g, '');
+      } else {
+        codeText = (node.textContent || '').replace(/\\u200b/g, '');
+      }
+      codeText = codeText.replace(/^\\n+|\\n+$/g, '');
+      const fence = codeText.includes('```') ? '````' : '```';
+      return `\\n\\n${fence}${lang}\\n${codeText}\\n${fence}\\n\\n`;
+    }
+    if (tag === 'CODE') {
+      const inner = (node.textContent || '').replace(/\\u200b/g, '').trim();
+      if (!inner) return '';
+      return inner.includes('`') ? `\\`\\` ${inner} \\`\\`` : `\\`${inner}\\``;
+    }
+    if (tag === 'STRONG' || tag === 'B') {
+      return wrapInline(serializeChildren(node, ctx), '**');
+    }
+    if (tag === 'EM' || tag === 'I') {
+      return wrapInline(serializeChildren(node, ctx), '*');
+    }
+    if (tag === 'BR') return '\\n';
+    if (tag === 'HR') return '\\n\\n---\\n\\n';
+    if (tag === 'P') {
+      const inner = serializeChildren(node, ctx).trim();
+      return inner ? `\\n\\n${inner}\\n\\n` : '';
+    }
+    if (tag === 'BLOCKQUOTE') {
+      const inner = serializeChildren(node, ctx).trim();
+      if (!inner) return '';
+      const quoted = inner.split('\\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\\n');
+      return `\\n\\n${quoted}\\n\\n`;
+    }
+    if (tag === 'UL') return serializeList(node, false, ctx.listDepth);
+    if (tag === 'OL') return serializeList(node, true, ctx.listDepth);
+    if (tag === 'TABLE') return serializeTable(node);
+    if (tag === 'A') {
+      const inner = serializeChildren(node, ctx).trim();
+      if (!inner) return '';
+      const href = (node.getAttribute('href') || '').trim();
+      if (/^https?:\\/\\//i.test(href) && inner !== href) {
+        return `[${inner}](${href})`;
+      }
+      return inner;
+    }
+    const inner = serializeChildren(node, ctx);
+    const blockTags = new Set(['DIV', 'SECTION', 'ARTICLE', 'MESSAGE-CONTENT', 'MODEL-RESPONSE']);
+    if (blockTags.has(tag) && inner.trim()) {
+      return `\\n\\n${inner.trim()}\\n\\n`;
+    }
+    return inner;
+  };
+
+  return serialize(root, { listDepth: 0, inPre: false })
+    .replace(/\\u200b/g, '')
+    .replace(/[ \\t]+\\n/g, '\\n')
+    .replace(/\\n{3,}/g, '\\n\\n')
+    .trim();
+};"""
+
+_EXTRACT_RESPONSE_MARKDOWN_JS = (
+    "el => {\n" + _DOM_TO_MARKDOWN_SERIALIZER_JS + "\n  return serializeNodeToMarkdown(el);\n}"
+)
+
+_EXTRACT_MAIN_BLOCKS_JS = (
+    """() => {
   const root = document.querySelector('main, [role="main"]') || document.body;
   if (!root) return [];
+"""
+    + _DOM_TO_MARKDOWN_SERIALIZER_JS
+    + """
   const chromeSel = (
     'nav, aside, header, footer, form, '
     + '[role="navigation"], [role="complementary"], [role="banner"], [role="contentinfo"]'
@@ -149,10 +424,15 @@ _EXTRACT_MAIN_BLOCKS_JS = """() => {
     return rect.width <= 0 || rect.height <= 0;
   };
   const hasComposer = (el) => Boolean(el.querySelector(composerSel + ', form'));
+  const extractBlockText = (el) => {
+    const md = serializeNodeToMarkdown(el);
+    if (md) return md;
+    return (el.innerText || '').trim();
+  };
   function collect(node, depth) {
     if (!node || isExcluded(node)) return [];
-    const text = (node.innerText || '').trim();
-    if (!text) return [];
+    const rawText = (node.innerText || '').trim();
+    if (!rawText) return [];
     if (hasComposer(node)) {
       const out = [];
       for (const child of node.children) {
@@ -176,10 +456,12 @@ _EXTRACT_MAIN_BLOCKS_JS = """() => {
         if (out.length > 0) return out;
       }
     }
-    return [text];
+    const text = extractBlockText(node);
+    return text ? [text] : [];
   }
   return collect(root, 0);
 }"""
+)
 
 _LANDMARK_ROLES: frozenset[str] = frozenset(
     {"main", "navigation", "complementary", "banner", "contentinfo"}
@@ -550,6 +832,22 @@ async def _locator_is_visible(locator: Any) -> bool:
         return False
 
 
+async def _extract_element_response_text(element: Any) -> str:
+    """Extract Markdown/LaTeX from a response element via DOM serializer, falling back to text."""
+    eval_fn = getattr(element, "evaluate", None)
+    if callable(eval_fn):
+        with contextlib.suppress(Exception):
+            md = await eval_fn(_EXTRACT_RESPONSE_MARKDOWN_JS)
+            if isinstance(md, str) and md.strip():
+                return md
+    try:
+        return str(await element.inner_text() or "")
+    except Exception:
+        with contextlib.suppress(Exception):
+            return str(await element.text_content() or "")
+    return ""
+
+
 async def _safe_page_url(page: Any) -> str:
     try:
         url = page.url
@@ -616,6 +914,7 @@ class WebLlmDriver:
         self._context: Any = None
         self._anchor_page: Any = None
         self._handoff_pages: dict[WebLlmSiteId, Any] = {}
+        self._stale_handoff_pages: dict[WebLlmSiteId, list[Any]] = {}
         self._init_pages: dict[WebLlmSiteId, Any] = {}
         self._active_queries = 0
         self._last_activity = self._clock()
@@ -693,6 +992,7 @@ class WebLlmDriver:
         self._anchor_page = None
         self._init_pages.clear()
         self._handoff_pages.clear()
+        self._stale_handoff_pages.clear()
         if pw is not None:
             with contextlib.suppress(RuntimeError):
                 loop = asyncio.get_running_loop()
@@ -706,6 +1006,7 @@ class WebLlmDriver:
         ):
             return
         self._handoff_pages.clear()
+        self._stale_handoff_pages.clear()
         self._init_pages.clear()
         self._anchor_page = None
         ctx = self._context
@@ -983,6 +1284,7 @@ class WebLlmDriver:
         """Close the visible Chrome context and Playwright instance cleanly."""
         async with self._context_lock:
             self._handoff_pages.clear()
+            self._stale_handoff_pages.clear()
             self._init_pages.clear()
             self._anchor_page = None
             ctx = self._context
@@ -1006,12 +1308,43 @@ class WebLlmDriver:
                 await task
         await self.close_browser()
 
+    @staticmethod
+    async def _close_page_quietly(page: Any) -> None:
+        with contextlib.suppress(Exception):
+            await page.close()
+
+    async def _close_stale_handoff_pages(self, site: WebLlmSiteId) -> None:
+        """Close any stale prior handoff tabs for a site before opening a fresh tab."""
+        pages_to_close = list(self._stale_handoff_pages.pop(site, ()))
+        prev = self._handoff_pages.pop(site, None)
+        if prev is not None:
+            pages_to_close.append(prev)
+        for old_page in pages_to_close:
+            if old_page is not None and not self._is_page_closed(old_page):
+                await self._close_page_quietly(old_page)
+
+    async def _set_handoff_page(self, site: WebLlmSiteId, page: Any) -> None:
+        """Store the active handoff tab for site, closing any stale prior handoff tabs."""
+        stale = list(self._stale_handoff_pages.pop(site, ()))
+        prev = self._handoff_pages.get(site)
+        self._handoff_pages[site] = page
+        if prev is not None and prev is not page:
+            stale.append(prev)
+        for old_page in stale:
+            if old_page is not None and old_page is not page and not self._is_page_closed(old_page):
+                await self._close_page_quietly(old_page)
+
     def resume_site(self, site: str) -> dict[str, Any]:
         """Clear human-handoff state for a provider after user intervention."""
         clean = site.strip().lower()
         if clean in {"gemini", "chatgpt"}:
             site_id: WebLlmSiteId = "chatgpt" if clean == "chatgpt" else "gemini"
-            self._handoff_pages.pop(site_id, None)
+            prev = self._handoff_pages.pop(site_id, None)
+            if prev is not None and not self._is_page_closed(prev):
+                self._stale_handoff_pages.setdefault(site_id, []).append(prev)
+                with contextlib.suppress(RuntimeError):
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self._close_page_quietly(prev))
         return self.registry.resume_site(site)
 
     async def _detect_captcha_or_login_wall(
@@ -1020,6 +1353,7 @@ class WebLlmDriver:
         *,
         textbox_present: bool,
         check_weak_login: bool = True,
+        defer_transient: bool = False,
     ) -> str | None:
         """Return a human-action reason string if CAPTCHA or login wall blocks the tab."""
         url = (await _safe_page_url(page)).lower()
@@ -1042,9 +1376,18 @@ class WebLlmDriver:
         title = await _safe_page_title(page)
         body = await _safe_body_text(page)
         combined = f"{title}\n{body}"
-        for pat, reason in _CAPTCHA_BODY_PATTERNS:
+        for pat, reason in _HARD_CAPTCHA_BODY_PATTERNS:
             if pat.search(combined):
                 return reason
+
+        if not defer_transient:
+            for pat, reason in _TRANSIENT_CLOUDFLARE_BODY_PATTERNS:
+                if "just\\s+a\\s+moment" in pat.pattern and textbox_present:
+                    if re.match(r"^\s*just\s+a\s+moment", title, re.I):
+                        return reason
+                    continue
+                if pat.search(combined):
+                    return reason
 
         if _STRONG_LOGIN_WALL_TEXT_RE.search(combined):
             return "Sign-in / login wall detected; please sign in inside the visible Chrome tab."
@@ -1057,6 +1400,8 @@ class WebLlmDriver:
                 if not await dialog.is_visible():
                     continue
                 dialog_text = str(await dialog.inner_text() or "")
+                if textbox_present and _DISMISSIBLE_NUDGE_RE.search(dialog_text):
+                    continue
                 if _LOGIN_WALL_TEXT_RE.search(dialog_text):
                     return (
                         "Sign-in / login modal detected; please sign in inside the "
@@ -1069,6 +1414,13 @@ class WebLlmDriver:
             return "Sign-in / login wall detected; please sign in inside the visible Chrome tab."
 
         return None
+
+    async def _has_transient_interstitial(self, page: Any) -> bool:
+        """Return True when a brief Cloudflare JS check interstitial is currently visible."""
+        title = await _safe_page_title(page)
+        body = await _safe_body_text(page)
+        combined = f"{title}\n{body}"
+        return any(pat.search(combined) for pat, _ in _TRANSIENT_CLOUDFLARE_BODY_PATTERNS)
 
     @staticmethod
     async def _is_in_chrome(item: Any) -> bool:
@@ -1415,12 +1767,7 @@ class WebLlmDriver:
                 if cur > before_counts.get(sel, 0):
                     newest = loc.nth(cur - 1)
                     await self._scroll_newest_response(page, newest)
-                    cand_raw = ""
-                    try:
-                        cand_raw = str(await newest.inner_text() or "")
-                    except Exception:
-                        with contextlib.suppress(Exception):
-                            cand_raw = str(await newest.text_content() or "")
+                    cand_raw = await _extract_element_response_text(newest)
                     cand_cleaned = clean_extracted_response(cand_raw)
                     if cand_cleaned and not _is_ui_disclaimer_or_chrome(cand_cleaned):
                         active_selector = sel
@@ -1518,55 +1865,55 @@ class WebLlmDriver:
             t0 = self._clock()
 
             try:
+                await self._close_stale_handoff_pages(site)
                 with contextlib.suppress(Exception):
                     await page.bring_to_front()
                 await page.goto(target_url, wait_until="domcontentloaded")
 
-                textbox = await self._locate_prompt_textbox(page)
+                grace_seconds = min(4.5, max(0.25, self._max_wait_seconds * 0.25))
+                max_grace_polls = max(
+                    1, min(18, int(round(grace_seconds / self._poll_interval_seconds)))
+                )
+                grace_t0 = self._clock()
+                textbox: Any = None
+                for poll_idx in range(max_grace_polls + 1):
+                    textbox = await self._locate_prompt_textbox(page)
+                    hard_challenge = await self._detect_captcha_or_login_wall(
+                        page,
+                        textbox_present=textbox is not None,
+                        check_weak_login=False,
+                        defer_transient=True,
+                    )
+                    if hard_challenge is not None:
+                        keep_tab_open = True
+                        self.registry.mark_site_needs_human_login(site, error=hard_challenge)
+                        await self._set_handoff_page(site, page)
+                        with contextlib.suppress(Exception):
+                            await page.bring_to_front()
+                        raise WebLlmNeedsHumanError(site, hard_challenge)
+
+                    transient_active = await self._has_transient_interstitial(page)
+                    if textbox is not None and not transient_active:
+                        break
+                    if poll_idx >= max_grace_polls or (self._clock() - grace_t0) >= grace_seconds:
+                        break
+                    await asyncio.sleep(self._poll_interval_seconds)
+
                 challenge = await self._detect_captcha_or_login_wall(
                     page,
                     textbox_present=textbox is not None,
-                    check_weak_login=False,
+                    check_weak_login=(textbox is None),
+                    defer_transient=False,
                 )
                 if challenge is not None:
                     keep_tab_open = True
                     self.registry.mark_site_needs_human_login(site, error=challenge)
-                    self._handoff_pages[site] = page
+                    await self._set_handoff_page(site, page)
                     with contextlib.suppress(Exception):
                         await page.bring_to_front()
                     raise WebLlmNeedsHumanError(site, challenge)
 
                 if textbox is None:
-                    # Brief wait for hydrated SPA textbox before concluding unavailable/login-walled
-                    for _ in range(10):
-                        await asyncio.sleep(self._poll_interval_seconds)
-                        textbox = await self._locate_prompt_textbox(page)
-                        if textbox is not None:
-                            break
-                        challenge = await self._detect_captcha_or_login_wall(
-                            page,
-                            textbox_present=False,
-                            check_weak_login=False,
-                        )
-                        if challenge is not None:
-                            keep_tab_open = True
-                            self.registry.mark_site_needs_human_login(site, error=challenge)
-                            self._handoff_pages[site] = page
-                            with contextlib.suppress(Exception):
-                                await page.bring_to_front()
-                            raise WebLlmNeedsHumanError(site, challenge)
-
-                if textbox is None:
-                    challenge = await self._detect_captcha_or_login_wall(
-                        page, textbox_present=False
-                    )
-                    if challenge is not None:
-                        keep_tab_open = True
-                        self.registry.mark_site_needs_human_login(site, error=challenge)
-                        self._handoff_pages[site] = page
-                        with contextlib.suppress(Exception):
-                            await page.bring_to_front()
-                        raise WebLlmNeedsHumanError(site, challenge)
                     textbox = await self._locate_prompt_textbox_tier3(page, site)
 
                 if textbox is None:
@@ -1589,7 +1936,7 @@ class WebLlmDriver:
                 except WebLlmNeedsHumanError as exc:
                     keep_tab_open = True
                     self.registry.mark_site_needs_human_login(site, error=exc.reason)
-                    self._handoff_pages[site] = page
+                    await self._set_handoff_page(site, page)
                     with contextlib.suppress(Exception):
                         await page.bring_to_front()
                     raise
