@@ -68,13 +68,106 @@ function findMatchingDelim(
   return -1;
 }
 
+function isEscapedAt(src: string, idx: number): boolean {
+  let backslashes = 0;
+  let cursor = idx - 1;
+  while (cursor >= 0 && src[cursor] === "\\") {
+    backslashes += 1;
+    cursor -= 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+function findMatchingDoubleDollar(src: string, fromIndex: number): number {
+  let i = fromIndex;
+  while (i < src.length - 1) {
+    if (src[i] === "$" && src[i + 1] === "$" && !isEscapedAt(src, i)) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findNextSingleDollarOnLine(src: string, openIdx: number): number {
+  let i = openIdx + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n" || ch === "\r" || ch === "`") {
+      return -1;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "$") {
+      if (src[i + 1] === "$") {
+        return -1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+const LATEX_COMMAND_RE = /\\(?:[a-zA-Z]+|[,;!|{}])/;
+const CURRENCY_PROSE_RE = /^\d[\d,]*(?:\.\d+)?(?:\/[a-zA-Z]+)?(?:\s+|,\s*)[a-zA-Z]{2,}/;
+const CURRENCY_UNIT_RATE_RE = /^\d[\d,]*(?:\.\d+)?\/[a-zA-Z]{2,}\b/;
+const PROSE_WORDS_RE = /\b[a-z]{2,}\s+[a-z]{2,}\s+[a-z]{2,}\b/;
+const SNAKE_CASE_ONLY_RE = /^[a-zA-Z]{2,}(?:_[a-zA-Z0-9]{2,})+$/;
+const BRACED_SCRIPT_RE = /[_^]\{[^}]+\}/;
+const SUPERSCRIPT_RE = /[A-Za-z0-9)\]]\^(?:-?[A-Za-z0-9]+)/;
+const SUBSCRIPT_RE = /(?:^|[^A-Za-z0-9_])[A-Za-z0-9)\]]_(?:[A-Za-z0-9]{1,3})(?=$|[^A-Za-z0-9_])/;
+const MATH_REL_OP_RE = /[=<>≤≥≠≈→×÷±∓]/;
+const MATH_BIN_OP_RE =
+  /[A-Za-z0-9)\]]\s*[+\-*]\s*[A-Za-z0-9(\[]|[A-Za-z0-9)\]]\s+\/\s+[A-Za-z0-9(\[]/;
+const COMPACT_CALL_RE = /^[A-Za-z]\([A-Za-z0-9,+\-*/\s]{1,12}\)$/;
+
+function isLikelyInlineLatex(inner: string, afterCloseChar: string | undefined): boolean {
+  if (!inner || inner.length > 250) {
+    return false;
+  }
+  if (/^\s|\s$/.test(inner)) {
+    return false;
+  }
+  // Closing `$` followed immediately by a digit indicates a second currency token (e.g. $5 to $10)
+  if (afterCloseChar !== undefined && /[0-9]/.test(afterCloseChar)) {
+    return false;
+  }
+  if (LATEX_COMMAND_RE.test(inner)) {
+    return true;
+  }
+  if (
+    CURRENCY_PROSE_RE.test(inner) ||
+    CURRENCY_UNIT_RATE_RE.test(inner) ||
+    PROSE_WORDS_RE.test(inner) ||
+    SNAKE_CASE_ONLY_RE.test(inner)
+  ) {
+    return false;
+  }
+  return (
+    BRACED_SCRIPT_RE.test(inner) ||
+    SUPERSCRIPT_RE.test(inner) ||
+    SUBSCRIPT_RE.test(inner) ||
+    MATH_REL_OP_RE.test(inner) ||
+    MATH_BIN_OP_RE.test(inner) ||
+    /^[a-zA-Z]$/.test(inner) ||
+    COMPACT_CALL_RE.test(inner)
+  );
+}
+
 /**
- * Convert LaTeX \(...\) and \[...\] delimiters outside fenced code blocks and
- * inline code spans into $$...$$ so remark-math (with singleDollarTextMath: false)
- * renders them cleanly without touching $HOME, $50, or regex anchors like ^[a-z]+$.
+ * Convert LaTeX \(...\), \[...\], and currency-safe inline $...$ delimiters outside
+ * fenced code blocks and inline code spans into $$...$$ so remark-math (with
+ * singleDollarTextMath: false) renders them cleanly without touching $HOME, $50,
+ * $5 to $10, or regex anchors like ^[a-z]+$.
  */
 export function preprocessLatexDelimiters(markdown: string): string {
-  if (!markdown || (!markdown.includes("\\(") && !markdown.includes("\\["))) {
+  if (
+    !markdown ||
+    (!markdown.includes("\\(") && !markdown.includes("\\[") && !markdown.includes("$"))
+  ) {
     return markdown;
   }
 
@@ -192,6 +285,35 @@ export function preprocessLatexDelimiters(markdown: string): string {
       out.push(markdown.slice(i, i + backslashes));
       i += backslashes;
       continue;
+    }
+
+    // Preserve $$...$$ blocks verbatim and convert currency-safe inline $...$
+    if (markdown[i] === "$" && !isEscapedAt(markdown, i)) {
+      if (markdown[i + 1] === "$") {
+        const closeDouble = findMatchingDoubleDollar(markdown, i + 2);
+        if (closeDouble !== -1) {
+          out.push(markdown.slice(i, closeDouble + 2));
+          i = closeDouble + 2;
+        } else {
+          out.push("$$");
+          i += 2;
+        }
+        continue;
+      }
+
+      const prevChar = i > 0 ? markdown[i - 1] : "";
+      if (!/[A-Za-z0-9_]/.test(prevChar)) {
+        const closeSingle = findNextSingleDollarOnLine(markdown, i);
+        if (closeSingle !== -1) {
+          const inner = markdown.slice(i + 1, closeSingle);
+          const afterClose = markdown[closeSingle + 1];
+          if (isLikelyInlineLatex(inner, afterClose)) {
+            out.push(`$$${inner}$$`);
+            i = closeSingle + 1;
+            continue;
+          }
+        }
+      }
     }
 
     out.push(markdown[i]);

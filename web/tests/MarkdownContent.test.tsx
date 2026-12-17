@@ -121,6 +121,28 @@ describe("MarkdownContent (Task 10.2B)", () => {
     expect(container.querySelector(".katex-display")).not.toBeNull();
   });
 
+  it("renders currency-safe inline $...$ LaTeX without turning currency or code into math", () => {
+    const mathMd = [
+      "Tokens $Q_t, K_{1:t}, V_{1:t}$ attend in $O(N^2)$ time $\\rightarrow$ cached.",
+      "Memory: $2 \\times 32 \\text{ bytes} \\approx \\textbf{2.1 GB}$ for $L=32, H=32, D=128$ and $Q_t$.",
+    ].join("\n\n");
+
+    const { container: mathContainer } = render(<MarkdownContent content={mathMd} />);
+    const inlineKatex = mathContainer.querySelectorAll(".katex");
+    expect(inlineKatex.length).toBeGreaterThanOrEqual(6);
+    expect(mathContainer.querySelector(".katex-display")).toBeNull();
+
+    const proseMd = "Costs $5 to $10 per month, or $0.00 free tier ($8,400/month max), plus `$HOME`.";
+    const { container: proseContainer } = render(<MarkdownContent content={proseMd} />);
+    expect(proseContainer.querySelector(".katex")).toBeNull();
+    expect(
+      within(proseContainer).getByText(
+        /Costs \$5 to \$10 per month, or \$0\.00 free tier \(\$8,400\/month max\), plus/,
+      ),
+    ).toBeInTheDocument();
+    expect(within(proseContainer).getByText("$HOME")).toBeInTheDocument();
+  });
+
   it("neutralizes XSS scripts, inline HTML tags, and unsafe link protocols", () => {
     const md = [
       "<script>window.__xss = true;</script>",

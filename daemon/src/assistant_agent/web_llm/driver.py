@@ -181,6 +181,29 @@ class WebLlmUnavailableError(WebLlmDriverError):
     """Raised when no enabled Web-LLM site can complete a query."""
 
 
+class WebLlmBrowserClosedError(WebLlmDriverError):
+    """Raised when the Chrome context/target closes unexpectedly during a query."""
+
+
+def _is_closed_target_error(exc: BaseException) -> bool:
+    """Return True if exc indicates a closed Playwright page, context, or browser."""
+    if any(cls.__name__ == "TargetClosedError" for cls in type(exc).__mro__):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "target page, context or browser has been closed",
+            "browser has been closed",
+            "context closed",
+            "context has been closed",
+            "target.createtarget",
+            "failed to open a new tab",
+            "target closed",
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WebLlmQueryResult:
     """Completed Web-LLM response payload from a single isolated tab."""
@@ -522,11 +545,13 @@ class WebLlmDriver:
     @property
     def is_browser_open(self) -> bool:
         """Return True if the persistent Chrome browser context is currently open."""
-        return self._context is not None
+        return self._context is not None and self._is_context_alive(self._context)
 
     @property
     def active_tabs(self) -> int:
         """Return number of currently running query tabs plus open handoff/setup tabs."""
+        if self._context is None or not self._is_context_alive(self._context):
+            return self._active_queries
         open_extra: set[int] = set()
         for p in (*self._handoff_pages.values(), *self._init_pages.values()):
             if p is not None and not self._is_page_closed(p):
@@ -540,6 +565,77 @@ class WebLlmDriver:
             return bool(fn()) if callable(fn) else False
         except Exception:
             return True
+
+    def _is_context_alive(self, ctx: Any) -> bool:
+        if ctx is None:
+            return False
+        if bool(getattr(ctx, "closed", False)):
+            return False
+        is_closed_fn = getattr(ctx, "is_closed", None)
+        if callable(is_closed_fn):
+            try:
+                if is_closed_fn():
+                    return False
+            except Exception:
+                return False
+        browser = getattr(ctx, "browser", None)
+        if browser is not None:
+            is_conn_fn = getattr(browser, "is_connected", None)
+            if callable(is_conn_fn):
+                try:
+                    if not bool(is_conn_fn()):
+                        return False
+                except Exception:
+                    return False
+        try:
+            pages = list(getattr(ctx, "pages", []) or [])
+        except Exception:
+            return False
+        return any(not self._is_page_closed(page) for page in pages)
+
+    @staticmethod
+    async def _stop_playwright_quietly(pw: Any) -> None:
+        with contextlib.suppress(Exception):
+            await pw.stop()
+
+    def _handle_context_closed(self, closed_ctx: Any) -> None:
+        if self._context is not closed_ctx:
+            return
+        pw = self._playwright
+        self._context = None
+        self._playwright = None
+        self._anchor_page = None
+        self._init_pages.clear()
+        self._handoff_pages.clear()
+        if pw is not None:
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._stop_playwright_quietly(pw))
+
+    async def _reset_dead_context_locked(self, *, expected_ctx: Any = None) -> None:
+        if (
+            expected_ctx is not None
+            and self._context is not None
+            and self._context is not expected_ctx
+        ):
+            return
+        self._handoff_pages.clear()
+        self._init_pages.clear()
+        self._anchor_page = None
+        ctx = self._context
+        pw = self._playwright
+        self._context = None
+        self._playwright = None
+        if ctx is not None:
+            with contextlib.suppress(Exception):
+                await ctx.close()
+        if pw is not None:
+            with contextlib.suppress(Exception):
+                await pw.stop()
+
+    async def _reset_dead_context(self, *, expected_ctx: Any = None) -> None:
+        async with self._context_lock:
+            await self._reset_dead_context_locked(expected_ctx=expected_ctx)
 
     def _touch_activity(self) -> None:
         self._last_activity = self._clock()
@@ -562,6 +658,9 @@ class WebLlmDriver:
                 await asyncio.sleep(self._idle_check_interval_seconds)
                 if self._context is None:
                     return
+                if not self._is_context_alive(self._context):
+                    await self._reset_dead_context(expected_ctx=self._context)
+                    return
                 cfg = self.registry.get_config()
                 if not cfg.needs_chrome_init and self._init_pages:
                     await self._close_init_pages()
@@ -580,9 +679,11 @@ class WebLlmDriver:
     async def _ensure_context(self) -> Any:
         async with self._context_lock:
             if self._context is not None:
-                self._touch_activity()
-                self._ensure_watchdog_started()
-                return self._context
+                if self._is_context_alive(self._context):
+                    self._touch_activity()
+                    self._ensure_watchdog_started()
+                    return self._context
+                await self._reset_dead_context_locked(expected_ctx=self._context)
 
             chrome_exe = self.chrome_manager.resolve_chrome_executable()
             if chrome_exe is None:
@@ -620,6 +721,9 @@ class WebLlmDriver:
 
             self._playwright = pw
             self._context = ctx
+            on_fn = getattr(ctx, "on", None)
+            if callable(on_fn):
+                on_fn("close", lambda *_args, _ctx=ctx: self._handle_context_closed(_ctx))
 
             pages = list(getattr(ctx, "pages", []) or [])
             if pages:
@@ -764,7 +868,7 @@ class WebLlmDriver:
 
     async def focus_window(self) -> bool:
         """Bring the visible Chrome window (preferring any human-handoff tab) to front."""
-        if self._context is None:
+        if self._context is None or not self._is_context_alive(self._context):
             return False
         for site in ("gemini", "chatgpt"):
             page = self._handoff_pages.get(site)  # type: ignore[arg-type]
@@ -1257,40 +1361,71 @@ class WebLlmDriver:
         prompt: str,
     ) -> WebLlmQueryResult:
         """Execute a single isolated-tab query on one Web-LLM provider."""
-        ctx = await self._ensure_context()
-        page = await ctx.new_page()
-        keep_tab_open = False
-        self._active_queries += 1
-        t0 = self._clock()
+        for attempt in range(2):
+            ctx = await self._ensure_context()
+            try:
+                page = await ctx.new_page()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempt == 0 and _is_closed_target_error(exc):
+                    logger.warning(
+                        "web_llm context closed on new_page for %s; relaunching Chrome once",
+                        site,
+                    )
+                    await self._reset_dead_context(expected_ctx=ctx)
+                    continue
+                if _is_closed_target_error(exc):
+                    raise WebLlmBrowserClosedError(f"{site}: {exc}") from exc
+                raise
 
-        try:
-            await page.goto(target_url, wait_until="domcontentloaded")
+            keep_tab_open = False
+            retry_closed = False
+            self._active_queries += 1
+            t0 = self._clock()
 
-            textbox = await self._locate_prompt_textbox(page)
-            challenge = await self._detect_captcha_or_login_wall(
-                page,
-                textbox_present=textbox is not None,
-                check_weak_login=False,
-            )
-            if challenge is not None:
-                keep_tab_open = True
-                self.registry.mark_site_needs_human_login(site, error=challenge)
-                self._handoff_pages[site] = page
+            try:
                 with contextlib.suppress(Exception):
                     await page.bring_to_front()
-                raise WebLlmNeedsHumanError(site, challenge)
+                await page.goto(target_url, wait_until="domcontentloaded")
 
-            if textbox is None:
-                # Brief wait for hydrated SPA textbox before concluding unavailable or login-walled
-                for _ in range(10):
-                    await asyncio.sleep(self._poll_interval_seconds)
-                    textbox = await self._locate_prompt_textbox(page)
-                    if textbox is not None:
-                        break
+                textbox = await self._locate_prompt_textbox(page)
+                challenge = await self._detect_captcha_or_login_wall(
+                    page,
+                    textbox_present=textbox is not None,
+                    check_weak_login=False,
+                )
+                if challenge is not None:
+                    keep_tab_open = True
+                    self.registry.mark_site_needs_human_login(site, error=challenge)
+                    self._handoff_pages[site] = page
+                    with contextlib.suppress(Exception):
+                        await page.bring_to_front()
+                    raise WebLlmNeedsHumanError(site, challenge)
+
+                if textbox is None:
+                    # Brief wait for hydrated SPA textbox before concluding unavailable/login-walled
+                    for _ in range(10):
+                        await asyncio.sleep(self._poll_interval_seconds)
+                        textbox = await self._locate_prompt_textbox(page)
+                        if textbox is not None:
+                            break
+                        challenge = await self._detect_captcha_or_login_wall(
+                            page,
+                            textbox_present=False,
+                            check_weak_login=False,
+                        )
+                        if challenge is not None:
+                            keep_tab_open = True
+                            self.registry.mark_site_needs_human_login(site, error=challenge)
+                            self._handoff_pages[site] = page
+                            with contextlib.suppress(Exception):
+                                await page.bring_to_front()
+                            raise WebLlmNeedsHumanError(site, challenge)
+
+                if textbox is None:
                     challenge = await self._detect_captcha_or_login_wall(
-                        page,
-                        textbox_present=False,
-                        check_weak_login=False,
+                        page, textbox_present=False
                     )
                     if challenge is not None:
                         keep_tab_open = True
@@ -1299,57 +1434,68 @@ class WebLlmDriver:
                         with contextlib.suppress(Exception):
                             await page.bring_to_front()
                         raise WebLlmNeedsHumanError(site, challenge)
+                    textbox = await self._locate_prompt_textbox_tier3(page, site)
 
-            if textbox is None:
-                challenge = await self._detect_captcha_or_login_wall(page, textbox_present=False)
-                if challenge is not None:
+                if textbox is None:
+                    raise WebLlmDriverError(f"{site}: prompt textbox not found on {target_url}")
+
+                before_counts: dict[str, int] = {}
+                for sel in _RESPONSE_SELECTORS_BY_SITE[site]:
+                    before_counts[sel] = int(await page.locator(sel).count())
+                before_blocks = await self._capture_main_blocks(page)
+
+                await self._submit_prompt(page, textbox, prompt)
+                try:
+                    content = await self._wait_for_response(
+                        site=site,
+                        page=page,
+                        before_counts=before_counts,
+                        before_blocks=before_blocks,
+                        prompt=prompt,
+                    )
+                except WebLlmNeedsHumanError as exc:
                     keep_tab_open = True
-                    self.registry.mark_site_needs_human_login(site, error=challenge)
+                    self.registry.mark_site_needs_human_login(site, error=exc.reason)
                     self._handoff_pages[site] = page
                     with contextlib.suppress(Exception):
                         await page.bring_to_front()
-                    raise WebLlmNeedsHumanError(site, challenge)
-                textbox = await self._locate_prompt_textbox_tier3(page, site)
+                    raise
 
-            if textbox is None:
-                raise WebLlmDriverError(f"{site}: prompt textbox not found on {target_url}")
-
-            before_counts: dict[str, int] = {}
-            for sel in _RESPONSE_SELECTORS_BY_SITE[site]:
-                before_counts[sel] = int(await page.locator(sel).count())
-            before_blocks = await self._capture_main_blocks(page)
-
-            await self._submit_prompt(page, textbox, prompt)
-            try:
-                content = await self._wait_for_response(
+                elapsed_ms = max(0, int((self._clock() - t0) * 1000))
+                self.registry.mark_site_healthy(site)
+                return WebLlmQueryResult(
                     site=site,
-                    page=page,
-                    before_counts=before_counts,
-                    before_blocks=before_blocks,
-                    prompt=prompt,
+                    content=content,
+                    latency_ms=elapsed_ms,
+                    url=target_url,
                 )
-            except WebLlmNeedsHumanError as exc:
-                keep_tab_open = True
-                self.registry.mark_site_needs_human_login(site, error=exc.reason)
-                self._handoff_pages[site] = page
-                with contextlib.suppress(Exception):
-                    await page.bring_to_front()
+            except asyncio.CancelledError:
                 raise
+            except WebLlmNeedsHumanError:
+                raise
+            except Exception as exc:
+                if attempt == 0 and _is_closed_target_error(exc):
+                    retry_closed = True
+                    logger.warning(
+                        "web_llm target closed during query on %s; relaunching Chrome once",
+                        site,
+                    )
+                elif _is_closed_target_error(exc):
+                    raise WebLlmBrowserClosedError(f"{site}: {exc}") from exc
+                else:
+                    raise
+            finally:
+                self._active_queries = max(0, self._active_queries - 1)
+                self._touch_activity()
+                if not keep_tab_open:
+                    with contextlib.suppress(Exception):
+                        await page.close()
 
-            elapsed_ms = max(0, int((self._clock() - t0) * 1000))
-            self.registry.mark_site_healthy(site)
-            return WebLlmQueryResult(
-                site=site,
-                content=content,
-                latency_ms=elapsed_ms,
-                url=target_url,
-            )
-        finally:
-            self._active_queries = max(0, self._active_queries - 1)
-            self._touch_activity()
-            if not keep_tab_open:
-                with contextlib.suppress(Exception):
-                    await page.close()
+            if retry_closed:
+                await self._reset_dead_context(expected_ctx=ctx)
+                continue
+
+        raise WebLlmBrowserClosedError(f"{site}: Chrome context closed before query completed.")
 
     def _candidate_sites(
         self, preferred_site: WebLlmSiteId | None = None
@@ -1427,6 +1573,9 @@ class WebLlmDriver:
                 raise
             except WebLlmNeedsHumanError as exc:
                 last_human_err = exc
+                errors.append(str(exc))
+                continue
+            except WebLlmBrowserClosedError as exc:
                 errors.append(str(exc))
                 continue
             except WebLlmDriverError as exc:

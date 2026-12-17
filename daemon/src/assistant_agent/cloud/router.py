@@ -1362,20 +1362,20 @@ class CloudRouter:
             )
             return {
                 "ok": True,
-                "model_slug": f"web_llm:{res.site}",
                 "provider_id": "web_llm",
+                "model_slug": f"web_llm:{res.site}",
+                "pool": "free",
                 "key_id": res.site,
                 "key_label": provider_label,
                 "upstream_model_id": res.site,
-                "pool": "free",
-                "content": res.content,
-                "reasoning_content": None,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
                 "estimated_cost_usd": 0.0,
                 "pii_redacted": sanitized.pii_redacted,
                 "failover_attempts": list(attempts),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "content": res.content,
+                "reasoning_content": None,
             }
         except asyncio.CancelledError:
             raise
@@ -1455,11 +1455,11 @@ class CloudRouter:
                     "ok": False,
                     "provider_id": "web_llm",
                     "model_slug": target_slug,
+                    "failover_attempts": list(attempts),
                     "error": (
                         f"Web-LLM is unavailable ({setup_block}) Enable Web-LLM and finish "
                         "Chrome setup under APIs -> Web-LLM Browser Fallback."
                     ),
-                    "failover_attempts": list(attempts),
                 }
             web_res = await self._consult_web_llm(
                 messages=messages,
@@ -1499,20 +1499,20 @@ class CloudRouter:
                         continue
                     return {
                         "ok": True,
-                        "model_slug": model.id,
                         "provider_id": provider.id,
+                        "model_slug": model.id,
+                        "pool": model.pool,
                         "key_id": key.id,
                         "key_label": key.label,
                         "upstream_model_id": model.model_id,
-                        "pool": model.pool,
-                        "content": resp.content,
-                        "reasoning_content": resp.reasoning_content,
-                        "prompt_tokens": resp.prompt_tokens,
-                        "completion_tokens": resp.completion_tokens,
-                        "total_tokens": resp.total_tokens,
                         "estimated_cost_usd": cost_usd,
                         "pii_redacted": pii_redacted,
                         "failover_attempts": list(attempts),
+                        "prompt_tokens": resp.prompt_tokens,
+                        "completion_tokens": resp.completion_tokens,
+                        "total_tokens": resp.total_tokens,
+                        "content": resp.content,
+                        "reasoning_content": resp.reasoning_content,
                     }
                 except CloudAdapterError as exc:
                     attempts.append(f"{model.id}[{key.id}]: {exc.detail}")

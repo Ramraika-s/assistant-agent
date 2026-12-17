@@ -395,9 +395,24 @@ class _FakeBrowserContext:
         self.pages: list[_FakePage] = []
         self.all_created_pages: list[_FakePage] = []
         self.closed = False
+        self._listeners: dict[str, list[Any]] = {}
         initial = _FakePage(self, site_behaviors)
         self.pages.append(initial)
         self.all_created_pages.append(initial)
+
+    def on(self, event: str, handler: Any) -> None:
+        self._listeners.setdefault(event, []).append(handler)
+
+    def _emit_close(self) -> None:
+        for cb in list(self._listeners.get("close", ())):
+            cb(self)
+
+    def simulate_manual_close(self) -> None:
+        self.closed = True
+        for p in list(self.pages):
+            p._closed = True
+        self.pages.clear()
+        self._emit_close()
 
     async def add_init_script(self, script: str) -> None:
         self.init_scripts.append(script)
@@ -412,6 +427,7 @@ class _FakeBrowserContext:
         self.closed = True
         for p in list(self.pages):
             await p.close()
+        self._emit_close()
 
 
 class _FakePlaywrightRuntime:
@@ -1412,3 +1428,85 @@ async def test_create_fast_llm_aria_resolver_uses_fast_profile_and_strict_json()
     assert recorded_calls[0]["model"] == "fast"
     assert recorded_calls[0]["max_tokens"] == 400
     assert len(recorded_calls[0]["messages"][1]["content"]) < 6100
+
+
+@pytest.mark.anyio
+async def test_manual_chrome_close_resets_state_and_next_query_relaunches(
+    tmp_path: Path,
+) -> None:
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "stream_chunks": ["First window reply", "First window reply"],
+        },
+        "https://chatgpt.com": {
+            "stream_chunks": ["ChatGPT backup", "ChatGPT backup"],
+        },
+    }
+    reg, driver, clock, runtimes = _make_driver_env(tmp_path, behaviors)
+
+    res1 = await _run_with_clock(driver.query("First query", preferred_site="gemini"), clock)
+    assert res1.site == "gemini"
+    assert res1.content == "First window reply"
+    assert driver.is_browser_open is True
+    assert len(runtimes) == 1
+    assert len(runtimes[0].launch_calls) == 1
+    ctx1 = runtimes[0].contexts[0]
+    first_query_page = ctx1.all_created_pages[1]
+    assert first_query_page.brought_to_front >= 1
+
+    # Manually close Chrome window -> close event immediately resets driver state
+    ctx1.simulate_manual_close()
+    assert driver.is_browser_open is False
+    assert driver.active_tabs == 0
+
+    # Next query launches a fresh Chrome context cleanly and succeeds
+    behaviors["https://gemini.google.com/app"] = {
+        "stream_chunks": ["Relaunched window reply", "Relaunched window reply"],
+    }
+    res2 = await _run_with_clock(driver.query("Second query", preferred_site="gemini"), clock)
+    assert res2.site == "gemini"
+    assert res2.content == "Relaunched window reply"
+    assert sum(len(rt.launch_calls) for rt in runtimes) == 2
+    assert driver.is_browser_open is True
+    assert reg.get_effective_site_status("gemini")["status"] == "healthy"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+    await driver.aclose()
+
+
+@pytest.mark.anyio
+async def test_new_page_closed_target_race_relaunches_once_without_cooling_down(
+    tmp_path: Path,
+) -> None:
+    behaviors: dict[str, Any] = {
+        "https://gemini.google.com/app": {
+            "stream_chunks": ["Initial reply", "Initial reply"],
+        },
+        "https://chatgpt.com": {
+            "stream_chunks": ["ChatGPT reply", "ChatGPT reply"],
+        },
+    }
+    reg, driver, clock, runtimes = _make_driver_env(tmp_path, behaviors)
+
+    res1 = await _run_with_clock(driver.query("Warm up", preferred_site="gemini"), clock)
+    assert res1.site == "gemini"
+    assert len(runtimes) == 1
+    stale_ctx = runtimes[0].contexts[0]
+
+    # Simulate stale context race: ctx still appears open, but new_page() raises closed error
+    async def failing_new_page() -> _FakePage:
+        raise RuntimeError(
+            "BrowserContext.new_page: Target page, context or browser has been closed"
+        )
+
+    stale_ctx.new_page = failing_new_page  # type: ignore[method-assign]
+    behaviors["https://gemini.google.com/app"] = {
+        "stream_chunks": ["Recovered on same site", "Recovered on same site"],
+    }
+
+    res2 = await _run_with_clock(driver.query("What is KV caching", preferred_site="gemini"), clock)
+    assert res2.site == "gemini"
+    assert res2.content == "Recovered on same site"
+    assert sum(len(rt.launch_calls) for rt in runtimes) == 2
+    assert reg.get_effective_site_status("gemini")["status"] == "healthy"
+    assert reg.get_effective_site_status("chatgpt")["status"] == "healthy"
+    await driver.aclose()

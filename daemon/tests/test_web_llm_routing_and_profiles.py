@@ -858,3 +858,55 @@ async def test_solo_web_llm_deterministic_and_cotagged_hybrid_loop(tmp_path: Pat
 
     await router.aclose()
     db.close()
+
+
+@pytest.mark.anyio
+async def test_cloud_consult_places_failover_attempts_before_long_content(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "runtime" / "field_order.db")
+    cloud_reg = CloudProviderRegistry(tmp_path / "runtime" / "credentials" / "cloud.json")
+    nim = cloud_reg.create_provider(preset="nvidia_nim", api_key="nvapi-test-1234567890")
+    cloud_reg.create_model(
+        provider_id=nim.id,
+        model_id="nvidia/nemotron-3-ultra-550b-a55b",
+        display_name="NIM Nemotron",
+        pool="free",
+        priority=1,
+    )
+
+    long_answer = "KV caching explanation. " + ("Detailed math and memory analysis. " * 80)
+
+    def cloud_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                "choices": [{"message": {"role": "assistant", "content": long_answer}}],
+                "usage": {"prompt_tokens": 41, "completion_tokens": 1254, "total_tokens": 1295},
+            },
+        )
+
+    def failing_responder(_prompt: str, _site: Any) -> WebLlmQueryResult:
+        raise WebLlmNeedsHumanError("gemini", "Session expired")
+
+    _, _, _, driver = _setup_ready_web_llm(tmp_path, responder=failing_responder)
+    router = CloudRouter(
+        registry=cloud_reg,
+        db=db,
+        transport=httpx.MockTransport(cloud_handler),
+        enable_background_probes=False,
+        web_llm_driver=driver,
+    )
+
+    res = await router.consult(task="What is KV caching", prefer_web_llm=True)
+    serialized = json.dumps(res)
+    failover_idx = serialized.index('"failover_attempts"')
+    content_idx = serialized.index('"content"')
+    assert failover_idx < content_idx
+    assert failover_idx < 1000
+    assert "web_llm:" in serialized[:1000]
+    assert "Session expired" in serialized[:1000]
+
+    await router.aclose()
+    db.close()
