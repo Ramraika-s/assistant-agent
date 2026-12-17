@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { DaemonApiClient } from "../lib/api";
 import type {
   CloudAdapterKind,
+  CloudAutoSyncIntervalHours,
   CloudOverviewResponse,
   CloudPoolKind,
   CloudProviderPresetResponse,
@@ -37,6 +38,10 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
   const [usageDays, setUsageDays] = useState(7);
 
   const [loading, setLoading] = useState(false);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [savingSyncSettings, setSavingSyncSettings] = useState(false);
+  const [pruningDeprecated, setPruningDeprecated] = useState(false);
+  const [confirmPrune, setConfirmPrune] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -106,6 +111,67 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
     await loadAll(usageDays);
     onCloudChanged?.();
   }, [loadAll, onCloudChanged, usageDays]);
+
+  const handleAutoSyncIntervalChange = async (nextHours: CloudAutoSyncIntervalHours) => {
+    setSavingSyncSettings(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const updated = await client.updateCloudSyncSettings({
+        auto_sync_interval_hours: nextHours,
+      });
+      setOverview((prev) => (prev ? { ...prev, sync_settings: updated } : prev));
+      setNotice(
+        updated.auto_sync_interval_hours === 0
+          ? "Auto-sync disabled."
+          : `Auto-sync interval updated to every ${updated.auto_sync_interval_hours} hour(s).`,
+      );
+      await loadAll(usageDays);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingSyncSettings(false);
+    }
+  };
+
+  const handleSyncAllNow = async () => {
+    setSyncingAll(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await client.syncAllCloudProviders();
+      const failedProviders = res.results
+        .filter((r) => Boolean(r.error))
+        .map((r) => `${r.provider_id}: ${r.error}`);
+      setNotice(
+        `Sync complete: +${res.total_added} added, ${res.total_updated} updated, ${res.total_deprecated} deprecated.`,
+      );
+      if (failedProviders.length > 0) {
+        setErrorMsg(`Partial sync errors: ${failedProviders.join(" | ")}`);
+      }
+      await handleCloudMutation();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const handlePruneDeprecated = async () => {
+    setPruningDeprecated(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await client.pruneDeprecatedCloudModels();
+      setConfirmPrune(false);
+      setNotice(`Pruned ${res.pruned_count} deprecated cloud model(s).`);
+      await handleCloudMutation();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPruningDeprecated(false);
+    }
+  };
 
   const handlePresetChange = (presetId: string) => {
     setSelectedPresetId(presetId);
@@ -253,6 +319,11 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
   const degradedCount = models.filter(
     (m) => m.health_status === "rate_limited" || m.health_status === "cooling_down",
   ).length;
+  const deprecatedCount = models.filter((m) => Boolean(m.deprecated)).length;
+  const syncSettings = overview?.sync_settings ?? {
+    auto_sync_interval_hours: 6,
+    last_sync_at: null,
+  };
 
   const usdPct = clampPercent(paidTotals.total_cost_usd, budgets.daily_usd_cap);
   const tokenPct = clampPercent(paidTotals.total_tokens, budgets.daily_token_cap);
@@ -324,10 +395,85 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
             Unusable: {unusableCount}
           </span>
           {degradedCount > 0 && <span className="pill pill-amber">Cooling/Limited: {degradedCount}</span>}
+          {deprecatedCount > 0 && (
+            <span className="pill pill-amber">Deprecated: {deprecatedCount}</span>
+          )}
           <span className="pill pill-ok">
             Free Today: {freeTotals.request_count} req · {freeTotals.total_tokens.toLocaleString()}{" "}
             tok
           </span>
+        </div>
+
+        <div className="cloud-sync-bar" aria-label="Cloud Discovery and Sync Controls">
+          <div className="cloud-sync-controls">
+            <label className="field-label" htmlFor="cloud-auto-sync-interval">
+              Auto-Sync Interval
+            </label>
+            <select
+              id="cloud-auto-sync-interval"
+              name="cloud_auto_sync_interval"
+              className="select-input select-compact"
+              value={String(syncSettings.auto_sync_interval_hours)}
+              disabled={savingSyncSettings || loading}
+              onChange={(e) => {
+                const parsed = Number.parseInt(e.target.value, 10) as CloudAutoSyncIntervalHours;
+                void handleAutoSyncIntervalChange(parsed);
+              }}
+            >
+              <option value="0">Off (0)</option>
+              <option value="1">Every 1 hour</option>
+              <option value="6">Every 6 hours</option>
+              <option value="12">Every 12 hours</option>
+              <option value="24">Every 24 hours</option>
+            </select>
+            <span className="muted-note">
+              Last synced:{" "}
+              <code className="tool-name">{syncSettings.last_sync_at || "Never"}</code>
+            </span>
+          </div>
+
+          <div className="cloud-sync-actions">
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={syncingAll || providers.length === 0}
+              onClick={() => void handleSyncAllNow()}
+            >
+              {syncingAll ? "Syncing..." : "Sync All Now"}
+            </button>
+
+            {confirmPrune ? (
+              <span className="session-confirm-row">
+                <button
+                  type="button"
+                  className="btn-deny btn-xs"
+                  aria-label="Confirm prune deprecated models"
+                  disabled={pruningDeprecated}
+                  onClick={() => void handlePruneDeprecated()}
+                >
+                  {pruningDeprecated ? "Pruning..." : "Confirm Prune"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  aria-label="Cancel prune deprecated models"
+                  disabled={pruningDeprecated}
+                  onClick={() => setConfirmPrune(false)}
+                >
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className={deprecatedCount > 0 ? "btn-deny btn-xs" : "btn-ghost btn-xs"}
+                disabled={deprecatedCount === 0 || pruningDeprecated}
+                onClick={() => setConfirmPrune(true)}
+              >
+                Prune Deprecated ({deprecatedCount})
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="cloud-budget-meters">
@@ -743,6 +889,7 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
               <tr>
                 <th>Timestamp</th>
                 <th>Caller</th>
+                <th>Key</th>
                 <th>Model</th>
                 <th>Pool</th>
                 <th>Tokens (In / Out)</th>
@@ -755,7 +902,7 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
             <tbody>
               {entries.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="empty-cell">
+                  <td colSpan={10} className="empty-cell">
                     No cloud API requests logged in the last {usageDays} day(s).
                   </td>
                 </tr>
@@ -765,6 +912,11 @@ export function ApisView({ client, onCloudChanged }: ApisViewProps) {
                     <td className="mono-cell">{entry.created_at}</td>
                     <td>
                       <code className="tool-name">{entry.caller}</code>
+                    </td>
+                    <td>
+                      <span className="pill pill-neutral">
+                        {entry.key_label || entry.key_id || "—"}
+                      </span>
                     </td>
                     <td>
                       <div className="cloud-usage-model-cell">

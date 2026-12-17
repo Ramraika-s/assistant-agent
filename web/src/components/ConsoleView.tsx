@@ -48,9 +48,11 @@ import {
   UserMessageEditor,
 } from "./MessageActions";
 import { PolicyBadge } from "./PolicyBadge";
+import { ModelPicker } from "./ModelPicker";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
 import { VisionInspectPanel } from "./VisionInspectPanel";
+import { useSpeechRecognition } from "../hooks/useSpeechRecognition";
 
 interface ConsoleViewProps {
   activeSessionId: string | null;
@@ -554,6 +556,222 @@ function CompactionDivider({ compaction }: { compaction: CompactionRecord }) {
   );
 }
 
+function normalizeToolName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    return "tool";
+  }
+  const sepIdx = trimmed.indexOf("__");
+  if (sepIdx > 0) {
+    return `${trimmed.slice(0, sepIdx)}.${trimmed.slice(sepIdx + 2)}`;
+  }
+  return trimmed;
+}
+
+function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (!raw || !raw.trim()) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+interface TimelineEntry {
+  key: string;
+  kind: "user" | "assistant";
+  message: MessageResponse;
+  toolTrace: ToolTraceItem[];
+  reasoningContent: string | null;
+  foldedMessageIds: string[];
+  isIntermediateOnly: boolean;
+}
+
+function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
+  const entries: TimelineEntry[] = [];
+  let pendingCalls: ToolTraceItem[] = [];
+  let pendingReasonings: string[] = [];
+  let foldedIds: string[] = [];
+  let lastIntermediateStub: MessageResponse | null = null;
+
+  const flushIntermediate = () => {
+    if (
+      pendingCalls.length === 0 &&
+      pendingReasonings.length === 0 &&
+      !lastIntermediateStub
+    ) {
+      return;
+    }
+    const anchor = lastIntermediateStub ?? {
+      id: `folded-${foldedIds[0] ?? entries.length}`,
+      session_id: "",
+      role: "assistant",
+      content: "",
+      reasoning_content: null,
+      tool_calls_json: null,
+      created_at: "",
+    };
+    entries.push({
+      key: anchor.id,
+      kind: "assistant",
+      message: anchor,
+      toolTrace: pendingCalls,
+      reasoningContent:
+        pendingReasonings.length > 0 ? pendingReasonings.join("\n\n") : null,
+      foldedMessageIds: [...foldedIds],
+      isIntermediateOnly: true,
+    });
+    pendingCalls = [];
+    pendingReasonings = [];
+    foldedIds = [];
+    lastIntermediateStub = null;
+  };
+
+  for (const msg of messages) {
+    if (msg.role === "user") {
+      flushIntermediate();
+      entries.push({
+        key: msg.id,
+        kind: "user",
+        message: msg,
+        toolTrace: [],
+        reasoningContent: null,
+        foldedMessageIds: [msg.id],
+        isIntermediateOnly: false,
+      });
+      continue;
+    }
+
+    if (msg.role === "tool") {
+      foldedIds.push(msg.id);
+      const meta = parseJsonSafe(msg.tool_calls_json);
+      const metaObj =
+        meta && typeof meta === "object" && !Array.isArray(meta)
+          ? (meta as Record<string, unknown>)
+          : null;
+      const toolCallId =
+        typeof metaObj?.tool_call_id === "string" ? metaObj.tool_call_id : "";
+      const rawName =
+        typeof metaObj?.name === "string" ? metaObj.name : "tool";
+
+      let matched = toolCallId
+        ? pendingCalls.find((c) => c.call_id === toolCallId)
+        : undefined;
+      if (!matched) {
+        matched = pendingCalls.find((c) => c.output === null);
+      }
+      if (matched) {
+        matched.output = msg.content;
+        if (matched.status === "running" || matched.status === "pending") {
+          matched.status = "completed";
+        }
+      } else {
+        pendingCalls.push({
+          call_id: toolCallId || msg.id,
+          tool_name: normalizeToolName(rawName),
+          arguments: {},
+          output: msg.content,
+          tier: "pending",
+          decision: "pending",
+          duration_ms: null,
+          status: "completed",
+        });
+      }
+      continue;
+    }
+
+    const isIntermediateStub =
+      msg.role === "assistant" &&
+      Boolean(msg.tool_calls_json && msg.tool_calls_json.trim());
+
+    if (isIntermediateStub) {
+      foldedIds.push(msg.id);
+      lastIntermediateStub = msg;
+      if (msg.reasoning_content && msg.reasoning_content.trim()) {
+        pendingReasonings.push(msg.reasoning_content.trim());
+      }
+      if (Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0) {
+        for (const item of msg.tool_trace) {
+          pendingCalls.push({ ...item });
+        }
+      } else {
+        const parsedCalls = parseJsonSafe(msg.tool_calls_json);
+        if (Array.isArray(parsedCalls)) {
+          parsedCalls.forEach((rawCall, idx) => {
+            if (!rawCall || typeof rawCall !== "object") {
+              return;
+            }
+            const callObj = rawCall as Record<string, unknown>;
+            const fnObj =
+              callObj.function && typeof callObj.function === "object"
+                ? (callObj.function as Record<string, unknown>)
+                : null;
+            const callId =
+              typeof callObj.id === "string"
+                ? callObj.id
+                : typeof callObj.call_id === "string"
+                  ? callObj.call_id
+                  : `${msg.id}-call-${idx}`;
+            const rawName =
+              typeof fnObj?.name === "string"
+                ? fnObj.name
+                : typeof callObj.tool_name === "string"
+                  ? callObj.tool_name
+                  : typeof callObj.name === "string"
+                    ? callObj.name
+                    : "tool";
+            const rawArgs = fnObj?.arguments ?? callObj.arguments ?? {};
+            const parsedArgs =
+              typeof rawArgs === "string" ? (parseJsonSafe(rawArgs) ?? rawArgs) : rawArgs;
+            pendingCalls.push({
+              call_id: callId,
+              tool_name: normalizeToolName(rawName),
+              arguments: parsedArgs,
+              output: null,
+              tier: "pending",
+              decision: "pending",
+              duration_ms: null,
+              status: "completed",
+            });
+          });
+        }
+      }
+      continue;
+    }
+
+    // Final (or stopped) assistant response
+    const authoritativeTrace =
+      Array.isArray(msg.tool_trace) && msg.tool_trace.length > 0
+        ? msg.tool_trace
+        : pendingCalls;
+    const effectiveReasoning =
+      msg.reasoning_content && msg.reasoning_content.trim()
+        ? msg.reasoning_content
+        : pendingReasonings.length > 0
+          ? pendingReasonings.join("\n\n")
+          : null;
+    foldedIds.push(msg.id);
+    entries.push({
+      key: msg.id,
+      kind: "assistant",
+      message: msg,
+      toolTrace: authoritativeTrace,
+      reasoningContent: effectiveReasoning,
+      foldedMessageIds: [...foldedIds],
+      isIntermediateOnly: false,
+    });
+    pendingCalls = [];
+    pendingReasonings = [];
+    foldedIds = [];
+    lastIntermediateStub = null;
+  }
+
+  flushIntermediate();
+  return entries;
+}
+
 export function ConsoleView({
   activeSessionId,
   messages,
@@ -631,6 +849,17 @@ export function ConsoleView({
   const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusImageInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const dictationBaseDraftRef = useRef<string>("");
+
+  const stt = useSpeechRecognition({
+    onTranscript: ({ combinedText }) => {
+      const base = dictationBaseDraftRef.current;
+      const sep = base && combinedText && !/\s$/.test(base) ? " " : "";
+      const nextDraft = `${base}${sep}${combinedText}`;
+      setDraft(nextDraft);
+      setCursorPos(nextDraft.length);
+    },
+  });
 
   useEffect(() => {
     setEditingMessageId(null);
@@ -658,11 +887,6 @@ export function ConsoleView({
     };
   }, [plusMenuOpen]);
 
-  const visibleModels = models.filter((m) => !m.hidden_in_selector);
-  const localModels = visibleModels.filter((m) => !m.is_cloud);
-  const freeCloudModels = visibleModels.filter((m) => m.is_cloud && m.pool !== "paid");
-  const paidCloudModels = visibleModels.filter((m) => m.is_cloud && m.pool === "paid");
-  const hasSelectedVisible = visibleModels.some((m) => m.name === selectedProfile);
   const activeModel = models.find((m) => m.name === selectedProfile);
   const currentModelPool = activeModel
     ? (activeModel.resource_pool ?? (activeModel.is_cloud ? "cloud_api" : "local_gpu"))
@@ -680,9 +904,8 @@ export function ConsoleView({
   const localGpuLocked = Boolean(effectiveLocalGpuBusyNotice);
   const actionLocked = sending || localGpuLocked;
 
-  const hasStructuredToolTrace = messages.some(
-    (m) => Array.isArray(m.tool_trace) && m.tool_trace.length > 0,
-  );
+  const timelineEntries = buildTimelineEntries(messages);
+  const hasStructuredToolTrace = timelineEntries.some((entry) => entry.toolTrace.length > 0);
   const compactionsByMessageId = new Map<string, CompactionRecord[]>();
   for (const c of compactions) {
     const existing = compactionsByMessageId.get(c.compacted_through_message_id);
@@ -1004,6 +1227,10 @@ export function ConsoleView({
     if (!trimmed || sending || uploadingImage || localGpuLocked) {
       return;
     }
+    if (stt.isListening) {
+      stt.stop();
+    }
+    dictationBaseDraftRef.current = "";
     const { cleanedText, fileConnectors } = extractInlineFileConnectors(trimmed);
     const outgoingConnectors = [...activeConnectors];
     for (const fc of fileConnectors) {
@@ -1136,72 +1363,46 @@ export function ConsoleView({
             </p>
           </div>
         ) : (
-          messages.map((msg, idx) => {
-            if (msg.role === "tool") {
-              if (hasStructuredToolTrace) {
-                return null;
-              }
-              return (
-                <article key={msg.id} className="msg-card msg-tool">
-                  <div className="msg-header">
-                    <span className="msg-role">Tool Output</span>
-                  </div>
-                  <pre className="mono-preview">{msg.content}</pre>
-                </article>
-              );
-            }
-
-            // Hide intermediate empty tool-request assistant turns when final trace is rendered
-            if (
-              msg.role === "assistant" &&
-              hasStructuredToolTrace &&
-              !msg.content.trim() &&
-              Boolean(msg.tool_calls_json)
-            ) {
-              return null;
-            }
-
-            const msgTrace = msg.tool_trace ?? [];
-            const msgCompactions = compactionsByMessageId.get(msg.id) ?? [];
+          timelineEntries.map((entry, idx) => {
+            const msg = entry.message;
+            const msgCompactions = entry.foldedMessageIds.flatMap(
+              (fid) => compactionsByMessageId.get(fid) ?? [],
+            );
             const isEditingUser =
-              msg.role === "user" &&
+              entry.kind === "user" &&
               editingMessageId === msg.id &&
               Boolean(onFetchEditImpact && onEditMessage);
-            const hasLaterMessages = messages
+            const hasLaterMessages = timelineEntries
               .slice(idx + 1)
-              .some(
-                (later) =>
-                  later.role === "user" ||
-                  (later.role === "assistant" &&
-                    !(
-                      hasStructuredToolTrace &&
-                      !later.content.trim() &&
-                      Boolean(later.tool_calls_json)
-                    )),
-              );
+              .some((later) => later.kind === "user" || !later.isIntermediateOnly);
             const hasLaterTurns = hasLaterMessages || pendingApprovals.length > 0;
 
             return (
-              <Fragment key={msg.id}>
+              <Fragment key={entry.key}>
                 <article
-                  className={`msg-card ${msg.role === "user" ? "msg-user" : "msg-assistant"}`}
+                  className={`msg-card ${entry.kind === "user" ? "msg-user" : "msg-assistant"} ${
+                    entry.isIntermediateOnly ? "msg-assistant-intermediate" : ""
+                  }`}
                 >
                   <div className="msg-header">
                     <span className="msg-role">
-                      {msg.role === "user" ? "Operator" : "Assistant"}
+                      {entry.kind === "user" ? "Operator" : "Assistant"}
                     </span>
-                    {msg.role === "assistant" && msg.stopped && <StoppedBadge />}
+                    {entry.kind === "assistant" && msg.stopped && <StoppedBadge />}
+                    {entry.isIntermediateOnly && (
+                      <span className="pill pill-neutral">Tool Step</span>
+                    )}
                   </div>
 
-                  {msg.role === "assistant" && msg.reasoning_content && (
+                  {entry.kind === "assistant" && entry.reasoningContent && (
                     <ThinkingDropdown
-                      reasoningContent={msg.reasoning_content}
+                      reasoningContent={entry.reasoningContent}
                       isStreaming={false}
                     />
                   )}
 
-                  {msg.role === "assistant" && msgTrace.length > 0 && (
-                    <ToolCallsDropdown toolTrace={msgTrace} />
+                  {entry.kind === "assistant" && entry.toolTrace.length > 0 && (
+                    <ToolCallsDropdown toolTrace={entry.toolTrace} />
                   )}
 
                   {isEditingUser && onFetchEditImpact && onEditMessage ? (
@@ -1218,7 +1419,7 @@ export function ConsoleView({
                     />
                   ) : (
                     msg.content &&
-                    (msg.role === "assistant" ? (
+                    (entry.kind === "assistant" ? (
                       <div className="msg-body msg-body-assistant">
                         <MarkdownContent content={msg.content} />
                       </div>
@@ -1229,7 +1430,7 @@ export function ConsoleView({
                     ))
                   )}
 
-                  {msg.role === "user" && msg.attachments && msg.attachments.length > 0 && (
+                  {entry.kind === "user" && msg.attachments && msg.attachments.length > 0 && (
                     <div className="message-attachments">
                       {msg.attachments.map((att) => (
                         <AttachmentThumbnail
@@ -1241,14 +1442,7 @@ export function ConsoleView({
                     </div>
                   )}
 
-                  {msg.tool_calls_json && msg.role === "assistant" && !hasStructuredToolTrace && (
-                    <details className="tool-calls-raw">
-                      <summary>Requested tool calls</summary>
-                      <pre className="mono-preview">{msg.tool_calls_json}</pre>
-                    </details>
-                  )}
-
-                  {msg.role === "user" && !isEditingUser && (
+                  {entry.kind === "user" && !isEditingUser && (
                     <UserMessageActions
                       messageId={msg.id}
                       content={msg.content}
@@ -1257,16 +1451,19 @@ export function ConsoleView({
                     />
                   )}
 
-                  {msg.role === "assistant" && onRegenerateMessage && onBranchMessage && (
-                    <AssistantMessageActions
-                      messageId={msg.id}
-                      content={msg.content}
-                      hasLaterTurns={hasLaterTurns}
-                      regenerateDisabled={actionLocked}
-                      onRegenerate={onRegenerateMessage}
-                      onBranch={onBranchMessage}
-                    />
-                  )}
+                  {entry.kind === "assistant" &&
+                    !entry.isIntermediateOnly &&
+                    onRegenerateMessage &&
+                    onBranchMessage && (
+                      <AssistantMessageActions
+                        messageId={msg.id}
+                        content={msg.content}
+                        hasLaterTurns={hasLaterTurns}
+                        regenerateDisabled={actionLocked}
+                        onRegenerate={onRegenerateMessage}
+                        onBranch={onBranchMessage}
+                      />
+                    )}
                 </article>
                 {msgCompactions.map((comp) => (
                   <CompactionDivider key={comp.id} compaction={comp} />
@@ -1723,6 +1920,34 @@ export function ConsoleView({
           </div>
         )}
 
+        {stt.packInstallNeeded && (
+          <div className="stt-notice-banner" role="status">
+            <span>On-device speech pack is required for local live transcription.</span>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              disabled={stt.installingPack}
+              onClick={() => void stt.installVoicePack()}
+            >
+              {stt.installingPack ? "Downloading..." : "Download on-device voice pack"}
+            </button>
+          </div>
+        )}
+
+        {stt.error && (
+          <div className="stt-error-banner" role="status">
+            <span>{stt.error}</span>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              aria-label="Dismiss dictation notice"
+              onClick={stt.clearError}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         <div className="composer-autocomplete-wrap">
           <ComposerAutocomplete
             open={autocompleteOpen}
@@ -1837,87 +2062,12 @@ export function ConsoleView({
               @
             </button>
 
-            <label className="sr-only" htmlFor="composer-profile-select">
-              Active model profile
-            </label>
-            <select
-              id="composer-profile-select"
-              name="composer_model_profile"
-              className="select-input select-compact"
-              value={selectedProfile}
-              onChange={(e) => onSelectProfile(e.target.value)}
+            <ModelPicker
+              models={models}
+              selectedProfile={selectedProfile}
+              onSelectProfile={onSelectProfile}
               disabled={sending}
-            >
-              {visibleModels.length === 0 ? (
-                <option value={selectedProfile}>{selectedProfile}</option>
-              ) : (
-                <>
-                  {!hasSelectedVisible && (
-                    <option value={selectedProfile}>{selectedProfile}</option>
-                  )}
-                  {localModels.length > 0 && (
-                    <optgroup label="Local Models">
-                      {localModels.map((m) => (
-                        <option key={m.name} value={m.name}>
-                          {m.short_label || m.display_name || m.name}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {freeCloudModels.length > 0 && (
-                    <optgroup label="Cloud Models — Free">
-                      {freeCloudModels.map((m) => {
-                        const base = m.short_label || m.display_name || m.name;
-                        const providerTag = m.provider_id ? ` · ${m.provider_id}` : "";
-                        const healthTag =
-                          m.health_status === "unusable"
-                            ? " [Unusable]"
-                            : m.health_status === "rate_limited"
-                              ? " [Rate Limited]"
-                              : m.health_status === "cooling_down"
-                                ? " [Cooling Down]"
-                                : "";
-                        return (
-                          <option key={m.name} value={m.name}>
-                            {`${base}${providerTag}${healthTag}`}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  )}
-                  {paidCloudModels.length > 0 && (
-                    <optgroup label="Cloud Models — Paid">
-                      {paidCloudModels.map((m) => {
-                        const base = m.short_label || m.display_name || m.name;
-                        const providerTag = m.provider_id ? ` · ${m.provider_id}` : "";
-                        const healthTag =
-                          m.health_status === "unusable"
-                            ? " [Unusable]"
-                            : m.health_status === "rate_limited"
-                              ? " [Rate Limited]"
-                              : m.health_status === "cooling_down"
-                                ? " [Cooling Down]"
-                                : "";
-                        return (
-                          <option key={m.name} value={m.name}>
-                            {`${base}${providerTag}${healthTag}`}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  )}
-                </>
-              )}
-            </select>
-
-            {activeModel?.is_cloud && (
-              <span
-                className={`pill ${activeModel.pool === "paid" ? "pill-mcp" : "pill-ok"}`}
-                aria-label="Active cloud pool"
-              >
-                Cloud · {activeModel.pool === "paid" ? "Paid" : "Free"}
-              </span>
-            )}
+            />
 
             {thinkingOptions.length > 0 && (
               <div className="reasoning-control">
@@ -1972,25 +2122,59 @@ export function ConsoleView({
               </span>
             )}
           </div>
-          {sending ? (
+          <div className="composer-actions-right">
             <button
+              id="console-mic-dictation-btn"
               type="button"
-              className="btn-stop"
-              aria-label="Stop generation"
-              disabled={stopping}
-              onClick={() => void onStopRun?.()}
+              className={`btn-ghost btn-xs composer-mic-btn ${stt.isListening ? "is-listening" : ""}`}
+              aria-label={
+                stt.isListening ? "Stop live voice dictation" : "Start live voice dictation"
+              }
+              aria-pressed={stt.isListening}
+              title={
+                !stt.supported
+                  ? "Live dictation is not supported in this browser"
+                  : stt.isListening
+                    ? "Stop live voice dictation"
+                    : "Start live voice dictation"
+              }
+              disabled={!stt.supported || sending || localGpuLocked}
+              onClick={() => {
+                if (stt.isListening) {
+                  stt.stop();
+                } else {
+                  dictationBaseDraftRef.current = draft;
+                  void stt.start();
+                }
+              }}
             >
-              {stopping ? "Stopping..." : "Stop"}
+              <span
+                className={stt.isListening ? "mic-rec-dot is-pulsing" : "mic-icon-dot"}
+                aria-hidden="true"
+              />
+              <span>{stt.isListening ? "Listening…" : "Mic"}</span>
             </button>
-          ) : (
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={uploadingImage || !draft.trim() || localGpuLocked}
-            >
-              Send
-            </button>
-          )}
+
+            {sending ? (
+              <button
+                type="button"
+                className="btn-stop"
+                aria-label="Stop generation"
+                disabled={stopping}
+                onClick={() => void onStopRun?.()}
+              >
+                {stopping ? "Stopping..." : "Stop"}
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={uploadingImage || !draft.trim() || localGpuLocked}
+              >
+                Send
+              </button>
+            )}
+          </div>
         </div>
       </form>
 

@@ -2,10 +2,13 @@ import { useEffect, useState, type FormEvent } from "react";
 
 import { DaemonApiClient } from "../lib/api";
 import type {
+  CloudApiKeySummary,
   CloudModelResponse,
   CloudPoolKind,
   CloudProviderResponse,
 } from "../types";
+
+type ModelCapabilityTab = "all" | "text" | "text+vision" | "deprecated";
 
 interface CloudProviderCardProps {
   client: DaemonApiClient;
@@ -15,21 +18,24 @@ interface CloudProviderCardProps {
   onChanged: () => Promise<void>;
 }
 
-function getHealthBadge(model: CloudModelResponse): { label: string; className: string } {
-  switch (model.health_status) {
+function getHealthBadge(item: {
+  health_status: string;
+  retry_after_seconds: number | null;
+}): { label: string; className: string } {
+  switch (item.health_status) {
     case "rate_limited":
       return {
         label:
-          model.retry_after_seconds !== null && model.retry_after_seconds > 0
-            ? `Rate Limited (${model.retry_after_seconds}s)`
+          item.retry_after_seconds !== null && item.retry_after_seconds > 0
+            ? `Rate Limited (${item.retry_after_seconds}s)`
             : "Rate Limited",
         className: "pill pill-amber",
       };
     case "cooling_down":
       return {
         label:
-          model.retry_after_seconds !== null && model.retry_after_seconds > 0
-            ? `Cooling Down (${model.retry_after_seconds}s)`
+          item.retry_after_seconds !== null && item.retry_after_seconds > 0
+            ? `Cooling Down (${item.retry_after_seconds}s)`
             : "Cooling Down",
         className: "pill pill-amber",
       };
@@ -39,6 +45,13 @@ function getHealthBadge(model: CloudModelResponse): { label: string; className: 
     default:
       return { label: "Healthy", className: "pill pill-ok" };
   }
+}
+
+function getModelCapability(model: CloudModelResponse): "text" | "text+vision" {
+  if (model.capability === "text+vision" || model.supports_vision) {
+    return "text+vision";
+  }
+  return "text";
 }
 
 function formatAdapterLabel(adapter: CloudProviderResponse["adapter"]): string {
@@ -66,6 +79,31 @@ export function CloudProviderCard({
   const [rotateOpen, setRotateOpen] = useState(false);
   const [rotateKeyDraft, setRotateKeyDraft] = useState("");
   const [confirmRemoveProvider, setConfirmRemoveProvider] = useState(false);
+  const [syncingProvider, setSyncingProvider] = useState(false);
+
+  // Multi-Key Pool state
+  const [addKeyOpen, setAddKeyOpen] = useState(false);
+  const [newKeyLabel, setNewKeyLabel] = useState("");
+  const [newKeySecret, setNewKeySecret] = useState("");
+  const [newKeyRpmEnabled, setNewKeyRpmEnabled] = useState(provider.rpm_limit_enabled);
+  const [newKeyRpmLimit, setNewKeyRpmLimit] = useState(String(provider.rpm_limit));
+  const [newKeyRpdEnabled, setNewKeyRpdEnabled] = useState(provider.rpd_limit_enabled);
+  const [newKeyRpdLimit, setNewKeyRpdLimit] = useState(
+    provider.rpd_limit !== null ? String(provider.rpd_limit) : "",
+  );
+  const [addingKey, setAddingKey] = useState(false);
+
+  const [busyKeyId, setBusyKeyId] = useState<string | null>(null);
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editKeyLabel, setEditKeyLabel] = useState("");
+  const [editKeySecret, setEditKeySecret] = useState("");
+  const [editKeyRpmEnabled, setEditKeyRpmEnabled] = useState(true);
+  const [editKeyRpmLimit, setEditKeyRpmLimit] = useState("40");
+  const [editKeyRpdEnabled, setEditKeyRpdEnabled] = useState(false);
+  const [editKeyRpdLimit, setEditKeyRpdLimit] = useState("");
+  const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<string | null>(null);
+
+  const [capabilityTab, setCapabilityTab] = useState<ModelCapabilityTab>("all");
 
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModelId, setNewModelId] = useState("");
@@ -269,6 +307,187 @@ export function CloudProviderCard({
     }
   };
 
+  const handleSyncProviderModels = async () => {
+    setSyncingProvider(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await client.syncCloudProvider(provider.id);
+      if (res.error) {
+        setErrorMsg(`Sync failed for ${provider.name}: ${res.error}`);
+      } else {
+        setNotice(
+          `Synced ${provider.name}: +${res.added} added, ${res.updated} updated, ${res.deprecated} deprecated.`,
+        );
+      }
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingProvider(false);
+    }
+  };
+
+  const handleAddKey = async (event: FormEvent) => {
+    event.preventDefault();
+    const submittedSecret = newKeySecret.trim();
+    setNewKeySecret("");
+    setNotice(null);
+    setErrorMsg(null);
+    if (!submittedSecret) {
+      setErrorMsg("API key is required.");
+      return;
+    }
+    const parsedRpm = Number.parseInt(newKeyRpmLimit, 10);
+    if (newKeyRpmEnabled && (!Number.isFinite(parsedRpm) || parsedRpm < 1)) {
+      setErrorMsg("Key RPM limit must be at least 1.");
+      return;
+    }
+    let parsedRpd: number | undefined;
+    if (newKeyRpdEnabled) {
+      const val = Number.parseInt(newKeyRpdLimit, 10);
+      if (!Number.isFinite(val) || val < 1) {
+        setErrorMsg("Key RPD limit must be at least 1 when RPD limiting is enabled.");
+        return;
+      }
+      parsedRpd = val;
+    }
+
+    setAddingKey(true);
+    try {
+      const created = await client.addCloudProviderKey(provider.id, {
+        ...(newKeyLabel.trim() ? { label: newKeyLabel.trim() } : {}),
+        api_key: submittedSecret,
+        rpm_limit_enabled: newKeyRpmEnabled,
+        ...(Number.isFinite(parsedRpm) && parsedRpm >= 1 ? { rpm_limit: parsedRpm } : {}),
+        rpd_limit_enabled: newKeyRpdEnabled,
+        ...(parsedRpd !== undefined ? { rpd_limit: parsedRpd } : {}),
+      });
+      setAddKeyOpen(false);
+      setNewKeyLabel("");
+      setNewKeyRpmEnabled(provider.rpm_limit_enabled);
+      setNewKeyRpmLimit(String(provider.rpm_limit));
+      setNewKeyRpdEnabled(provider.rpd_limit_enabled);
+      setNewKeyRpdLimit(provider.rpd_limit !== null ? String(provider.rpd_limit) : "");
+      setNotice(`Added API key "${created.label}" to ${provider.name}.`);
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddingKey(false);
+    }
+  };
+
+  const handleToggleKeyEnabled = async (keyItem: CloudApiKeySummary) => {
+    setBusyKeyId(keyItem.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const updated = await client.updateCloudProviderKey(provider.id, keyItem.id, {
+        enabled: !keyItem.enabled,
+      });
+      setNotice(
+        `API key "${updated.label}" ${updated.enabled ? "enabled" : "disabled"}.`,
+      );
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleOpenEditKey = (keyItem: CloudApiKeySummary) => {
+    setEditKeyLabel(keyItem.label);
+    setEditKeySecret("");
+    setEditKeyRpmEnabled(keyItem.rpm_limit_enabled);
+    setEditKeyRpmLimit(String(keyItem.rpm_limit));
+    setEditKeyRpdEnabled(keyItem.rpd_limit_enabled);
+    setEditKeyRpdLimit(keyItem.rpd_limit !== null ? String(keyItem.rpd_limit) : "");
+    setEditingKeyId(keyItem.id);
+  };
+
+  const handleSaveEditKey = async (event: FormEvent, keyItem: CloudApiKeySummary) => {
+    event.preventDefault();
+    const submittedSecret = editKeySecret.trim();
+    setEditKeySecret("");
+    setNotice(null);
+    setErrorMsg(null);
+
+    const trimmedLabel = editKeyLabel.trim();
+    if (!trimmedLabel) {
+      setErrorMsg("Key label cannot be empty.");
+      return;
+    }
+    const parsedRpm = Number.parseInt(editKeyRpmLimit, 10);
+    if (editKeyRpmEnabled && (!Number.isFinite(parsedRpm) || parsedRpm < 1)) {
+      setErrorMsg("Key RPM limit must be at least 1.");
+      return;
+    }
+    const trimmedRpd = editKeyRpdLimit.trim();
+    let parsedRpd: number | undefined;
+    if (editKeyRpdEnabled || trimmedRpd) {
+      const val = Number.parseInt(trimmedRpd, 10);
+      if (!Number.isFinite(val) || val < 1) {
+        setErrorMsg("Key RPD limit must be at least 1 when enabled.");
+        return;
+      }
+      parsedRpd = val;
+    }
+
+    setBusyKeyId(keyItem.id);
+    try {
+      const updated = await client.updateCloudProviderKey(provider.id, keyItem.id, {
+        label: trimmedLabel,
+        ...(submittedSecret ? { api_key: submittedSecret } : {}),
+        rpm_limit_enabled: editKeyRpmEnabled,
+        rpm_limit: Number.isFinite(parsedRpm) && parsedRpm >= 1 ? parsedRpm : keyItem.rpm_limit,
+        rpd_limit_enabled: editKeyRpdEnabled,
+        ...(parsedRpd !== undefined
+          ? { rpd_limit: parsedRpd }
+          : { clear_rpd_limit: !editKeyRpdEnabled }),
+      });
+      setEditingKeyId(null);
+      setNotice(`Updated API key "${updated.label}".`);
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleResetKey = async (keyItem: CloudApiKeySummary) => {
+    setBusyKeyId(keyItem.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await client.resetCloudProviderKey(provider.id, keyItem.id);
+      setNotice(`Reset key "${keyItem.label}" health to Healthy.`);
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
+  const handleDeleteKey = async (keyItem: CloudApiKeySummary) => {
+    setBusyKeyId(keyItem.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await client.deleteCloudProviderKey(provider.id, keyItem.id);
+      setConfirmDeleteKeyId(null);
+      setNotice(`Deleted API key "${keyItem.label}".`);
+      await onChanged();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKeyId(null);
+    }
+  };
+
   const handleAddModel = async (event: FormEvent) => {
     event.preventDefault();
     const cleanModelId = newModelId.trim();
@@ -445,6 +664,16 @@ export function CloudProviderCard({
             />
             <span>Enabled</span>
           </label>
+
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            aria-label={`Sync Models ${provider.name}`}
+            disabled={busyProvider || syncingProvider}
+            onClick={() => void handleSyncProviderModels()}
+          >
+            {syncingProvider ? "Syncing..." : "Sync Models"}
+          </button>
 
           <button
             type="button"
@@ -642,10 +871,458 @@ export function CloudProviderCard({
         </label>
       </form>
 
+      <div className="cloud-keys-section">
+        <div className="panel-header-row">
+          <div className="connector-title-line">
+            <strong className="cloud-models-heading">
+              API Keys Pool ({(provider.api_keys ?? []).length}{" "}
+              {(provider.api_keys ?? []).length === 1 ? "key" : "keys"})
+            </strong>
+          </div>
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            disabled={busyProvider || addingKey}
+            onClick={() => {
+              setNewKeySecret("");
+              setAddKeyOpen((prev) => !prev);
+            }}
+          >
+            {addKeyOpen ? "Close Add Key" : "+ Add API Key"}
+          </button>
+        </div>
+
+        {addKeyOpen && (
+          <form
+            className="custom-mcp-form"
+            aria-label={`Add API Key Form ${provider.id}`}
+            onSubmit={(e) => void handleAddKey(e)}
+          >
+            <div className="form-grid-2">
+              <div className="form-field">
+                <label className="field-label" htmlFor={`cloud-add-key-label-${provider.id}`}>
+                  Key Label (optional)
+                </label>
+                <input
+                  id={`cloud-add-key-label-${provider.id}`}
+                  name={`cloud_add_key_label_${provider.id}`}
+                  type="text"
+                  className="text-input"
+                  placeholder="Secondary Key"
+                  value={newKeyLabel}
+                  onChange={(e) => setNewKeyLabel(e.target.value)}
+                  disabled={addingKey}
+                />
+              </div>
+
+              <div className="form-field">
+                <label className="field-label" htmlFor={`cloud-add-key-secret-${provider.id}`}>
+                  Pool API Key (Write-Only)
+                </label>
+                <input
+                  id={`cloud-add-key-secret-${provider.id}`}
+                  name={`cloud_add_key_secret_${provider.id}`}
+                  type="password"
+                  autoComplete="off"
+                  className="text-input"
+                  placeholder="Paste API key"
+                  value={newKeySecret}
+                  onChange={(e) => setNewKeySecret(e.target.value)}
+                  disabled={addingKey}
+                />
+              </div>
+            </div>
+
+            <div className="cloud-provider-settings-bar">
+              <div className="cloud-limit-group">
+                <label
+                  className="cloud-inline-toggle"
+                  htmlFor={`cloud-add-key-rpm-enabled-${provider.id}`}
+                >
+                  <input
+                    id={`cloud-add-key-rpm-enabled-${provider.id}`}
+                    name={`cloud_add_key_rpm_enabled_${provider.id}`}
+                    type="checkbox"
+                    checked={newKeyRpmEnabled}
+                    onChange={(e) => setNewKeyRpmEnabled(e.target.checked)}
+                    disabled={addingKey}
+                  />
+                  <span>RPM Limit</span>
+                </label>
+                <label className="sr-only" htmlFor={`cloud-add-key-rpm-limit-${provider.id}`}>
+                  New Key RPM Limit for {provider.name}
+                </label>
+                <input
+                  id={`cloud-add-key-rpm-limit-${provider.id}`}
+                  name={`cloud_add_key_rpm_limit_${provider.id}`}
+                  type="number"
+                  min={1}
+                  max={100000}
+                  className="text-input cloud-num-input"
+                  value={newKeyRpmLimit}
+                  onChange={(e) => setNewKeyRpmLimit(e.target.value)}
+                  disabled={addingKey}
+                />
+              </div>
+
+              <div className="cloud-limit-group">
+                <label
+                  className="cloud-inline-toggle"
+                  htmlFor={`cloud-add-key-rpd-enabled-${provider.id}`}
+                >
+                  <input
+                    id={`cloud-add-key-rpd-enabled-${provider.id}`}
+                    name={`cloud_add_key_rpd_enabled_${provider.id}`}
+                    type="checkbox"
+                    checked={newKeyRpdEnabled}
+                    onChange={(e) => setNewKeyRpdEnabled(e.target.checked)}
+                    disabled={addingKey}
+                  />
+                  <span>RPD Limit</span>
+                </label>
+                <label className="sr-only" htmlFor={`cloud-add-key-rpd-limit-${provider.id}`}>
+                  New Key RPD Limit for {provider.name}
+                </label>
+                <input
+                  id={`cloud-add-key-rpd-limit-${provider.id}`}
+                  name={`cloud_add_key_rpd_limit_${provider.id}`}
+                  type="number"
+                  min={1}
+                  max={10000000}
+                  placeholder="Optional daily cap"
+                  className="text-input cloud-num-input"
+                  value={newKeyRpdLimit}
+                  onChange={(e) => setNewKeyRpdLimit(e.target.value)}
+                  disabled={addingKey}
+                />
+              </div>
+            </div>
+
+            <div className="form-actions">
+              <button type="submit" className="btn-primary btn-xs" disabled={addingKey}>
+                {addingKey ? "Adding Key..." : "Save Pool Key"}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={addingKey}
+                onClick={() => {
+                  setNewKeySecret("");
+                  setAddKeyOpen(false);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        {(provider.api_keys ?? []).length === 0 ? (
+          <p className="muted-note">
+            Using primary key ({provider.api_key_masked || "Key Set"}). Add extra keys to load-balance
+            RPM/RPD limits across accounts.
+          </p>
+        ) : (
+          <div className="cloud-keys-list">
+            {(provider.api_keys ?? []).map((keyItem) => {
+              const keyHealth = getHealthBadge(keyItem);
+              const isKeyBusy = busyKeyId === keyItem.id;
+              const isEditingKey = editingKeyId === keyItem.id;
+              const isConfirmingKeyDelete = confirmDeleteKeyId === keyItem.id;
+              const keyUnhealthy = keyItem.health_status !== "healthy";
+              const keyRpmCap =
+                keyItem.rpm_limit_effective !== null
+                  ? keyItem.rpm_limit_effective
+                  : keyItem.rpm_limit_enabled
+                    ? keyItem.rpm_limit
+                    : "∞";
+
+              return (
+                <div key={keyItem.id} className="cloud-key-row">
+                  <div className="cloud-model-top">
+                    <div className="connector-title-line">
+                      <strong>{keyItem.label}</strong>
+                      <span className="pill pill-neutral" title="Write-only masked preview">
+                        {keyItem.api_key_masked || "Key Set"}
+                      </span>
+                      <span className="pill pill-neutral" title="Key requests in current 60s window">
+                        {keyItem.rpm_current} / {keyRpmCap} RPM
+                      </span>
+                      {keyItem.rpd_limit_enabled && keyItem.rpd_limit !== null && (
+                        <span className="pill pill-neutral">RPD: {keyItem.rpd_limit}</span>
+                      )}
+                      {keyItem.daily_quota_remaining !== null &&
+                        keyItem.daily_quota_remaining !== undefined && (
+                          <span className="pill pill-mcp">
+                            Quota Left: {keyItem.daily_quota_remaining.toLocaleString()}
+                          </span>
+                        )}
+                      <span className={keyHealth.className}>{keyHealth.label}</span>
+                    </div>
+
+                    <div className="connector-actions-row">
+                      <label
+                        className="cloud-inline-toggle"
+                        htmlFor={`cloud-key-enabled-${provider.id}-${keyItem.id}`}
+                      >
+                        <input
+                          id={`cloud-key-enabled-${provider.id}-${keyItem.id}`}
+                          name={`cloud_key_enabled_${provider.id}_${keyItem.id}`}
+                          type="checkbox"
+                          checked={keyItem.enabled}
+                          disabled={isKeyBusy}
+                          onChange={() => void handleToggleKeyEnabled(keyItem)}
+                        />
+                        <span>Enabled</span>
+                      </label>
+
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        aria-label={`Edit key ${keyItem.id} for ${provider.id}`}
+                        disabled={isKeyBusy}
+                        onClick={() =>
+                          isEditingKey ? setEditingKeyId(null) : handleOpenEditKey(keyItem)
+                        }
+                      >
+                        {isEditingKey ? "Close Edit" : "Edit / Rotate Key"}
+                      </button>
+
+                      {keyUnhealthy && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          aria-label={`Reset key ${keyItem.id} for ${provider.id}`}
+                          disabled={isKeyBusy}
+                          onClick={() => void handleResetKey(keyItem)}
+                        >
+                          Reset
+                        </button>
+                      )}
+
+                      {isConfirmingKeyDelete ? (
+                        <span className="session-confirm-row">
+                          <button
+                            type="button"
+                            className="btn-deny btn-xs"
+                            aria-label={`Confirm delete key ${keyItem.id} for ${provider.id}`}
+                            disabled={isKeyBusy}
+                            onClick={() => void handleDeleteKey(keyItem)}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-xs"
+                            aria-label={`Cancel delete key ${keyItem.id} for ${provider.id}`}
+                            disabled={isKeyBusy}
+                            onClick={() => setConfirmDeleteKeyId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-deny btn-xs"
+                          aria-label={`Delete key ${keyItem.id} for ${provider.id}`}
+                          disabled={isKeyBusy}
+                          onClick={() => setConfirmDeleteKeyId(keyItem.id)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(keyUnhealthy || keyItem.last_error) && (
+                    <div
+                      className={`status-banner ${
+                        keyItem.health_status === "unusable" ? "status-err" : "status-warn"
+                      }`}
+                      role="status"
+                    >
+                      {keyItem.last_status_code ? <strong>HTTP {keyItem.last_status_code}: </strong> : null}
+                      {keyItem.last_error || `Key marked ${keyItem.health_status}.`}
+                    </div>
+                  )}
+
+                  {isEditingKey && (
+                    <form
+                      className="custom-mcp-form"
+                      aria-label={`Edit API Key Form ${provider.id} ${keyItem.id}`}
+                      onSubmit={(e) => void handleSaveEditKey(e, keyItem)}
+                    >
+                      <div className="form-grid-2">
+                        <div className="form-field">
+                          <label
+                            className="field-label"
+                            htmlFor={`cloud-edit-key-label-${provider.id}-${keyItem.id}`}
+                          >
+                            Key Label
+                          </label>
+                          <input
+                            id={`cloud-edit-key-label-${provider.id}-${keyItem.id}`}
+                            name={`cloud_edit_key_label_${provider.id}_${keyItem.id}`}
+                            type="text"
+                            className="text-input"
+                            value={editKeyLabel}
+                            onChange={(e) => setEditKeyLabel(e.target.value)}
+                            disabled={isKeyBusy}
+                            required
+                          />
+                        </div>
+
+                        <div className="form-field">
+                          <label
+                            className="field-label"
+                            htmlFor={`cloud-edit-key-secret-${provider.id}-${keyItem.id}`}
+                          >
+                            Replace Secret Key (optional, Write-Only)
+                          </label>
+                          <input
+                            id={`cloud-edit-key-secret-${provider.id}-${keyItem.id}`}
+                            name={`cloud_edit_key_secret_${provider.id}_${keyItem.id}`}
+                            type="password"
+                            autoComplete="off"
+                            className="text-input"
+                            placeholder="Leave blank to keep existing key"
+                            value={editKeySecret}
+                            onChange={(e) => setEditKeySecret(e.target.value)}
+                            disabled={isKeyBusy}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="cloud-provider-settings-bar">
+                        <div className="cloud-limit-group">
+                          <label
+                            className="cloud-inline-toggle"
+                            htmlFor={`cloud-edit-key-rpm-enabled-${provider.id}-${keyItem.id}`}
+                          >
+                            <input
+                              id={`cloud-edit-key-rpm-enabled-${provider.id}-${keyItem.id}`}
+                              name={`cloud_edit_key_rpm_enabled_${provider.id}_${keyItem.id}`}
+                              type="checkbox"
+                              checked={editKeyRpmEnabled}
+                              onChange={(e) => setEditKeyRpmEnabled(e.target.checked)}
+                              disabled={isKeyBusy}
+                            />
+                            <span>RPM Limit</span>
+                          </label>
+                          <label
+                            className="sr-only"
+                            htmlFor={`cloud-edit-key-rpm-limit-${provider.id}-${keyItem.id}`}
+                          >
+                            Edit Key RPM Limit for {keyItem.label}
+                          </label>
+                          <input
+                            id={`cloud-edit-key-rpm-limit-${provider.id}-${keyItem.id}`}
+                            name={`cloud_edit_key_rpm_limit_${provider.id}_${keyItem.id}`}
+                            type="number"
+                            min={1}
+                            max={100000}
+                            className="text-input cloud-num-input"
+                            value={editKeyRpmLimit}
+                            onChange={(e) => setEditKeyRpmLimit(e.target.value)}
+                            disabled={isKeyBusy}
+                          />
+                        </div>
+
+                        <div className="cloud-limit-group">
+                          <label
+                            className="cloud-inline-toggle"
+                            htmlFor={`cloud-edit-key-rpd-enabled-${provider.id}-${keyItem.id}`}
+                          >
+                            <input
+                              id={`cloud-edit-key-rpd-enabled-${provider.id}-${keyItem.id}`}
+                              name={`cloud_edit_key_rpd_enabled_${provider.id}_${keyItem.id}`}
+                              type="checkbox"
+                              checked={editKeyRpdEnabled}
+                              onChange={(e) => setEditKeyRpdEnabled(e.target.checked)}
+                              disabled={isKeyBusy}
+                            />
+                            <span>RPD Limit</span>
+                          </label>
+                          <label
+                            className="sr-only"
+                            htmlFor={`cloud-edit-key-rpd-limit-${provider.id}-${keyItem.id}`}
+                          >
+                            Edit Key RPD Limit for {keyItem.label}
+                          </label>
+                          <input
+                            id={`cloud-edit-key-rpd-limit-${provider.id}-${keyItem.id}`}
+                            name={`cloud_edit_key_rpd_limit_${provider.id}_${keyItem.id}`}
+                            type="number"
+                            min={1}
+                            max={10000000}
+                            placeholder="Daily max"
+                            className="text-input cloud-num-input"
+                            value={editKeyRpdLimit}
+                            onChange={(e) => setEditKeyRpdLimit(e.target.value)}
+                            disabled={isKeyBusy}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-actions">
+                        <button type="submit" className="btn-primary btn-xs" disabled={isKeyBusy}>
+                          Save Key Changes
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={isKeyBusy}
+                          onClick={() => {
+                            setEditKeySecret("");
+                            setEditingKeyId(null);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <div className="cloud-models-section">
         <div className="panel-header-row">
           <div className="connector-title-line">
             <strong className="cloud-models-heading">Models ({models.length})</strong>
+            <div className="cloud-capability-tabs" role="tablist" aria-label={`Model capability filter for ${provider.name}`}>
+              {(() => {
+                const textCount = models.filter(
+                  (m) => !m.deprecated && getModelCapability(m) === "text",
+                ).length;
+                const visionCount = models.filter(
+                  (m) => !m.deprecated && getModelCapability(m) === "text+vision",
+                ).length;
+                const deprecatedCount = models.filter((m) => Boolean(m.deprecated)).length;
+                const tabs: Array<{ id: ModelCapabilityTab; label: string }> = [
+                  { id: "all", label: `All (${models.length})` },
+                  { id: "text", label: `Text (${textCount})` },
+                  { id: "text+vision", label: `Text + Vision (${visionCount})` },
+                  { id: "deprecated", label: `Deprecated (${deprecatedCount})` },
+                ];
+                return tabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={capabilityTab === tab.id}
+                    className={`cloud-cap-tab ${capabilityTab === tab.id ? "is-active" : ""}`}
+                    onClick={() => setCapabilityTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ));
+              })()}
+            </div>
           </div>
           <button
             type="button"
@@ -871,20 +1548,47 @@ export function CloudProviderCard({
 
         {models.length === 0 ? (
           <p className="muted-note">
-            No models registered for this provider yet. Click <strong>+ Add Model</strong> to add
-            an upstream model ID.
+            No models registered for this provider yet. Click <strong>Sync Models</strong> or{" "}
+            <strong>+ Add Model</strong> to add an upstream model ID.
           </p>
         ) : (
           <div className="cloud-models-list">
-            {models.map((model) => {
+            {(() => {
+              const filteredModels = models.filter((model) => {
+                if (capabilityTab === "deprecated") {
+                  return Boolean(model.deprecated);
+                }
+                if (capabilityTab === "text") {
+                  return !model.deprecated && getModelCapability(model) === "text";
+                }
+                if (capabilityTab === "text+vision") {
+                  return !model.deprecated && getModelCapability(model) === "text+vision";
+                }
+                return true;
+              });
+
+              if (filteredModels.length === 0) {
+                return (
+                  <p className="muted-note">
+                    No models match this capability filter.
+                  </p>
+                );
+              }
+
+              return filteredModels.map((model) => {
               const health = getHealthBadge(model);
               const isModelBusy = busyModelId === model.id;
               const isEditingId = editingModelId === model.id;
               const isConfirmingDelete = confirmDeleteModelId === model.id;
               const isUnhealthy = model.health_status !== "healthy";
+              const cap = getModelCapability(model);
+              const qualityScore = model.quality_score ?? 50;
 
               return (
-                <div key={model.id} className="cloud-model-row">
+                <div
+                  key={model.id}
+                  className={`cloud-model-row ${model.deprecated ? "is-deprecated" : ""}`}
+                >
                   <div className="cloud-model-top">
                     <div className="connector-title-line">
                       <strong>{model.display_name}</strong>
@@ -894,6 +1598,29 @@ export function CloudProviderCard({
                       >
                         {model.pool === "paid" ? "Paid" : "Free"}
                       </span>
+                      <span className="pill pill-neutral">
+                        {cap === "text+vision" ? "Vision" : "Text"}
+                      </span>
+                      <span className="pill pill-neutral" title="Quality heuristic score">
+                        Q{qualityScore}
+                      </span>
+                      {model.is_meta_router && (
+                        <span className="pill pill-mcp">Meta-Router</span>
+                      )}
+                      {model.provider_may_log && (
+                        <span
+                          className="pill pill-amber"
+                          title="Free tier provider may log prompts or completions"
+                        >
+                          Free · Provider May Log
+                        </span>
+                      )}
+                      <span className="pill pill-neutral">
+                        {model.source === "discovered" ? "Auto-discovered" : "Manual"}
+                      </span>
+                      {model.deprecated && (
+                        <span className="pill pill-err">Deprecated</span>
+                      )}
                       <span className="pill pill-neutral">P{model.priority}</span>
                       <span className={health.className}>{health.label}</span>
                       {model.pool === "paid" && (
@@ -1098,7 +1825,8 @@ export function CloudProviderCard({
                   )}
                 </div>
               );
-            })}
+              });
+            })()}
           </div>
         )}
       </div>

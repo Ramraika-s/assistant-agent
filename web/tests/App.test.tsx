@@ -134,6 +134,19 @@ const SAMPLE_MODELS: ModelProfileSummary[] = [
   },
 ];
 
+async function selectConsoleModel(
+  user: ReturnType<typeof userEvent.setup>,
+  modelName: string,
+) {
+  await user.click(screen.getByRole("button", { name: "Active model selector" }));
+  const listbox = await screen.findByRole("listbox", { name: "Available models" });
+  const option = listbox.querySelector(`[data-model-name="${modelName}"]`) as HTMLElement | null;
+  if (!option) {
+    throw new Error(`Model option ${modelName} not found in ModelPicker`);
+  }
+  await user.click(option);
+}
+
 describe("Operator Console App", () => {
   beforeEach(() => {
     vi.stubGlobal("WebSocket", undefined);
@@ -742,7 +755,7 @@ describe("Operator Console App", () => {
     expect(chatBodies[0].reasoning_effort).toBe("high");
 
     // Switch to Qwen 3.5 (4B): auto-reconciles to "off", shows Off/On, unlocks Image Attachment Bar
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "fast");
+    await selectConsoleModel(user, "fast");
     const fastThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(Array.from(fastThinkingSelect.options).map((o) => o.text)).toEqual([
       "Thinking: Off",
@@ -754,7 +767,7 @@ describe("Operator Console App", () => {
     expect(fastThinkingSelect.value).toBe("on");
 
     // Switch to Qwen 3.5 (9B): keeps Off/On selector, Image Attachment Bar stays unlocked
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "vision");
+    await selectConsoleModel(user, "vision");
     const visionThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(Array.from(visionThinkingSelect.options).map((o) => o.text)).toEqual([
       "Thinking: Off",
@@ -788,7 +801,7 @@ describe("Operator Console App", () => {
     expect(chatBodies[1].attachments).toEqual(["runtime/screenshots/shot.png"]);
 
     // Switching back to GPT-OSS (20B) auto-reconciles from "off" to "medium"
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "primary");
+    await selectConsoleModel(user, "primary");
     expect((screen.getByLabelText("Thinking level") as HTMLSelectElement).value).toBe("medium");
   });
 
@@ -1349,15 +1362,19 @@ describe("Operator Console App", () => {
       await screen.findByText("Added model cloud:nvidia_nim:llama-3.3-70b (meta/llama-3.3-70b-instruct)."),
     ).toBeInTheDocument();
 
-    // Return to Console -> grouped selector already includes the new Cloud Free model
+    // Return to Console -> grouped searchable picker already includes the new Cloud Free model
     await user.click(screen.getByRole("button", { name: "Console" }));
-    const select = await screen.findByLabelText("Active model profile");
-    expect(select.querySelector('optgroup[label="Local Models"]')).toBeInTheDocument();
-    const freeGroup = select.querySelector('optgroup[label="Cloud Models — Free"]');
+    await user.click(await screen.findByRole("button", { name: "Active model selector" }));
+    const listbox = await screen.findByRole("listbox", { name: "Available models" });
+    expect(listbox.querySelector('[role="group"][aria-label="Local Models"]')).toBeInTheDocument();
+    const freeGroup = listbox.querySelector('[role="group"][aria-label="Cloud Models — Free"]');
     expect(freeGroup).toBeInTheDocument();
-    expect(freeGroup?.textContent).toContain("Llama 3.3 70B · nvidia_nim");
+    expect(freeGroup?.textContent).toContain("Llama 3.3 70B");
 
-    await user.selectOptions(select, "cloud:nvidia_nim:llama-3.3-70b");
+    const cloudOption = listbox.querySelector(
+      '[data-model-name="cloud:nvidia_nim:llama-3.3-70b"]',
+    ) as HTMLElement;
+    await user.click(cloudOption);
     expect(screen.getByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
   });
 });

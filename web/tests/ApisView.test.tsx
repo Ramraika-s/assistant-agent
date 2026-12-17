@@ -5,10 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import { ApisView } from "../src/components/ApisView";
 import { DaemonApiClient } from "../src/lib/api";
 import type {
+  CloudApiKeySummary,
   CloudBudgetResponse,
   CloudModelResponse,
   CloudProviderPresetResponse,
   CloudProviderResponse,
+  CloudSyncSettings,
   CloudUsageEntryResponse,
 } from "../src/types";
 
@@ -499,5 +501,429 @@ describe("ApisView — Cloud APIs & Model Control Plane", () => {
     await waitFor(() => {
       expect(screen.queryByRole("article", { name: "Cloud Provider Anthropic" })).not.toBeInTheDocument();
     });
+  });
+
+  it("manages multi-key pool, OpenRouter quota, auto-sync, provider/all sync, capability tabs, trust badges, usage key column, and deprecated prune", async () => {
+    const user = userEvent.setup();
+
+    let syncSettings: CloudSyncSettings = {
+      auto_sync_interval_hours: 6,
+      last_sync_at: "2026-12-17T08:00:00Z",
+    };
+
+    let openRouterKeys: CloudApiKeySummary[] = [
+      {
+        id: "key-1",
+        label: "Primary OR",
+        api_key_set: true,
+        api_key_masked: "sk-or-...1111",
+        enabled: true,
+        rpm_limit_enabled: true,
+        rpm_limit: 20,
+        rpd_limit_enabled: true,
+        rpd_limit: 50,
+        daily_quota_remaining: 42,
+        quota_checked_at: "2026-12-17T08:00:00Z",
+        health_status: "rate_limited",
+        last_error: "HTTP 429 rate limited",
+        last_status_code: 429,
+        last_error_at: "2026-12-17T08:30:00Z",
+        retry_after_seconds: 15,
+        consecutive_failures: 1,
+        rpm_current: 20,
+        rpm_limit_effective: 20,
+      },
+    ];
+
+    let providers: CloudProviderResponse[] = [
+      {
+        id: "openrouter",
+        name: "OpenRouter",
+        preset: "openrouter",
+        adapter: "openai_compatible",
+        base_url: "https://openrouter.ai/api/v1",
+        api_key_set: true,
+        api_key_masked: "sk-or-...1111",
+        api_keys: openRouterKeys,
+        enabled: true,
+        rpm_limit_enabled: true,
+        rpm_limit: 20,
+        rpd_limit_enabled: true,
+        rpd_limit: 50,
+        redact_pii: true,
+        anthropic_version: "2023-06-01",
+        extra_headers: {},
+        rpm_current: 20,
+        rpm_limit_effective: 20,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+    ];
+
+    let models: CloudModelResponse[] = [
+      {
+        id: "cloud:openrouter:llama-free",
+        provider_id: "openrouter",
+        display_name: "Llama 3.3 70B Free",
+        model_id: "meta-llama/llama-3.3-70b-instruct:free",
+        pool: "free",
+        priority: 10,
+        enabled: true,
+        context_window: 131072,
+        max_output_tokens: 4096,
+        input_cost_per_1m_usd: 0,
+        output_cost_per_1m_usd: 0,
+        supports_tools: true,
+        supports_vision: false,
+        allow_in_chat: true,
+        allow_in_consult: true,
+        capability: "text",
+        quality_score: 88,
+        is_meta_router: false,
+        provider_may_log: true,
+        deprecated: false,
+        source: "discovered",
+        health_status: "healthy",
+        last_error: null,
+        last_status_code: null,
+        last_error_at: null,
+        retry_after_seconds: null,
+        consecutive_failures: 0,
+        rpm_current: 2,
+        rpm_limit: 20,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+      {
+        id: "cloud:openrouter:qwen-vl-free",
+        provider_id: "openrouter",
+        display_name: "Qwen 2.5 VL Free",
+        model_id: "qwen/qwen2.5-vl-32b-instruct:free",
+        pool: "free",
+        priority: 20,
+        enabled: true,
+        context_window: 32768,
+        max_output_tokens: 4096,
+        input_cost_per_1m_usd: 0,
+        output_cost_per_1m_usd: 0,
+        supports_tools: true,
+        supports_vision: true,
+        allow_in_chat: true,
+        allow_in_consult: true,
+        capability: "text+vision",
+        quality_score: 82,
+        is_meta_router: false,
+        provider_may_log: true,
+        deprecated: false,
+        source: "discovered",
+        health_status: "healthy",
+        last_error: null,
+        last_status_code: null,
+        last_error_at: null,
+        retry_after_seconds: null,
+        consecutive_failures: 0,
+        rpm_current: 0,
+        rpm_limit: 20,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T00:00:00Z",
+      },
+      {
+        id: "cloud:openrouter:legacy-free",
+        provider_id: "openrouter",
+        display_name: "Legacy Free Model",
+        model_id: "legacy/free-model:free",
+        pool: "free",
+        priority: 90,
+        enabled: false,
+        context_window: 8192,
+        max_output_tokens: 2048,
+        input_cost_per_1m_usd: 0,
+        output_cost_per_1m_usd: 0,
+        supports_tools: false,
+        supports_vision: false,
+        allow_in_chat: true,
+        allow_in_consult: false,
+        capability: "text",
+        quality_score: 40,
+        is_meta_router: true,
+        provider_may_log: false,
+        deprecated: true,
+        deprecated_at: "2026-12-17T08:00:00Z",
+        source: "discovered",
+        health_status: "healthy",
+        last_error: null,
+        last_status_code: null,
+        last_error_at: null,
+        retry_after_seconds: null,
+        consecutive_failures: 0,
+        rpm_current: 0,
+        rpm_limit: 20,
+        created_at: "2026-12-17T00:00:00Z",
+        updated_at: "2026-12-17T08:00:00Z",
+      },
+    ];
+
+    const usageEntries: CloudUsageEntryResponse[] = [
+      {
+        id: "u-keyed",
+        created_at: "2026-12-17T09:10:00Z",
+        caller: "chat",
+        session_id: "s-1",
+        provider_id: "openrouter",
+        model_slug: "cloud:openrouter:llama-free",
+        upstream_model_id: "meta-llama/llama-3.3-70b-instruct:free",
+        pool: "free",
+        prompt_tokens: 300,
+        completion_tokens: 120,
+        estimated_cost_usd: 0,
+        status: "ok",
+        latency_ms: 410,
+        pii_redacted: true,
+        error_summary: null,
+        key_id: "key-1",
+        key_label: "Primary OR",
+      },
+    ];
+
+    const refreshProviders = () => {
+      providers = providers.map((p) =>
+        p.id === "openrouter" ? { ...p, api_keys: openRouterKeys } : p,
+      );
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: SAMPLE_PRESETS });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        refreshProviders();
+        return jsonResponse({
+          providers,
+          models,
+          budgets: {
+            daily_usd_cap: 2.0,
+            daily_token_cap: 200000,
+            auto_spillover_to_paid: false,
+          },
+          sync_settings: syncSettings,
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 300,
+              completion_tokens: 120,
+              total_tokens: 420,
+              total_cost_usd: 0,
+              request_count: 1,
+              success_count: 1,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-17",
+            free: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 300,
+              completion_tokens: 120,
+              total_tokens: 420,
+              total_cost_usd: 0,
+              request_count: 1,
+              success_count: 1,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-17",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: usageEntries,
+        });
+      }
+      if (url.endsWith("/cloud/sync-settings") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as { auto_sync_interval_hours: number };
+        syncSettings = { ...syncSettings, auto_sync_interval_hours: body.auto_sync_interval_hours };
+        return jsonResponse(syncSettings);
+      }
+      if (url.endsWith("/cloud/sync") && method === "POST") {
+        syncSettings = { ...syncSettings, last_sync_at: "2026-12-17T10:00:00Z" };
+        return jsonResponse({
+          results: [
+            {
+              provider_id: "openrouter",
+              added: 1,
+              updated: 2,
+              deprecated: 0,
+              quota_checked: true,
+              error: null,
+            },
+          ],
+          total_added: 1,
+          total_updated: 2,
+          total_deprecated: 0,
+          last_sync_at: "2026-12-17T10:00:00Z",
+        });
+      }
+      if (url.endsWith("/cloud/providers/openrouter/sync") && method === "POST") {
+        return jsonResponse({
+          provider_id: "openrouter",
+          added: 0,
+          updated: 1,
+          deprecated: 0,
+          quota_checked: true,
+          error: null,
+        });
+      }
+      if (url.endsWith("/cloud/models/prune-deprecated") && method === "POST") {
+        models = models.filter((m) => !m.deprecated);
+        return jsonResponse({
+          pruned_count: 1,
+          pruned_slugs: ["cloud:openrouter:legacy-free"],
+        });
+      }
+      if (url.endsWith("/cloud/providers/openrouter/keys") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { label?: string; api_key: string; rpm_limit?: number };
+        const added: CloudApiKeySummary = {
+          id: "key-2",
+          label: body.label || "Secondary OR",
+          api_key_set: true,
+          api_key_masked: "sk-or-...2222",
+          enabled: true,
+          rpm_limit_enabled: true,
+          rpm_limit: body.rpm_limit ?? 20,
+          rpd_limit_enabled: false,
+          rpd_limit: null,
+          daily_quota_remaining: 50,
+          quota_checked_at: null,
+          health_status: "healthy",
+          last_error: null,
+          last_status_code: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+          consecutive_failures: 0,
+          rpm_current: 0,
+          rpm_limit_effective: body.rpm_limit ?? 20,
+        };
+        openRouterKeys = [...openRouterKeys, added];
+        return jsonResponse(added, 201);
+      }
+      if (url.endsWith("/cloud/providers/openrouter/keys/key-1/reset") && method === "POST") {
+        openRouterKeys = openRouterKeys.map((k) =>
+          k.id === "key-1"
+            ? { ...k, health_status: "healthy", last_error: null, last_status_code: null }
+            : k,
+        );
+        return jsonResponse({ ok: true, key: openRouterKeys.find((k) => k.id === "key-1") });
+      }
+      if (url.endsWith("/cloud/providers/openrouter/keys/key-2") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body)) as Partial<CloudApiKeySummary>;
+        openRouterKeys = openRouterKeys.map((k) =>
+          k.id === "key-2" ? { ...k, ...body } : k,
+        );
+        return jsonResponse(openRouterKeys.find((k) => k.id === "key-2"));
+      }
+      if (url.endsWith("/cloud/providers/openrouter/keys/key-2") && method === "DELETE") {
+        openRouterKeys = openRouterKeys.filter((k) => k.id !== "key-2");
+        return jsonResponse({ deleted: true, provider_id: "openrouter", key_id: "key-2" });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "or-tok");
+    const { container } = render(<ApisView client={client} />);
+
+    // Initial render: multi-key pool, quota remaining, capability badges, usage Key column
+    expect(await screen.findByText("API Keys Pool (1 key)")).toBeInTheDocument();
+    expect(screen.getByText("Quota Left: 42")).toBeInTheDocument();
+    expect(screen.getByText("Q88")).toBeInTheDocument();
+    expect(screen.getAllByText("Free · Provider May Log").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Meta-Router")).toBeInTheDocument();
+    const table = within(screen.getByRole("table"));
+    expect(table.getByText("Primary OR")).toBeInTheDocument();
+
+    // Auto-Sync interval update
+    await user.selectOptions(screen.getByLabelText("Auto-Sync Interval"), "12");
+    expect(
+      await screen.findByText("Auto-sync interval updated to every 12 hour(s)."),
+    ).toBeInTheDocument();
+
+    // Sync All Now & Provider Sync Models
+    await user.click(screen.getByRole("button", { name: "Sync All Now" }));
+    expect(
+      await screen.findByText("Sync complete: +1 added, 2 updated, 0 deprecated."),
+    ).toBeInTheDocument();
+
+    const orCard = within(screen.getByRole("article", { name: "Cloud Provider OpenRouter" }));
+    await user.click(orCard.getByRole("button", { name: "Sync Models OpenRouter" }));
+    expect(
+      await orCard.findByText("Synced OpenRouter: +0 added, 1 updated, 0 deprecated."),
+    ).toBeInTheDocument();
+
+    // Capability tabs filter
+    await user.click(orCard.getByRole("tab", { name: "Text + Vision (1)" }));
+    expect(orCard.getByText("Qwen 2.5 VL Free")).toBeInTheDocument();
+    expect(orCard.queryByText("Llama 3.3 70B Free")).not.toBeInTheDocument();
+    await user.click(orCard.getByRole("tab", { name: "All (3)" }));
+
+    // Add API Key (write-only cleared & zero raw secret in DOM), reset unhealthy key, edit & 2-step delete
+    await user.click(orCard.getByRole("button", { name: "+ Add API Key" }));
+    const rawKey2 = "sk-or-v1-supersecret-pool-key-2";
+    await user.type(orCard.getByLabelText("Key Label (optional)"), "Secondary OR");
+    await user.type(orCard.getByLabelText("Pool API Key (Write-Only)"), rawKey2);
+    await user.click(orCard.getByRole("button", { name: "Save Pool Key" }));
+
+    expect(await orCard.findByText("API Keys Pool (2 keys)")).toBeInTheDocument();
+    expect(container.innerHTML).not.toContain(rawKey2);
+
+    await user.click(orCard.getByRole("button", { name: "Reset key key-1 for openrouter" }));
+    expect(await orCard.findByText('Reset key "Primary OR" health to Healthy.')).toBeInTheDocument();
+
+    await user.click(orCard.getByRole("button", { name: "Edit key key-2 for openrouter" }));
+    assertUniqueFormIdsAndNames(container);
+    const editLabelInput = orCard.getByLabelText("Key Label");
+    await user.clear(editLabelInput);
+    await user.type(editLabelInput, "Secondary OR Renamed");
+    await user.click(orCard.getByRole("button", { name: "Save Key Changes" }));
+    expect(await orCard.findByText("Secondary OR Renamed")).toBeInTheDocument();
+
+    await user.click(orCard.getByRole("button", { name: "Delete key key-2 for openrouter" }));
+    await user.click(orCard.getByRole("button", { name: "Confirm delete key key-2 for openrouter" }));
+    await waitFor(() => {
+      expect(orCard.getByText("API Keys Pool (1 key)")).toBeInTheDocument();
+    });
+
+    // 2-step Prune Deprecated (1)
+    await user.click(screen.getByRole("button", { name: "Prune Deprecated (1)" }));
+    await user.click(screen.getByRole("button", { name: "Confirm prune deprecated models" }));
+    expect(await screen.findByText("Pruned 1 deprecated cloud model(s).")).toBeInTheDocument();
   });
 });

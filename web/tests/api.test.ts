@@ -1364,4 +1364,106 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       auto_spillover_to_paid: true,
     });
   });
+
+  it("supports all 8 Task 11.2B multi-key pool, sync, and prune /cloud/* endpoints with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            deleted: true,
+            provider_id: "openrouter",
+            key_id: "key-2",
+            id: "key-2",
+            label: "Backup Key",
+            api_key_set: true,
+            api_key_masked: "sk-or-...9999",
+            enabled: true,
+            rpm_limit_enabled: true,
+            rpm_limit: 20,
+            rpd_limit_enabled: false,
+            rpd_limit: null,
+            daily_quota_remaining: 48,
+            quota_checked_at: null,
+            health_status: "healthy",
+            last_error: null,
+            last_status_code: null,
+            last_error_at: null,
+            retry_after_seconds: null,
+            consecutive_failures: 0,
+            rpm_current: 0,
+            rpm_limit_effective: 20,
+            added: 2,
+            updated: 1,
+            deprecated: 1,
+            quota_checked: true,
+            error: null,
+            results: [],
+            total_added: 2,
+            total_updated: 1,
+            total_deprecated: 1,
+            last_sync_at: "2026-12-17T10:00:00Z",
+            auto_sync_interval_hours: 12,
+            pruned_count: 1,
+            pruned_slugs: ["cloud:openrouter:old-free"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "key-tok");
+
+    await client.addCloudProviderKey("openrouter", {
+      label: "Backup Key",
+      api_key: "sk-or-secret-2",
+      rpm_limit_enabled: true,
+      rpm_limit: 20,
+    });
+    await client.updateCloudProviderKey("openrouter", "key-2", {
+      label: "Backup Key v2",
+      enabled: false,
+    });
+    await client.resetCloudProviderKey("openrouter", "key-2");
+    await client.deleteCloudProviderKey("openrouter", "key-2");
+    await client.syncCloudProvider("openrouter");
+    await client.syncAllCloudProviders();
+    await client.updateCloudSyncSettings({ auto_sync_interval_hours: 12 });
+    await client.pruneDeprecatedCloudModels();
+
+    expect(calls.every((c) => c.auth === "Bearer key-tok")).toBe(true);
+    expect(
+      calls.map((c) => `${c.method} ${new URL(c.url).pathname}`),
+    ).toEqual([
+      "POST /cloud/providers/openrouter/keys",
+      "PATCH /cloud/providers/openrouter/keys/key-2",
+      "POST /cloud/providers/openrouter/keys/key-2/reset",
+      "DELETE /cloud/providers/openrouter/keys/key-2",
+      "POST /cloud/providers/openrouter/sync",
+      "POST /cloud/sync",
+      "PATCH /cloud/sync-settings",
+      "POST /cloud/models/prune-deprecated",
+    ]);
+    expect(JSON.parse(calls[0]?.body ?? "{}")).toEqual({
+      label: "Backup Key",
+      api_key: "sk-or-secret-2",
+      rpm_limit_enabled: true,
+      rpm_limit: 20,
+    });
+    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({
+      label: "Backup Key v2",
+      enabled: false,
+    });
+    expect(JSON.parse(calls[6]?.body ?? "{}")).toEqual({
+      auto_sync_interval_hours: 12,
+    });
+  });
 });

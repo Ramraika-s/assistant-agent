@@ -12,6 +12,9 @@ export interface HealthResponse {
   mcp_servers: Record<string, number>;
 }
 
+export type CloudModelCapability = "text" | "text+vision";
+export type CloudModelSource = "discovered" | "manual";
+
 export interface ModelProfileSummary {
   name: string;
   model: string;
@@ -42,6 +45,13 @@ export interface ModelProfileSummary {
   provider_id?: string | null;
   pool?: CloudPoolKind | null;
   health_status?: CloudHealthStatus | string | null;
+  capability?: CloudModelCapability | null;
+  quality_score?: number | null;
+  is_meta_router?: boolean;
+  provider_may_log?: boolean;
+  supports_reasoning?: boolean;
+  deprecated?: boolean;
+  source?: CloudModelSource | null;
 }
 
 export interface CreateSessionRequest {
@@ -1284,6 +1294,63 @@ export interface CloudPresetsResponse {
   presets: CloudProviderPresetResponse[];
 }
 
+export interface CloudApiKeySummary {
+  id: string;
+  label: string;
+  api_key_set: boolean;
+  api_key_masked: string;
+  enabled: boolean;
+  rpm_limit_enabled: boolean;
+  rpm_limit: number;
+  rpd_limit_enabled: boolean;
+  rpd_limit: number | null;
+  daily_quota_remaining: number | null;
+  quota_checked_at: string | null;
+  health_status: CloudHealthStatus | string;
+  last_error: string | null;
+  last_status_code: number | null;
+  last_error_at: string | null;
+  retry_after_seconds: number | null;
+  consecutive_failures: number;
+  rpm_current: number;
+  rpm_limit_effective: number | null;
+}
+
+export type CloudApiKeyResponse = CloudApiKeySummary;
+
+export interface CreateCloudApiKeyRequest {
+  id?: string | null;
+  label?: string | null;
+  api_key: string;
+  enabled?: boolean;
+  rpm_limit_enabled?: boolean | null;
+  rpm_limit?: number | null;
+  rpd_limit_enabled?: boolean | null;
+  rpd_limit?: number | null;
+}
+
+export interface UpdateCloudApiKeyRequest {
+  label?: string | null;
+  api_key?: string | null;
+  enabled?: boolean | null;
+  rpm_limit_enabled?: boolean | null;
+  rpm_limit?: number | null;
+  rpd_limit_enabled?: boolean | null;
+  rpd_limit?: number | null;
+  clear_rpd_limit?: boolean;
+}
+
+export interface DeleteCloudApiKeyResponse {
+  deleted: boolean;
+  provider_id: string;
+  key_id: string;
+}
+
+export interface ResetCloudApiKeyResponse {
+  ok: boolean;
+  key: CloudApiKeySummary;
+}
+
 export interface CloudProviderResponse {
   id: string;
   name: string;
@@ -1292,6 +1359,7 @@ export interface CloudProviderResponse {
   base_url: string;
   api_key_set: boolean;
   api_key_masked: string;
+  api_keys?: CloudApiKeySummary[];
   enabled: boolean;
   rpm_limit_enabled: boolean;
   rpm_limit: number;
@@ -1306,13 +1374,16 @@ export interface CloudProviderResponse {
   updated_at: string;
 }
 
+export type CloudProviderSummary = CloudProviderResponse;
+
 export interface CreateCloudProviderRequest {
   preset?: string;
   id?: string | null;
   name?: string | null;
   adapter?: CloudAdapterKind | null;
   base_url?: string | null;
-  api_key: string;
+  api_key?: string | null;
+  api_keys?: CreateCloudApiKeyRequest[] | null;
   enabled?: boolean;
   rpm_limit_enabled?: boolean | null;
   rpm_limit?: number | null;
@@ -1361,6 +1432,18 @@ export interface CloudModelResponse {
   supports_vision: boolean;
   allow_in_chat: boolean;
   allow_in_consult: boolean;
+  capability?: CloudModelCapability;
+  supports_reasoning?: boolean;
+  quality_score?: number;
+  is_meta_router?: boolean;
+  provider_may_log?: boolean;
+  deprecated?: boolean;
+  deprecated_at?: string | null;
+  source?: CloudModelSource;
+  priority_override?: boolean;
+  temperature?: number | null;
+  top_p?: number | null;
+  top_k?: number | null;
   health_status: CloudHealthStatus | string;
   last_error: string | null;
   last_status_code: number | null;
@@ -1372,6 +1455,8 @@ export interface CloudModelResponse {
   created_at: string;
   updated_at: string;
 }
+
+export type CloudModelSummary = CloudModelResponse;
 
 export interface CreateCloudModelRequest {
   provider_id: string;
@@ -1389,6 +1474,9 @@ export interface CreateCloudModelRequest {
   supports_vision?: boolean;
   allow_in_chat?: boolean;
   allow_in_consult?: boolean;
+  capability?: CloudModelCapability | null;
+  supports_reasoning?: boolean;
+  quality_score?: number;
 }
 
 export interface UpdateCloudModelRequest {
@@ -1405,6 +1493,9 @@ export interface UpdateCloudModelRequest {
   supports_vision?: boolean | null;
   allow_in_chat?: boolean | null;
   allow_in_consult?: boolean | null;
+  capability?: CloudModelCapability | null;
+  supports_reasoning?: boolean | null;
+  quality_score?: number | null;
 }
 
 export interface DeleteCloudModelResponse {
@@ -1423,6 +1514,39 @@ export interface TestCloudModelResponse {
 export interface ResetCloudModelResponse {
   ok: boolean;
   model: CloudModelResponse;
+}
+
+export type CloudAutoSyncIntervalHours = 0 | 1 | 6 | 12 | 24;
+
+export interface CloudSyncSettings {
+  auto_sync_interval_hours: number;
+  last_sync_at: string | null;
+}
+
+export interface UpdateCloudSyncSettingsRequest {
+  auto_sync_interval_hours: CloudAutoSyncIntervalHours;
+}
+
+export interface CloudProviderSyncResult {
+  provider_id: string;
+  added: number;
+  updated: number;
+  deprecated: number;
+  quota_checked: boolean;
+  error: string | null;
+}
+
+export interface CloudSyncAllResponse {
+  results: CloudProviderSyncResult[];
+  total_added: number;
+  total_updated: number;
+  total_deprecated: number;
+  last_sync_at: string | null;
+}
+
+export interface CloudPruneDeprecatedResponse {
+  pruned_count: number;
+  pruned_slugs: string[];
 }
 
 export interface CloudBudgetResponse {
@@ -1460,6 +1584,7 @@ export interface CloudOverviewResponse {
   providers: CloudProviderResponse[];
   models: CloudModelResponse[];
   budgets: CloudBudgetResponse;
+  sync_settings?: CloudSyncSettings;
   paid_within_budget: boolean;
   today_usage: CloudTodayUsageResponse;
 }
@@ -1480,7 +1605,11 @@ export interface CloudUsageEntryResponse {
   latency_ms: number | null;
   pii_redacted: boolean;
   error_summary: string | null;
+  key_id?: string | null;
+  key_label?: string | null;
 }
+
+export type CloudUsageEntry = CloudUsageEntryResponse;
 
 export interface CloudDailyBreakdownItem {
   utc_date: string;

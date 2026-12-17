@@ -129,16 +129,49 @@ function ToolActivateChip({ item }: SingleToolCallRowProps) {
   );
 }
 
+const OUTPUT_CHAR_THRESHOLD = 1200;
+const OUTPUT_LINE_THRESHOLD = 25;
+const PREVIEW_MAX_LINES = 20;
+const PREVIEW_MAX_CHARS = 1000;
+
+function truncateToolOutput(lines: string[]): string {
+  let clipped = lines.slice(0, PREVIEW_MAX_LINES).join("\n");
+  if (clipped.length > PREVIEW_MAX_CHARS) {
+    clipped = clipped.slice(0, PREVIEW_MAX_CHARS);
+  }
+  return `${clipped.trimEnd()}\n… (truncated)`;
+}
+
 function SingleToolCallRow({ item }: SingleToolCallRowProps) {
   const [open, setOpen] = useState(false);
   const [reqOpen, setReqOpen] = useState(false);
   const [outOpen, setOutOpen] = useState(false);
+  const [fullOutputExpanded, setFullOutputExpanded] = useState(false);
 
   if (item.tool_name === "tools.activate") {
     return <ToolActivateChip item={item} />;
   }
 
   const isRunning = item.status === "running";
+  const formattedOutput = item.output ? formatPrettyJson(item.output) : "";
+  const outputLines = formattedOutput ? formattedOutput.split("\n") : [];
+  const isLargeOutput =
+    formattedOutput.length > OUTPUT_CHAR_THRESHOLD ||
+    outputLines.length > OUTPUT_LINE_THRESHOLD;
+  const isBrowserTool =
+    item.tool_name.startsWith("browser.") || item.tool_name.startsWith("browser__");
+  const displayedOutput =
+    isLargeOutput && !fullOutputExpanded
+      ? truncateToolOutput(outputLines)
+      : formattedOutput;
+
+  const expandButtonLabel = isBrowserTool
+    ? fullOutputExpanded
+      ? "Collapse Snapshot"
+      : "Expand Full Snapshot"
+    : fullOutputExpanded
+      ? "Collapse Output"
+      : "Expand Full Output";
 
   return (
     <div className="tool-call-item">
@@ -199,9 +232,32 @@ function SingleToolCallRow({ item }: SingleToolCallRowProps) {
               <span>Tool Output</span>
             </button>
             {outOpen && (
-              <pre className="mono-preview">
-                {item.output ? formatPrettyJson(item.output) : "(no output yet)"}
-              </pre>
+              <>
+                <pre
+                  className={
+                    fullOutputExpanded
+                      ? "mono-preview tool-output-pre is-expanded"
+                      : "mono-preview tool-output-pre"
+                  }
+                >
+                  {item.output ? displayedOutput : "(no output yet)"}
+                </pre>
+                {item.output && isLargeOutput && (
+                  <div className="tool-output-expand-bar">
+                    <span className="muted-note">
+                      {outputLines.length} lines · {formattedOutput.length.toLocaleString()} chars
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-expanded={fullOutputExpanded}
+                      onClick={() => setFullOutputExpanded((prev) => !prev)}
+                    >
+                      {expandButtonLabel}
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

@@ -13,17 +13,23 @@ import type {
   ChatResponse,
   CleanupResponse,
   CloneWorkspaceRepoRequest,
+  CloudApiKeySummary,
   CloudBudgetResponse,
   CloudModelResponse,
   CloudOverviewResponse,
   CloudPresetsResponse,
   CloudProviderResponse,
+  CloudProviderSyncResult,
+  CloudPruneDeprecatedResponse,
+  CloudSyncAllResponse,
+  CloudSyncSettings,
   CloudUsageResponse,
   CompactSessionRequest,
   CompactSessionResponse,
   ConnectGitHubPatPayload,
   ConnectorsResponse,
   CreateBackupResponse,
+  CreateCloudApiKeyRequest,
   CreateCloudModelRequest,
   CreateCloudProviderRequest,
   CreateMemoryRequest,
@@ -40,6 +46,7 @@ import type {
   DataReindexResponse,
   DataSearchResponse,
   DeleteBackupResponse,
+  DeleteCloudApiKeyResponse,
   DeleteCloudModelResponse,
   DeleteCloudProviderResponse,
   DeleteGitHubAccountResponse,
@@ -72,6 +79,7 @@ import type {
   OpsStatusResponse,
   PromptSettingsResponse,
   RegenerateMessageRequest,
+  ResetCloudApiKeyResponse,
   ResetCloudModelResponse,
   ResolveApprovalRequest,
   ResolveApprovalResponse,
@@ -95,8 +103,10 @@ import type {
   TestGitHubAccountResponse,
   TestGoogleAccountResponse,
   UpdateCloudBudgetRequest,
+  UpdateCloudApiKeyRequest,
   UpdateCloudModelRequest,
   UpdateCloudProviderRequest,
+  UpdateCloudSyncSettingsRequest,
   UpdateGitHubAccountPayload,
   UpdateGoogleAccountPayload,
   UpdateMemoryRequest,
@@ -1290,6 +1300,87 @@ export class DaemonApiClient {
         method: "DELETE",
       },
     );
+  }
+
+  addCloudProviderKey(
+    providerId: string,
+    payload: CreateCloudApiKeyRequest,
+  ): Promise<CloudApiKeySummary> {
+    return this.requestJson<CloudApiKeySummary>(
+      `/cloud/providers/${encodeURIComponent(providerId)}/keys`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  updateCloudProviderKey(
+    providerId: string,
+    keyId: string,
+    payload: UpdateCloudApiKeyRequest,
+  ): Promise<CloudApiKeySummary> {
+    return this.requestJson<CloudApiKeySummary>(
+      `/cloud/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteCloudProviderKey(
+    providerId: string,
+    keyId: string,
+  ): Promise<DeleteCloudApiKeyResponse> {
+    return this.requestJson<DeleteCloudApiKeyResponse>(
+      `/cloud/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  resetCloudProviderKey(
+    providerId: string,
+    keyId: string,
+  ): Promise<ResetCloudApiKeyResponse> {
+    return this.requestJson<ResetCloudApiKeyResponse>(
+      `/cloud/providers/${encodeURIComponent(providerId)}/keys/${encodeURIComponent(keyId)}/reset`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  syncCloudProvider(providerId: string): Promise<CloudProviderSyncResult> {
+    return this.requestJson<CloudProviderSyncResult>(
+      `/cloud/providers/${encodeURIComponent(providerId)}/sync`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  syncAllCloudProviders(): Promise<CloudSyncAllResponse> {
+    return this.requestJson<CloudSyncAllResponse>("/cloud/sync", {
+      method: "POST",
+    });
+  }
+
+  updateCloudSyncSettings(
+    payload: UpdateCloudSyncSettingsRequest,
+  ): Promise<CloudSyncSettings> {
+    return this.requestJson<CloudSyncSettings>("/cloud/sync-settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  pruneDeprecatedCloudModels(): Promise<CloudPruneDeprecatedResponse> {
+    return this.requestJson<CloudPruneDeprecatedResponse>("/cloud/models/prune-deprecated", {
+      method: "POST",
+    });
   }
 
   createCloudModel(payload: CreateCloudModelRequest): Promise<CloudModelResponse> {

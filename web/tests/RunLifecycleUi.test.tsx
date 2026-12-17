@@ -255,12 +255,16 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
     // Switching to non-local resource pool unblocks Send
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "cloud_mock");
+    await user.click(screen.getByRole("button", { name: "Active model selector" }));
+    const listboxCloud = await screen.findByRole("listbox", { name: "Available models" });
+    await user.click(listboxCloud.querySelector('[data-model-name="cloud_mock"]') as HTMLElement);
     await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Cloud prompt");
     expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
 
     // Switch back to local_gpu model -> busy banner returns
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "primary");
+    await user.click(screen.getByRole("button", { name: "Active model selector" }));
+    const listboxLocal = await screen.findByRole("listbox", { name: "Available models" });
+    await user.click(listboxLocal.querySelector('[data-model-name="primary"]') as HTMLElement);
     expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
 
     // Jump to Active Chat -> returns to s-run and reattaches

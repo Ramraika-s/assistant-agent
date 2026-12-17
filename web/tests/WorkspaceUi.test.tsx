@@ -254,7 +254,9 @@ describe("Unified Chat + Menu, GitHub Clone Modal & Session Workspace Chips (Tas
     });
 
     // 2. Switch to Qwen 3.5 (4B) -> + menu still works, open GitHub Clone Modal
-    await user.selectOptions(screen.getByLabelText("Active model profile"), "fast");
+    await user.click(screen.getByRole("button", { name: "Active model selector" }));
+    const listbox = await screen.findByRole("listbox", { name: "Available models" });
+    await user.click(listbox.querySelector('[data-model-name="fast"]') as HTMLElement);
     await user.click(plusBtn);
     await user.click(screen.getByRole("menuitem", { name: "Clone GitHub Repo" }));
 
