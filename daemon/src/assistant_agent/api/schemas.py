@@ -1661,3 +1661,94 @@ class CloudUsageResponse(BaseModel):
     today: CloudTodayUsageResponse
     daily_breakdown: list[CloudDailyBreakdownItem] = Field(default_factory=list)
     entries: list[CloudUsageEntryResponse] = Field(default_factory=list)
+
+
+class WebLlmProviderStatusResponse(BaseModel):
+    id: Literal["gemini", "chatgpt"]
+    label: str
+    url: str
+    enabled: bool
+    status: Literal["healthy", "needs_human_login", "cooling_down", "disabled"]
+    last_error: str | None = None
+    last_error_at: str | None = None
+    retry_after_seconds: int | None = None
+
+
+class WebLlmStatusResponse(BaseModel):
+    enabled: bool
+    default_provider: Literal["gemini", "chatgpt"]
+    idle_close_seconds: int
+    max_concurrent_tabs: int
+    redact_pii: bool
+    chrome_installed: bool
+    chrome_path: str | None = None
+    chrome_initialized: bool
+    needs_chrome_init: bool
+    downloaded_by_daemon: bool
+    browser_open: bool
+    active_tabs: int
+    profile_path: str
+    providers: dict[str, WebLlmProviderStatusResponse] = Field(default_factory=dict)
+
+
+class UpdateWebLlmProviderPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+
+
+class UpdateWebLlmSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    default_provider: Literal["gemini", "chatgpt"] | None = None
+    idle_close_seconds: int | None = Field(default=None, ge=15, le=3600)
+    max_concurrent_tabs: int | None = Field(default=None, ge=1, le=8)
+    redact_pii: bool | None = None
+    providers: dict[str, UpdateWebLlmProviderPatch] | None = None
+
+
+class WebLlmChromeActionResponse(BaseModel):
+    ok: bool = True
+    message: str = ""
+    chrome_path: str | None = None
+    status: WebLlmStatusResponse
+
+
+class WebLlmFocusResponse(BaseModel):
+    ok: bool = True
+    focused: bool
+    status: WebLlmStatusResponse
+
+
+class WebLlmResumeProviderResponse(BaseModel):
+    ok: bool = True
+    provider: WebLlmProviderStatusResponse
+    status: WebLlmStatusResponse
+
+
+class BrowserProfileItemResponse(BaseModel):
+    id: Literal["web_llm", "browser_mcp"]
+    label: str
+    path: str
+    exists: bool
+    total_bytes: int
+    cache_bytes: int
+    is_active: bool
+
+
+class BrowserProfilesListResponse(BaseModel):
+    profiles: list[BrowserProfileItemResponse] = Field(default_factory=list)
+
+
+class ClearBrowserProfileCacheResponse(BaseModel):
+    ok: bool = True
+    profile_id: Literal["web_llm", "browser_mcp"]
+    cleared_bytes: int
+    remaining_bytes: int
+
+
+class ResetBrowserProfileDataResponse(BaseModel):
+    ok: bool = True
+    profile_id: Literal["web_llm", "browser_mcp"]
+    cleared_bytes: int

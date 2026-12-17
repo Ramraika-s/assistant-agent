@@ -28,6 +28,7 @@ from assistant_agent.policy import PolicyDecision, PolicyTier
 from assistant_agent.security import build_payload_preview, compute_payload_sha256
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus
 from assistant_agent.storage.db import SubagentBatchRecord, SubagentRunRecord
+from assistant_agent.web_llm.registry import WebLlmSiteId
 
 if TYPE_CHECKING:
     from assistant_agent.agent.orchestrator import AgentOrchestrator, EventCallback
@@ -54,7 +55,7 @@ class SubagentTaskSpec:
 
 @dataclass(frozen=True, slots=True)
 class WorkerAssignment:
-    """Assigned worker execution target (cloud provider/key/model or local fallback)."""
+    """Assigned worker execution target (cloud provider/key/model, web_llm, or local fallback)."""
 
     is_cloud: bool
     model_profile: str
@@ -64,6 +65,8 @@ class WorkerAssignment:
     provider_id: str | None = None
     key_id: str | None = None
     key_label: str | None = None
+    is_web_llm: bool = False
+    web_llm_site: WebLlmSiteId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,11 +276,42 @@ class SubagentExecutor:
         tasks: Sequence[SubagentTaskSpec],
         *,
         coordinator_profile_name: str,
+        prefer_web_llm: bool = False,
+        preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> list[WorkerAssignment]:
         assigned_pair_counts: dict[tuple[str, str], int] = {}
         assignments: list[WorkerAssignment] = []
+        web_driver = getattr(self._orch.cloud_router, "web_llm_driver", None)
+        web_llm_ready = web_driver is not None and web_driver.is_ready()[0]
 
         for task in tasks:
+            if (
+                prefer_web_llm
+                and web_llm_ready
+                and web_driver is not None
+                and len(task.connectors) == 0
+                and not task.require_vision
+            ):
+                web_cfg = web_driver.registry.get_config()
+                target_site: WebLlmSiteId = preferred_web_llm_site or web_cfg.default_provider
+                if not web_driver.registry.is_site_healthy(target_site):
+                    other_site: WebLlmSiteId = "chatgpt" if target_site == "gemini" else "gemini"
+                    if web_driver.registry.is_site_healthy(other_site):
+                        target_site = other_site
+                p_cfg = web_cfg.providers.get(target_site)
+                assignments.append(
+                    WorkerAssignment(
+                        is_cloud=False,
+                        is_web_llm=True,
+                        model_profile=f"web_llm:{target_site}",
+                        provider_id="web_llm",
+                        key_id=target_site,
+                        key_label=p_cfg.label if p_cfg is not None else target_site,
+                        web_llm_site=preferred_web_llm_site,
+                    )
+                )
+                continue
+
             if task.prefer_cloud:
                 candidates = self._eligible_cloud_candidates(require_vision=task.require_vision)
                 if candidates:
@@ -617,6 +651,67 @@ class SubagentExecutor:
         current_assignment = assignment
 
         try:
+            if current_assignment.is_web_llm:
+                from assistant_agent.cloud import CloudUnavailableError
+
+                try:
+                    web_res = await self._orch.cloud_router.consult(
+                        task=f"Role: {run.role}\nGoal: {run.goal}",
+                        context=context or None,
+                        session_id=session_id,
+                        prefer_web_llm=True,
+                        preferred_web_llm_site=current_assignment.web_llm_site,
+                    )
+                    elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+                    content_text = str(web_res.get("content") or "")
+                    messages.append({"role": "assistant", "content": content_text})
+                    run = db.update_subagent_run(
+                        run.id,
+                        status="completed",
+                        clear_pending_approval_id=True,
+                        model_profile=str(
+                            web_res.get("model_slug") or current_assignment.model_profile
+                        ),
+                        provider_id=str(
+                            web_res.get("provider_id") or current_assignment.provider_id or ""
+                        )
+                        or None,
+                        key_id=str(web_res.get("key_id") or current_assignment.key_id or "")
+                        or None,
+                        key_label=str(
+                            web_res.get("key_label") or current_assignment.key_label or ""
+                        )
+                        or None,
+                        messages=messages,
+                        tool_trace=tool_trace,
+                        summary=content_text,
+                        duration_ms=elapsed_ms,
+                    )
+                    await _emit(
+                        on_event,
+                        "subagent_status",
+                        _subagent_status_payload(session_id=session_id, run=run),
+                    )
+                    return run
+                except (CloudUnavailableError, CloudBudgetExceededError) as exc:
+                    logger.warning(
+                        "Web-LLM subagent %s failed (%s); falling back to local model.",
+                        run.id,
+                        exc,
+                    )
+                    local_name, _ = self._resolve_local_fallback_profile(
+                        coordinator_profile_name,
+                        require_vision=require_vision,
+                    )
+                    current_assignment = WorkerAssignment(is_cloud=False, model_profile=local_name)
+                    run = db.update_subagent_run(
+                        run.id,
+                        model_profile=current_assignment.model_profile,
+                        provider_id=None,
+                        key_id=None,
+                        key_label=None,
+                    )
+
             for step in range(steps_used, max_steps):
                 catalog_by_canonical, catalog_by_namespace = self._orch._discover_catalog_tools(
                     allow_subagent_delegate=False
@@ -1368,6 +1463,8 @@ class SubagentExecutor:
         parent_turn_user_message_id: str | None,
         raw_tasks: Any,
         on_event: EventCallback | None,
+        prefer_web_llm: bool = False,
+        preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> SubagentBatchOutcome:
         """Launch 1..8 subtasks under max_parallel_subagents=4 and wait at the batch barrier."""
         from assistant_agent.agent.orchestrator import _emit
@@ -1384,7 +1481,10 @@ class SubagentExecutor:
             status="running",
         )
         assignments = self._assign_workers(
-            specs, coordinator_profile_name=coordinator_model_profile
+            specs,
+            coordinator_profile_name=coordinator_model_profile,
+            prefer_web_llm=prefer_web_llm,
+            preferred_web_llm_site=preferred_web_llm_site,
         )
 
         _, catalog_by_namespace = self._orch._discover_catalog_tools(allow_subagent_delegate=False)

@@ -32,6 +32,8 @@ from assistant_agent.cloud.registry import (
 from assistant_agent.llm.client import LLMResponse, LocalLLMUnavailableError
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.storage.db import Database
+from assistant_agent.web_llm.driver import WebLlmDriver, WebLlmDriverError
+from assistant_agent.web_llm.registry import WebLlmSiteId
 
 HealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable", "deprecated"]
 KeyHealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable"]
@@ -213,9 +215,11 @@ class CloudRouter:
         extra_secrets_provider: Callable[[], Sequence[str]] | None = None,
         recovery_backoff_seconds: Sequence[float] = RECOVERY_BACKOFF_SECONDS,
         enable_background_probes: bool = True,
+        web_llm_driver: WebLlmDriver | None = None,
     ) -> None:
         self.registry = registry
         self.db = db
+        self.web_llm_driver = web_llm_driver
         self._clock = clock or time.monotonic
         self._utc_date_fn = utc_date_fn or _utc_today_str
         self._extra_secrets_provider = extra_secrets_provider
@@ -245,6 +249,8 @@ class CloudRouter:
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        if self.web_llm_driver is not None:
+            await self.web_llm_driver.aclose()
 
     def _adapter_for(
         self, provider: CloudProviderRecord
@@ -1282,6 +1288,109 @@ class CloudRouter:
                     rate_limited=True,
                 )
 
+    async def _consult_web_llm(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        session_id: str | None,
+        caller: str,
+        preferred_site: WebLlmSiteId | None,
+        attempts: list[str],
+    ) -> dict[str, Any] | None:
+        """Execute a DLP+PII-scrubbed Web-LLM consultation via Chrome if enabled & ready."""
+        if self.web_llm_driver is None:
+            return None
+        ready, reason = self.web_llm_driver.is_ready()
+        if not ready:
+            if reason:
+                attempts.append(f"web_llm: {reason}")
+            return None
+
+        web_cfg = self.web_llm_driver.registry.get_config()
+        extra_secrets = self._collect_extra_secrets()
+        sanitized = sanitize_outbound_messages(
+            messages,
+            redact_pii=web_cfg.redact_pii,
+            extra_secrets=extra_secrets,
+        )
+        user_parts = [
+            str(m.get("content") or "")
+            for m in sanitized.messages
+            if m.get("role") == "user" and str(m.get("content") or "").strip()
+        ]
+        clean_prompt = "\n\n".join(user_parts).strip()
+        if not clean_prompt:
+            return None
+
+        target_site: WebLlmSiteId = preferred_site or web_cfg.default_provider
+        t0 = time.perf_counter()
+        try:
+            res = await self.web_llm_driver.query(
+                clean_prompt,
+                preferred_site=preferred_site,
+            )
+            provider_cfg = web_cfg.providers.get(res.site)
+            provider_label = provider_cfg.label if provider_cfg is not None else res.site
+            self.db.record_cloud_usage(
+                caller=caller,
+                session_id=session_id,
+                provider_id="web_llm",
+                model_slug=f"web_llm:{res.site}",
+                upstream_model_id=res.site,
+                pool="free",
+                prompt_tokens=0,
+                completion_tokens=0,
+                estimated_cost_usd=0.0,
+                status="ok",
+                latency_ms=res.latency_ms,
+                pii_redacted=sanitized.pii_redacted,
+                key_id=res.site,
+                key_label=provider_label,
+            )
+            return {
+                "ok": True,
+                "model_slug": f"web_llm:{res.site}",
+                "provider_id": "web_llm",
+                "key_id": res.site,
+                "key_label": provider_label,
+                "upstream_model_id": res.site,
+                "pool": "free",
+                "content": res.content,
+                "reasoning_content": None,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": 0.0,
+                "pii_redacted": sanitized.pii_redacted,
+                "failover_attempts": list(attempts),
+            }
+        except asyncio.CancelledError:
+            raise
+        except WebLlmDriverError as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+            self.db.record_cloud_usage(
+                caller=caller,
+                session_id=session_id,
+                provider_id="web_llm",
+                model_slug=f"web_llm:{target_site}",
+                upstream_model_id=target_site,
+                pool="free",
+                prompt_tokens=0,
+                completion_tokens=0,
+                estimated_cost_usd=0.0,
+                status="error",
+                latency_ms=elapsed_ms,
+                pii_redacted=sanitized.pii_redacted,
+                error_summary=safe_err,
+                key_id=target_site,
+                key_label=web_cfg.providers[target_site].label
+                if target_site in web_cfg.providers
+                else target_site,
+            )
+            attempts.append(f"web_llm: {safe_err}")
+            return None
+
     async def consult(
         self,
         *,
@@ -1292,8 +1401,10 @@ class CloudRouter:
         session_id: str | None = None,
         require_vision: bool = False,
         require_tools: bool = False,
+        prefer_web_llm: bool = False,
+        preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> dict[str, Any]:
-        """Run a monitored cloud.consult request with headroom spreading & Free->Paid spillover."""
+        """Run a monitored cloud.consult request with headroom spreading & Tier 3 Web-LLM."""
         clean_task = (task or "").strip()
         if not clean_task:
             raise ValueError("cloud.consult requires a non-empty 'task'.")
@@ -1319,6 +1430,17 @@ class CloudRouter:
         ]
 
         attempts: list[str] = []
+
+        if prefer_web_llm and not require_vision:
+            web_res = await self._consult_web_llm(
+                messages=messages,
+                session_id=session_id,
+                caller="web_llm",
+                preferred_site=preferred_web_llm_site,
+                attempts=attempts,
+            )
+            if web_res is not None:
+                return web_res
 
         async def _try_pool(pool_name: str) -> dict[str, Any] | None:
             candidates, skipped = self._schedule_consult_candidates(
@@ -1373,6 +1495,16 @@ class CloudRouter:
             if free_result is not None:
                 return free_result
             if mode == "free":
+                if not prefer_web_llm and not require_vision:
+                    web_res = await self._consult_web_llm(
+                        messages=messages,
+                        session_id=session_id,
+                        caller="cloud.consult",
+                        preferred_site=preferred_web_llm_site,
+                        attempts=attempts,
+                    )
+                    if web_res is not None:
+                        return web_res
                 raise CloudUnavailableError(
                     "No eligible Free Pool cloud models succeeded"
                     + (f" ({'; '.join(attempts)})" if attempts else ".")
@@ -1381,6 +1513,16 @@ class CloudRouter:
         # Paid spillover (mode == "paid" or mode == "auto" after free exhaustion)
         budgets = self.registry.get_budgets()
         if mode == "auto" and not budgets.auto_spillover_to_paid:
+            if not prefer_web_llm and not require_vision:
+                web_res = await self._consult_web_llm(
+                    messages=messages,
+                    session_id=session_id,
+                    caller="cloud.consult",
+                    preferred_site=preferred_web_llm_site,
+                    attempts=attempts,
+                )
+                if web_res is not None:
+                    return web_res
             raise CloudUnavailableError(
                 "All Free Pool cloud models are unavailable and auto_spillover_to_paid is disabled"
                 + (f" ({'; '.join(attempts)})" if attempts else ".")
@@ -1394,6 +1536,16 @@ class CloudRouter:
         if mode == "paid" or all_paid:
             within_budget, budget_cfg, today_paid = self.check_paid_budget()
             if not within_budget:
+                if mode == "auto" and not prefer_web_llm and not require_vision:
+                    web_res = await self._consult_web_llm(
+                        messages=messages,
+                        session_id=session_id,
+                        caller="cloud.consult",
+                        preferred_site=preferred_web_llm_site,
+                        attempts=attempts,
+                    )
+                    if web_res is not None:
+                        return web_res
                 raise CloudBudgetExceededError(
                     f"Paid Pool daily budget exceeded: spent "
                     f"${today_paid['total_cost_usd']:.4f} / ${budget_cfg.daily_usd_cap:.2f} USD, "
@@ -1403,6 +1555,17 @@ class CloudRouter:
             paid_result = await _try_pool("paid")
             if paid_result is not None:
                 return paid_result
+
+        if mode == "auto" and not prefer_web_llm and not require_vision:
+            web_res = await self._consult_web_llm(
+                messages=messages,
+                session_id=session_id,
+                caller="cloud.consult",
+                preferred_site=preferred_web_llm_site,
+                attempts=attempts,
+            )
+            if web_res is not None:
+                return web_res
 
         raise CloudUnavailableError(
             "No eligible cloud models available or all attempts failed"

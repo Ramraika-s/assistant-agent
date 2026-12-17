@@ -81,6 +81,7 @@ from assistant_agent.vision.inspector import (
     SUPPORTED_IMAGE_MIME_TYPES,
     resolve_vision_image_path,
 )
+from assistant_agent.web_llm.registry import WebLlmSiteId
 
 from .activity import classify_activity, extract_target_resource
 from .compaction import (
@@ -97,6 +98,7 @@ from .prompts import (
     format_jit_micro_rules_block,
     format_orchestrator_coordinator_directive,
     format_priority_connectors_block,
+    format_web_llm_priority_hint,
 )
 
 logger = logging.getLogger(__name__)
@@ -624,8 +626,60 @@ _DISCOVERY_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 _EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _ANGLE_EMAIL_RE = re.compile(r"^[^<>]+\s+<([^<>\s]+)>$")
+_WEB_LLM_MENTION_RE = re.compile(
+    r"(?:^|(?<=\s))@web_llm(?::(gemini|chatgpt))?(?=$|[\s.,;:!?)\]])",
+    re.IGNORECASE,
+)
 _DIVIDER_PUNCT_CHARS = frozenset({"-", "=", "_", "*", "~", "#"})
 _COLLAPSE_PUNCT_SET = frozenset({"?", "!", "…", ".", "·"})
+
+
+def _parse_web_llm_mentions(
+    user_content: str,
+    connectors: Sequence[str] | None,
+) -> tuple[bool, WebLlmSiteId | None, list[str], list[dict[str, Any]]]:
+    """Extract @web_llm / @web_llm:<site> tags from connectors and user text."""
+    prefer_web_llm = False
+    preferred_site: WebLlmSiteId | None = None
+    remaining: list[str] = []
+    resolved_items: list[dict[str, Any]] = []
+    seen_mentions: set[str] = set()
+
+    def _record_tag(site_raw: str | None) -> None:
+        nonlocal prefer_web_llm, preferred_site
+        prefer_web_llm = True
+        site_val: WebLlmSiteId | None = None
+        if site_raw:
+            low = site_raw.strip().lower()
+            if low == "gemini":
+                site_val = "gemini"
+            elif low == "chatgpt":
+                site_val = "chatgpt"
+        if site_val is not None:
+            preferred_site = site_val
+        mention = f"@web_llm:{site_val}" if site_val else "@web_llm"
+        if mention not in seen_mentions:
+            seen_mentions.add(mention)
+            resolved_items.append({"connector": mention, "kind": "builtin", "ok": True})
+
+    for raw in connectors or ():
+        if not isinstance(raw, str):
+            continue
+        tok = raw.strip().lstrip("@").lower()
+        if tok == "web_llm":
+            _record_tag(None)
+            continue
+        if tok.startswith("web_llm:"):
+            sub = tok.split(":", 1)[1].strip()
+            if sub in {"gemini", "chatgpt"}:
+                _record_tag(sub)
+                continue
+        remaining.append(raw)
+
+    for match in _WEB_LLM_MENTION_RE.finditer(user_content or ""):
+        _record_tag(match.group(1))
+
+    return prefer_web_llm, preferred_site, remaining, resolved_items
 
 
 def _is_uniform_markdown_divider(chars: list[str]) -> bool:
@@ -1977,6 +2031,8 @@ class AgentOrchestrator:
         arguments: dict[str, Any],
         *,
         session_id: str | None = None,
+        prefer_web_llm: bool = False,
+        preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> str:
         if canonical_name == "vision.inspect_image":
             raw_prompt = arguments.get("prompt")
@@ -2217,6 +2273,8 @@ class AgentOrchestrator:
                     prefer_pool=prefer_pool,  # type: ignore[arg-type]
                     max_tokens=max_tokens,
                     session_id=session_id,
+                    prefer_web_llm=prefer_web_llm,
+                    preferred_web_llm_site=preferred_web_llm_site,
                 )
             except (CloudBudgetExceededError, CloudUnavailableError, ValueError) as exc:
                 return json.dumps(
@@ -2441,14 +2499,20 @@ class AgentOrchestrator:
             a.strip() for a in (attachments or []) if isinstance(a, str) and a.strip()
         ][:4]
 
+        prefer_web_llm, preferred_web_llm_site, remaining_connectors, web_llm_items = (
+            _parse_web_llm_mentions(user_content, connectors)
+        )
+
         turn_connectors_context = ""
         connector_warnings: list[str] = []
         priority_mcp_servers: list[str] = []
         preloaded_connector_namespaces: list[str] = []
-        if connectors:
+        resolved_items_all: list[dict[str, Any]] = list(web_llm_items)
+        ctx_parts: list[str] = []
+        if remaining_connectors:
             resolved_connectors = await self.connector_registry.resolve_connectors(
                 session_id,
-                connectors,
+                remaining_connectors,
                 supports_vision=profile.supports_vision,
             )
             connector_warnings = list(resolved_connectors.warnings)
@@ -2459,18 +2523,29 @@ class AgentOrchestrator:
             for extra_img in resolved_connectors.extra_image_attachments:
                 if extra_img not in clean_attachments and len(clean_attachments) < 4:
                     clean_attachments.append(extra_img)
-            ctx_parts = list(resolved_connectors.context_blocks)
+            ctx_parts.extend(resolved_connectors.context_blocks)
+            resolved_items_all.extend(resolved_connectors.resolved_items)
             if connector_warnings:
                 ctx_parts.append(
                     "[Connector Warnings]\n" + "\n".join(f"- {w}" for w in connector_warnings)
                 )
-            turn_connectors_context = "\n\n".join(ctx_parts)
+        if prefer_web_llm:
+            ctx_parts.append(
+                format_web_llm_priority_hint(
+                    effective_mode,
+                    preferred_site=preferred_web_llm_site,
+                )
+            )
+            if "cloud" not in preloaded_connector_namespaces:
+                preloaded_connector_namespaces.append("cloud")
+        turn_connectors_context = "\n\n".join(ctx_parts)
+        if resolved_items_all or connector_warnings:
             await _emit(
                 on_event,
                 "connectors_resolved",
                 {
                     "session_id": session_id,
-                    "resolved": resolved_connectors.resolved_items,
+                    "resolved": resolved_items_all,
                     "warnings": connector_warnings,
                 },
             )
@@ -2636,6 +2711,8 @@ class AgentOrchestrator:
                 active_batch_calls=active_batch_calls,
                 responded_call_ids=responded_call_ids,
                 on_event=on_event,
+                prefer_web_llm=prefer_web_llm,
+                preferred_web_llm_site=preferred_web_llm_site,
             )
         except asyncio.CancelledError:
             for call_id, wire_name in active_batch_calls:
@@ -2791,6 +2868,8 @@ class AgentOrchestrator:
         responded_call_ids: set[str],
         on_event: EventCallback | None,
         ephemeral_step0_user_message: str | None = None,
+        prefer_web_llm: bool = False,
+        preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> TurnResult:
         batches_acc: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] = (
             list(turn_batches) if turn_batches is not None else []
@@ -3222,6 +3301,8 @@ class AgentOrchestrator:
                                 parent_turn_user_message_id=parent_turn_user_message_id,
                                 raw_tasks=args.get("tasks"),
                                 on_event=on_event,
+                                prefer_web_llm=prefer_web_llm,
+                                preferred_web_llm_site=preferred_web_llm_site,
                             )
                             batches_acc.append((batch_outcome.batch, batch_outcome.runs))
                             tool_output = batch_outcome.combined_output_json
@@ -3283,6 +3364,8 @@ class AgentOrchestrator:
                                 canonical_name,
                                 args,
                                 session_id=session_id,
+                                prefer_web_llm=prefer_web_llm,
+                                preferred_web_llm_site=preferred_web_llm_site,
                             )
                             tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                             elapsed_ms = int((time.perf_counter() - t0) * 1000)

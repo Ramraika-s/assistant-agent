@@ -208,6 +208,27 @@ def format_orchestrator_coordinator_directive(mode: str) -> str:
     )
 
 
+def format_web_llm_priority_hint(
+    mode: str,
+    *,
+    preferred_site: str | None = None,
+) -> str:
+    """Return concise dynamic turn-level hint when @web_llm is tagged (empty otherwise)."""
+    target_label = f" ({preferred_site})" if preferred_site else ""
+    if mode == "orchestrator":
+        return (
+            f"[Connector @web_llm{target_label}] Priority Web-LLM routing active for this turn: "
+            "delegated subagents with `connectors=[]` (research/analysis/synthesis) will execute "
+            "directly via parallel Web-LLM Chrome tabs, while subagents needing MCP tools "
+            "(non-empty `connectors`) stay on tool-capable Cloud APIs / local models."
+        )
+    return (
+        f"[Connector @web_llm{target_label}] Priority Web-LLM routing active for this turn: "
+        "call `cloud__consult(task=...)` first to route this request through Web-LLM ahead of "
+        "Cloud APIs."
+    )
+
+
 def compose_system_prompt(
     sections: Mapping[str, str],
     user_display_name: str = "",

@@ -150,6 +150,15 @@ from assistant_agent.vision import (
     verify_image_magic_bytes,
 )
 from assistant_agent.vision.inspector import SUPPORTED_IMAGE_MIME_TYPES
+from assistant_agent.web_llm import (
+    WEB_LLM_SITES,
+    BrowserProfileManager,
+    ChromeInstallError,
+    ChromeManager,
+    WebLlmChromeMissingError,
+    WebLlmDriver,
+    WebLlmRegistry,
+)
 from assistant_agent.workspace import (
     PrivateRepoAuthRequiredError,
     WorkspaceAssetsService,
@@ -177,11 +186,14 @@ from .schemas import (
     AuditEventResponse,
     AuditJobResponse,
     BackupListResponse,
+    BrowserProfileItemResponse,
+    BrowserProfilesListResponse,
     BuiltinExternalMcpStatusResponse,
     ChatRequest,
     ChatResponse,
     CleanupApplyRequest,
     CleanupResponse,
+    ClearBrowserProfileCacheResponse,
     CloneWorkspaceRepoRequest,
     CloudApiKeyResponse,
     CloudBudgetResponse,
@@ -261,6 +273,7 @@ from .schemas import (
     PruneDeprecatedModelsResponse,
     RegenerateMessageRequest,
     RenameSessionRequest,
+    ResetBrowserProfileDataResponse,
     ResetCloudApiKeyResponse,
     ResetCloudModelResponse,
     ResetPromptSettingsRequest,
@@ -310,12 +323,18 @@ from .schemas import (
     UpdateSessionSkillsRequest,
     UpdateSkillRequest,
     UpdateUserProfileRequest,
+    UpdateWebLlmSettingsRequest,
     UploadImageRequest,
     UploadImageResponse,
     UserProfileResponse,
     VerifyBackupResponse,
     VisionInspectRequest,
     VisionInspectResponse,
+    WebLlmChromeActionResponse,
+    WebLlmFocusResponse,
+    WebLlmProviderStatusResponse,
+    WebLlmResumeProviderResponse,
+    WebLlmStatusResponse,
     WorkspaceAttachmentResponse,
     WorkspaceAttachmentsListResponse,
     WorkspaceRepoResponse,
@@ -342,6 +361,10 @@ class AppState:
     cloud_registry: CloudProviderRegistry
     cloud_router: CloudRouter
     cloud_discovery: CloudCatalogSyncService
+    web_llm_registry: WebLlmRegistry
+    web_llm_chrome_manager: ChromeManager
+    web_llm_driver: WebLlmDriver
+    browser_profile_manager: BrowserProfileManager
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     ops_service: OpsService
@@ -1190,6 +1213,10 @@ def create_app(
     github_auth_manager: GitHubAccountManager | None = None,
     cloud_registry: CloudProviderRegistry | None = None,
     cloud_transport: httpx.AsyncBaseTransport | None = None,
+    web_llm_registry: WebLlmRegistry | None = None,
+    web_llm_chrome_manager: ChromeManager | None = None,
+    web_llm_driver: WebLlmDriver | None = None,
+    browser_profile_manager: BrowserProfileManager | None = None,
     enable_cloud_auto_sync: bool = True,
     api_token: str | None = None,
 ) -> FastAPI:
@@ -1332,11 +1359,49 @@ def create_app(
             else CloudProviderRegistry(resolved_cloud_vault_path)
         )
         resolved_cloud_registry.sync_dlp_secrets()
+        resolved_web_llm_vault_path = (
+            resolved_db_path.parent / "credentials" / "web_llm.json"
+        ).resolve(strict=False)
+        resolved_web_llm_registry = (
+            web_llm_registry
+            if web_llm_registry is not None
+            else WebLlmRegistry(resolved_web_llm_vault_path)
+        )
+        resolved_web_llm_chrome = (
+            web_llm_chrome_manager
+            if web_llm_chrome_manager is not None
+            else ChromeManager(
+                repo_root=resolved_root,
+                runtime_dir=resolved_db_path.parent,
+                registry=resolved_web_llm_registry,
+            )
+        )
+        resolved_web_llm_driver = (
+            web_llm_driver
+            if web_llm_driver is not None
+            else WebLlmDriver(
+                runtime_dir=resolved_db_path.parent,
+                registry=resolved_web_llm_registry,
+                chrome_manager=resolved_web_llm_chrome,
+            )
+        )
+        resolved_browser_profiles = (
+            browser_profile_manager
+            if browser_profile_manager is not None
+            else BrowserProfileManager(
+                repo_root=resolved_root,
+                runtime_dir=resolved_db_path.parent,
+                registry=resolved_web_llm_registry,
+                driver=resolved_web_llm_driver,
+                mcp_hub=resolved_hub,
+            )
+        )
         resolved_cloud_router = CloudRouter(
             registry=resolved_cloud_registry,
             db=db,
             transport=cloud_transport,
             extra_secrets_provider=memory_manager._extra_secrets,
+            web_llm_driver=resolved_web_llm_driver,
         )
         resolved_cloud_discovery = CloudCatalogSyncService(
             registry=resolved_cloud_registry,
@@ -1454,6 +1519,10 @@ def create_app(
             cloud_registry=resolved_cloud_registry,
             cloud_router=resolved_cloud_router,
             cloud_discovery=resolved_cloud_discovery,
+            web_llm_registry=resolved_web_llm_registry,
+            web_llm_chrome_manager=resolved_web_llm_chrome,
+            web_llm_driver=resolved_web_llm_driver,
+            browser_profile_manager=resolved_browser_profiles,
             orchestrator=orchestrator,
             run_manager=run_manager,
             ops_service=resolved_ops,
@@ -1468,6 +1537,7 @@ def create_app(
         finally:
             await resolved_cloud_discovery.stop_auto_sync_loop()
             await resolved_cloud_router.aclose()
+            await resolved_web_llm_driver.aclose()
             await run_manager.shutdown()
             await resolved_google_oauth.aclose()
             await resolved_ops.aclose()
@@ -2832,6 +2902,78 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return UserProfileResponse(**updated)
+
+    @app.get(
+        "/profile/browser-profiles",
+        response_model=BrowserProfilesListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_browser_profiles() -> BrowserProfilesListResponse:
+        st = _state()
+        profiles = st.browser_profile_manager.list_profiles()
+        return BrowserProfilesListResponse(
+            profiles=[BrowserProfileItemResponse(**p.to_dict()) for p in profiles]
+        )
+
+    @app.post(
+        "/profile/browser-profiles/{profile_id}/clear-cache",
+        response_model=ClearBrowserProfileCacheResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def clear_browser_profile_cache(
+        profile_id: str,
+    ) -> ClearBrowserProfileCacheResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            res = await st.browser_profile_manager.clear_cache(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="profile.browser_clear_cache",
+            arguments={"profile_id": profile_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(res),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return ClearBrowserProfileCacheResponse(**res)
+
+    @app.post(
+        "/profile/browser-profiles/{profile_id}/reset-data",
+        response_model=ResetBrowserProfileDataResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_browser_profile_data(
+        profile_id: str,
+    ) -> ResetBrowserProfileDataResponse:
+        st = _state()
+        t0 = time.monotonic()
+        try:
+            res = await st.browser_profile_manager.reset_data(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        st.db.record_audit_event(
+            session_id=None,
+            tool_name="profile.browser_reset_data",
+            arguments={"profile_id": profile_id},
+            policy_tier="tier_1_local_write",
+            decision="auto_allow",
+            approval_status="approved",
+            approved_by="operator",
+            result_summary=json.dumps(res),
+            duration_ms=elapsed_ms,
+            event_scope="system_ops",
+            action_type="system",
+        )
+        return ResetBrowserProfileDataResponse(**res)
 
     @app.get(
         "/system/tools",
@@ -4202,6 +4344,153 @@ def create_app(
                 )
                 for e in entries
             ],
+        )
+
+    def _build_web_llm_status(st: AppState) -> WebLlmStatusResponse:
+        cfg = st.web_llm_registry.get_config()
+        chrome_exe = st.web_llm_chrome_manager.resolve_chrome_executable()
+        providers_map: dict[str, WebLlmProviderStatusResponse] = {
+            site: WebLlmProviderStatusResponse(
+                **st.web_llm_registry.get_effective_site_status(site)
+            )
+            for site in WEB_LLM_SITES
+        }
+        return WebLlmStatusResponse(
+            enabled=cfg.enabled,
+            default_provider=cfg.default_provider,
+            idle_close_seconds=cfg.idle_close_seconds,
+            max_concurrent_tabs=cfg.max_concurrent_tabs,
+            redact_pii=cfg.redact_pii,
+            chrome_installed=chrome_exe is not None,
+            chrome_path=str(chrome_exe) if chrome_exe is not None else None,
+            chrome_initialized=cfg.chrome_initialized,
+            needs_chrome_init=cfg.needs_chrome_init,
+            downloaded_by_daemon=cfg.downloaded_by_daemon,
+            browser_open=st.web_llm_driver.is_browser_open,
+            active_tabs=st.web_llm_driver.active_tabs,
+            profile_path=str(st.web_llm_driver.profile_dir),
+            providers=providers_map,
+        )
+
+    @app.get(
+        "/web-llm/status",
+        response_model=WebLlmStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_web_llm_status() -> WebLlmStatusResponse:
+        return _build_web_llm_status(_state())
+
+    @app.patch(
+        "/web-llm/settings",
+        response_model=WebLlmStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_web_llm_settings(
+        req: UpdateWebLlmSettingsRequest,
+    ) -> WebLlmStatusResponse:
+        st = _state()
+        providers_patch = (
+            {k: v.model_dump(exclude_none=True) for k, v in req.providers.items()}
+            if req.providers is not None
+            else None
+        )
+        try:
+            st.web_llm_registry.update_settings(
+                enabled=req.enabled,
+                default_provider=req.default_provider,
+                providers=providers_patch,
+                idle_close_seconds=req.idle_close_seconds,
+                max_concurrent_tabs=req.max_concurrent_tabs,
+                redact_pii=req.redact_pii,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _build_web_llm_status(st)
+
+    @app.post(
+        "/web-llm/chrome/install",
+        response_model=WebLlmChromeActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def install_web_llm_chrome() -> WebLlmChromeActionResponse:
+        st = _state()
+        try:
+            exe = await st.web_llm_chrome_manager.install_chrome()
+        except ChromeInstallError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return WebLlmChromeActionResponse(
+            ok=True,
+            message=f"Extracted userspace Google Chrome at {exe}",
+            chrome_path=str(exe),
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/chrome/open-init",
+        response_model=WebLlmChromeActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def open_web_llm_chrome_init() -> WebLlmChromeActionResponse:
+        st = _state()
+        try:
+            profile_dir = await st.web_llm_driver.open_init_window()
+        except WebLlmChromeMissingError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return WebLlmChromeActionResponse(
+            ok=True,
+            message=f"Opened visible Chrome init window on {profile_dir}",
+            chrome_path=str(st.web_llm_chrome_manager.resolve_chrome_executable() or ""),
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/chrome/complete-init",
+        response_model=WebLlmChromeActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def complete_web_llm_chrome_init() -> WebLlmChromeActionResponse:
+        st = _state()
+        st.web_llm_registry.mark_complete_init()
+        return WebLlmChromeActionResponse(
+            ok=True,
+            message="Chrome first-run initialization marked complete.",
+            chrome_path=(
+                str(exe)
+                if (exe := st.web_llm_chrome_manager.resolve_chrome_executable()) is not None
+                else None
+            ),
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/focus",
+        response_model=WebLlmFocusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def focus_web_llm_window() -> WebLlmFocusResponse:
+        st = _state()
+        focused = await st.web_llm_driver.focus_window()
+        return WebLlmFocusResponse(
+            ok=True,
+            focused=focused,
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/providers/{site}/resume",
+        response_model=WebLlmResumeProviderResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def resume_web_llm_provider(site: str) -> WebLlmResumeProviderResponse:
+        st = _state()
+        try:
+            prov_dict = st.web_llm_driver.resume_site(site)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return WebLlmResumeProviderResponse(
+            ok=True,
+            provider=WebLlmProviderStatusResponse(**prov_dict),
+            status=_build_web_llm_status(st),
         )
 
     @app.get(
