@@ -121,7 +121,9 @@ JIT_SERVER_MICRO_RULES: dict[str, str] = {
     ),
     "browser": (
         "- **browser**: Call `browser__browser_navigate` then `browser__browser_snapshot` to "
-        "inspect public pages and element refs. Pass only public `http://` or `https://` URLs."
+        "inspect public pages and element refs. Pass only public `http://` or `https://` URLs. "
+        "Use `browser__browser_type(..., submit=True)` when filling search or chat inputs that "
+        "should be submitted immediately."
     ),
     "kde_wayland": (
         "- **kde_wayland**: Use `audio_status`, `display_and_session_info`, and `desktop_notify` "

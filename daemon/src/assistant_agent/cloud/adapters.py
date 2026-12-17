@@ -92,8 +92,12 @@ def _classify_http_error(
     *,
     provider: CloudProviderRecord,
     model: CloudModelRecord,
+    api_key: str | None = None,
 ) -> CloudAdapterError:
-    preview = _sanitize_error_text(body_text, extra_secrets=(provider.api_key,))
+    extra = [k.api_key for k in provider.api_keys if k.api_key]
+    if api_key:
+        extra.append(api_key)
+    preview = _sanitize_error_text(body_text, extra_secrets=extra)
     detail = f"{provider.name} ({model.model_id}) returned HTTP {status_code}: {preview}"
     if status_code == 429:
         return CloudAdapterError(
@@ -149,12 +153,18 @@ class OpenAICompatibleAdapter:
         self.timeout = timeout
         self.transport = transport
 
-    def _build_headers(self, provider: CloudProviderRecord) -> dict[str, str]:
+    def _build_headers(
+        self,
+        provider: CloudProviderRecord,
+        *,
+        api_key: str | None = None,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
         for k, v in provider.extra_headers.items():
             if k.lower() not in {"authorization", "content-type"}:
                 headers[k] = v
-        headers["Authorization"] = f"Bearer {provider.api_key}"
+        resolved_key = (api_key if api_key is not None else provider.api_key).strip()
+        headers["Authorization"] = f"Bearer {resolved_key}"
         headers["Content-Type"] = "application/json"
         return headers
 
@@ -166,7 +176,10 @@ class OpenAICompatibleAdapter:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
     ) -> dict[str, Any]:
-        """Build a clean OpenAI-compatible chat completions request payload."""
+        """Build a clean OpenAI-compatible chat completions request payload.
+
+        Omits temperature, top_p, and top_k unless explicitly configured on the model.
+        """
         resolved_max = (
             min(max_tokens, model.max_output_tokens)
             if max_tokens is not None
@@ -177,6 +190,12 @@ class OpenAICompatibleAdapter:
             "messages": messages,
             "max_tokens": max(1, int(resolved_max)),
         }
+        if model.temperature is not None:
+            payload["temperature"] = float(model.temperature)
+        if model.top_p is not None:
+            payload["top_p"] = float(model.top_p)
+        if model.top_k is not None:
+            payload["top_k"] = int(model.top_k)
         if tools and model.supports_tools:
             payload["tools"] = tools
         return payload
@@ -189,10 +208,11 @@ class OpenAICompatibleAdapter:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        api_key: str | None = None,
     ) -> LLMResponse:
         """Send chat completion request to {base_url}/chat/completions and parse response."""
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        headers = self._build_headers(provider)
+        headers = self._build_headers(provider, api_key=api_key)
         payload = self.build_payload(model, messages, tools=tools, max_tokens=max_tokens)
 
         async with httpx.AsyncClient(
@@ -223,6 +243,7 @@ class OpenAICompatibleAdapter:
                 resp.headers,
                 provider=provider,
                 model=model,
+                api_key=api_key,
             )
 
         try:
@@ -275,11 +296,13 @@ class OpenAICompatibleAdapter:
         self,
         provider: CloudProviderRecord,
         model: CloudModelRecord,
+        *,
+        api_key: str | None = None,
     ) -> CloudProbeResult:
         """Execute a lightweight max_tokens=16 connectivity probe."""
         t0 = time.perf_counter()
         url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        headers = self._build_headers(provider)
+        headers = self._build_headers(provider, api_key=api_key)
         payload = {
             "model": model.model_id,
             "messages": [{"role": "user", "content": "Reply with OK."}],
@@ -320,6 +343,7 @@ class OpenAICompatibleAdapter:
             resp.headers,
             provider=provider,
             model=model,
+            api_key=api_key,
         )
         return CloudProbeResult(
             ok=False,
@@ -409,12 +433,18 @@ class AnthropicMessagesAdapter:
             return base
         return f"{base}/messages"
 
-    def _build_headers(self, provider: CloudProviderRecord) -> dict[str, str]:
+    def _build_headers(
+        self,
+        provider: CloudProviderRecord,
+        *,
+        api_key: str | None = None,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
         for k, v in provider.extra_headers.items():
             if k.lower() not in {"x-api-key", "anthropic-version", "content-type"}:
                 headers[k] = v
-        headers["x-api-key"] = provider.api_key
+        resolved_key = (api_key if api_key is not None else provider.api_key).strip()
+        headers["x-api-key"] = resolved_key
         headers["anthropic-version"] = provider.anthropic_version or DEFAULT_ANTHROPIC_VERSION
         headers["content-type"] = "application/json"
         return headers
@@ -551,10 +581,11 @@ class AnthropicMessagesAdapter:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        api_key: str | None = None,
     ) -> LLMResponse:
         """Send request to Anthropic /v1/messages and translate back to LLMResponse."""
         url = self._resolve_endpoint(provider)
-        headers = self._build_headers(provider)
+        headers = self._build_headers(provider, api_key=api_key)
         payload = self.build_payload(
             provider,
             model,
@@ -591,6 +622,7 @@ class AnthropicMessagesAdapter:
                 resp.headers,
                 provider=provider,
                 model=model,
+                api_key=api_key,
             )
 
         try:
@@ -658,11 +690,13 @@ class AnthropicMessagesAdapter:
         self,
         provider: CloudProviderRecord,
         model: CloudModelRecord,
+        *,
+        api_key: str | None = None,
     ) -> CloudProbeResult:
         """Execute a lightweight 2026-10-21 compliant max_tokens=16 probe."""
         t0 = time.perf_counter()
         url = self._resolve_endpoint(provider)
-        headers = self._build_headers(provider)
+        headers = self._build_headers(provider, api_key=api_key)
         payload = self.build_payload(
             provider,
             model,
@@ -704,6 +738,7 @@ class AnthropicMessagesAdapter:
             resp.headers,
             provider=provider,
             model=model,
+            api_key=api_key,
         )
         return CloudProbeResult(
             ok=False,

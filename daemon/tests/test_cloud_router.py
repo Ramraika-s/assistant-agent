@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from assistant_agent.cloud import (
     CloudBudgetExceededError,
     CloudProviderRegistry,
     CloudRouter,
+    CloudUnavailableError,
 )
 from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse
@@ -195,26 +197,36 @@ async def test_5xx_retry_once_hard_error_unusable_and_reset(tmp_path: Path) -> N
             },
         )
 
-    router = CloudRouter(registry=reg, db=db, transport=httpx.MockTransport(handler))
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        enable_background_probes=False,
+    )
 
     # 1st consult: flaky returns 503 then retries -> 200, stays healthy!
     r1 = await router.consult(task="Attempt 1")
     assert r1["model_slug"] == m_flaky.id
     assert router.get_model_health(m_flaky.id).status == "healthy"
 
-    # 2nd consult: flaky 502x2 -> unusable; bad 404 (no retry) -> unusable; Gemini succeeds
+    # 2nd consult: flaky 502x2 -> cooling_down; bad 404 (no retry) -> deprecated; Gemini succeeds
     r2 = await router.consult(task="Attempt 2")
     assert r2["model_slug"] == m_good.id
     assert bad_calls == 1
-    assert router.get_model_health(m_flaky.id).status == "unusable"
+    assert router.get_model_health(m_flaky.id).status == "cooling_down"
     assert router.get_model_health(m_flaky.id).last_status_code == 502
-    assert router.get_model_health(m_bad.id).status == "unusable"
+    assert router.get_model_health(m_bad.id).status == "deprecated"
     assert router.get_model_health(m_bad.id).last_status_code == 404
+    bad_rec = reg.get_model(m_bad.id)
+    assert bad_rec.deprecated is True
+    assert bad_rec.enabled is False
+    assert m_bad.id not in [m.id for m in reg.list_models(enabled_only=True)]
 
-    # Reset clears unusable back to healthy
+    # Reset clears cooling_down (and deprecation) back to healthy
     reset_dict = router.reset_model_health(m_flaky.id)
     assert reset_dict["health_status"] == "healthy"
     assert reset_dict["last_error"] is None
+    await router.aclose()
     db.close()
 
 
@@ -549,3 +561,228 @@ async def test_cloud_chat_runs_concurrently_with_local_gpu_and_enforces_policy(
             )
             # Ensure google.gmail_send was NEVER executed on MCPHub
             assert not any(name == "google.gmail_send" for name, _ in hub.calls)
+
+
+@pytest.mark.anyio
+async def test_multi_key_per_key_isolation_and_headroom_concurrent_spread(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "spread.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    prov = reg.create_provider(
+        preset="nvidia_nim",
+        api_keys=[
+            {"id": "k1", "label": "Key 1", "api_key": "nvapi-key-one-1234567890", "rpm_limit": 10},
+            {"id": "k2", "label": "Key 2", "api_key": "nvapi-key-two-1234567890", "rpm_limit": 10},
+            {
+                "id": "k3",
+                "label": "Key 3",
+                "api_key": "nvapi-key-three-1234567890",
+                "rpm_limit": 10,
+            },
+        ],
+    )
+    model = reg.create_model(
+        provider_id=prov.id,
+        model_id="qwen/qwen3-235b",
+        display_name="Qwen 235B",
+    )
+
+    active_gate = asyncio.Event()
+    in_flight_seen = 0
+    used_keys: list[str] = []
+    fail_k2_with_401 = {"active": False}
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight_seen
+        auth = request.headers.get("authorization", "")
+        token = auth.removeprefix("Bearer ").strip()
+        used_keys.append(token)
+        if fail_k2_with_401["active"] and token == "nvapi-key-two-1234567890":
+            return httpx.Response(401, json={"error": "invalid key 2"})
+        in_flight_seen += 1
+        if in_flight_seen >= 3:
+            active_gate.set()
+        else:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(active_gate.wait(), timeout=0.2)
+        return httpx.Response(
+            200,
+            json={
+                "model": model.model_id,
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(async_handler),
+        enable_background_probes=False,
+    )
+
+    # 4 concurrent calls across 3 keys spread across all 3 keys cleanly
+    results = await asyncio.gather(
+        router.chat_completion(model.id, [{"role": "user", "content": "1"}]),
+        router.chat_completion(model.id, [{"role": "user", "content": "2"}]),
+        router.chat_completion(model.id, [{"role": "user", "content": "3"}]),
+        router.chat_completion(model.id, [{"role": "user", "content": "4"}]),
+    )
+    assert len(results) == 4
+    assert set(used_keys) == {
+        "nvapi-key-one-1234567890",
+        "nvapi-key-two-1234567890",
+        "nvapi-key-three-1234567890",
+    }
+    usage_rows = db.list_cloud_usage(limit=10)
+    assert len(usage_rows) == 4
+    assert {r.key_id for r in usage_rows} == {"k1", "k2", "k3"}
+
+    # Now isolate Key 2 with 401 -> ONLY k2 becomes unusable while k1 and k3 continue serving
+    used_keys.clear()
+    fail_k2_with_401["active"] = True
+    for idx in range(4):
+        resp = await router.chat_completion(model.id, [{"role": "user", "content": f"post-{idx}"}])
+        assert resp.content == "ok"
+
+    assert router.get_key_health_dict(prov.id, "k2")["health_status"] == "unusable"
+    assert router.get_key_health_dict(prov.id, "k1")["health_status"] == "healthy"
+    assert router.get_key_health_dict(prov.id, "k3")["health_status"] == "healthy"
+    assert router.get_model_health(model.id).status == "healthy"
+
+    await router.aclose()
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_sticky_turn_affinity_and_openrouter_zero_quota_skip(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sticky.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+    clock = _MutableClock()
+
+    prov = reg.create_provider(
+        preset="openrouter",
+        api_keys=[
+            {"id": "k_empty", "label": "Empty Quota", "api_key": "sk-or-empty-1234567890"},
+            {"id": "k1", "label": "Key 1", "api_key": "sk-or-one-1234567890", "rpm_limit": 10},
+            {"id": "k2", "label": "Key 2", "api_key": "sk-or-two-1234567890", "rpm_limit": 10},
+        ],
+    )
+    reg.update_provider_key(prov.id, "k_empty", daily_quota_remaining=0)
+    model = reg.create_model(
+        provider_id=prov.id,
+        model_id="deepseek/deepseek-r1:free",
+        display_name="DeepSeek R1",
+    )
+
+    tokens_used: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tok = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        tokens_used.append(tok)
+        return httpx.Response(
+            200,
+            json={
+                "model": model.model_id,
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        clock=clock,
+        enable_background_probes=False,
+    )
+
+    # First 7 calls in session stay sticky on Key 1 while headroom > 30% (10->3 used=70%..30%):
+    # Used 0..6 -> headroom before call: 100%, 90%, 80%, 70%, 60%, 50%, 40% (all > 30%)!
+    sess = db.create_session("Sticky Turn Affinity")
+    for idx in range(7):
+        await router.chat_completion(
+            model.id,
+            [{"role": "user", "content": f"turn-{idx}"}],
+            session_id=sess.id,
+        )
+    assert tokens_used == ["sk-or-one-1234567890"] * 7
+    assert "sk-or-empty-1234567890" not in tokens_used
+
+    # 8th call: Key 1 has 7/10 used (30% headroom, not > 30%), so router spreads to Key 2!
+    await router.chat_completion(
+        model.id,
+        [{"role": "user", "content": "turn-7"}],
+        session_id=sess.id,
+    )
+    assert tokens_used[-1] == "sk-or-two-1234567890"
+
+    await router.aclose()
+    db.close()
+
+
+@pytest.mark.anyio
+async def test_background_recovery_prober_recovers_and_marks_unusable_after_exhaustion(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "prober.db")
+    reg = CloudProviderRegistry(tmp_path / "cloud.json")
+
+    prov = reg.create_provider(preset="nvidia_nim", api_key="nvapi-probe-1234567890")
+    m_recover = reg.create_model(
+        provider_id=prov.id,
+        model_id="recovering-model",
+        display_name="Recovering",
+    )
+    m_dead = reg.create_model(
+        provider_id=prov.id,
+        model_id="dead-model",
+        display_name="Dead",
+    )
+
+    recover_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        mid = body["model"]
+        if mid == "recovering-model":
+            recover_calls["n"] += 1
+            if recover_calls["n"] <= 2:
+                return httpx.Response(503, json={"error": "temporary outage"})
+            return httpx.Response(
+                200,
+                json={
+                    "model": mid,
+                    "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                },
+            )
+        return httpx.Response(502, json={"error": "permanent 502"})
+
+    router = CloudRouter(
+        registry=reg,
+        db=db,
+        transport=httpx.MockTransport(handler),
+        recovery_backoff_seconds=(0.01, 0.01, 0.01),
+    )
+
+    # 1) recovering-model fails 503x2 -> cooling_down -> background probe succeeds -> healthy
+    with pytest.raises(CloudUnavailableError):
+        await router.chat_completion(m_recover.id, [{"role": "user", "content": "hi"}])
+    assert router.get_model_health(m_recover.id).status == "cooling_down"
+
+    await asyncio.sleep(0.06)
+    assert router.get_model_health(m_recover.id).status == "healthy"
+
+    # 2) dead-model fails 502x2 -> cooling_down -> 3 background probes fail -> unusable
+    with pytest.raises(CloudUnavailableError):
+        await router.chat_completion(m_dead.id, [{"role": "user", "content": "hi"}])
+    assert router.get_model_health(m_dead.id).status == "cooling_down"
+
+    await asyncio.sleep(0.10)
+    assert router.get_model_health(m_dead.id).status == "unusable"
+
+    await router.aclose()
+    db.close()

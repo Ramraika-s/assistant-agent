@@ -250,6 +250,10 @@ async def test_openai_compatible_adapter_completions_tools_and_probe(tmp_path: P
     assert headers["authorization"] == "Bearer sk-or-test-key-1234567890"
     assert headers["http-referer"] == "http://localhost:8787"
     assert payload["model"] == "deepseek/deepseek-r1:free"
+    # Cloud sampling safety: omit temperature, top_p, and top_k unless explicitly set
+    assert "temperature" not in payload
+    assert "top_p" not in payload
+    assert "top_k" not in payload
 
 
 @pytest.mark.anyio
@@ -372,3 +376,79 @@ async def test_anthropic_messages_adapter_2026_10_21_compliance_and_tools(tmp_pa
         await err_adapter.chat_completion(prov, model, [{"role": "user", "content": "hi"}])
     assert exc_info.value.status_code == 401
     assert exc_info.value.hard_error is True
+
+
+def test_legacy_single_key_vault_migration_and_multi_key_dlp(tmp_path: Path) -> None:
+    vault_path = tmp_path / "credentials" / "cloud_providers.json"
+    vault_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_secret = "nvapi-legacy-secret-1234567890abcd"
+    vault_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "budgets": {
+                    "daily_usd_cap": 2.0,
+                    "daily_token_cap": 200000,
+                    "auto_spillover_to_paid": True,
+                },
+                "providers": [
+                    {
+                        "id": "nvidia_nim",
+                        "name": "NVIDIA NIM",
+                        "preset": "nvidia_nim",
+                        "adapter": "openai_compatible",
+                        "base_url": "https://integrate.api.nvidia.com/v1",
+                        "api_key": legacy_secret,
+                        "enabled": True,
+                        "rpm_limit_enabled": True,
+                        "rpm_limit": 40,
+                        "rpd_limit_enabled": True,
+                        "rpd_limit": 500,
+                        "redact_pii": True,
+                    }
+                ],
+                "models": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    vault_path.chmod(0o644)  # Deliberately loose permissions; load() must enforce 0600
+
+    reg = CloudProviderRegistry(vault_path)
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+
+    prov = reg.get_provider("nvidia_nim")
+    assert len(prov.api_keys) == 1
+    assert prov.api_keys[0].id == "default"
+    assert prov.api_keys[0].label == "Primary Key"
+    assert prov.api_keys[0].api_key == legacy_secret
+    assert prov.api_keys[0].rpm_limit == 40
+    assert prov.api_keys[0].rpd_limit_enabled is True
+    assert prov.api_keys[0].rpd_limit == 500
+    assert contains_runtime_secret(legacy_secret) is True
+
+    # Add second key and verify both keys are registered in exact-secret DLP and vault stays 0600
+    second_secret = "nvapi-backup-secret-9988776655abcd"
+    k2, is_first = reg.add_provider_key(
+        "nvidia_nim",
+        api_key=second_secret,
+        label="NIM Backup",
+        rpm_limit=30,
+    )
+    assert is_first is False
+    assert k2.label == "NIM Backup"
+    assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+    assert contains_runtime_secret(legacy_secret) is True
+    assert contains_runtime_secret(second_secret) is True
+
+    # Safe dict exposes masked api_keys without leaking raw secrets
+    safe = reg.get_provider("nvidia_nim").to_safe_dict()
+    assert len(safe["api_keys"]) == 2
+    serialized_safe = json.dumps(safe)
+    assert legacy_secret not in serialized_safe
+    assert second_secret not in serialized_safe
+
+    # Deleting Key 2 removes only Key 2 from DLP
+    reg.delete_provider_key("nvidia_nim", k2.id)
+    assert contains_runtime_secret(legacy_secret) is True
+    assert contains_runtime_secret(second_secret) is False

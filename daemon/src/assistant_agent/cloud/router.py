@@ -1,8 +1,9 @@
-"""Shared RPM/RPD rate limiter, 3-state circuit breaker, failover, and budget enforcement."""
+"""Multi-key RPM/RPD rate limiter, headroom scheduler, recovery prober & budget enforcement."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import threading
 import time
@@ -22,6 +23,7 @@ from assistant_agent.cloud.adapters import (
 )
 from assistant_agent.cloud.privacy import sanitize_outbound_messages
 from assistant_agent.cloud.registry import (
+    CloudApiKey,
     CloudBudgetConfig,
     CloudModelRecord,
     CloudProviderRecord,
@@ -31,7 +33,11 @@ from assistant_agent.llm.client import LLMResponse, LocalLLMUnavailableError
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.storage.db import Database
 
-HealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable"]
+HealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable", "deprecated"]
+KeyHealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable"]
+
+RECOVERY_BACKOFF_SECONDS: tuple[float, ...] = (120.0, 600.0, 1800.0)
+STICKY_MIN_RPM_HEADROOM = 0.30
 
 
 def _utc_now_iso() -> str:
@@ -57,14 +63,15 @@ class CloudModelHealth:
     status: HealthStatus = "healthy"
     cooldown_until: float | None = None
     consecutive_failures: int = 0
+    probe_attempts: int = 0
     last_error: str | None = None
     last_status_code: int | None = None
     last_error_at: str | None = None
 
     def refresh(self, now: float) -> HealthStatus:
-        """Auto-recover transient rate_limited or cooling_down states after cooldown expiry."""
+        """Auto-recover rate_limited states after cooldown expiry (cooling_down awaits probes)."""
         if (
-            self.status in {"rate_limited", "cooling_down"}
+            self.status == "rate_limited"
             and self.cooldown_until is not None
             and now >= self.cooldown_until
         ):
@@ -96,6 +103,53 @@ class CloudModelHealth:
         }
 
 
+@dataclass(slots=True)
+class CloudKeyHealth:
+    """Live runtime circuit-breaker state for a single (provider_id, key_id) slot."""
+
+    status: KeyHealthStatus = "healthy"
+    cooldown_until: float | None = None
+    consecutive_failures: int = 0
+    probe_attempts: int = 0
+    last_error: str | None = None
+    last_status_code: int | None = None
+    last_error_at: str | None = None
+
+    def refresh(self, now: float) -> KeyHealthStatus:
+        """Auto-recover transient rate_limited states after cooldown expiry."""
+        if (
+            self.status == "rate_limited"
+            and self.cooldown_until is not None
+            and now >= self.cooldown_until
+        ):
+            self.status = "healthy"
+            self.cooldown_until = None
+            self.consecutive_failures = 0
+        return self.status
+
+    def retry_after_seconds(self, now: float) -> int | None:
+        """Return remaining cooldown seconds if currently cooling down or rate-limited."""
+        self.refresh(now)
+        if self.status not in {"rate_limited", "cooling_down"} or self.cooldown_until is None:
+            return None
+        remaining = self.cooldown_until - now
+        if remaining <= 0:
+            return None
+        return max(1, math.ceil(remaining))
+
+    def to_dict(self, now: float) -> dict[str, Any]:
+        """Serialize current key health state."""
+        status = self.refresh(now)
+        return {
+            "health_status": status,
+            "last_error": self.last_error,
+            "last_status_code": self.last_status_code,
+            "last_error_at": self.last_error_at,
+            "retry_after_seconds": self.retry_after_seconds(now),
+            "consecutive_failures": self.consecutive_failures,
+        }
+
+
 def estimate_cost_usd(
     model: CloudModelRecord,
     prompt_tokens: int,
@@ -114,7 +168,7 @@ def estimate_cost_usd(
 
 
 class CloudRouter:
-    """Routes direct cloud chat and cloud.consult calls with shared limits and failover."""
+    """Routes cloud chat & consult calls across multi-key pools with headroom load spreading."""
 
     def __init__(
         self,
@@ -125,18 +179,40 @@ class CloudRouter:
         clock: Callable[[], float] | None = None,
         utc_date_fn: Callable[[], str] | None = None,
         extra_secrets_provider: Callable[[], Sequence[str]] | None = None,
+        recovery_backoff_seconds: Sequence[float] = RECOVERY_BACKOFF_SECONDS,
+        enable_background_probes: bool = True,
     ) -> None:
         self.registry = registry
         self.db = db
         self._clock = clock or time.monotonic
         self._utc_date_fn = utc_date_fn or _utc_today_str
         self._extra_secrets_provider = extra_secrets_provider
+        self._recovery_backoff_seconds = tuple(
+            max(0.001, float(s)) for s in recovery_backoff_seconds
+        )
+        self._enable_background_probes = enable_background_probes
         self._openai_adapter = OpenAICompatibleAdapter(transport=transport)
         self._anthropic_adapter = AnthropicMessagesAdapter(transport=transport)
         self._lock = threading.RLock()
-        self._rpm_windows: dict[str, deque[float]] = {}
-        self._rpd_counts: dict[str, tuple[str, int]] = {}
+        self._key_rpm_windows: dict[tuple[str, str], deque[float]] = {}
+        self._key_rpd_counts: dict[tuple[str, str], tuple[str, int]] = {}
+        self._key_health: dict[tuple[str, str], CloudKeyHealth] = {}
+        self._key_in_flight: dict[tuple[str, str], int] = {}
+        self._key_last_used_seq: dict[tuple[str, str], int] = {}
+        self._use_seq: int = 0
+        self._session_last_key: dict[tuple[str, str], str] = {}
         self._health: dict[str, CloudModelHealth] = {}
+        self._probe_tasks: dict[str, asyncio.Task[None]] = {}
+
+    async def aclose(self) -> None:
+        """Cancel and await all active background recovery probe tasks cleanly."""
+        tasks = list(self._probe_tasks.values())
+        self._probe_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _adapter_for(
         self, provider: CloudProviderRecord
@@ -149,92 +225,312 @@ class CloudRouter:
         secrets_list: list[str] = list(self.registry.get_extra_secrets())
         if self._extra_secrets_provider is not None:
             secrets_list.extend(self._extra_secrets_provider())
-        if provider is not None and provider.api_key:
-            secrets_list.append(provider.api_key)
+        if provider is not None:
+            for key_rec in provider.api_keys:
+                if key_rec.api_key:
+                    secrets_list.append(key_rec.api_key)
         return secrets_list
 
-    def _get_health_locked(self, model_slug: str) -> CloudModelHealth:
-        key = model_slug.strip().lower()
-        health = self._health.get(key)
+    def _get_model_health_locked(self, model_slug: str) -> CloudModelHealth:
+        slug = model_slug.strip().lower()
+        health = self._health.get(slug)
         if health is None:
             health = CloudModelHealth()
-            self._health[key] = health
+            self._health[slug] = health
         health.refresh(self._clock())
         return health
 
-    def get_model_health(self, model_slug: str) -> CloudModelHealth:
-        """Return a copy/snapshot of the model's current health state."""
-        with self._lock:
-            h = self._get_health_locked(model_slug)
+    def _get_key_health_locked(self, provider_id: str, key_id: str) -> CloudKeyHealth:
+        pair = (provider_id.strip().lower(), key_id.strip().lower())
+        health = self._key_health.get(pair)
+        if health is None:
+            health = CloudKeyHealth()
+            self._key_health[pair] = health
+        health.refresh(self._clock())
+        return health
+
+    def _derive_effective_model_health_locked(
+        self, model: CloudModelRecord, now: float
+    ) -> CloudModelHealth:
+        if model.deprecated:
             return CloudModelHealth(
-                status=h.status,
-                cooldown_until=h.cooldown_until,
-                consecutive_failures=h.consecutive_failures,
-                last_error=h.last_error,
-                last_status_code=h.last_status_code,
-                last_error_at=h.last_error_at,
+                status="deprecated",
+                last_error=model.last_error,
+                last_status_code=404,
             )
+        mhealth = self._get_model_health_locked(model.id)
+        if mhealth.status != "healthy":
+            return CloudModelHealth(
+                status=mhealth.status,
+                cooldown_until=mhealth.cooldown_until,
+                consecutive_failures=mhealth.consecutive_failures,
+                probe_attempts=mhealth.probe_attempts,
+                last_error=mhealth.last_error,
+                last_status_code=mhealth.last_status_code,
+                last_error_at=mhealth.last_error_at,
+            )
+        provider = self.registry.get_provider(model.provider_id)
+        enabled_keys = provider.enabled_keys()
+        if not enabled_keys:
+            return CloudModelHealth(
+                status="unusable",
+                last_error="No enabled API keys configured on provider.",
+            )
+        key_states = [self._get_key_health_locked(provider.id, k.id) for k in enabled_keys]
+        if any(
+            kh.status == "healthy"
+            and (k.daily_quota_remaining is None or k.daily_quota_remaining > 0)
+            for k, kh in zip(enabled_keys, key_states, strict=True)
+        ):
+            return CloudModelHealth(status="healthy")
+        rate_limited_keys = [kh for kh in key_states if kh.status == "rate_limited"]
+        if rate_limited_keys:
+            earliest = min(
+                rate_limited_keys,
+                key=lambda kh: kh.cooldown_until if kh.cooldown_until is not None else float("inf"),
+            )
+            return CloudModelHealth(
+                status="rate_limited",
+                cooldown_until=earliest.cooldown_until,
+                last_error=earliest.last_error,
+                last_status_code=earliest.last_status_code,
+                last_error_at=earliest.last_error_at,
+            )
+        cooling = [kh for kh in key_states if kh.status == "cooling_down"]
+        if cooling:
+            first_c = cooling[0]
+            return CloudModelHealth(
+                status="cooling_down",
+                cooldown_until=first_c.cooldown_until,
+                last_error=first_c.last_error,
+                last_status_code=first_c.last_status_code,
+                last_error_at=first_c.last_error_at,
+            )
+        last_u = key_states[0]
+        return CloudModelHealth(
+            status="unusable",
+            last_error=last_u.last_error or "All API keys exhausted or unusable.",
+            last_status_code=last_u.last_status_code,
+            last_error_at=last_u.last_error_at,
+        )
+
+    def get_model_health(self, model_slug: str) -> CloudModelHealth:
+        """Return a snapshot of the model's current effective health state."""
+        model = self.registry.get_model(model_slug)
+        with self._lock:
+            now = self._clock()
+            return self._derive_effective_model_health_locked(model, now)
 
     def get_model_health_dict(self, model_slug: str) -> dict[str, Any]:
         """Return serialized live health dictionary for API/status responses."""
+        model = self.registry.get_model(model_slug)
         with self._lock:
             now = self._clock()
-            return self._get_health_locked(model_slug).to_dict(now)
+            return self._derive_effective_model_health_locked(model, now).to_dict(now)
+
+    def get_key_health_dict(self, provider_id: str, key_id: str) -> dict[str, Any]:
+        """Return serialized live health dictionary for a single provider API key."""
+        with self._lock:
+            now = self._clock()
+            return self._get_key_health_locked(provider_id, key_id).to_dict(now)
 
     def reset_model_health(self, model_slug: str) -> dict[str, Any]:
-        """Reset a model's circuit breaker back to healthy."""
-        self.registry.get_model(model_slug)
+        """Reset a model's circuit breaker (and clear deprecation if present) back to healthy."""
+        model = self.registry.get_model(model_slug)
+        if model.deprecated:
+            self.registry.clear_model_deprecation(model.id, enable=True)
         with self._lock:
-            key = model_slug.strip().lower()
-            self._health[key] = CloudModelHealth()
-            return self._health[key].to_dict(self._clock())
+            slug = model.id
+            self._cancel_probe_task_locked(f"model:{slug}")
+            self._health[slug] = CloudModelHealth()
+            return self._health[slug].to_dict(self._clock())
+
+    def reset_key_health(self, provider_id: str, key_id: str) -> dict[str, Any]:
+        """Reset a single provider key's circuit breaker back to healthy."""
+        provider = self.registry.get_provider(provider_id)
+        key = provider.get_key(key_id)
+        if key is None:
+            raise KeyError(f"Unknown API key {key_id!r} on provider {provider.id!r}")
+        with self._lock:
+            pair = (provider.id, key.id)
+            self._cancel_probe_task_locked(f"key:{provider.id}:{key.id}")
+            self._key_health[pair] = CloudKeyHealth()
+            return self._key_health[pair].to_dict(self._clock())
 
     def remove_model_state(self, model_slug: str) -> None:
-        """Clean up health tracking for a deleted model."""
+        """Clean up health tracking and pending probes for a deleted model."""
         with self._lock:
-            self._health.pop(model_slug.strip().lower(), None)
+            slug = model_slug.strip().lower()
+            self._cancel_probe_task_locked(f"model:{slug}")
+            self._health.pop(slug, None)
+
+    def remove_key_state(self, provider_id: str, key_id: str) -> None:
+        """Clean up rate-limit and health state for a deleted provider API key."""
+        with self._lock:
+            pair = (provider_id.strip().lower(), key_id.strip().lower())
+            self._cancel_probe_task_locked(f"key:{pair[0]}:{pair[1]}")
+            self._key_rpm_windows.pop(pair, None)
+            self._key_rpd_counts.pop(pair, None)
+            self._key_health.pop(pair, None)
+            self._key_in_flight.pop(pair, None)
+            self._key_last_used_seq.pop(pair, None)
 
     def remove_provider_state(self, provider_id: str, model_slugs: Sequence[str] = ()) -> None:
         """Clean up rate-limit and health state for a deleted provider."""
         with self._lock:
             clean_id = provider_id.strip().lower()
-            self._rpm_windows.pop(clean_id, None)
-            self._rpd_counts.pop(clean_id, None)
+            for pair in [p for p in self._key_rpm_windows if p[0] == clean_id]:
+                self._key_rpm_windows.pop(pair, None)
+            for pair in [p for p in self._key_rpd_counts if p[0] == clean_id]:
+                self._key_rpd_counts.pop(pair, None)
+            for pair in [p for p in self._key_health if p[0] == clean_id]:
+                self._cancel_probe_task_locked(f"key:{pair[0]}:{pair[1]}")
+                self._key_health.pop(pair, None)
+            for pair in [p for p in self._key_in_flight if p[0] == clean_id]:
+                self._key_in_flight.pop(pair, None)
+            for pair in [p for p in self._key_last_used_seq if p[0] == clean_id]:
+                self._key_last_used_seq.pop(pair, None)
+            for sk in [k for k in self._session_last_key if k[1] == clean_id]:
+                self._session_last_key.pop(sk, None)
             for slug in model_slugs:
-                self._health.pop(slug.strip().lower(), None)
+                clean_slug = slug.strip().lower()
+                self._cancel_probe_task_locked(f"model:{clean_slug}")
+                self._health.pop(clean_slug, None)
+
+    def _prune_key_rpm_locked(self, provider_id: str, key_id: str, now: float) -> deque[float]:
+        pair = (provider_id, key_id)
+        window = self._key_rpm_windows.setdefault(pair, deque())
+        cutoff = now - 60.0
+        while window and window[0] <= cutoff:
+            window.popleft()
+        return window
+
+    def get_key_rpm_status(self, provider_id: str, key_id: str) -> tuple[int, int | None]:
+        """Return (requests_in_last_60s, effective_rpm_limit_or_none) for a key."""
+        provider = self.registry.get_provider(provider_id)
+        key = provider.get_key(key_id)
+        if key is None:
+            return 0, None
+        with self._lock:
+            now = self._clock()
+            window = self._prune_key_rpm_locked(provider.id, key.id, now)
+            limit = key.rpm_limit if key.rpm_limit_enabled else None
+            return len(window), limit
 
     def get_provider_rpm_status(self, provider_id: str) -> tuple[int, int | None]:
-        """Return (requests_in_last_60s, effective_rpm_limit_or_none) for a provider."""
+        """Return aggregated (requests_in_last_60s, effective_rpm_limit_or_none) across keys."""
         provider = self.registry.get_provider(provider_id)
         with self._lock:
             now = self._clock()
-            window = self._rpm_windows.setdefault(provider.id, deque())
-            cutoff = now - 60.0
-            while window and window[0] <= cutoff:
-                window.popleft()
-            limit = provider.rpm_limit if provider.rpm_limit_enabled else None
-            return len(window), limit
+            total_used = 0
+            total_limit = 0
+            any_limit_enabled = False
+            for key in provider.enabled_keys():
+                window = self._prune_key_rpm_locked(provider.id, key.id, now)
+                total_used += len(window)
+                if key.rpm_limit_enabled:
+                    any_limit_enabled = True
+                    total_limit += key.rpm_limit
+            if not provider.enabled_keys():
+                fallback_limit = provider.rpm_limit if provider.rpm_limit_enabled else None
+                return 0, fallback_limit
+            return total_used, (total_limit if any_limit_enabled else None)
+
+    def _compute_key_headroom_locked(
+        self,
+        provider_id: str,
+        key: CloudApiKey,
+        now: float,
+        today: str,
+    ) -> tuple[int, float, int, float, int]:
+        """Return (rpm_used, rpm_headroom, rpd_used, effective_headroom, in_flight)."""
+        pair = (provider_id, key.id)
+        window = self._prune_key_rpm_locked(provider_id, key.id, now)
+        rpm_used = len(window)
+        if key.rpm_limit_enabled and key.rpm_limit > 0:
+            rpm_headroom = max(0.0, 1.0 - (rpm_used / float(key.rpm_limit)))
+        else:
+            rpm_headroom = 1.0
+
+        stored_day, stored_count = self._key_rpd_counts.get(pair, (today, 0))
+        rpd_used = stored_count if stored_day == today else 0
+        if key.rpd_limit_enabled and key.rpd_limit is not None and key.rpd_limit > 0:
+            rpd_headroom = max(0.0, 1.0 - (rpd_used / float(key.rpd_limit)))
+        else:
+            rpd_headroom = 1.0
+
+        in_flight = self._key_in_flight.get(pair, 0)
+        return rpm_used, rpm_headroom, rpd_used, min(rpm_headroom, rpd_headroom), in_flight
+
+    def _select_ordered_keys_locked(
+        self,
+        provider: CloudProviderRecord,
+        *,
+        session_id: str | None = None,
+    ) -> list[tuple[CloudApiKey, float]]:
+        """Return eligible healthy keys sorted by sticky turn affinity or headroom-first spread."""
+        now = self._clock()
+        today = self._utc_date_fn()
+        candidates: list[tuple[CloudApiKey, int, float, float, int, int]] = []
+        for key in provider.enabled_keys():
+            if key.daily_quota_remaining is not None and key.daily_quota_remaining <= 0:
+                continue
+            kh = self._get_key_health_locked(provider.id, key.id)
+            if kh.refresh(now) != "healthy":
+                continue
+            rpm_used, rpm_headroom, rpd_used, eff_headroom, in_flight = (
+                self._compute_key_headroom_locked(provider.id, key, now, today)
+            )
+            if key.rpm_limit_enabled and rpm_used >= key.rpm_limit:
+                continue
+            if key.rpd_limit_enabled and key.rpd_limit is not None and rpd_used >= key.rpd_limit:
+                continue
+            seq = self._key_last_used_seq.get((provider.id, key.id), 0)
+            candidates.append((key, in_flight, eff_headroom, rpm_headroom, rpm_used, seq))
+
+        if not candidates:
+            return []
+
+        sticky_kid = (
+            self._session_last_key.get((session_id, provider.id))
+            if session_id is not None
+            else None
+        )
+        sticky_entry: tuple[CloudApiKey, int, float, float, int, int] | None = None
+        if sticky_kid is not None:
+            for item in candidates:
+                if (
+                    item[0].id == sticky_kid
+                    and item[1] == 0  # idle (not concurrently in-flight)
+                    and round(item[3], 9) > STICKY_MIN_RPM_HEADROOM
+                ):
+                    sticky_entry = item
+                    break
+
+        others = [item for item in candidates if item is not sticky_entry]
+        others.sort(key=lambda item: (item[1], -item[2], item[4], item[5], item[0].id))
+        ordered = [sticky_entry, *others] if sticky_entry is not None else others
+        return [(item[0], item[2]) for item in ordered]
 
     def _reserve_rate_limit_slot(
         self,
         provider: CloudProviderRecord,
+        key: CloudApiKey,
         model: CloudModelRecord,
     ) -> None:
-        """Check and reserve a shared RPM/RPD slot or raise rate-limited CloudAdapterError."""
+        """Check and reserve an RPM/RPD slot for (provider, key) or raise rate_limited error."""
         with self._lock:
             now = self._clock()
             today = self._utc_date_fn()
-            window = self._rpm_windows.setdefault(provider.id, deque())
-            cutoff = now - 60.0
-            while window and window[0] <= cutoff:
-                window.popleft()
+            pair = (provider.id, key.id)
+            window = self._prune_key_rpm_locked(provider.id, key.id, now)
 
-            if provider.rpm_limit_enabled and len(window) >= provider.rpm_limit:
+            if key.rpm_limit_enabled and len(window) >= key.rpm_limit:
                 oldest = window[0]
                 retry_after = max(1.0, math.ceil(60.0 - (now - oldest)))
                 raise CloudAdapterError(
-                    f"{provider.name} local RPM limit reached ({len(window)}/{provider.rpm_limit} "
-                    f"requests in 60s); retry in {int(retry_after)}s.",
+                    f"{provider.name} ({key.label}) local RPM limit reached "
+                    f"({len(window)}/{key.rpm_limit} in 60s); retry in {int(retry_after)}s.",
                     provider_id=provider.id,
                     model_slug=model.id,
                     status_code=429,
@@ -242,68 +538,264 @@ class CloudRouter:
                     rate_limited=True,
                 )
 
-            if provider.rpd_limit_enabled and provider.rpd_limit is not None:
-                stored_day, stored_count = self._rpd_counts.get(provider.id, (today, 0))
+            if key.rpd_limit_enabled and key.rpd_limit is not None:
+                stored_day, stored_count = self._key_rpd_counts.get(pair, (today, 0))
                 current_rpd = stored_count if stored_day == today else 0
-                if current_rpd >= provider.rpd_limit:
+                if current_rpd >= key.rpd_limit:
                     raise CloudAdapterError(
-                        f"{provider.name} daily RPD limit reached ({current_rpd}/"
-                        f"{provider.rpd_limit} requests today).",
+                        f"{provider.name} ({key.label}) daily RPD limit reached "
+                        f"({current_rpd}/{key.rpd_limit} requests today).",
                         provider_id=provider.id,
                         model_slug=model.id,
                         status_code=429,
                         retry_after_seconds=3600.0,
                         rate_limited=True,
                     )
-                self._rpd_counts[provider.id] = (today, current_rpd + 1)
+                self._key_rpd_counts[pair] = (today, current_rpd + 1)
 
             window.append(now)
+            self._use_seq += 1
+            self._key_last_used_seq[pair] = self._use_seq
 
-    def _record_success(self, model_slug: str) -> None:
+    def _cancel_probe_task_locked(self, target_key: str) -> None:
+        task = self._probe_tasks.pop(target_key, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_model_probe_locked(self, model_slug: str) -> None:
+        if not self._enable_background_probes:
+            return
+        target_key = f"model:{model_slug}"
+        existing = self._probe_tasks.get(target_key)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self._probe_model_loop(model_slug),
+            name=f"cloud-probe-{model_slug}",
+        )
+        self._probe_tasks[target_key] = task
+
+    async def run_recovery_probe_once(self, model_slug: str) -> CloudProbeResult | None:
+        """Execute one lightweight recovery probe for a cooling_down model."""
+        try:
+            model = self.registry.get_model(model_slug)
+            provider = self.registry.get_provider(model.provider_id)
+        except KeyError:
+            return None
+        if model.deprecated or not provider.enabled:
+            return None
+
         with self._lock:
-            health = self._get_health_locked(model_slug)
-            health.status = "healthy"
-            health.cooldown_until = None
-            health.consecutive_failures = 0
-            health.last_error = None
-            health.last_status_code = None
-            health.last_error_at = None
+            ordered = self._select_ordered_keys_locked(provider)
+            key = (
+                ordered[0][0]
+                if ordered
+                else (provider.enabled_keys()[0] if provider.enabled_keys() else None)
+            )
+        if key is None:
+            return None
+
+        adapter = self._adapter_for(provider)
+        result = await adapter.test_model(provider, model, api_key=key.api_key)
+        if result.ok:
+            self._record_success(provider.id, key.id, model.id)
+        else:
+            err = CloudAdapterError(
+                result.error or f"Probe failed (HTTP {result.status_code})",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=result.status_code,
+                retry_after_seconds=result.retry_after_seconds,
+                retryable=result.retryable,
+                hard_error=result.hard_error,
+                rate_limited=result.rate_limited,
+            )
+            self._handle_probe_failure(provider, key, model, err)
+        return result
+
+    def _handle_probe_failure(
+        self,
+        provider: CloudProviderRecord,
+        key: CloudApiKey,
+        model: CloudModelRecord,
+        err: CloudAdapterError,
+    ) -> None:
+        extra_secrets = self._collect_extra_secrets(provider)
+        safe_detail = redact_secrets(err.detail, extra_secrets=extra_secrets)
+        now = self._clock()
+        if err.status_code == 404:
+            self._mark_model_deprecated(model.id, safe_detail)
+            return
+        if err.status_code in {401, 402, 403}:
+            with self._lock:
+                kh = self._get_key_health_locked(provider.id, key.id)
+                kh.status = "unusable"
+                kh.cooldown_until = None
+                kh.consecutive_failures += 1
+                kh.last_error = safe_detail
+                kh.last_status_code = err.status_code
+                kh.last_error_at = _utc_now_iso()
+            return
+        if err.rate_limited or err.status_code == 429:
+            with self._lock:
+                kh = self._get_key_health_locked(provider.id, key.id)
+                kh.status = "rate_limited"
+                kh.cooldown_until = now + max(1.0, float(err.retry_after_seconds or 60.0))
+                kh.last_error = safe_detail
+                kh.last_status_code = 429
+                kh.last_error_at = _utc_now_iso()
+            return
+        with self._lock:
+            mh = self._get_model_health_locked(model.id)
+            mh.probe_attempts += 1
+            mh.last_error = safe_detail
+            mh.last_status_code = err.status_code
+            mh.last_error_at = _utc_now_iso()
+            if mh.probe_attempts >= len(self._recovery_backoff_seconds):
+                mh.status = "unusable"
+                mh.cooldown_until = None
+            else:
+                next_delay = self._recovery_backoff_seconds[mh.probe_attempts]
+                mh.status = "cooling_down"
+                mh.cooldown_until = now + next_delay
+
+    async def _probe_model_loop(self, model_slug: str) -> None:
+        target_key = f"model:{model_slug}"
+        try:
+            for delay in self._recovery_backoff_seconds:
+                await asyncio.sleep(delay)
+                with self._lock:
+                    mh = self._health.get(model_slug)
+                    if mh is None or mh.status != "cooling_down":
+                        return
+                result = await self.run_recovery_probe_once(model_slug)
+                if result is None:
+                    return
+                with self._lock:
+                    mh = self._health.get(model_slug)
+                    if mh is None or mh.status != "cooling_down":
+                        return
+            with self._lock:
+                mh = self._health.get(model_slug)
+                if mh is not None and mh.status == "cooling_down":
+                    mh.status = "unusable"
+                    mh.cooldown_until = None
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._lock:
+                current = self._probe_tasks.get(target_key)
+                if current is asyncio.current_task():
+                    self._probe_tasks.pop(target_key, None)
+
+    def _record_success(
+        self,
+        provider_id: str,
+        key_id: str,
+        model_slug: str,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._cancel_probe_task_locked(f"model:{model_slug}")
+            mh = self._get_model_health_locked(model_slug)
+            mh.status = "healthy"
+            mh.cooldown_until = None
+            mh.consecutive_failures = 0
+            mh.probe_attempts = 0
+            mh.last_error = None
+            mh.last_status_code = None
+            mh.last_error_at = None
+
+            kh = self._get_key_health_locked(provider_id, key_id)
+            kh.status = "healthy"
+            kh.cooldown_until = None
+            kh.consecutive_failures = 0
+            kh.probe_attempts = 0
+            kh.last_error = None
+            kh.last_status_code = None
+            kh.last_error_at = None
+
+            if session_id is not None:
+                self._session_last_key[(session_id, provider_id)] = key_id
+
+    def _mark_model_deprecated(self, model_slug: str, detail: str) -> None:
+        with self._lock:
+            self._cancel_probe_task_locked(f"model:{model_slug}")
+            mh = self._get_model_health_locked(model_slug)
+            mh.status = "deprecated"
+            mh.cooldown_until = None
+            mh.last_error = detail
+            mh.last_status_code = 404
+            mh.last_error_at = _utc_now_iso()
+        with contextlib.suppress(KeyError):
+            self.registry.deprecate_model(model_slug, error=detail)
 
     def _record_failure(
         self,
-        model_slug: str,
+        provider: CloudProviderRecord,
+        key: CloudApiKey,
+        model: CloudModelRecord,
         err: CloudAdapterError,
-        *,
-        mark_unusable_on_retry_exhausted: bool = True,
     ) -> None:
-        with self._lock:
-            now = self._clock()
-            health = self._get_health_locked(model_slug)
-            safe_detail = redact_secrets(err.detail, extra_secrets=self._collect_extra_secrets())
-            health.last_error = safe_detail
-            health.last_status_code = err.status_code
-            health.last_error_at = _utc_now_iso()
+        safe_detail = redact_secrets(
+            err.detail, extra_secrets=self._collect_extra_secrets(provider)
+        )
+        now = self._clock()
+        err_ts = _utc_now_iso()
 
-            if err.rate_limited or err.status_code == 429:
+        if err.status_code == 404:
+            self._mark_model_deprecated(model.id, safe_detail)
+            return
+
+        if err.rate_limited or err.status_code == 429:
+            with self._lock:
                 retry_after = float(err.retry_after_seconds or 60.0)
-                health.status = "rate_limited"
-                health.cooldown_until = now + max(1.0, retry_after)
-                return
+                kh = self._get_key_health_locked(provider.id, key.id)
+                kh.status = "rate_limited"
+                kh.cooldown_until = now + max(1.0, retry_after)
+                kh.last_error = safe_detail
+                kh.last_status_code = 429
+                kh.last_error_at = err_ts
+            return
 
-            if err.hard_error:
-                health.status = "unusable"
-                health.cooldown_until = None
-                health.consecutive_failures += 1
-                return
+        if err.status_code in {401, 402, 403}:
+            with self._lock:
+                kh = self._get_key_health_locked(provider.id, key.id)
+                kh.status = "unusable"
+                kh.cooldown_until = None
+                kh.consecutive_failures += 1
+                kh.last_error = safe_detail
+                kh.last_status_code = err.status_code
+                kh.last_error_at = err_ts
+            return
 
-            # Retryable / 5xx / network error after retry exhaustion
-            health.consecutive_failures += 1
-            if mark_unusable_on_retry_exhausted or health.consecutive_failures >= 2:
-                health.status = "unusable"
-                health.cooldown_until = None
-            else:
-                health.status = "cooling_down"
-                health.cooldown_until = now + 30.0
+        if err.hard_error:
+            with self._lock:
+                mh = self._get_model_health_locked(model.id)
+                mh.status = "unusable"
+                mh.cooldown_until = None
+                mh.consecutive_failures += 1
+                mh.last_error = safe_detail
+                mh.last_status_code = err.status_code
+                mh.last_error_at = err_ts
+            return
+
+        # Transient 5xx / timeout / network error -> enter cooling_down & schedule recovery probes
+        with self._lock:
+            mh = self._get_model_health_locked(model.id)
+            mh.consecutive_failures += 1
+            mh.probe_attempts = 0
+            mh.status = "cooling_down"
+            mh.cooldown_until = now + self._recovery_backoff_seconds[0]
+            mh.last_error = safe_detail
+            mh.last_status_code = err.status_code
+            mh.last_error_at = err_ts
+            self._schedule_model_probe_locked(model.id)
 
     def check_paid_budget(self) -> tuple[bool, CloudBudgetConfig, dict[str, Any]]:
         """Return (within_budget, budget_config, today_paid_totals)."""
@@ -314,10 +806,11 @@ class CloudRouter:
         within = not (usd_exceeded or tokens_exceeded)
         return within, budgets, today_paid
 
-    async def _invoke_model_once(
+    async def _invoke_model_with_key(
         self,
         *,
         provider: CloudProviderRecord,
+        key: CloudApiKey,
         model: CloudModelRecord,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
@@ -325,7 +818,7 @@ class CloudRouter:
         caller: str,
         session_id: str | None,
     ) -> tuple[LLMResponse, bool, float]:
-        """Execute outbound sanitization, shared RPM/RPD check, 1 retry on 5xx, and usage log."""
+        """Execute outbound sanitization, per-key RPM/RPD check, 1 retry on 5xx, and usage log."""
         extra_secrets = self._collect_extra_secrets(provider)
         sanitized = sanitize_outbound_messages(
             messages,
@@ -336,10 +829,10 @@ class CloudRouter:
         t0 = time.perf_counter()
 
         try:
-            self._reserve_rate_limit_slot(provider, model)
+            self._reserve_rate_limit_slot(provider, key, model)
         except CloudAdapterError as rl_err:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
-            self._record_failure(model.id, rl_err)
+            self._record_failure(provider, key, model, rl_err)
             safe_err = redact_secrets(rl_err.detail, extra_secrets=extra_secrets)
             self.db.record_cloud_usage(
                 caller=caller,
@@ -352,56 +845,74 @@ class CloudRouter:
                 latency_ms=elapsed_ms,
                 pii_redacted=sanitized.pii_redacted,
                 error_summary=safe_err,
+                key_id=key.id,
+                key_label=key.label,
             )
             raise
 
+        pair = (provider.id, key.id)
+        with self._lock:
+            self._key_in_flight[pair] = self._key_in_flight.get(pair, 0) + 1
+
         last_err: CloudAdapterError | None = None
-        for attempt in (1, 2):
-            try:
-                resp = await adapter.chat_completion(
-                    provider,
-                    model,
-                    sanitized.messages,
-                    tools=tools,
-                    max_tokens=max_tokens,
-                )
-                elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                cost_usd = estimate_cost_usd(
-                    model,
-                    resp.prompt_tokens,
-                    resp.completion_tokens,
-                )
-                self._record_success(model.id)
-                self.db.record_cloud_usage(
-                    caller=caller,
-                    session_id=session_id,
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    upstream_model_id=model.model_id,
-                    pool=model.pool,
-                    prompt_tokens=resp.prompt_tokens,
-                    completion_tokens=resp.completion_tokens,
-                    estimated_cost_usd=cost_usd,
-                    status="ok",
-                    latency_ms=elapsed_ms,
-                    pii_redacted=sanitized.pii_redacted,
-                )
-                return resp, sanitized.pii_redacted, cost_usd
-            except asyncio.CancelledError:
-                raise
-            except CloudAdapterError as exc:
-                last_err = exc
-                if exc.retryable and attempt == 1:
-                    continue
-                break
+        try:
+            for attempt in (1, 2):
+                try:
+                    resp = await adapter.chat_completion(
+                        provider,
+                        model,
+                        sanitized.messages,
+                        tools=tools,
+                        max_tokens=max_tokens,
+                        api_key=key.api_key,
+                    )
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    cost_usd = estimate_cost_usd(
+                        model,
+                        resp.prompt_tokens,
+                        resp.completion_tokens,
+                    )
+                    self._record_success(
+                        provider.id,
+                        key.id,
+                        model.id,
+                        session_id=session_id,
+                    )
+                    self.db.record_cloud_usage(
+                        caller=caller,
+                        session_id=session_id,
+                        provider_id=provider.id,
+                        model_slug=model.id,
+                        upstream_model_id=model.model_id,
+                        pool=model.pool,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        estimated_cost_usd=cost_usd,
+                        status="ok",
+                        latency_ms=elapsed_ms,
+                        pii_redacted=sanitized.pii_redacted,
+                        key_id=key.id,
+                        key_label=key.label,
+                    )
+                    return resp, sanitized.pii_redacted, cost_usd
+                except asyncio.CancelledError:
+                    raise
+                except CloudAdapterError as exc:
+                    last_err = exc
+                    if exc.retryable and attempt == 1:
+                        continue
+                    break
+        finally:
+            with self._lock:
+                cur = self._key_in_flight.get(pair, 1)
+                if cur <= 1:
+                    self._key_in_flight.pop(pair, None)
+                else:
+                    self._key_in_flight[pair] = cur - 1
 
         assert last_err is not None
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        self._record_failure(
-            model.id,
-            last_err,
-            mark_unusable_on_retry_exhausted=True,
-        )
+        self._record_failure(provider, key, model, last_err)
         safe_err = redact_secrets(last_err.detail, extra_secrets=extra_secrets)
         status_label = "rate_limited" if last_err.rate_limited else "error"
         self.db.record_cloud_usage(
@@ -415,6 +926,8 @@ class CloudRouter:
             latency_ms=elapsed_ms,
             pii_redacted=sanitized.pii_redacted,
             error_summary=safe_err,
+            key_id=key.id,
+            key_label=key.label,
         )
         raise last_err
 
@@ -427,56 +940,113 @@ class CloudRouter:
         max_tokens: int | None = None,
         session_id: str | None = None,
     ) -> LLMResponse:
-        """Execute a direct cloud chat turn for an enabled cloud:* model slug."""
+        """Execute a direct cloud chat turn using headroom-first key pool spreading."""
         model = self.registry.get_model(model_slug)
         provider = self.registry.get_provider(model.provider_id)
         if not provider.enabled:
             raise CloudUnavailableError(f"Cloud provider {provider.name!r} is disabled.")
-        if not model.enabled or not model.allow_in_chat:
+        if model.deprecated or not model.enabled or not model.allow_in_chat:
             raise CloudUnavailableError(
-                f"Cloud model {model.id!r} is disabled or not allowed in chat."
+                f"Cloud model {model.id!r} is disabled, deprecated, or not allowed in chat."
             )
 
         with self._lock:
             now = self._clock()
-            health = self._get_health_locked(model.id)
-            status = health.refresh(now)
-            if status == "unusable":
+            eff = self._derive_effective_model_health_locked(model, now)
+            if eff.status == "deprecated":
+                raise CloudUnavailableError(
+                    f"Cloud model {model.id!r} is deprecated: {eff.last_error or 'HTTP 404'}."
+                )
+            if eff.status == "unusable":
                 raise CloudUnavailableError(
                     f"Cloud model {model.id!r} is marked unusable: "
-                    f"{health.last_error or 'reset or patch model_id in APIs settings.'}"
+                    f"{eff.last_error or 'reset or patch model_id in APIs settings.'}"
                 )
-            if status in {"rate_limited", "cooling_down"}:
-                wait_s = health.retry_after_seconds(now)
+            if eff.status in {"rate_limited", "cooling_down"}:
+                wait_s = eff.retry_after_seconds(now)
                 raise CloudUnavailableError(
-                    f"Cloud model {model.id!r} is currently {status}"
+                    f"Cloud model {model.id!r} is currently {eff.status}"
                     + (f" (retry in {wait_s}s)." if wait_s else ".")
                 )
+            ordered_keys = self._select_ordered_keys_locked(provider, session_id=session_id)
 
-        try:
-            resp, _, _ = await self._invoke_model_once(
-                provider=provider,
-                model=model,
-                messages=messages,
-                tools=tools,
-                max_tokens=max_tokens,
-                caller="chat",
-                session_id=session_id,
-            )
-            return resp
-        except CloudAdapterError as exc:
-            raise CloudUnavailableError(exc.detail) from exc
+        if not ordered_keys:
+            # All keys may have hit local RPM/RPD right now; attempt reservation on first key
+            # so local rate-limit 429 transitions the key cleanly to rate_limited.
+            enabled_keys = provider.enabled_keys()
+            if not enabled_keys:
+                raise CloudUnavailableError(
+                    f"Cloud provider {provider.name!r} has no eligible API keys."
+                )
+            ordered_keys = [(enabled_keys[0], 0.0)]
 
-    async def test_model(self, model_slug: str) -> tuple[CloudProbeResult, dict[str, Any]]:
-        """Run a live connectivity probe on a model and update its circuit-breaker state."""
+        last_exc: CloudAdapterError | None = None
+        for key, _ in ordered_keys:
+            try:
+                resp, _, _ = await self._invoke_model_with_key(
+                    provider=provider,
+                    key=key,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    caller="chat",
+                    session_id=session_id,
+                )
+                return resp
+            except CloudAdapterError as exc:
+                last_exc = exc
+                # If key-level failure (401/402/403/429), fail over to next key on provider
+                if exc.status_code in {401, 402, 403, 429} or exc.rate_limited:
+                    continue
+                raise CloudUnavailableError(exc.detail) from exc
+
+        assert last_exc is not None
+        raise CloudUnavailableError(last_exc.detail) from last_exc
+
+    async def test_model(
+        self,
+        model_slug: str,
+        *,
+        key_id: str | None = None,
+    ) -> tuple[CloudProbeResult, dict[str, Any]]:
+        """Run a live connectivity probe on a model and update circuit-breaker/deprecation."""
         model = self.registry.get_model(model_slug)
         provider = self.registry.get_provider(model.provider_id)
         adapter = self._adapter_for(provider)
         extra_secrets = self._collect_extra_secrets(provider)
-        result = await adapter.test_model(provider, model)
+
+        key: CloudApiKey | None = None
+        if key_id is not None:
+            key = provider.get_key(key_id)
+        if key is None:
+            with self._lock:
+                ordered = self._select_ordered_keys_locked(provider)
+            key = (
+                ordered[0][0]
+                if ordered
+                else (
+                    provider.enabled_keys()[0]
+                    if provider.enabled_keys()
+                    else (provider.api_keys[0] if provider.api_keys else None)
+                )
+            )
+        if key is None:
+            result = CloudProbeResult(
+                ok=False,
+                status_code=None,
+                latency_ms=0,
+                error=f"No API key configured for provider {provider.name!r}.",
+                hard_error=True,
+            )
+            return result, self.get_model_health_dict(model.id)
+
+        result = await adapter.test_model(provider, model, api_key=key.api_key)
 
         if result.ok:
-            self._record_success(model.id)
+            if model.deprecated:
+                self.registry.clear_model_deprecation(model.id, enable=True)
+            self._record_success(provider.id, key.id, model.id)
             self.db.record_cloud_usage(
                 caller="test",
                 session_id=None,
@@ -487,6 +1057,8 @@ class CloudRouter:
                 status="ok",
                 latency_ms=result.latency_ms,
                 pii_redacted=False,
+                key_id=key.id,
+                key_label=key.label,
             )
         else:
             err = CloudAdapterError(
@@ -499,7 +1071,7 @@ class CloudRouter:
                 hard_error=result.hard_error,
                 rate_limited=result.rate_limited,
             )
-            self._record_failure(model.id, err, mark_unusable_on_retry_exhausted=True)
+            self._record_failure(provider, key, model, err)
             safe_err = redact_secrets(err.detail, extra_secrets=extra_secrets)
             self.db.record_cloud_usage(
                 caller="test",
@@ -512,33 +1084,150 @@ class CloudRouter:
                 latency_ms=result.latency_ms,
                 pii_redacted=False,
                 error_summary=safe_err,
+                key_id=key.id,
+                key_label=key.label,
             )
 
         return result, self.get_model_health_dict(model.id)
 
-    def _eligible_consult_models(self, pool: str) -> tuple[list[CloudModelRecord], list[str]]:
-        """Return (healthy_eligible_models, skipped_reasons) for a given pool."""
+    def _schedule_consult_candidates(
+        self,
+        pool: str,
+        *,
+        session_id: str | None = None,
+        require_vision: bool = False,
+        require_tools: bool = False,
+    ) -> tuple[list[tuple[CloudProviderRecord, CloudApiKey, CloudModelRecord]], list[str]]:
+        """Score and rank eligible (provider, key, model) tuples for consult()."""
         models = [
             m
             for m in self.registry.list_models(enabled_only=True)
-            if m.allow_in_consult and m.pool == pool
+            if m.allow_in_consult and m.pool == pool and not m.deprecated
         ]
-        eligible: list[CloudModelRecord] = []
+        scored: list[
+            tuple[tuple[Any, ...], CloudProviderRecord, CloudApiKey, CloudModelRecord]
+        ] = []
         skipped: list[str] = []
+
         with self._lock:
             now = self._clock()
+            provider_in_flight: dict[str, int] = {}
+            for (pid, _), cnt in self._key_in_flight.items():
+                provider_in_flight[pid] = provider_in_flight.get(pid, 0) + cnt
+
             for model in models:
+                if require_vision and not model.supports_vision:
+                    skipped.append(f"{model.id}: lacks vision")
+                    continue
+                if require_tools and not model.supports_tools:
+                    skipped.append(f"{model.id}: lacks tools")
+                    continue
                 provider = self.registry.get_provider(model.provider_id)
-                if not provider.api_key.strip():
+                if not provider.enabled_keys():
                     skipped.append(f"{model.id}: missing API key")
                     continue
-                health = self._get_health_locked(model.id)
-                status = health.refresh(now)
-                if status != "healthy":
-                    skipped.append(f"{model.id}: {status}")
+                mh = self._get_model_health_locked(model.id)
+                mstatus = mh.refresh(now)
+                if mstatus != "healthy":
+                    skipped.append(f"{model.id}: {mstatus}")
                     continue
-                eligible.append(model)
-        return eligible, skipped
+
+                ordered_keys = self._select_ordered_keys_locked(provider, session_id=session_id)
+                if not ordered_keys:
+                    # Check if keys still exist that might be locally over RPM so we trigger
+                    # the same rate-limit transition & skip reason as Phase 11.1.
+                    any_healthy_key = False
+                    for k in provider.enabled_keys():
+                        if k.daily_quota_remaining is not None and k.daily_quota_remaining <= 0:
+                            continue
+                        kh = self._get_key_health_locked(provider.id, k.id)
+                        if kh.refresh(now) == "healthy":
+                            any_healthy_key = True
+                            # Force local RPM check on this key to mark rate_limited cleanly
+                            try:
+                                self._reserve_rate_limit_slot_dry_check_locked(provider, k, model)
+                            except CloudAdapterError as rl_err:
+                                kh.status = "rate_limited"
+                                kh.cooldown_until = now + float(rl_err.retry_after_seconds or 60.0)
+                                kh.last_error = rl_err.detail
+                                kh.last_status_code = 429
+                                kh.last_error_at = _utc_now_iso()
+                    eff = self._derive_effective_model_health_locked(model, now)
+                    eff_label = (
+                        eff.status if any_healthy_key or eff.status != "healthy" else "rate_limited"
+                    )
+                    skipped.append(f"{model.id}: {eff_label}")
+                    continue
+
+                prov_active = provider_in_flight.get(provider.id, 0)
+                for key_rank, (key, eff_headroom) in enumerate(ordered_keys):
+                    key_active = self._key_in_flight.get((provider.id, key.id), 0)
+                    meta_flag = 1 if model.is_meta_router else 0
+                    if model.priority_override:
+                        sort_key: tuple[Any, ...] = (
+                            meta_flag,
+                            0,
+                            model.priority,
+                            key_rank,
+                            -eff_headroom,
+                            key_active,
+                            model.id,
+                            key.id,
+                        )
+                    else:
+                        composite = (
+                            float(model.quality_score)
+                            + (eff_headroom * 8.0)
+                            - (prov_active * 5.0)
+                            - (key_active * 5.0)
+                            - (key_rank * 0.5)
+                        )
+                        sort_key = (
+                            meta_flag,
+                            1,
+                            -composite,
+                            model.priority,
+                            model.id,
+                            key.id,
+                        )
+                    scored.append((sort_key, provider, key, model))
+
+        scored.sort(key=lambda item: item[0])
+        return [(p, k, m) for _, p, k, m in scored], skipped
+
+    def _reserve_rate_limit_slot_dry_check_locked(
+        self,
+        provider: CloudProviderRecord,
+        key: CloudApiKey,
+        model: CloudModelRecord,
+    ) -> None:
+        now = self._clock()
+        today = self._utc_date_fn()
+        pair = (provider.id, key.id)
+        window = self._prune_key_rpm_locked(provider.id, key.id, now)
+        if key.rpm_limit_enabled and len(window) >= key.rpm_limit:
+            oldest = window[0]
+            retry_after = max(1.0, math.ceil(60.0 - (now - oldest)))
+            raise CloudAdapterError(
+                f"{provider.name} ({key.label}) local RPM limit reached.",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=429,
+                retry_after_seconds=retry_after,
+                rate_limited=True,
+            )
+        if key.rpd_limit_enabled and key.rpd_limit is not None:
+            stored_day, stored_count = self._key_rpd_counts.get(pair, (today, 0))
+            current_rpd = stored_count if stored_day == today else 0
+            if current_rpd >= key.rpd_limit:
+                raise CloudAdapterError(
+                    f"{provider.name} ({key.label}) daily RPD limit reached.",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    status_code=429,
+                    retry_after_seconds=3600.0,
+                    rate_limited=True,
+                )
 
     async def consult(
         self,
@@ -548,8 +1237,10 @@ class CloudRouter:
         prefer_pool: Literal["auto", "free", "paid"] | None = None,
         max_tokens: int | None = None,
         session_id: str | None = None,
+        require_vision: bool = False,
+        require_tools: bool = False,
     ) -> dict[str, Any]:
-        """Run a monitored cloud.consult request with Free->Paid spillover and failover."""
+        """Run a monitored cloud.consult request with headroom spreading & Free->Paid spillover."""
         clean_task = (task or "").strip()
         if not clean_task:
             raise ValueError("cloud.consult requires a non-empty 'task'.")
@@ -577,13 +1268,21 @@ class CloudRouter:
         attempts: list[str] = []
 
         async def _try_pool(pool_name: str) -> dict[str, Any] | None:
-            candidates, skipped = self._eligible_consult_models(pool_name)
+            candidates, skipped = self._schedule_consult_candidates(
+                pool_name,
+                session_id=session_id,
+                require_vision=require_vision,
+                require_tools=require_tools,
+            )
             attempts.extend(skipped)
-            for model in candidates:
-                provider = self.registry.get_provider(model.provider_id)
+            failed_models: set[str] = set()
+            for provider, key, model in candidates:
+                if model.id in failed_models:
+                    continue
                 try:
-                    resp, pii_redacted, cost_usd = await self._invoke_model_once(
+                    resp, pii_redacted, cost_usd = await self._invoke_model_with_key(
                         provider=provider,
+                        key=key,
                         model=model,
                         messages=messages,
                         tools=None,
@@ -595,6 +1294,8 @@ class CloudRouter:
                         "ok": True,
                         "model_slug": model.id,
                         "provider_id": provider.id,
+                        "key_id": key.id,
+                        "key_label": key.label,
                         "upstream_model_id": model.model_id,
                         "pool": model.pool,
                         "content": resp.content,
@@ -607,7 +1308,10 @@ class CloudRouter:
                         "failover_attempts": list(attempts),
                     }
                 except CloudAdapterError as exc:
-                    attempts.append(f"{model.id}: {exc.detail}")
+                    attempts.append(f"{model.id}[{key.id}]: {exc.detail}")
+                    # If model-level error (404/5xx/400/422), skip remaining keys for that model
+                    if exc.status_code not in {401, 402, 403, 429} and not exc.rate_limited:
+                        failed_models.add(model.id)
                     continue
             return None
 
@@ -632,7 +1336,7 @@ class CloudRouter:
         all_paid = [
             m
             for m in self.registry.list_models(enabled_only=True)
-            if m.allow_in_consult and m.pool == "paid"
+            if m.allow_in_consult and m.pool == "paid" and not m.deprecated
         ]
         if mode == "paid" or all_paid:
             within_budget, budget_cfg, today_paid = self.check_paid_budget()
@@ -653,13 +1357,27 @@ class CloudRouter:
         )
 
     def get_status_report(self) -> dict[str, Any]:
-        """Return live overview of providers, models, health states, RPM counts, and budgets."""
+        """Return live overview of providers, key pools, models, health states, and budgets."""
         providers_out: list[dict[str, Any]] = []
         for provider in self.registry.list_providers():
             rpm_current, rpm_limit = self.get_provider_rpm_status(provider.id)
             pdata = provider.to_safe_dict()
             pdata["rpm_current"] = rpm_current
             pdata["rpm_limit_effective"] = rpm_limit
+            enriched_keys: list[dict[str, Any]] = []
+            for kdict in pdata.get("api_keys", []):
+                kid = str(kdict["id"])
+                krpm_cur, krpm_lim = self.get_key_rpm_status(provider.id, kid)
+                khealth = self.get_key_health_dict(provider.id, kid)
+                enriched_keys.append(
+                    {
+                        **kdict,
+                        **khealth,
+                        "rpm_current": krpm_cur,
+                        "rpm_limit_effective": krpm_lim,
+                    }
+                )
+            pdata["api_keys"] = enriched_keys
             providers_out.append(pdata)
 
         models_out: list[dict[str, Any]] = []
@@ -678,6 +1396,7 @@ class CloudRouter:
             "providers": providers_out,
             "models": models_out,
             "budgets": budgets.to_dict(),
+            "sync_settings": self.registry.get_sync_settings().to_dict(),
             "paid_within_budget": within_budget,
             "today_usage": {
                 "utc_date": self._utc_date_fn(),

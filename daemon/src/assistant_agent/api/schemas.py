@@ -50,6 +50,13 @@ class ModelProfileSummary(BaseModel):
     provider_id: str | None = None
     pool: Literal["free", "paid"] | None = None
     health_status: str | None = None
+    capability: Literal["text", "text+vision"] | None = None
+    quality_score: int | None = None
+    is_meta_router: bool = False
+    provider_may_log: bool = False
+    supports_reasoning: bool = False
+    deprecated: bool = False
+    source: Literal["discovered", "manual"] | None = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -326,6 +333,9 @@ class ResolveApprovalResponse(BaseModel):
     result_summary: str | None = None
     error_text: str | None = None
     duration_ms: int | None = None
+    status: Literal["completed", "awaiting_approval"] = "completed"
+    pending_approvals: list[ApprovalResponse] = Field(default_factory=list)
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
 
 
 class AuditEventResponse(BaseModel):
@@ -1203,6 +1213,65 @@ class CloudPresetsResponse(BaseModel):
     presets: list[CloudProviderPresetResponse] = Field(default_factory=list)
 
 
+class CloudApiKeyResponse(BaseModel):
+    id: str
+    label: str
+    api_key_set: bool
+    api_key_masked: str
+    enabled: bool
+    rpm_limit_enabled: bool
+    rpm_limit: int
+    rpd_limit_enabled: bool
+    rpd_limit: int | None = None
+    daily_quota_remaining: int | None = None
+    quota_checked_at: str | None = None
+    health_status: str = "healthy"
+    last_error: str | None = None
+    last_status_code: int | None = None
+    last_error_at: str | None = None
+    retry_after_seconds: int | None = None
+    consecutive_failures: int = 0
+    rpm_current: int = 0
+    rpm_limit_effective: int | None = None
+
+
+class CreateCloudApiKeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(default=None, max_length=64)
+    label: str | None = Field(default=None, max_length=80)
+    api_key: str = Field(min_length=1, max_length=512)
+    enabled: bool = True
+    rpm_limit_enabled: bool | None = None
+    rpm_limit: int | None = Field(default=None, ge=1, le=100000)
+    rpd_limit_enabled: bool | None = None
+    rpd_limit: int | None = Field(default=None, ge=1, le=10000000)
+
+
+class UpdateCloudApiKeyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, min_length=1, max_length=80)
+    api_key: str | None = Field(default=None, min_length=1, max_length=512)
+    enabled: bool | None = None
+    rpm_limit_enabled: bool | None = None
+    rpm_limit: int | None = Field(default=None, ge=1, le=100000)
+    rpd_limit_enabled: bool | None = None
+    rpd_limit: int | None = Field(default=None, ge=1, le=10000000)
+    clear_rpd_limit: bool = False
+
+
+class DeleteCloudApiKeyResponse(BaseModel):
+    deleted: bool
+    provider_id: str
+    key_id: str
+
+
+class ResetCloudApiKeyResponse(BaseModel):
+    ok: bool = True
+    key: CloudApiKeyResponse
+
+
 class CloudProviderResponse(BaseModel):
     id: str
     name: str
@@ -1211,6 +1280,7 @@ class CloudProviderResponse(BaseModel):
     base_url: str
     api_key_set: bool
     api_key_masked: str
+    api_keys: list[CloudApiKeyResponse] = Field(default_factory=list)
     enabled: bool
     rpm_limit_enabled: bool
     rpm_limit: int
@@ -1233,7 +1303,8 @@ class CreateCloudProviderRequest(BaseModel):
     name: str | None = Field(default=None, max_length=120)
     adapter: Literal["openai_compatible", "anthropic"] | None = None
     base_url: str | None = Field(default=None, max_length=500)
-    api_key: str = Field(min_length=1, max_length=512)
+    api_key: str | None = Field(default=None, min_length=1, max_length=512)
+    api_keys: list[CreateCloudApiKeyRequest] | None = None
     enabled: bool = True
     rpm_limit_enabled: bool | None = None
     rpm_limit: int | None = Field(default=None, ge=1, le=100000)
@@ -1284,6 +1355,18 @@ class CloudModelResponse(BaseModel):
     supports_vision: bool
     allow_in_chat: bool
     allow_in_consult: bool
+    capability: Literal["text", "text+vision"] = "text"
+    supports_reasoning: bool = False
+    quality_score: int = 50
+    is_meta_router: bool = False
+    provider_may_log: bool = False
+    deprecated: bool = False
+    deprecated_at: str | None = None
+    source: Literal["discovered", "manual"] = "manual"
+    priority_override: bool = False
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
     health_status: str = "healthy"
     last_error: str | None = None
     last_status_code: int | None = None
@@ -1304,7 +1387,7 @@ class CreateCloudModelRequest(BaseModel):
     display_name: str | None = Field(default=None, max_length=160)
     model_key: str | None = Field(default=None, max_length=96)
     pool: Literal["free", "paid"] | None = None
-    priority: int = Field(default=100, ge=0, le=100000)
+    priority: int | None = Field(default=None, ge=0, le=100000)
     enabled: bool = True
     context_window: int = Field(default=128000, ge=1024, le=4000000)
     max_output_tokens: int = Field(default=4096, ge=1, le=512000)
@@ -1314,6 +1397,12 @@ class CreateCloudModelRequest(BaseModel):
     supports_vision: bool = False
     allow_in_chat: bool = True
     allow_in_consult: bool = True
+    capability: Literal["text", "text+vision"] | None = None
+    supports_reasoning: bool = False
+    quality_score: int = Field(default=50, ge=0, le=100)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=1, le=1000)
 
 
 class UpdateCloudModelRequest(BaseModel):
@@ -1332,6 +1421,12 @@ class UpdateCloudModelRequest(BaseModel):
     supports_vision: bool | None = None
     allow_in_chat: bool | None = None
     allow_in_consult: bool | None = None
+    capability: Literal["text", "text+vision"] | None = None
+    supports_reasoning: bool | None = None
+    quality_score: int | None = Field(default=None, ge=0, le=100)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=1, le=1000)
 
 
 class DeleteCloudModelResponse(BaseModel):
@@ -1350,6 +1445,39 @@ class TestCloudModelResponse(BaseModel):
 class ResetCloudModelResponse(BaseModel):
     ok: bool = True
     model: CloudModelResponse
+
+
+class CloudSyncSettingsResponse(BaseModel):
+    auto_sync_interval_hours: int = 6
+    last_sync_at: str | None = None
+
+
+class UpdateCloudSyncSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auto_sync_interval_hours: Literal[0, 1, 6, 12, 24]
+
+
+class CloudSyncProviderResponse(BaseModel):
+    provider_id: str
+    added: int = 0
+    updated: int = 0
+    deprecated: int = 0
+    quota_checked: bool = False
+    error: str | None = None
+
+
+class CloudSyncAllResponse(BaseModel):
+    results: list[CloudSyncProviderResponse] = Field(default_factory=list)
+    total_added: int = 0
+    total_updated: int = 0
+    total_deprecated: int = 0
+    last_sync_at: str | None = None
+
+
+class PruneDeprecatedModelsResponse(BaseModel):
+    pruned_count: int
+    pruned_slugs: list[str] = Field(default_factory=list)
 
 
 class CloudBudgetResponse(BaseModel):
@@ -1389,6 +1517,7 @@ class CloudOverviewResponse(BaseModel):
     providers: list[CloudProviderResponse] = Field(default_factory=list)
     models: list[CloudModelResponse] = Field(default_factory=list)
     budgets: CloudBudgetResponse
+    sync_settings: CloudSyncSettingsResponse = Field(default_factory=CloudSyncSettingsResponse)
     paid_within_budget: bool
     today_usage: CloudTodayUsageResponse
 
@@ -1409,6 +1538,8 @@ class CloudUsageEntryResponse(BaseModel):
     latency_ms: int | None = None
     pii_redacted: bool
     error_summary: str | None = None
+    key_id: str | None = None
+    key_label: str | None = None
 
 
 class CloudDailyBreakdownItem(BaseModel):

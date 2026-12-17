@@ -245,6 +245,8 @@ class CloudUsageRecord:
     latency_ms: int | None
     pii_redacted: bool
     error_summary: str | None
+    key_id: str | None = None
+    key_label: str | None = None
 
 
 def _utc_now_iso() -> str:
@@ -479,7 +481,9 @@ CREATE TABLE IF NOT EXISTS cloud_usage_log (
     status TEXT NOT NULL,
     latency_ms INTEGER,
     pii_redacted INTEGER NOT NULL DEFAULT 0,
-    error_summary TEXT
+    error_summary TEXT,
+    key_id TEXT,
+    key_label TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_cloud_usage_created
@@ -584,6 +588,14 @@ class Database:
             )
         if "consumed_at" not in approval_cols:
             self._conn.execute("ALTER TABLE approvals ADD COLUMN consumed_at TEXT;")
+        cloud_usage_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(cloud_usage_log);").fetchall()
+        }
+        if "key_id" not in cloud_usage_cols:
+            self._conn.execute("ALTER TABLE cloud_usage_log ADD COLUMN key_id TEXT;")
+        if "key_label" not in cloud_usage_cols:
+            self._conn.execute("ALTER TABLE cloud_usage_log ADD COLUMN key_label TEXT;")
         with self._conn:
             self._conn.execute(
                 """
@@ -2730,6 +2742,7 @@ class Database:
 
     @staticmethod
     def _row_to_cloud_usage(row: sqlite3.Row) -> CloudUsageRecord:
+        keys = row.keys()
         return CloudUsageRecord(
             id=row["id"],
             created_at=row["created_at"],
@@ -2746,6 +2759,8 @@ class Database:
             latency_ms=int(row["latency_ms"]) if row["latency_ms"] is not None else None,
             pii_redacted=bool(row["pii_redacted"]),
             error_summary=row["error_summary"],
+            key_id=row["key_id"] if "key_id" in keys else None,
+            key_label=row["key_label"] if "key_label" in keys else None,
         )
 
     def record_cloud_usage(
@@ -2764,6 +2779,8 @@ class Database:
         latency_ms: int | None = None,
         pii_redacted: bool = False,
         error_summary: str | None = None,
+        key_id: str | None = None,
+        key_label: str | None = None,
         created_at: str | None = None,
     ) -> CloudUsageRecord:
         """Persist a cloud LLM request usage and privacy audit row."""
@@ -2775,9 +2792,10 @@ class Database:
                 INSERT INTO cloud_usage_log (
                     id, created_at, caller, session_id, provider_id, model_slug,
                     upstream_model_id, pool, prompt_tokens, completion_tokens,
-                    estimated_cost_usd, status, latency_ms, pii_redacted, error_summary
+                    estimated_cost_usd, status, latency_ms, pii_redacted, error_summary,
+                    key_id, key_label
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry_id,
@@ -2795,6 +2813,8 @@ class Database:
                     int(latency_ms) if latency_ms is not None else None,
                     1 if pii_redacted else 0,
                     error_summary,
+                    key_id,
+                    key_label,
                 ),
             )
         row = self._conn.execute(

@@ -190,14 +190,18 @@ def test_cloud_control_plane_crud_patch_test_reset_budgets_and_models(tmp_path: 
         assert cloud_entries[slug]["resource_pool"] == "cloud:nvidia_nim"
         assert cloud_entries[slug]["health_status"] == "healthy"
 
-        # Test probe failing with 404 -> marks model unusable
+        # Test probe failing with 404 -> marks model deprecated & removes from /models
         t_fail = client.post(f"/cloud/models/{slug}/test", headers=AUTH_HEADERS)
         assert t_fail.status_code == 200
         assert t_fail.json()["ok"] is False
         assert t_fail.json()["status_code"] == 404
-        assert t_fail.json()["model"]["health_status"] == "unusable"
+        assert t_fail.json()["model"]["health_status"] == "deprecated"
+        assert t_fail.json()["model"]["deprecated"] is True
+        assert t_fail.json()["model"]["enabled"] is False
+        models_after_404 = client.get("/models", headers=AUTH_HEADERS).json()
+        assert all(m["name"] != slug for m in models_after_404)
 
-        # Patch upstream model_id inline + reset -> healthy + probe 200
+        # Patch upstream model_id inline + reset -> clears deprecation, healthy + probe 200
         m_patch = client.patch(
             f"/cloud/models/{slug}",
             headers=AUTH_HEADERS,
@@ -209,6 +213,8 @@ def test_cloud_control_plane_crud_patch_test_reset_budgets_and_models(tmp_path: 
         reset_resp = client.post(f"/cloud/models/{slug}/reset", headers=AUTH_HEADERS)
         assert reset_resp.status_code == 200
         assert reset_resp.json()["model"]["health_status"] == "healthy"
+        assert reset_resp.json()["model"]["deprecated"] is False
+        assert reset_resp.json()["model"]["enabled"] is True
 
         probe_status["code"] = 200
         t_ok = client.post(f"/cloud/models/{slug}/test", headers=AUTH_HEADERS)
@@ -374,3 +380,112 @@ def test_orchestrator_cloud_consult_and_cloud_status_via_tools_activate(tmp_path
         assert entry["pii_redacted"] is True
         assert entry["prompt_tokens"] == 30
         assert entry["completion_tokens"] == 12
+        assert entry["key_id"] == "default"
+        assert entry["key_label"] == "Primary Key"
+
+
+def test_cloud_multi_key_crud_sync_settings_and_prune_endpoints(tmp_path: Path) -> None:
+    cfg = DaemonConfig(db_path=tmp_path / "runtime" / "daemon.db")
+
+    models_catalog = {
+        "data": [
+            {"id": "qwen/qwen3-coder-480b-a35b-instruct"},
+            {"id": "nvidia/llama-3.1-nemotron-nano-8b-v1"},
+        ]
+    }
+
+    def cloud_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json=models_catalog)
+        return httpx.Response(404)
+
+    app = create_app(
+        config=cfg,
+        repo_root=tmp_path,
+        policy=PolicyEngine(home_dir=tmp_path, repo_root=tmp_path),
+        llm_client=_ScriptedLocalLLM([]),  # type: ignore[arg-type]
+        mcp_hub=_EmptyStubHub(),  # type: ignore[arg-type]
+        cloud_transport=httpx.MockTransport(cloud_handler),
+        api_token=TEST_API_TOKEN,
+    )
+
+    with TestClient(app) as client:
+        # Create provider with 1 key, delete it, then re-add via POST /keys -> auto-discovery
+        p_resp = client.post(
+            "/cloud/providers",
+            headers=AUTH_HEADERS,
+            json={"preset": "nvidia_nim", "api_key": "nvapi-initial-secret-1234567890"},
+        )
+        assert p_resp.status_code == 201
+        del_k0 = client.delete("/cloud/providers/nvidia_nim/keys/default", headers=AUTH_HEADERS)
+        assert del_k0.status_code == 200
+        assert del_k0.json()["deleted"] is True
+
+        k1_resp = client.post(
+            "/cloud/providers/nvidia_nim/keys",
+            headers=AUTH_HEADERS,
+            json={
+                "label": "NIM Key 1",
+                "api_key": "nvapi-first-enabled-1234567890",
+                "rpm_limit": 25,
+            },
+        )
+        assert k1_resp.status_code == 201
+        k1 = k1_resp.json()
+        assert k1["label"] == "NIM Key 1"
+        assert k1["rpm_limit"] == 25
+        assert "nvapi-first-enabled" not in json.dumps(k1)
+
+        # Auto-discovery populated the 2 models immediately upon adding first enabled key
+        ov1 = client.get("/cloud/overview", headers=AUTH_HEADERS).json()
+        assert len(ov1["models"]) == 2
+        assert ov1["sync_settings"]["auto_sync_interval_hours"] == 6
+
+        # Add Key 2, patch Key 2, reset Key 2
+        k2_resp = client.post(
+            "/cloud/providers/nvidia_nim/keys",
+            headers=AUTH_HEADERS,
+            json={"label": "NIM Backup", "api_key": "nvapi-backup-key-1234567890"},
+        )
+        assert k2_resp.status_code == 201
+        k2_id = k2_resp.json()["id"]
+
+        k2_patch = client.patch(
+            f"/cloud/providers/nvidia_nim/keys/{k2_id}",
+            headers=AUTH_HEADERS,
+            json={"label": "NIM Secondary", "rpm_limit_enabled": False, "enabled": True},
+        )
+        assert k2_patch.status_code == 200
+        assert k2_patch.json()["label"] == "NIM Secondary"
+        assert k2_patch.json()["rpm_limit_enabled"] is False
+
+        k2_reset = client.post(
+            f"/cloud/providers/nvidia_nim/keys/{k2_id}/reset",
+            headers=AUTH_HEADERS,
+        )
+        assert k2_reset.status_code == 200
+        assert k2_reset.json()["key"]["health_status"] == "healthy"
+
+        # Update sync settings
+        sync_cfg = client.patch(
+            "/cloud/sync-settings",
+            headers=AUTH_HEADERS,
+            json={"auto_sync_interval_hours": 12},
+        )
+        assert sync_cfg.status_code == 200
+        assert sync_cfg.json()["auto_sync_interval_hours"] == 12
+
+        # Upstream drops nano-8b -> POST /cloud/sync deprecates it -> prune-deprecated removes it
+        models_catalog["data"] = [{"id": "qwen/qwen3-coder-480b-a35b-instruct"}]
+        sync_all = client.post("/cloud/sync", headers=AUTH_HEADERS)
+        assert sync_all.status_code == 200
+        assert sync_all.json()["total_deprecated"] == 1
+
+        prune = client.post("/cloud/models/prune-deprecated", headers=AUTH_HEADERS)
+        assert prune.status_code == 200
+        assert prune.json()["pruned_count"] == 1
+
+        ov2 = client.get("/cloud/overview", headers=AUTH_HEADERS).json()
+        assert len(ov2["models"]) == 1
+        assert ov2["models"][0]["model_id"] == "qwen/qwen3-coder-480b-a35b-instruct"
+        assert ov2["sync_settings"]["last_sync_at"] is not None

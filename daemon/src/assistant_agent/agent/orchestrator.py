@@ -457,6 +457,9 @@ class ApprovalResolutionResult:
     result_summary: str | None = None
     error_text: str | None = None
     duration_ms: int | None = None
+    status: Literal["completed", "awaiting_approval"] = "completed"
+    pending_approvals: tuple[ApprovalRecord, ...] = ()
+    tool_trace: tuple[dict[str, Any], ...] = ()
 
 
 def _truncate_summary(text: str, limit: int = 1000) -> str:
@@ -736,6 +739,215 @@ def _validate_tool_arguments(
         if expected == "object" and not isinstance(val, Mapping):
             return f"Invalid type for {key!r}: expected object."
     return None
+
+
+MAX_XML_TOOL_RECOVERY_RETRIES = 3
+
+_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<tool_call>\s*([\s\S]*?)\s*</tool_call>",
+    re.IGNORECASE,
+)
+_XML_FUNCTION_BLOCK_RE = re.compile(
+    r"<function\s*(?:=|\s+name\s*=)\s*[\"']?([^\"'>\s]+)[\"']?\s*>([\s\S]*?)</function>",
+    re.IGNORECASE,
+)
+_XML_PARAM_EQ_RE = re.compile(
+    r"<parameter\s*=\s*[\"']?([^\"'>\s]+)[\"']?\s*>([\s\S]*?)</parameter>",
+    re.IGNORECASE,
+)
+_XML_PARAM_DRIFTED_RE = re.compile(
+    r"<parameter>\s*([^<]+?)\s*</parameter>\s*<value>([\s\S]*?)</value>",
+    re.IGNORECASE,
+)
+
+
+def _strip_tool_call_blocks(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", text).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _normalize_recovered_tool_name(
+    raw_name: str,
+    catalog_by_canonical: Mapping[str, Mapping[str, Any]],
+    active_namespaces: set[str] | frozenset[str],
+) -> str:
+    cleaned = raw_name.strip().strip("\"'")
+    if not cleaned:
+        return ""
+    if cleaned in catalog_by_canonical:
+        try:
+            return canonical_to_wire_name(cleaned)
+        except ValueError:
+            return cleaned
+    try:
+        canonical = wire_to_canonical_name(cleaned)
+        if canonical in catalog_by_canonical:
+            return cleaned
+    except ValueError:
+        pass
+    if "__" not in cleaned and "." not in cleaned:
+        all_matches = [canon for canon in catalog_by_canonical if canon.split(".", 1)[1] == cleaned]
+        active_matches = [
+            canon for canon in all_matches if canon.split(".", 1)[0] in active_namespaces
+        ]
+        chosen = (
+            active_matches
+            if len(active_matches) == 1
+            else (all_matches if len(all_matches) == 1 else [])
+        )
+        if len(chosen) == 1:
+            try:
+                return canonical_to_wire_name(chosen[0])
+            except ValueError:
+                return chosen[0]
+    return cleaned
+
+
+def _coerce_xml_param_value(raw_value: str, prop_schema: Any) -> Any:
+    val_str = raw_value.strip()
+    expected = prop_schema.get("type") if isinstance(prop_schema, Mapping) else None
+    if expected == "string":
+        return val_str
+    if expected == "boolean":
+        low = val_str.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        return val_str
+    if expected == "integer":
+        try:
+            return int(val_str)
+        except ValueError:
+            return val_str
+    if expected == "number":
+        try:
+            return float(val_str)
+        except ValueError:
+            return val_str
+    if expected in ("array", "object"):
+        try:
+            return json.loads(val_str)
+        except ValueError:
+            return val_str
+    low = val_str.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if (val_str.startswith("{") and val_str.endswith("}")) or (
+        val_str.startswith("[") and val_str.endswith("]")
+    ):
+        try:
+            return json.loads(val_str)
+        except ValueError:
+            return val_str
+    return val_str
+
+
+def extract_xml_tool_calls(
+    content: str,
+    *,
+    catalog_by_canonical: Mapping[str, Mapping[str, Any]],
+    active_namespaces: set[str] | frozenset[str],
+    step: int = 0,
+) -> tuple[list[LLMToolCall], str]:
+    """Extract tool calls from <tool_call> XML/JSON blocks and strip them from visible text."""
+    if not content or "<tool_call" not in content.lower():
+        return [], content
+
+    visible = _strip_tool_call_blocks(content)
+    extracted: list[LLMToolCall] = []
+
+    def _schema_props_for(wire_name: str) -> Mapping[str, Any]:
+        try:
+            canon = wire_to_canonical_name(wire_name)
+        except ValueError:
+            canon = wire_name
+        schema = catalog_by_canonical.get(canon) or {}
+        fn = schema.get("function") if isinstance(schema, Mapping) else None
+        params = fn.get("parameters") if isinstance(fn, Mapping) else None
+        props = params.get("properties") if isinstance(params, Mapping) else None
+        return props if isinstance(props, Mapping) else {}
+
+    for block_match in _TOOL_CALL_BLOCK_RE.finditer(content):
+        inner = block_match.group(1).strip()
+        if not inner:
+            continue
+
+        fn_matches = list(_XML_FUNCTION_BLOCK_RE.finditer(inner))
+        if fn_matches:
+            for fn_m in fn_matches:
+                wire_name = _normalize_recovered_tool_name(
+                    fn_m.group(1),
+                    catalog_by_canonical,
+                    active_namespaces,
+                )
+                if not wire_name:
+                    continue
+                body = fn_m.group(2)
+                props = _schema_props_for(wire_name)
+                args: dict[str, Any] = {}
+                for pm in _XML_PARAM_EQ_RE.finditer(body):
+                    pname = pm.group(1).strip().strip("\"'")
+                    if pname:
+                        args[pname] = _coerce_xml_param_value(pm.group(2), props.get(pname))
+                for dm in _XML_PARAM_DRIFTED_RE.finditer(body):
+                    pname = dm.group(1).strip().strip("\"'")
+                    if pname and pname not in args:
+                        args[pname] = _coerce_xml_param_value(dm.group(2), props.get(pname))
+                call_id = f"xml_call_{step}_{len(extracted)}"
+                extracted.append(
+                    LLMToolCall(
+                        id=call_id,
+                        name=wire_name,
+                        arguments_raw=json.dumps(args, separators=(",", ":")),
+                    )
+                )
+            continue
+
+        # JSON Hermes format: {"name": "...", "arguments": {...}}
+        try:
+            decoded = json.loads(inner)
+        except ValueError:
+            continue
+        items = decoded if isinstance(decoded, list) else [decoded]
+        for obj in items:
+            if not isinstance(obj, Mapping):
+                continue
+            raw_name = obj.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            wire_name = _normalize_recovered_tool_name(
+                raw_name,
+                catalog_by_canonical,
+                active_namespaces,
+            )
+            if not wire_name:
+                continue
+            raw_args = obj.get("arguments") if "arguments" in obj else obj.get("parameters", {})
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except ValueError:
+                    parsed_args = {}
+                args_dict = dict(parsed_args) if isinstance(parsed_args, Mapping) else {}
+            elif isinstance(raw_args, Mapping):
+                args_dict = dict(raw_args)
+            else:
+                args_dict = {}
+            call_id = f"xml_call_{step}_{len(extracted)}"
+            extracted.append(
+                LLMToolCall(
+                    id=call_id,
+                    name=wire_name,
+                    arguments_raw=json.dumps(args_dict, separators=(",", ":")),
+                )
+            )
+
+    return extracted, visible
 
 
 def _serialize_openai_tool_calls(tool_calls: tuple[LLMToolCall, ...]) -> list[dict[str, Any]]:
@@ -2340,6 +2552,114 @@ class AgentOrchestrator:
                     responded_call_ids.add(call_id)
             raise
 
+    def _reconstruct_turn_active_namespaces(
+        self,
+        session_id: str,
+        *,
+        extra_tool_name: str | None = None,
+    ) -> set[str]:
+        """Reconstruct active_namespaces for the current user turn before approval resume."""
+        active: set[str] = set(BASE_TOOL_NAMESPACES)
+        _, catalog_by_namespace = self._discover_catalog_tools()
+
+        msgs = self.db.get_messages(session_id)
+        last_user_idx = 0
+        for idx, msg in enumerate(msgs):
+            if msg.role == "user":
+                last_user_idx = idx
+        turn_msgs = msgs[last_user_idx:]
+
+        if turn_msgs and turn_msgs[0].role == "user" and turn_msgs[0].attachments_json:
+            try:
+                parsed_atts = json.loads(turn_msgs[0].attachments_json)
+                if isinstance(parsed_atts, list) and any(
+                    isinstance(a, str) and a.strip() for a in parsed_atts
+                ):
+                    active.add("vision")
+            except ValueError:
+                pass
+
+        def _add_ns_from_tool_name(raw_name: str) -> None:
+            cleaned = raw_name.strip()
+            if not cleaned:
+                return
+            try:
+                canon = wire_to_canonical_name(cleaned)
+            except ValueError:
+                canon = cleaned
+            if "." in canon:
+                ns = canon.split(".", 1)[0]
+                if ns and ns != "tools":
+                    active.add(ns)
+
+        for msg in turn_msgs:
+            if msg.role == "assistant" and msg.tool_calls_json:
+                try:
+                    tcs = json.loads(msg.tool_calls_json)
+                except ValueError:
+                    tcs = []
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if not isinstance(tc, Mapping):
+                            continue
+                        fn = tc.get("function")
+                        if not isinstance(fn, Mapping):
+                            continue
+                        fn_name = str(fn.get("name") or "")
+                        _add_ns_from_tool_name(fn_name)
+                        try:
+                            canon = wire_to_canonical_name(fn_name)
+                        except ValueError:
+                            canon = fn_name
+                        if canon == "tools.activate":
+                            try:
+                                args = json.loads(str(fn.get("arguments") or "{}"))
+                            except ValueError:
+                                args = {}
+                            if isinstance(args, Mapping):
+                                raw_srvs = args.get("servers")
+                                srv_list = (
+                                    [raw_srvs]
+                                    if isinstance(raw_srvs, str)
+                                    else (raw_srvs if isinstance(raw_srvs, list) else [])
+                                )
+                                for raw_srv in srv_list:
+                                    if not isinstance(raw_srv, str):
+                                        continue
+                                    tok = raw_srv.strip().lstrip("@").lower()
+                                    if (
+                                        tok == "web"
+                                        and "web" not in catalog_by_namespace
+                                        and "web_search" in catalog_by_namespace
+                                    ):
+                                        tok = "web_search"
+                                    if tok in catalog_by_namespace and tok != "tools":
+                                        active.add(tok)
+            elif msg.role == "tool":
+                if msg.tool_calls_json:
+                    try:
+                        meta = json.loads(msg.tool_calls_json)
+                    except ValueError:
+                        meta = {}
+                    if isinstance(meta, Mapping) and isinstance(meta.get("name"), str):
+                        _add_ns_from_tool_name(meta["name"])
+                try:
+                    payload = json.loads(msg.content)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, Mapping):
+                    for key in ("activated", "already_active"):
+                        vals = payload.get(key)
+                        if isinstance(vals, list):
+                            for ns in vals:
+                                if isinstance(ns, str) and ns.strip() and ns.strip() != "tools":
+                                    active.add(ns.strip())
+
+        if extra_tool_name:
+            _add_ns_from_tool_name(extra_tool_name)
+
+        return active
+
     async def _run_turn_loop(
         self,
         *,
@@ -2365,7 +2685,10 @@ class AgentOrchestrator:
         active_batch_calls: list[tuple[str, str]],
         responded_call_ids: set[str],
         on_event: EventCallback | None,
+        ephemeral_step0_user_message: str | None = None,
     ) -> TurnResult:
+        xml_recovery_count = 0
+        ephemeral_nudge: str | None = None
         for _step in range(self.max_steps):
             catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools()
             if profile.supports_tools:
@@ -2391,6 +2714,11 @@ class AgentOrchestrator:
                 tool_catalog_block=tool_catalog_block,
                 jit_micro_rules_block=jit_micro_rules_block,
             )
+            if _step == 0 and ephemeral_step0_user_message:
+                messages.append({"role": "user", "content": ephemeral_step0_user_message})
+            if ephemeral_nudge is not None:
+                messages.append({"role": "user", "content": ephemeral_nudge})
+                ephemeral_nudge = None
             if clean_attachments:
                 for idx in range(len(messages) - 1, -1, -1):
                     if messages[idx].get("role") == "user":
@@ -2447,12 +2775,39 @@ class AgentOrchestrator:
                     },
                 )
 
-            if not response.tool_calls:
+            effective_tool_calls = response.tool_calls
+            effective_content = response.content
+
+            if not effective_tool_calls and "<tool_call" in (effective_content or "").lower():
+                recovered_calls, cleaned_text = extract_xml_tool_calls(
+                    effective_content,
+                    catalog_by_canonical=catalog_by_canonical,
+                    active_namespaces=active_namespaces,
+                    step=_step,
+                )
+                effective_content = cleaned_text
+                if xml_recovery_count < MAX_XML_TOOL_RECOVERY_RETRIES:
+                    if recovered_calls:
+                        xml_recovery_count += 1
+                        effective_tool_calls = tuple(recovered_calls)
+                    elif _step + 1 < self.max_steps:
+                        xml_recovery_count += 1
+                        ephemeral_nudge = (
+                            "Your previous `<tool_call>` block could not be parsed. "
+                            "Call tools using valid structured arguments or answer directly."
+                        )
+                        continue
+                if not effective_tool_calls and not effective_content.strip():
+                    effective_content = (
+                        "Stopped after reaching the tool-call XML recovery retry limit."
+                    )
+
+            if not effective_tool_calls:
                 combined_reasoning = "\n\n".join(accumulated_reasoning) or None
                 assistant_msg = self.db.add_message(
                     session_id,
                     "assistant",
-                    response.content,
+                    effective_content,
                     reasoning_content=combined_reasoning,
                     tool_trace=tool_trace or None,
                 )
@@ -2481,16 +2836,16 @@ class AgentOrchestrator:
             self.db.add_message(
                 session_id,
                 "assistant",
-                response.content,
+                effective_content,
                 reasoning_content=response.reasoning_content,
-                tool_calls=_serialize_openai_tool_calls(response.tool_calls),
+                tool_calls=_serialize_openai_tool_calls(effective_tool_calls),
             )
-            active_batch_calls[:] = [(tc.id, tc.name) for tc in response.tool_calls]
+            active_batch_calls[:] = [(tc.id, tc.name) for tc in effective_tool_calls]
             responded_call_ids.clear()
             abort_corrupted_tool: str | None = None
             abort_corrupted_detail: str | None = None
 
-            for tc in response.tool_calls:
+            for tc in effective_tool_calls:
                 try:
                     canonical_name = wire_to_canonical_name(tc.name)
                 except ValueError:
@@ -3425,7 +3780,23 @@ class AgentOrchestrator:
             duration_ms=elapsed_ms,
         )
 
+        await _emit(
+            on_event,
+            "approval_resolved",
+            {
+                "approval_id": resolved.id,
+                "status": resolved.status.value,
+                "tool_name": resolved.tool_name,
+                "result_summary": result_summary,
+                "error_text": error_text,
+                "duration_ms": elapsed_ms,
+            },
+        )
+
         assistant_msg: MessageRecord | None = None
+        resume_status: Literal["completed", "awaiting_approval"] = "completed"
+        resume_pending: tuple[ApprovalRecord, ...] = ()
+        resume_trace: tuple[dict[str, Any], ...] = ()
         if resolved.session_id is not None:
             try:
                 wire_name = canonical_to_wire_name(resolved.tool_name)
@@ -3443,65 +3814,43 @@ class AgentOrchestrator:
                 session.model_profile,
                 user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
             )
-            messages = self._build_openai_messages(resolved.session_id)
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"The user approved `{resolved.tool_name}` and it finished executing. "
-                        "Summarize the execution outcome clearly based on the tool result."
-                    ),
-                }
-            )
-            llm_resp = await self._call_chat_completion(
-                profile,
-                messages,
-                tools=None,
-                reasoning_effort=resolved_effort,
-                session_id=resolved.session_id,
-            )
-            if llm_resp.reasoning_content and llm_resp.reasoning_content.strip():
-                r_text = llm_resp.reasoning_content.strip()
-                await _emit(
-                    on_event,
-                    "reasoning_chunk",
-                    {"session_id": resolved.session_id, "step": 0, "text": r_text},
-                )
-                await _emit(
-                    on_event,
-                    "reasoning_done",
-                    {"session_id": resolved.session_id, "step": 0, "reasoning_content": r_text},
-                )
-            assistant_msg = self.db.add_message(
+            active_namespaces = self._reconstruct_turn_active_namespaces(
                 resolved.session_id,
-                "assistant",
-                llm_resp.content,
-                reasoning_content=llm_resp.reasoning_content,
+                extra_tool_name=resolved.tool_name,
             )
-
-        await _emit(
-            on_event,
-            "approval_resolved",
-            {
-                "approval_id": resolved.id,
-                "status": resolved.status.value,
-                "tool_name": resolved.tool_name,
-                "result_summary": result_summary,
-                "error_text": error_text,
-                "duration_ms": elapsed_ms,
-            },
-        )
-        if assistant_msg is not None and resolved.session_id is not None:
-            await _emit(
-                on_event,
-                "assistant_message",
-                {
-                    "session_id": resolved.session_id,
-                    "message_id": assistant_msg.id,
-                    "content": assistant_msg.content,
-                    "reasoning_content": assistant_msg.reasoning_content,
-                },
+            turn_res = await self._run_turn_loop(
+                session_id=resolved.session_id,
+                profile=profile,
+                profile_name=session.model_profile,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                clean_attachments=[],
+                multimodal_uris=[],
+                active_namespaces=active_namespaces,
+                turn_memory_context="",
+                turn_skills_context="",
+                turn_workspace_context="",
+                turn_connectors_context="",
+                priority_connectors_block="",
+                connector_warnings=[],
+                tool_events=[],
+                tool_trace=[],
+                pending_approvals=[],
+                accumulated_reasoning=[],
+                sanity_retries_by_tool={},
+                active_batch_calls=[],
+                responded_call_ids=set(),
+                on_event=on_event,
+                ephemeral_step0_user_message=(
+                    f"The user approved `{resolved.tool_name}` and it finished executing. "
+                    "Continue the task if more tool calls are needed, or summarize the "
+                    "execution outcome clearly based on the tool result."
+                ),
             )
+            assistant_msg = turn_res.assistant_message
+            resume_status = turn_res.status
+            resume_pending = turn_res.pending_approvals
+            resume_trace = turn_res.tool_trace
 
         return ApprovalResolutionResult(
             approval=resolved,
@@ -3509,4 +3858,7 @@ class AgentOrchestrator:
             result_summary=result_summary,
             error_text=error_text,
             duration_ms=elapsed_ms,
+            status=resume_status,
+            pending_approvals=resume_pending,
+            tool_trace=resume_trace,
         )

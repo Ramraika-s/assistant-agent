@@ -61,6 +61,8 @@ from assistant_agent.cloud import (
     CloudRouter,
     CloudValidationError,
 )
+from assistant_agent.cloud.discovery import CloudCatalogSyncService
+from assistant_agent.cloud.registry import CloudApiKeyNotFoundError
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -178,6 +180,7 @@ from .schemas import (
     CleanupApplyRequest,
     CleanupResponse,
     CloneWorkspaceRepoRequest,
+    CloudApiKeyResponse,
     CloudBudgetResponse,
     CloudDailyBreakdownItem,
     CloudModelResponse,
@@ -186,6 +189,9 @@ from .schemas import (
     CloudPresetsResponse,
     CloudProviderPresetResponse,
     CloudProviderResponse,
+    CloudSyncAllResponse,
+    CloudSyncProviderResponse,
+    CloudSyncSettingsResponse,
     CloudTodayUsageResponse,
     CloudUsageEntryResponse,
     CloudUsageResponse,
@@ -197,6 +203,7 @@ from .schemas import (
     ContextUsageResponse,
     CreateBackupRequest,
     CreateBackupResponse,
+    CreateCloudApiKeyRequest,
     CreateCloudModelRequest,
     CreateCloudProviderRequest,
     CreateCustomMcpRequest,
@@ -215,6 +222,7 @@ from .schemas import (
     DeleteActivityBulkResponse,
     DeleteActivityEntryResponse,
     DeleteBackupResponse,
+    DeleteCloudApiKeyResponse,
     DeleteCloudModelResponse,
     DeleteCloudProviderResponse,
     DeleteCustomMcpResponse,
@@ -246,8 +254,10 @@ from .schemas import (
     PolkitResetSendPinRequest,
     PromptSectionResponse,
     PromptSettingsResponse,
+    PruneDeprecatedModelsResponse,
     RegenerateMessageRequest,
     RenameSessionRequest,
+    ResetCloudApiKeyResponse,
     ResetCloudModelResponse,
     ResetPromptSettingsRequest,
     ResolveApprovalRequest,
@@ -280,9 +290,11 @@ from .schemas import (
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
+    UpdateCloudApiKeyRequest,
     UpdateCloudBudgetRequest,
     UpdateCloudModelRequest,
     UpdateCloudProviderRequest,
+    UpdateCloudSyncSettingsRequest,
     UpdateCustomMcpRequest,
     UpdateGitHubAccountRequest,
     UpdateGoogleAccountRequest,
@@ -322,6 +334,7 @@ class AppState:
     github_auth: GitHubAccountManager
     cloud_registry: CloudProviderRegistry
     cloud_router: CloudRouter
+    cloud_discovery: CloudCatalogSyncService
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     ops_service: OpsService
@@ -738,6 +751,22 @@ def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> Ses
     )
 
 
+def _to_cloud_key_response(
+    provider_id: str,
+    key_dict: dict[str, Any],
+    router: CloudRouter,
+) -> CloudApiKeyResponse:
+    kid = str(key_dict["id"])
+    rpm_cur, rpm_lim = router.get_key_rpm_status(provider_id, kid)
+    khealth = router.get_key_health_dict(provider_id, kid)
+    return CloudApiKeyResponse(
+        **key_dict,
+        **khealth,
+        rpm_current=rpm_cur,
+        rpm_limit_effective=rpm_lim,
+    )
+
+
 def _to_cloud_provider_response(
     provider: CloudProviderRecord,
     router: CloudRouter,
@@ -746,6 +775,9 @@ def _to_cloud_provider_response(
     data = provider.to_safe_dict()
     data["rpm_current"] = rpm_current
     data["rpm_limit_effective"] = rpm_limit_effective
+    data["api_keys"] = [
+        _to_cloud_key_response(provider.id, kdict, router) for kdict in data.get("api_keys", [])
+    ]
     return CloudProviderResponse(**data)
 
 
@@ -1024,6 +1056,7 @@ def create_app(
     github_auth_manager: GitHubAccountManager | None = None,
     cloud_registry: CloudProviderRegistry | None = None,
     cloud_transport: httpx.AsyncBaseTransport | None = None,
+    enable_cloud_auto_sync: bool = True,
     api_token: str | None = None,
 ) -> FastAPI:
     """Create the FastAPI daemon app with injected or default local components."""
@@ -1171,6 +1204,10 @@ def create_app(
             transport=cloud_transport,
             extra_secrets_provider=memory_manager._extra_secrets,
         )
+        resolved_cloud_discovery = CloudCatalogSyncService(
+            registry=resolved_cloud_registry,
+            transport=cloud_transport,
+        )
 
         async def sync_google_mcp() -> None:
             should_connect = bool(cfg.google_mcp_enabled) or has_enabled_google_accounts(
@@ -1282,6 +1319,7 @@ def create_app(
             github_auth=resolved_github_auth,
             cloud_registry=resolved_cloud_registry,
             cloud_router=resolved_cloud_router,
+            cloud_discovery=resolved_cloud_discovery,
             orchestrator=orchestrator,
             run_manager=run_manager,
             ops_service=resolved_ops,
@@ -1289,9 +1327,13 @@ def create_app(
             sync_google_mcp=sync_google_mcp,
             sync_github_mcp=sync_github_mcp,
         )
+        if enable_cloud_auto_sync:
+            resolved_cloud_discovery.start_auto_sync_loop()
         try:
             yield
         finally:
+            await resolved_cloud_discovery.stop_auto_sync_loop()
+            await resolved_cloud_router.aclose()
             await run_manager.shutdown()
             await resolved_google_oauth.aclose()
             await resolved_ops.aclose()
@@ -1428,6 +1470,13 @@ def create_app(
                     provider_id=cmodel.provider_id,
                     pool=cmodel.pool,
                     health_status=str(health["health_status"]),
+                    capability=cmodel.capability,
+                    quality_score=cmodel.quality_score,
+                    is_meta_router=cmodel.is_meta_router,
+                    provider_may_log=cmodel.provider_may_log,
+                    supports_reasoning=cmodel.supports_reasoning,
+                    deprecated=cmodel.deprecated,
+                    source=cmodel.source,
                 )
             )
         return items
@@ -1951,6 +2000,9 @@ def create_app(
             result_summary=res.result_summary,
             error_text=res.error_text,
             duration_ms=res.duration_ms,
+            status=res.status,
+            pending_approvals=[_to_approval_response(ap) for ap in res.pending_approvals],
+            tool_trace=[ToolTraceItem(**entry) for entry in res.tool_trace],
         )
 
     @app.get(
@@ -3452,6 +3504,7 @@ def create_app(
         st = _state()
         within_budget, today_usage = _build_cloud_today_usage(st)
         budgets = st.cloud_registry.get_budgets()
+        sync_settings = st.cloud_registry.get_sync_settings()
         return CloudOverviewResponse(
             providers=[
                 _to_cloud_provider_response(p, st.cloud_router)
@@ -3462,6 +3515,7 @@ def create_app(
                 for m in st.cloud_registry.list_models()
             ],
             budgets=CloudBudgetResponse(**budgets.to_dict()),
+            sync_settings=CloudSyncSettingsResponse(**sync_settings.to_dict()),
             paid_within_budget=within_budget,
             today_usage=today_usage,
         )
@@ -3483,6 +3537,9 @@ def create_app(
                 adapter=req.adapter,
                 base_url=req.base_url,
                 api_key=req.api_key,
+                api_keys=(
+                    [k.model_dump() for k in req.api_keys] if req.api_keys is not None else None
+                ),
                 enabled=req.enabled,
                 rpm_limit_enabled=req.rpm_limit_enabled,
                 rpm_limit=req.rpm_limit,
@@ -3594,6 +3651,178 @@ def create_app(
         )
 
     @app.post(
+        "/cloud/providers/{provider_id}/keys",
+        response_model=CloudApiKeyResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def create_cloud_provider_key(
+        provider_id: str,
+        req: CreateCloudApiKeyRequest,
+    ) -> CloudApiKeyResponse:
+        st = _state()
+        try:
+            new_key, is_first_enabled = st.cloud_registry.add_provider_key(
+                provider_id,
+                api_key=req.api_key,
+                label=req.label,
+                key_id=req.id,
+                enabled=req.enabled,
+                rpm_limit_enabled=req.rpm_limit_enabled,
+                rpm_limit=req.rpm_limit,
+                rpd_limit_enabled=req.rpd_limit_enabled,
+                rpd_limit=req.rpd_limit,
+            )
+        except CloudProviderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if is_first_enabled:
+            with suppress(Exception):
+                await st.cloud_discovery.sync_provider(provider_id)
+                refreshed = st.cloud_registry.get_provider(provider_id).get_key(new_key.id)
+                if refreshed is not None:
+                    new_key = refreshed
+
+        return _to_cloud_key_response(provider_id, new_key.to_safe_dict(), st.cloud_router)
+
+    @app.patch(
+        "/cloud/providers/{provider_id}/keys/{key_id}",
+        response_model=CloudApiKeyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_cloud_provider_key(
+        provider_id: str,
+        key_id: str,
+        req: UpdateCloudApiKeyRequest,
+    ) -> CloudApiKeyResponse:
+        st = _state()
+        try:
+            patched = st.cloud_registry.update_provider_key(
+                provider_id,
+                key_id,
+                label=req.label,
+                api_key=req.api_key,
+                enabled=req.enabled,
+                rpm_limit_enabled=req.rpm_limit_enabled,
+                rpm_limit=req.rpm_limit,
+                rpd_limit_enabled=req.rpd_limit_enabled,
+                rpd_limit=req.rpd_limit,
+                clear_rpd_limit=req.clear_rpd_limit,
+            )
+        except (CloudProviderNotFoundError, CloudApiKeyNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _to_cloud_key_response(provider_id, patched.to_safe_dict(), st.cloud_router)
+
+    @app.delete(
+        "/cloud/providers/{provider_id}/keys/{key_id}",
+        response_model=DeleteCloudApiKeyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_cloud_provider_key(
+        provider_id: str,
+        key_id: str,
+    ) -> DeleteCloudApiKeyResponse:
+        st = _state()
+        try:
+            deleted = st.cloud_registry.delete_provider_key(provider_id, key_id)
+        except (CloudProviderNotFoundError, CloudApiKeyNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        st.cloud_router.remove_key_state(provider_id, key_id)
+        return DeleteCloudApiKeyResponse(
+            deleted=deleted,
+            provider_id=provider_id.strip().lower(),
+            key_id=key_id.strip().lower(),
+        )
+
+    @app.post(
+        "/cloud/providers/{provider_id}/keys/{key_id}/reset",
+        response_model=ResetCloudApiKeyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_cloud_provider_key(
+        provider_id: str,
+        key_id: str,
+    ) -> ResetCloudApiKeyResponse:
+        st = _state()
+        try:
+            st.cloud_router.reset_key_health(provider_id, key_id)
+            provider = st.cloud_registry.get_provider(provider_id)
+            key = provider.get_key(key_id)
+            if key is None:
+                raise CloudApiKeyNotFoundError(f"Unknown key {key_id!r}")
+        except (CloudProviderNotFoundError, CloudApiKeyNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return ResetCloudApiKeyResponse(
+            ok=True,
+            key=_to_cloud_key_response(provider.id, key.to_safe_dict(), st.cloud_router),
+        )
+
+    @app.post(
+        "/cloud/providers/{provider_id}/sync",
+        response_model=CloudSyncProviderResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def sync_cloud_provider(provider_id: str) -> CloudSyncProviderResponse:
+        st = _state()
+        try:
+            res = await st.cloud_discovery.sync_provider(provider_id)
+        except CloudProviderNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return CloudSyncProviderResponse(**res.to_dict())
+
+    @app.post(
+        "/cloud/sync",
+        response_model=CloudSyncAllResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def sync_all_cloud_providers() -> CloudSyncAllResponse:
+        st = _state()
+        res = await st.cloud_discovery.sync_all()
+        return CloudSyncAllResponse(
+            results=[CloudSyncProviderResponse(**r.to_dict()) for r in res.results],
+            total_added=res.total_added,
+            total_updated=res.total_updated,
+            total_deprecated=res.total_deprecated,
+            last_sync_at=res.last_sync_at,
+        )
+
+    @app.patch(
+        "/cloud/sync-settings",
+        response_model=CloudSyncSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_cloud_sync_settings(
+        req: UpdateCloudSyncSettingsRequest,
+    ) -> CloudSyncSettingsResponse:
+        st = _state()
+        try:
+            updated = st.cloud_registry.update_sync_settings(
+                auto_sync_interval_hours=req.auto_sync_interval_hours
+            )
+        except CloudValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return CloudSyncSettingsResponse(**updated.to_dict())
+
+    @app.post(
+        "/cloud/models/prune-deprecated",
+        response_model=PruneDeprecatedModelsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def prune_deprecated_cloud_models() -> PruneDeprecatedModelsResponse:
+        st = _state()
+        pruned_slugs = st.cloud_registry.prune_deprecated_models()
+        for slug in pruned_slugs:
+            st.cloud_router.remove_model_state(slug)
+        return PruneDeprecatedModelsResponse(
+            pruned_count=len(pruned_slugs),
+            pruned_slugs=pruned_slugs,
+        )
+
+    @app.post(
         "/cloud/models",
         response_model=CloudModelResponse,
         status_code=status.HTTP_201_CREATED,
@@ -3618,6 +3847,12 @@ def create_app(
                 supports_vision=req.supports_vision,
                 allow_in_chat=req.allow_in_chat,
                 allow_in_consult=req.allow_in_consult,
+                capability=req.capability,
+                supports_reasoning=req.supports_reasoning,
+                quality_score=req.quality_score,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
             )
         except CloudProviderNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3651,6 +3886,12 @@ def create_app(
                 supports_vision=req.supports_vision,
                 allow_in_chat=req.allow_in_chat,
                 allow_in_consult=req.allow_in_consult,
+                capability=req.capability,
+                supports_reasoning=req.supports_reasoning,
+                quality_score=req.quality_score,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                top_k=req.top_k,
             )
         except CloudModelNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3769,6 +4010,8 @@ def create_app(
                         if e.error_summary
                         else None
                     ),
+                    key_id=e.key_id,
+                    key_label=e.key_label,
                 )
                 for e in entries
             ],
