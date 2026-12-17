@@ -4450,7 +4450,7 @@ def create_app(
     )
     async def complete_web_llm_chrome_init() -> WebLlmChromeActionResponse:
         st = _state()
-        st.web_llm_registry.mark_complete_init()
+        await st.web_llm_driver.complete_init()
         return WebLlmChromeActionResponse(
             ok=True,
             message="Chrome first-run initialization marked complete.",

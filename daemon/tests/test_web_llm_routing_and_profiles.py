@@ -74,6 +74,7 @@ class _FakeWebLlmDriver(WebLlmDriver):
         self._responder = responder
         self._fake_open = False
         self.closed_calls = 0
+        self.complete_init_calls = 0
 
     @property
     def is_browser_open(self) -> bool:
@@ -84,6 +85,10 @@ class _FakeWebLlmDriver(WebLlmDriver):
         self._fake_open = True
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         return self.profile_dir
+
+    async def complete_init(self) -> None:
+        self.complete_init_calls += 1
+        await super().complete_init()
 
     async def focus_window(self) -> bool:
         return self._fake_open
@@ -622,6 +627,7 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
 
         r_done = client.post("/web-llm/chrome/complete-init", headers=AUTH_HEADERS)
         assert r_done.status_code == 200
+        assert driver.complete_init_calls == 1
         assert r_done.json()["status"]["chrome_initialized"] is True
         assert r_done.json()["status"]["needs_chrome_init"] is False
 

@@ -205,6 +205,7 @@ class WebLlmDriver:
         self._context: Any = None
         self._anchor_page: Any = None
         self._handoff_pages: dict[WebLlmSiteId, Any] = {}
+        self._init_pages: dict[WebLlmSiteId, Any] = {}
         self._active_queries = 0
         self._last_activity = self._clock()
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -223,9 +224,12 @@ class WebLlmDriver:
 
     @property
     def active_tabs(self) -> int:
-        """Return number of currently running query tabs plus open human-handoff tabs."""
-        handoff_open = sum(1 for p in self._handoff_pages.values() if not self._is_page_closed(p))
-        return self._active_queries + handoff_open
+        """Return number of currently running query tabs plus open handoff/setup tabs."""
+        open_extra: set[int] = set()
+        for p in (*self._handoff_pages.values(), *self._init_pages.values()):
+            if p is not None and p is not self._anchor_page and not self._is_page_closed(p):
+                open_extra.add(id(p))
+        return self._active_queries + len(open_extra)
 
     @staticmethod
     def _is_page_closed(page: Any) -> bool:
@@ -257,6 +261,8 @@ class WebLlmDriver:
                 if self._context is None:
                     return
                 cfg = self.registry.get_config()
+                if not cfg.needs_chrome_init and self._init_pages:
+                    await self._close_init_pages()
                 idle_elapsed = self._clock() - self._last_activity
                 if (
                     idle_elapsed >= float(cfg.idle_close_seconds)
@@ -293,6 +299,8 @@ class WebLlmDriver:
                     user_data_dir=str(pdir),
                     executable_path=str(chrome_exe),
                     headless=False,
+                    no_viewport=True,
+                    chromium_sandbox=True,
                     args=["--disable-blink-features=AutomationControlled"],
                     ignore_default_args=["--enable-automation"],
                 )
@@ -319,19 +327,89 @@ class WebLlmDriver:
             self._ensure_watchdog_started()
             return self._context
 
+    async def _find_existing_setup_page(
+        self,
+        ctx: Any,
+        site: WebLlmSiteId,
+        target_url: str,
+    ) -> Any | None:
+        existing = self._init_pages.get(site)
+        if existing is not None and not self._is_page_closed(existing):
+            return existing
+        handoff = self._handoff_pages.get(site)
+        if handoff is not None and not self._is_page_closed(handoff):
+            return handoff
+        target_low = target_url.rstrip("/").lower()
+        site_host = "gemini.google.com" if site == "gemini" else "chatgpt.com"
+        for page in list(getattr(ctx, "pages", []) or []):
+            if page is self._anchor_page or self._is_page_closed(page):
+                continue
+            url = (await _safe_page_url(page)).rstrip("/").lower()
+            if url == target_low or url.startswith(f"{target_low}/") or site_host in url:
+                return page
+        return None
+
+    async def _close_init_pages(self) -> None:
+        pages = list(self._init_pages.values())
+        self._init_pages.clear()
+        handoff_ids = {id(p) for p in self._handoff_pages.values()}
+        for page in pages:
+            if page is None or page is self._anchor_page or id(page) in handoff_ids:
+                continue
+            if not self._is_page_closed(page):
+                with contextlib.suppress(Exception):
+                    await page.close()
+
     async def open_init_window(self) -> Path:
-        """Launch visible Chrome on the web_llm profile for first-run privacy/login init."""
+        """Launch visible Chrome on the web_llm profile and open Gemini & ChatGPT setup tabs."""
         chrome_exe = self.chrome_manager.resolve_chrome_executable()
         if chrome_exe is None:
             raise WebLlmChromeMissingError(
                 "Google Chrome is not installed. Install Chrome before running first-run setup."
             )
         self.registry.mark_open_init()
-        await self._ensure_context()
-        if self._anchor_page is not None and not self._is_page_closed(self._anchor_page):
+        ctx = await self._ensure_context()
+        cfg = self.registry.get_config()
+        setup_targets: tuple[tuple[WebLlmSiteId, str], ...] = (
+            (
+                "gemini",
+                cfg.providers["gemini"].url
+                if "gemini" in cfg.providers
+                else "https://gemini.google.com/app",
+            ),
+            (
+                "chatgpt",
+                cfg.providers["chatgpt"].url
+                if "chatgpt" in cfg.providers
+                else "https://chatgpt.com",
+            ),
+        )
+        for site, target_url in setup_targets:
+            existing = await self._find_existing_setup_page(ctx, site, target_url)
+            if existing is not None:
+                self._init_pages[site] = existing
+                continue
+            page = await ctx.new_page()
+            self._init_pages[site] = page
+            with contextlib.suppress(Exception):
+                await page.goto(target_url, wait_until="domcontentloaded")
+
+        default_page = self._init_pages.get(cfg.default_provider)
+        if default_page is not None and not self._is_page_closed(default_page):
+            with contextlib.suppress(Exception):
+                await default_page.bring_to_front()
+        elif self._anchor_page is not None and not self._is_page_closed(self._anchor_page):
             with contextlib.suppress(Exception):
                 await self._anchor_page.bring_to_front()
+
+        self._touch_activity()
         return self.profile_dir
+
+    async def complete_init(self) -> None:
+        """Mark first-run setup complete and close leftover setup tabs."""
+        self.registry.mark_complete_init()
+        await self._close_init_pages()
+        self._touch_activity()
 
     async def focus_window(self) -> bool:
         """Bring the visible Chrome window (preferring any human-handoff tab) to front."""
@@ -339,6 +417,15 @@ class WebLlmDriver:
             return False
         for site in ("gemini", "chatgpt"):
             page = self._handoff_pages.get(site)  # type: ignore[arg-type]
+            if page is not None and not self._is_page_closed(page):
+                with contextlib.suppress(Exception):
+                    await page.bring_to_front()
+                self._touch_activity()
+                return True
+        cfg = self.registry.get_config()
+        other_site: WebLlmSiteId = "chatgpt" if cfg.default_provider == "gemini" else "gemini"
+        for site in (cfg.default_provider, other_site):
+            page = self._init_pages.get(site)
             if page is not None and not self._is_page_closed(page):
                 with contextlib.suppress(Exception):
                     await page.bring_to_front()
@@ -355,6 +442,7 @@ class WebLlmDriver:
         """Close the visible Chrome context and Playwright instance cleanly."""
         async with self._context_lock:
             self._handoff_pages.clear()
+            self._init_pages.clear()
             self._anchor_page = None
             ctx = self._context
             pw = self._playwright
@@ -688,6 +776,8 @@ class WebLlmDriver:
             raise WebLlmNotInitializedError(
                 "Google Chrome first-run initialization has not been completed."
             )
+        if self._init_pages:
+            await self._close_init_pages()
 
         candidates = self._candidate_sites(preferred_site=preferred_site)
         if not candidates:

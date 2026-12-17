@@ -470,8 +470,12 @@ async def test_driver_direct_nav_anti_stale_streaming_scroll_anchor_and_idle_clo
     assert len(runtimes) == 1
     launch = runtimes[0].launch_calls[0]
     assert launch["headless"] is False
+    assert launch["no_viewport"] is True
+    assert launch["chromium_sandbox"] is True
+    assert "viewport" not in launch
     assert launch["executable_path"] == str(fake_chrome)
     assert launch["user_data_dir"] == str((runtime_dir / "browser-profiles" / "web_llm").resolve())
+    assert "--no-sandbox" not in launch["args"]
     assert "--disable-blink-features=AutomationControlled" in launch["args"]
     assert "--enable-automation" in launch["ignore_default_args"]
 
@@ -668,3 +672,87 @@ def test_clean_extracted_response_strips_only_trailing_ui_chrome() -> None:
     raw = "Here is a guide:\n\nShare your config carefully.\n\nCopy\nGood response\nBad response\n"
     assert clean_extracted_response(raw) == "Here is a guide:\n\nShare your config carefully."
     assert json.loads(json.dumps({"ok": True}))["ok"] is True
+
+
+@pytest.mark.anyio
+async def test_open_init_window_opens_and_reuses_setup_tabs_and_complete_init_cleans_up(
+    tmp_path: Path,
+) -> None:
+    runtime_dir = tmp_path / "runtime"
+    reg = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
+    reg.update_settings(enabled=True, default_provider="chatgpt")
+
+    fake_chrome = tmp_path / "google-chrome-stable"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_chrome, 0o755)
+    cm = ChromeManager(
+        repo_root=tmp_path,
+        runtime_dir=runtime_dir,
+        registry=reg,
+        system_chrome_paths=(fake_chrome,),
+        which_fn=lambda _name: None,
+    )
+
+    behaviors = {
+        "https://gemini.google.com/app": {"title": "Gemini"},
+        "https://chatgpt.com": {"title": "ChatGPT"},
+    }
+    runtimes: list[_FakePlaywrightRuntime] = []
+
+    async def pw_factory() -> _FakePlaywrightRuntime:
+        rt = _FakePlaywrightRuntime(behaviors)
+        runtimes.append(rt)
+        return rt
+
+    clock = _MutableClock(4000.0)
+    driver = WebLlmDriver(
+        runtime_dir=runtime_dir,
+        registry=reg,
+        chrome_manager=cm,
+        playwright_factory=pw_factory,
+        clock=clock,
+        idle_check_interval_seconds=60.0,
+    )
+
+    # First open_init_window() opens Gemini + ChatGPT tabs (keeping anchor) and focuses default
+    profile_dir = await driver.open_init_window()
+    assert profile_dir == driver.profile_dir
+    assert reg.get_config().needs_chrome_init is True
+    assert len(runtimes) == 1
+    launch = runtimes[0].launch_calls[0]
+    assert launch["no_viewport"] is True
+    assert launch["chromium_sandbox"] is True
+    assert "--no-sandbox" not in launch["args"]
+    assert "--disable-blink-features=AutomationControlled" in launch["args"]
+    assert "--enable-automation" in launch["ignore_default_args"]
+
+    ctx = runtimes[0].contexts[0]
+    # Anchor + Gemini + ChatGPT = 3 open pages
+    assert len(ctx.pages) == 3
+    anchor, gem_tab, gpt_tab = ctx.pages[0], ctx.pages[1], ctx.pages[2]
+    assert anchor.url == "about:blank"
+    assert gem_tab.visited_urls == ["https://gemini.google.com/app"]
+    assert gpt_tab.visited_urls == ["https://chatgpt.com"]
+    assert gpt_tab.brought_to_front == 1
+    assert gem_tab.brought_to_front == 0
+    assert driver.active_tabs == 2
+
+    # Repeat open_init_window() reuses existing setup tabs without duplicating them
+    await driver.open_init_window()
+    assert len(ctx.pages) == 3
+    assert len(ctx.all_created_pages) == 3
+    assert gpt_tab.brought_to_front == 2
+
+    # complete_init() marks initialized and closes setup tabs, leaving anchor warm
+    await driver.complete_init()
+    cfg = reg.get_config()
+    assert cfg.chrome_initialized is True
+    assert cfg.needs_chrome_init is False
+    assert gem_tab.is_closed()
+    assert gpt_tab.is_closed()
+    assert not anchor.is_closed()
+    assert ctx.pages == [anchor]
+    assert driver.active_tabs == 0
+    assert driver.is_browser_open is True
+
+    await driver.aclose()
