@@ -19,7 +19,7 @@ models:
         --temp 1.0
         --top-p 1.0
         --top-k 0
-        --min-p 0.0
+        --min-p 0.01
         --repeat-penalty 1.0
     env:
       - GGML_VK_VISIBLE_DEVICES=0

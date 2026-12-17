@@ -42,6 +42,8 @@ class ModelProfile(BaseModel):
     context_window: int = Field(default=32768, ge=1024)
     supports_vision: bool = False
     supports_tools: bool = True
+    supports_parallel_tool_calls: bool = True
+    resource_pool: str = "local_gpu"
     hidden_in_selector: bool = False
 
 
@@ -53,7 +55,7 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             temperature=1.0,
             top_p=1.0,
             top_k=0,
-            min_p=0.0,
+            min_p=0.01,
             repeat_penalty=1.0,
             presence_penalty=0.0,
             reasoning_effort="low",
@@ -69,6 +71,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             context_window=32768,
             supports_vision=False,
             supports_tools=True,
+            supports_parallel_tool_calls=False,
+            resource_pool="local_gpu",
             hidden_in_selector=False,
         ),
         "primary_deep": ModelProfile(
@@ -76,7 +80,7 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             temperature=1.0,
             top_p=1.0,
             top_k=0,
-            min_p=0.0,
+            min_p=0.01,
             repeat_penalty=1.0,
             presence_penalty=0.0,
             reasoning_effort="medium",
@@ -92,6 +96,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             context_window=32768,
             supports_vision=False,
             supports_tools=True,
+            supports_parallel_tool_calls=False,
+            resource_pool="local_gpu",
             hidden_in_selector=True,
         ),
         "fast": ModelProfile(

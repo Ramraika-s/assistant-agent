@@ -122,6 +122,7 @@ class MessageRecord:
     created_at: str
     tool_trace_json: str | None = None
     attachments_json: str | None = None
+    stopped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +275,7 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_calls_json TEXT,
     tool_trace_json TEXT,
     attachments_json TEXT,
+    stopped INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -488,6 +490,10 @@ class Database:
             self._conn.execute("ALTER TABLE messages ADD COLUMN tool_trace_json TEXT;")
         if "attachments_json" not in cols:
             self._conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT;")
+        if "stopped" not in cols:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;"
+            )
         audit_cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(audit_log);").fetchall()
         }
@@ -600,6 +606,7 @@ class Database:
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> MessageRecord:
+        keys = row.keys()
         return MessageRecord(
             id=row["id"],
             session_id=row["session_id"],
@@ -610,6 +617,7 @@ class Database:
             created_at=row["created_at"],
             tool_trace_json=row["tool_trace_json"],
             attachments_json=row["attachments_json"],
+            stopped=bool(row["stopped"]) if "stopped" in keys else False,
         )
 
     @staticmethod
@@ -956,6 +964,7 @@ class Database:
         tool_trace_json: str | None = None,
         attachments: list[str] | None = None,
         attachments_json: str | None = None,
+        stopped: bool = False,
         message_id: str | None = None,
     ) -> MessageRecord:
         """Append a message to a session and bump the session's updated_at timestamp."""
@@ -987,9 +996,9 @@ class Database:
                 """
                 INSERT INTO messages (
                     id, session_id, role, content, reasoning_content,
-                    tool_calls_json, tool_trace_json, attachments_json, created_at
+                    tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -1000,6 +1009,7 @@ class Database:
                     serialized_tool_calls,
                     serialized_tool_trace,
                     serialized_attachments,
+                    1 if stopped else 0,
                     now,
                 ),
             )
@@ -1017,6 +1027,7 @@ class Database:
             created_at=now,
             tool_trace_json=serialized_tool_trace,
             attachments_json=serialized_attachments,
+            stopped=bool(stopped),
         )
 
     def get_messages(self, session_id: str) -> list[MessageRecord]:
@@ -1024,7 +1035,7 @@ class Database:
         rows = self._conn.execute(
             """
             SELECT id, session_id, role, content, reasoning_content,
-                   tool_calls_json, tool_trace_json, attachments_json, created_at
+                   tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
             FROM messages
             WHERE session_id = ?
             ORDER BY created_at ASC, rowid ASC
@@ -1032,6 +1043,231 @@ class Database:
             (session_id,),
         ).fetchall()
         return [self._row_to_message(row) for row in rows]
+
+    def _get_message_with_rowid(
+        self, session_id: str, message_id: str
+    ) -> tuple[MessageRecord, int]:
+        if self.get_session(session_id) is None:
+            raise KeyError(f"Session not found: {session_id!r}")
+        row = self._conn.execute(
+            """
+            SELECT rowid AS _rowid, id, session_id, role, content, reasoning_content,
+                   tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
+            FROM messages
+            WHERE id = ? AND session_id = ?
+            """,
+            (message_id, session_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Message {message_id!r} not found in session {session_id!r}")
+        return self._row_to_message(row), int(row["_rowid"])
+
+    def get_edit_impact(self, session_id: str, message_id: str) -> dict[str, int]:
+        """Return counts of messages and pending approvals that editing message_id will delete."""
+        target_msg, target_rowid = self._get_message_with_rowid(session_id, message_id)
+        if target_msg.role != "user":
+            raise ValueError(
+                f"Message {message_id!r} has role {target_msg.role!r}; expected 'user'"
+            )
+        msg_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE session_id = ?
+              AND (created_at > ? OR (created_at = ? AND rowid >= ?))
+            """,
+            (session_id, target_msg.created_at, target_msg.created_at, target_rowid),
+        ).fetchone()
+        deleted_messages = int(msg_row["cnt"]) if msg_row is not None else 0
+        ap_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM approvals
+            WHERE session_id = ? AND status = ? AND created_at >= ?
+            """,
+            (session_id, ApprovalStatus.PENDING.value, target_msg.created_at),
+        ).fetchone()
+        pending_approvals = int(ap_row["cnt"]) if ap_row is not None else 0
+        return {
+            "deleted_messages_count": deleted_messages,
+            "later_messages_count": max(0, deleted_messages - 1),
+            "pending_approvals_count": pending_approvals,
+        }
+
+    def truncate_session_from_message(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        include_target: bool = True,
+    ) -> dict[str, int]:
+        """Atomically delete messages from message_id onward and matching pending approvals."""
+        target_msg, target_rowid = self._get_message_with_rowid(session_id, message_id)
+        op = ">=" if include_target else ">"
+        now = _utc_now_iso()
+        with self._conn:
+            del_rows = self._conn.execute(
+                f"""
+                SELECT id
+                FROM messages
+                WHERE session_id = ?
+                  AND (created_at > ? OR (created_at = ? AND rowid {op} ?))
+                """,
+                (session_id, target_msg.created_at, target_msg.created_at, target_rowid),
+            ).fetchall()
+            del_ids = [str(r["id"]) for r in del_rows]
+            if del_ids:
+                placeholders = ",".join("?" for _ in del_ids)
+                self._conn.execute(
+                    f"""
+                    DELETE FROM session_compactions
+                    WHERE session_id = ?
+                      AND (compacted_through_message_id IN ({placeholders}) OR created_at >= ?)
+                    """,
+                    [session_id, *del_ids, target_msg.created_at],
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM session_compactions WHERE session_id = ? AND created_at >= ?",
+                    (session_id, target_msg.created_at),
+                )
+            ap_cur = self._conn.execute(
+                """
+                DELETE FROM approvals
+                WHERE session_id = ? AND status = ? AND created_at >= ?
+                """,
+                (session_id, ApprovalStatus.PENDING.value, target_msg.created_at),
+            )
+            msg_cur = self._conn.execute(
+                f"""
+                DELETE FROM messages
+                WHERE session_id = ?
+                  AND (created_at > ? OR (created_at = ? AND rowid {op} ?))
+                """,
+                (session_id, target_msg.created_at, target_msg.created_at, target_rowid),
+            )
+            self._conn.execute(
+                """
+                UPDATE sessions
+                SET last_prompt_tokens = 0, last_completion_tokens = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, session_id),
+            )
+        return {
+            "deleted_messages_count": int(msg_cur.rowcount),
+            "deleted_approvals_count": int(ap_cur.rowcount),
+        }
+
+    def get_preceding_user_message(
+        self, session_id: str, assistant_message_id: str
+    ) -> MessageRecord:
+        """Find the nearest preceding user message before an assistant message."""
+        if self.get_session(session_id) is None:
+            raise KeyError(f"Session not found: {session_id!r}")
+        messages = self.get_messages(session_id)
+        target_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.id == assistant_message_id:
+                target_idx = idx
+                break
+        if target_idx == -1:
+            raise KeyError(f"Message {assistant_message_id!r} not found in session {session_id!r}")
+        target_msg = messages[target_idx]
+        if target_msg.role != "assistant":
+            raise ValueError(
+                f"Message {assistant_message_id!r} has role {target_msg.role!r}; "
+                "expected 'assistant'"
+            )
+        for idx in range(target_idx - 1, -1, -1):
+            if messages[idx].role == "user":
+                return messages[idx]
+        raise ValueError(
+            f"No preceding user message found before assistant message {assistant_message_id!r}"
+        )
+
+    def branch_session_from_message(self, session_id: str, message_id: str) -> SessionRecord:
+        """Clone messages up through an assistant message into a new branched session."""
+        session = self.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Session not found: {session_id!r}")
+        target_msg, target_rowid = self._get_message_with_rowid(session_id, message_id)
+        if target_msg.role != "assistant":
+            raise ValueError(
+                f"Message {message_id!r} has role {target_msg.role!r}; expected 'assistant'"
+            )
+
+        base_title = session.title.strip()
+        while base_title.startswith("Branch: "):
+            base_title = base_title[len("Branch: ") :].strip()
+        branch_title = f"Branch: {base_title}"[:200] if base_title else "Branch"
+
+        new_sid = str(uuid.uuid4())
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, title, model_profile, pinned_skills_json,
+                    last_prompt_tokens, last_completion_tokens, last_context_window,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)
+                """,
+                (
+                    new_sid,
+                    branch_title,
+                    session.model_profile,
+                    session.pinned_skills_json,
+                    session.last_context_window,
+                    now,
+                    now,
+                ),
+            )
+            rows = self._conn.execute(
+                """
+                SELECT role, content, reasoning_content, tool_calls_json,
+                       tool_trace_json, attachments_json, stopped, created_at
+                FROM messages
+                WHERE session_id = ?
+                  AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (session_id, target_msg.created_at, target_msg.created_at, target_rowid),
+            ).fetchall()
+            for r in rows:
+                self._conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, session_id, role, content, reasoning_content,
+                        tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        new_sid,
+                        r["role"],
+                        r["content"],
+                        r["reasoning_content"],
+                        r["tool_calls_json"],
+                        r["tool_trace_json"],
+                        r["attachments_json"],
+                        int(r["stopped"] or 0),
+                        r["created_at"],
+                    ),
+                )
+        return SessionRecord(
+            id=new_sid,
+            title=branch_title,
+            model_profile=session.model_profile,
+            created_at=now,
+            updated_at=now,
+            pinned_skills_json=session.pinned_skills_json,
+            last_prompt_tokens=0,
+            last_completion_tokens=0,
+            last_context_window=session.last_context_window,
+        )
 
     def _backfill_legacy_activity_rows(self) -> None:
         rows = self._conn.execute(

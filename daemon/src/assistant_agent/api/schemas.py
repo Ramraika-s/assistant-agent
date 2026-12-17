@@ -43,6 +43,8 @@ class ModelProfileSummary(BaseModel):
     context_window: int = 32768
     supports_vision: bool = False
     supports_tools: bool = True
+    supports_parallel_tool_calls: bool = True
+    resource_pool: str = "local_gpu"
     hidden_in_selector: bool = False
 
 
@@ -101,6 +103,7 @@ class MessageResponse(BaseModel):
     tool_calls_json: str | None = None
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     attachments: list[str] = Field(default_factory=list)
+    stopped: bool = False
     created_at: str
 
 
@@ -206,6 +209,72 @@ class ChatResponse(BaseModel):
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     compaction: CompactSessionResponse | None = None
     connector_warnings: list[str] = Field(default_factory=list)
+
+
+class ActiveRunResponse(BaseModel):
+    run_id: str
+    session_id: str
+    resource_pool: str
+    status: str
+    started_at: str
+    partial_content: str = ""
+    partial_reasoning: str = ""
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+
+
+class SessionRunResponse(BaseModel):
+    active: bool
+    run_id: str | None = None
+    session_id: str
+    resource_pool: str | None = None
+    status: str = "idle"
+    started_at: str | None = None
+    finished_at: str | None = None
+    partial_content: str = ""
+    partial_reasoning: str = ""
+    tool_trace: list[ToolTraceItem] = Field(default_factory=list)
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class StopRunResponse(BaseModel):
+    ok: bool = True
+    session_id: str
+    stopped: bool
+    status: str
+    run_id: str | None = None
+    assistant_message: MessageResponse | None = None
+
+
+class EditImpactResponse(BaseModel):
+    session_id: str
+    message_id: str
+    deleted_messages_count: int
+    later_messages_count: int
+    pending_approvals_count: int
+
+
+class EditMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1)
+    connectors: list[str] = Field(default_factory=list, max_length=8)
+    model_profile: str | None = None
+    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+
+    @field_validator("content")
+    @classmethod
+    def _strip_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("content must not be empty or whitespace-only")
+        return cleaned
+
+
+class RegenerateMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_profile: str | None = None
+    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
 
 
 class ResolveApprovalRequest(BaseModel):

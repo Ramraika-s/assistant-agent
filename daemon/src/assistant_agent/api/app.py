@@ -45,8 +45,10 @@ from assistant_agent.agent.orchestrator import (
     MEMORY_TOOL_SCHEMAS,
     SKILL_TOOL_SCHEMAS,
     VISION_INSPECT_TOOL_SCHEMA,
+    TurnResult,
 )
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
+from assistant_agent.agent.runs import ManagedRun, ResourcePoolBusyError, RunManager
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -150,6 +152,7 @@ from .auth import (
     verify_token,
 )
 from .schemas import (
+    ActiveRunResponse,
     ActivityItemResponse,
     ActivityListResponse,
     ActivitySessionOption,
@@ -197,6 +200,8 @@ from .schemas import (
     DeleteWorkspaceAttachmentResponse,
     DeleteWorkspaceRepoResponse,
     DetachSessionRepoResponse,
+    EditImpactResponse,
+    EditMessageRequest,
     ExternalSendSecurityResponse,
     GitHubAccountResponse,
     GitHubMcpStatusResponse,
@@ -214,6 +219,7 @@ from .schemas import (
     PolkitResetSendPinRequest,
     PromptSectionResponse,
     PromptSettingsResponse,
+    RegenerateMessageRequest,
     RenameSessionRequest,
     ResetPromptSettingsRequest,
     ResolveApprovalRequest,
@@ -222,6 +228,7 @@ from .schemas import (
     SessionContextResponse,
     SessionDetailResponse,
     SessionResponse,
+    SessionRunResponse,
     SessionSkillsResponse,
     SessionWorkspaceResponse,
     SetSendPinRequest,
@@ -232,6 +239,7 @@ from .schemas import (
     SqliteCheckpointResponse,
     StartGoogleOAuthRequest,
     StartGoogleOAuthResponse,
+    StopRunResponse,
     SummarizeSessionResponse,
     SwapGitHubTokenRequest,
     SystemToolItem,
@@ -281,6 +289,7 @@ class AppState:
     google_oauth: GoogleOAuthManager
     github_auth: GitHubAccountManager
     orchestrator: AgentOrchestrator
+    run_manager: RunManager
     ops_service: OpsService
     api_token: str
     sync_google_mcp: Callable[[], Awaitable[None]] | None = None
@@ -637,8 +646,74 @@ def _to_message_response(msg: MessageRecord) -> MessageResponse:
         tool_calls_json=msg.tool_calls_json,
         tool_trace=_parse_tool_trace(msg.tool_trace_json),
         attachments=_parse_attachments(msg.attachments_json),
+        stopped=msg.stopped,
         created_at=msg.created_at,
     )
+
+
+def _turn_result_to_chat_response(turn: TurnResult) -> ChatResponse:
+    return ChatResponse(
+        session_id=turn.session_id,
+        status=turn.status,
+        assistant_message=(
+            _to_message_response(turn.assistant_message)
+            if turn.assistant_message is not None
+            else None
+        ),
+        tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
+        pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
+        tool_trace=[ToolTraceItem(**entry) for entry in turn.tool_trace],
+        compaction=(
+            CompactSessionResponse(
+                session_id=turn.session_id,
+                compacted=turn.compaction.compacted,
+                reason=turn.compaction.reason,
+                compaction=(
+                    CompactionRecordResponse(**asdict(turn.compaction.compaction))
+                    if turn.compaction.compaction is not None
+                    else None
+                ),
+                context_usage=ContextUsageResponse(**asdict(turn.compaction.context_usage)),
+                tokens_before=turn.compaction.tokens_before,
+                tokens_after=turn.compaction.tokens_after,
+                messages_compacted=turn.compaction.messages_compacted,
+                tool_outputs_pruned=turn.compaction.tool_outputs_pruned,
+            )
+            if turn.compaction is not None
+            else None
+        ),
+        connector_warnings=list(turn.connector_warnings),
+    )
+
+
+def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> SessionRunResponse:
+    if run is None:
+        return SessionRunResponse(active=False, session_id=session_id, status="idle")
+    return SessionRunResponse(
+        active=run.status == "running",
+        run_id=run.run_id,
+        session_id=run.session_id,
+        resource_pool=run.resource_pool,
+        status=run.status,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        partial_content=run.partial_content,
+        partial_reasoning=run.partial_reasoning,
+        tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
+        events=list(run.events),
+    )
+
+
+def _resolve_session_run_pool(st: AppState, session_id: str, requested_profile: str | None) -> str:
+    session = st.db.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+    profile_key = requested_profile or session.model_profile
+    try:
+        profile, _ = st.config.resolve_profile_and_effort(profile_key)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return profile.resource_pool
 
 
 _UPLOAD_FILENAME_RE = re.compile(r"^[a-f0-9-]{36}\.(png|jpg|jpeg|webp)$")
@@ -1092,6 +1167,7 @@ def create_app(
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
         )
+        run_manager = RunManager(db)
         app.state.sync_google_mcp = sync_google_mcp
         app.state.sync_github_mcp = sync_github_mcp
         app.state.daemon = AppState(
@@ -1110,6 +1186,7 @@ def create_app(
             google_oauth=resolved_google_oauth,
             github_auth=resolved_github_auth,
             orchestrator=orchestrator,
+            run_manager=run_manager,
             ops_service=resolved_ops,
             api_token=resolved_token,
             sync_google_mcp=sync_google_mcp,
@@ -1118,6 +1195,7 @@ def create_app(
         try:
             yield
         finally:
+            await run_manager.shutdown()
             await resolved_google_oauth.aclose()
             await resolved_ops.aclose()
             if owns_hub:
@@ -1215,6 +1293,8 @@ def create_app(
                 context_window=profile.context_window,
                 supports_vision=profile.supports_vision,
                 supports_tools=profile.supports_tools,
+                supports_parallel_tool_calls=profile.supports_parallel_tool_calls,
+                resource_pool=profile.resource_pool,
                 hidden_in_selector=profile.hidden_in_selector,
             )
             for name, profile in st.config.model_profiles.items()
@@ -1410,6 +1490,61 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         return [_to_message_response(m) for m in st.db.get_messages(session_id)]
 
+    @app.get(
+        "/runs/active",
+        response_model=list[ActiveRunResponse],
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_active_runs() -> list[ActiveRunResponse]:
+        st = _state()
+        return [
+            ActiveRunResponse(
+                run_id=r.run_id,
+                session_id=r.session_id,
+                resource_pool=r.resource_pool,
+                status=r.status,
+                started_at=r.started_at,
+                partial_content=r.partial_content,
+                partial_reasoning=r.partial_reasoning,
+                tool_trace=[ToolTraceItem(**entry) for entry in r.tool_trace],
+            )
+            for r in st.run_manager.get_active_runs()
+        ]
+
+    @app.get(
+        "/sessions/{session_id}/run",
+        response_model=SessionRunResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_run(session_id: str) -> SessionRunResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        return _run_to_session_run_response(session_id, st.run_manager.get_latest_run(session_id))
+
+    @app.post(
+        "/sessions/{session_id}/stop",
+        response_model=StopRunResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def stop_session_run(session_id: str) -> StopRunResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        stopped, run = await st.run_manager.stop_run(session_id)
+        return StopRunResponse(
+            ok=True,
+            session_id=session_id,
+            stopped=stopped,
+            status=run.status if run is not None else "idle",
+            run_id=run.run_id if run is not None else None,
+            assistant_message=(
+                _to_message_response(run.stopped_message)
+                if run is not None and run.stopped_message is not None
+                else None
+            ),
+        )
+
     @app.post(
         "/sessions/{session_id}/chat",
         response_model=ChatResponse,
@@ -1417,8 +1552,10 @@ def create_app(
     )
     async def chat_in_session(session_id: str, req: ChatRequest) -> ChatResponse:
         st = _state()
-        try:
-            turn = await st.orchestrator.run_turn(
+        resource_pool = _resolve_session_run_pool(st, session_id, req.model_profile)
+
+        async def _runner(on_event: Callable[[str, dict[str, Any]], Awaitable[None]]) -> TurnResult:
+            return await st.orchestrator.run_turn(
                 session_id,
                 req.content,
                 model_profile=req.model_profile,
@@ -1426,44 +1563,199 @@ def create_app(
                 attachments=req.attachments,
                 active_skills=req.active_skills,
                 connectors=req.connectors,
+                on_event=on_event,
             )
+
+        try:
+            run = st.run_manager.start_run(
+                session_id=session_id,
+                resource_pool=resource_pool,
+                runner=_runner,
+            )
+            turn = await st.run_manager.await_run(run)
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except LocalLLMUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-        return ChatResponse(
-            session_id=turn.session_id,
-            status=turn.status,
-            assistant_message=(
-                _to_message_response(turn.assistant_message)
-                if turn.assistant_message is not None
-                else None
-            ),
-            tool_events=[ToolEventResponse(**asdict(ev)) for ev in turn.tool_events],
-            pending_approvals=[_to_approval_response(ap) for ap in turn.pending_approvals],
-            tool_trace=[ToolTraceItem(**entry) for entry in turn.tool_trace],
-            compaction=(
-                CompactSessionResponse(
-                    session_id=turn.session_id,
-                    compacted=turn.compaction.compacted,
-                    reason=turn.compaction.reason,
-                    compaction=(
-                        CompactionRecordResponse(**asdict(turn.compaction.compaction))
-                        if turn.compaction.compaction is not None
-                        else None
-                    ),
-                    context_usage=ContextUsageResponse(**asdict(turn.compaction.context_usage)),
-                    tokens_before=turn.compaction.tokens_before,
-                    tokens_after=turn.compaction.tokens_after,
-                    messages_compacted=turn.compaction.messages_compacted,
-                    tool_outputs_pruned=turn.compaction.tool_outputs_pruned,
-                )
-                if turn.compaction is not None
-                else None
-            ),
-            connector_warnings=list(turn.connector_warnings),
-        )
+        if turn is None:
+            return ChatResponse(
+                session_id=session_id,
+                status="completed",
+                assistant_message=(
+                    _to_message_response(run.stopped_message)
+                    if run.stopped_message is not None
+                    else None
+                ),
+                tool_events=[],
+                pending_approvals=[],
+                tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
+            )
+        return _turn_result_to_chat_response(turn)
+
+    @app.get(
+        "/sessions/{session_id}/messages/{message_id}/edit-impact",
+        response_model=EditImpactResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_message_edit_impact(session_id: str, message_id: str) -> EditImpactResponse:
+        st = _state()
+        try:
+            impact = st.db.get_edit_impact(session_id, message_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return EditImpactResponse(session_id=session_id, message_id=message_id, **impact)
+
+    @app.post(
+        "/sessions/{session_id}/messages/{message_id}/edit",
+        response_model=ChatResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def edit_session_message(
+        session_id: str,
+        message_id: str,
+        req: EditMessageRequest,
+    ) -> ChatResponse:
+        st = _state()
+        try:
+            st.db.get_edit_impact(session_id, message_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resource_pool = _resolve_session_run_pool(st, session_id, req.model_profile)
+        try:
+            st.run_manager.check_available(session_id, resource_pool)
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+
+        st.db.truncate_session_from_message(session_id, message_id, include_target=True)
+
+        async def _runner(on_event: Callable[[str, dict[str, Any]], Awaitable[None]]) -> TurnResult:
+            return await st.orchestrator.run_turn(
+                session_id,
+                req.content,
+                model_profile=req.model_profile,
+                reasoning_effort=req.reasoning_effort,
+                connectors=req.connectors,
+                on_event=on_event,
+            )
+
+        try:
+            run = st.run_manager.start_run(
+                session_id=session_id,
+                resource_pool=resource_pool,
+                runner=_runner,
+            )
+            turn = await st.run_manager.await_run(run)
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if turn is None:
+            return ChatResponse(
+                session_id=session_id,
+                status="completed",
+                assistant_message=(
+                    _to_message_response(run.stopped_message)
+                    if run.stopped_message is not None
+                    else None
+                ),
+                tool_events=[],
+                pending_approvals=[],
+                tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
+            )
+        return _turn_result_to_chat_response(turn)
+
+    @app.post(
+        "/sessions/{session_id}/messages/{message_id}/regenerate",
+        response_model=ChatResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def regenerate_session_message(
+        session_id: str,
+        message_id: str,
+        req: RegenerateMessageRequest | None = None,
+    ) -> ChatResponse:
+        st = _state()
+        payload = req if req is not None else RegenerateMessageRequest()
+        try:
+            user_msg = st.db.get_preceding_user_message(session_id, message_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resource_pool = _resolve_session_run_pool(st, session_id, payload.model_profile)
+        try:
+            st.run_manager.check_available(session_id, resource_pool)
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+
+        st.db.truncate_session_from_message(session_id, user_msg.id, include_target=False)
+
+        async def _runner(on_event: Callable[[str, dict[str, Any]], Awaitable[None]]) -> TurnResult:
+            return await st.orchestrator.run_turn(
+                session_id,
+                user_msg.content,
+                model_profile=payload.model_profile,
+                reasoning_effort=payload.reasoning_effort,
+                on_event=on_event,
+                skip_user_message_append=True,
+            )
+
+        try:
+            run = st.run_manager.start_run(
+                session_id=session_id,
+                resource_pool=resource_pool,
+                runner=_runner,
+            )
+            turn = await st.run_manager.await_run(run)
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if turn is None:
+            return ChatResponse(
+                session_id=session_id,
+                status="completed",
+                assistant_message=(
+                    _to_message_response(run.stopped_message)
+                    if run.stopped_message is not None
+                    else None
+                ),
+                tool_events=[],
+                pending_approvals=[],
+                tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
+            )
+        return _turn_result_to_chat_response(turn)
+
+    @app.post(
+        "/sessions/{session_id}/messages/{message_id}/branch",
+        response_model=SessionResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def branch_session_message(session_id: str, message_id: str) -> SessionResponse:
+        st = _state()
+        try:
+            branched = st.db.branch_session_from_message(session_id, message_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_session_response(branched)
 
     @app.get(
         "/approvals",
@@ -4000,14 +4292,52 @@ def create_app(
             return
 
         await websocket.accept()
+        send_lock = asyncio.Lock()
+        active_subscription: tuple[ManagedRun, asyncio.Queue[dict[str, Any] | None]] | None = None
+        forward_task: asyncio.Task[None] | None = None
 
         async def _send_event(event_type: str, payload: dict[str, Any]) -> None:
-            await websocket.send_json({"type": event_type, **payload})
+            async with send_lock:
+                await websocket.send_json({"type": event_type, **payload})
+
+        async def _forward_queue(queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+            try:
+                while True:
+                    event = await queue.get()
+                    if event is None:
+                        break
+                    async with send_lock:
+                        await websocket.send_json(event)
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                return
+
+        async def _stop_forwarder() -> None:
+            nonlocal active_subscription, forward_task
+            if forward_task is not None:
+                forward_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await forward_task
+                forward_task = None
+            if active_subscription is not None:
+                sub_run, sub_queue = active_subscription
+                st.run_manager.unsubscribe(sub_run, sub_queue)
+                active_subscription = None
+
+        # Reattach immediately if this session already has an in-flight background run
+        existing_sub = st.run_manager.subscribe(session_id)
+        if existing_sub is not None:
+            ex_run, _replay, ex_queue = existing_sub
+            active_subscription = (ex_run, ex_queue)
+            await _send_event("run_snapshot", ex_run.snapshot(include_events=True))
+            forward_task = asyncio.create_task(_forward_queue(ex_queue))
 
         try:
             while True:
                 data = await websocket.receive_json()
                 msg_type = data.get("type")
+                if msg_type == "stop":
+                    await st.run_manager.stop_run(session_id)
+                    continue
                 if msg_type in {"chat", "user_message"}:
                     content = data.get("content")
                     if not isinstance(content, str) or not content.strip():
@@ -4065,17 +4395,50 @@ def create_app(
                             {"detail": "connectors must be a list of at most 8 strings"},
                         )
                         continue
+
                     try:
-                        await st.orchestrator.run_turn(
+                        resource_pool = _resolve_session_run_pool(st, session_id, model_profile)
+                    except HTTPException as exc:
+                        await _send_event("error", {"detail": exc.detail})
+                        continue
+
+                    async def _ws_runner(
+                        on_event: Callable[[str, dict[str, Any]], Awaitable[None]],
+                        *,
+                        _content: str = content,
+                        _model_profile: Any = model_profile,
+                        _reasoning_effort: Any = reasoning_effort,
+                        _attachments: Any = raw_attachments,
+                        _active_skills: Any = raw_active_skills,
+                        _connectors: Any = raw_connectors,
+                    ) -> TurnResult:
+                        return await st.orchestrator.run_turn(
                             session_id,
-                            content,
-                            model_profile=model_profile,
-                            reasoning_effort=reasoning_effort,
-                            attachments=raw_attachments,
-                            active_skills=raw_active_skills,
-                            connectors=raw_connectors,
-                            on_event=_send_event,
+                            _content,
+                            model_profile=_model_profile,
+                            reasoning_effort=_reasoning_effort,
+                            attachments=_attachments,
+                            active_skills=_active_skills,
+                            connectors=_connectors,
+                            on_event=on_event,
                         )
+
+                    try:
+                        st.run_manager.check_available(session_id, resource_pool)
+                        await _stop_forwarder()
+                        run = st.run_manager.start_run(
+                            session_id=session_id,
+                            resource_pool=resource_pool,
+                            runner=_ws_runner,
+                        )
+                        replay, sub_queue = st.run_manager.subscribe_run(run)
+                        active_subscription = (run, sub_queue)
+                        for ev in replay:
+                            async with send_lock:
+                                await websocket.send_json(ev)
+                        forward_task = asyncio.create_task(_forward_queue(sub_queue))
+                    except ResourcePoolBusyError as exc:
+                        await _send_event("error", exc.to_detail() | {"detail": exc.message})
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
                         await _send_event("error", {"detail": str(exc)})
                 elif msg_type == "resolve_approval":
@@ -4113,6 +4476,8 @@ def create_app(
                     )
         except WebSocketDisconnect:
             return
+        finally:
+            await _stop_forwarder()
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:

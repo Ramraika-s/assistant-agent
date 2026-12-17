@@ -22,7 +22,9 @@ def test_default_config_and_profiles() -> None:
     assert primary.temperature == 1.0
     assert primary.top_p == 1.0
     assert primary.top_k == 0
-    assert primary.min_p == 0.0
+    assert primary.min_p == 0.01
+    assert primary.supports_parallel_tool_calls is False
+    assert primary.resource_pool == "local_gpu"
     assert primary.repeat_penalty == 1.0
     assert primary.presence_penalty == 0.0
     assert primary.reasoning_effort == "low"

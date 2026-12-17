@@ -8,8 +8,10 @@ import hmac
 import inspect
 import json
 import logging
+import re
 import sys
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -499,6 +501,145 @@ _DISCOVERY_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 
+_EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_ANGLE_EMAIL_RE = re.compile(r"^[^<>]+\s+<([^<>\s]+)>$")
+_DIVIDER_PUNCT_CHARS = frozenset({"-", "=", "_", "*", "~", "#"})
+_COLLAPSE_PUNCT_SET = frozenset({"?", "!", "…", ".", "·"})
+
+
+def _is_uniform_markdown_divider(chars: list[str]) -> bool:
+    unique = set(chars)
+    return len(unique) == 1 and next(iter(unique)) in _DIVIDER_PUNCT_CHARS
+
+
+def _script_family(ch: str) -> str | None:
+    if ord(ch) <= 127 or not unicodedata.category(ch).startswith("L"):
+        return None
+    first_word = unicodedata.name(ch, "").split(" ", 1)[0]
+    if not first_word or first_word == "LATIN":
+        return None
+    if first_word in {"CJK", "HIRAGANA", "KATAKANA"}:
+        return "CJK_JP"
+    return first_word
+
+
+def _find_token_collapse_issue(text: str) -> str | None:
+    """Detect extreme punctuation/ellipsis floods or mixed-script token collapse."""
+    if not text:
+        return None
+
+    punct_run: list[str] = []
+    collapse_run: list[str] = []
+    scripts: set[str] = set()
+    q_or_bang_count = 0
+
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("P", "S"):
+            punct_run.append(ch)
+        else:
+            if len(punct_run) >= 10 and not _is_uniform_markdown_divider(punct_run):
+                return f"extreme punctuation/symbol flood ({len(punct_run)} consecutive chars)"
+            punct_run.clear()
+
+        if ch in _COLLAPSE_PUNCT_SET:
+            collapse_run.append(ch)
+        else:
+            if (
+                len(collapse_run) >= 6
+                and len(set(collapse_run)) >= 2
+                and any(c in {"?", "!", "…"} for c in collapse_run)
+            ):
+                return (
+                    f"repeated punctuation/ellipsis burst ({len(collapse_run)} consecutive chars)"
+                )
+            collapse_run.clear()
+
+        if ch in {"?", "!"}:
+            q_or_bang_count += 1
+        fam = _script_family(ch)
+        if fam is not None:
+            scripts.add(fam)
+
+    if len(punct_run) >= 10 and not _is_uniform_markdown_divider(punct_run):
+        return f"extreme punctuation/symbol flood ({len(punct_run)} consecutive chars)"
+    if (
+        len(collapse_run) >= 6
+        and len(set(collapse_run)) >= 2
+        and any(c in {"?", "!", "…"} for c in collapse_run)
+    ):
+        return f"repeated punctuation/ellipsis burst ({len(collapse_run)} consecutive chars)"
+
+    if len(scripts) >= 3 or (len(scripts) >= 2 and q_or_bang_count >= 4):
+        return f"mixed-script garbage burst ({', '.join(sorted(scripts))})"
+    return None
+
+
+def _iter_string_fields(value: Any, prefix: str = "") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(value, str):
+        out.append((prefix or "value", value))
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            key_path = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(_iter_string_fields(v, key_path))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            out.extend(_iter_string_fields(item, f"{prefix}[{idx}]"))
+    return out
+
+
+def _validate_single_email_recipient(raw_item: str) -> bool:
+    item = raw_item.strip()
+    if not item:
+        return False
+    angle_match = _ANGLE_EMAIL_RE.match(item)
+    addr = angle_match.group(1) if angle_match is not None else item
+    return bool(_EMAIL_ADDRESS_RE.fullmatch(addr))
+
+
+def _validate_write_tool_arguments(
+    canonical_name: str,
+    arguments: Mapping[str, Any],
+) -> str | None:
+    """Validate Gmail recipients and detect token-collapse corruption before write approvals."""
+    if not (canonical_name.startswith("google.") or canonical_name.startswith("github.")):
+        return None
+
+    if canonical_name.startswith("google.gmail_"):
+        for field_name in ("to", "cc", "bcc"):
+            if field_name not in arguments or arguments[field_name] is None:
+                continue
+            raw_val = arguments[field_name]
+            if isinstance(raw_val, str):
+                stripped = raw_val.strip()
+                if not stripped:
+                    if field_name == "to":
+                        return "Gmail field 'to' must contain at least one valid email address."
+                    continue
+                for recipient in stripped.split(","):
+                    if not _validate_single_email_recipient(recipient):
+                        return (
+                            f"Invalid email address in Gmail field '{field_name}': "
+                            f"{recipient.strip()!r}."
+                        )
+            elif isinstance(raw_val, list):
+                if field_name == "to" and not raw_val:
+                    return "Gmail field 'to' must contain at least one valid email address."
+                for entry in raw_val:
+                    if not isinstance(entry, str) or not _validate_single_email_recipient(entry):
+                        return f"Invalid email address in Gmail field '{field_name}': {entry!r}."
+            else:
+                return f"Gmail field '{field_name}' must be a string or list of email addresses."
+
+    for field_path, text_val in _iter_string_fields(arguments):
+        issue = _find_token_collapse_issue(text_val)
+        if issue is not None:
+            return f"Corrupted argument '{field_path}': {issue}."
+
+    return None
+
+
 def _validate_tool_arguments(
     tool_schema: Mapping[str, Any],
     arguments: Mapping[str, Any],
@@ -969,6 +1110,17 @@ class AgentOrchestrator:
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
                 if msg.tool_calls_json:
                     entry["tool_calls"] = json.loads(msg.tool_calls_json)
+                    has_later_final = any(
+                        later.role == "assistant" and not later.tool_calls_json
+                        for later in db_msgs[idx + 1 :]
+                    )
+                    if (
+                        idx > last_user_idx
+                        and not has_later_final
+                        and isinstance(msg.reasoning_content, str)
+                        and msg.reasoning_content.strip()
+                    ):
+                        entry["reasoning_content"] = msg.reasoning_content
                 history_entries.append(entry)
             elif msg.role == "tool":
                 meta = json.loads(msg.tool_calls_json) if msg.tool_calls_json else {}
@@ -1762,6 +1914,7 @@ class AgentOrchestrator:
         active_skills: list[str] | None = None,
         connectors: list[str] | None = None,
         on_event: EventCallback | None = None,
+        skip_user_message_append: bool = False,
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
         session = self._get_session(session_id)
@@ -1856,12 +2009,28 @@ class AgentOrchestrator:
                 },
             )
 
-        self.db.add_message(
-            session_id,
-            "user",
-            user_content,
-            attachments=clean_attachments or None,
-        )
+        if not skip_user_message_append:
+            self.db.add_message(
+                session_id,
+                "user",
+                user_content,
+                attachments=clean_attachments or None,
+            )
+        elif not clean_attachments:
+            existing_msgs = self.db.get_messages(session_id)
+            for m in reversed(existing_msgs):
+                if m.role == "user" and m.attachments_json:
+                    try:
+                        parsed_atts = json.loads(m.attachments_json)
+                        if isinstance(parsed_atts, list):
+                            clean_attachments = [
+                                str(a).strip()
+                                for a in parsed_atts
+                                if isinstance(a, str) and a.strip()
+                            ][:4]
+                    except ValueError:
+                        pass
+                    break
         await _emit(
             on_event,
             "turn_started",
@@ -1964,7 +2133,73 @@ class AgentOrchestrator:
         tool_trace: list[dict[str, Any]] = []
         pending_approvals: list[ApprovalRecord] = []
         accumulated_reasoning: list[str] = []
+        sanity_retries_by_tool: dict[str, int] = {}
+        active_batch_calls: list[tuple[str, str]] = []
+        responded_call_ids: set[str] = set()
 
+        try:
+            return await self._run_turn_loop(
+                session_id=session_id,
+                profile=profile,
+                profile_name=profile_name,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                clean_attachments=clean_attachments,
+                multimodal_uris=multimodal_uris,
+                active_namespaces=active_namespaces,
+                turn_memory_context=turn_memory_context,
+                turn_skills_context=turn_skills_context,
+                turn_workspace_context=turn_workspace_context,
+                turn_connectors_context=turn_connectors_context,
+                priority_connectors_block=priority_connectors_block,
+                connector_warnings=connector_warnings,
+                tool_events=tool_events,
+                tool_trace=tool_trace,
+                pending_approvals=pending_approvals,
+                accumulated_reasoning=accumulated_reasoning,
+                sanity_retries_by_tool=sanity_retries_by_tool,
+                active_batch_calls=active_batch_calls,
+                responded_call_ids=responded_call_ids,
+                on_event=on_event,
+            )
+        except asyncio.CancelledError:
+            for call_id, wire_name in active_batch_calls:
+                if call_id not in responded_call_ids:
+                    self._append_tool_message(
+                        session_id,
+                        tool_call_id=call_id,
+                        wire_name=wire_name,
+                        content=json.dumps({"ok": False, "error": "Cancelled by user"}),
+                    )
+                    responded_call_ids.add(call_id)
+            raise
+
+    async def _run_turn_loop(
+        self,
+        *,
+        session_id: str,
+        profile: ModelProfile,
+        profile_name: str,
+        resolved_effort: str | None,
+        user_profile: dict[str, Any],
+        clean_attachments: list[str],
+        multimodal_uris: list[str],
+        active_namespaces: set[str],
+        turn_memory_context: str,
+        turn_skills_context: str,
+        turn_workspace_context: str,
+        turn_connectors_context: str,
+        priority_connectors_block: str,
+        connector_warnings: list[str],
+        tool_events: list[ToolEvent],
+        tool_trace: list[dict[str, Any]],
+        pending_approvals: list[ApprovalRecord],
+        accumulated_reasoning: list[str],
+        sanity_retries_by_tool: dict[str, int],
+        active_batch_calls: list[tuple[str, str]],
+        responded_call_ids: set[str],
+        on_event: EventCallback | None,
+    ) -> TurnResult:
         for _step in range(self.max_steps):
             catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools()
             if profile.supports_tools:
@@ -2083,6 +2318,10 @@ class AgentOrchestrator:
                 reasoning_content=response.reasoning_content,
                 tool_calls=_serialize_openai_tool_calls(response.tool_calls),
             )
+            active_batch_calls[:] = [(tc.id, tc.name) for tc in response.tool_calls]
+            responded_call_ids.clear()
+            abort_corrupted_tool: str | None = None
+            abort_corrupted_detail: str | None = None
 
             for tc in response.tool_calls:
                 try:
@@ -2138,6 +2377,7 @@ class AgentOrchestrator:
                         wire_name=tc.name,
                         content=json.dumps({"ok": False, "error": parse_error}),
                     )
+                    responded_call_ids.add(tc.id)
                     event = ToolEvent(
                         audit_id=audit.id,
                         tool_name=canonical_name,
@@ -2217,6 +2457,7 @@ class AgentOrchestrator:
                                     }
                                 ),
                             )
+                            responded_call_ids.add(tc.id)
                             event = ToolEvent(
                                 audit_id=audit.id,
                                 tool_name=canonical_name,
@@ -2289,6 +2530,7 @@ class AgentOrchestrator:
                             }
                         ),
                     )
+                    responded_call_ids.add(tc.id)
                     event = ToolEvent(
                         audit_id=audit.id,
                         tool_name=canonical_name,
@@ -2358,6 +2600,7 @@ class AgentOrchestrator:
                             wire_name=tc.name,
                             content=tool_output,
                         )
+                        responded_call_ids.add(tc.id)
                         event = ToolEvent(
                             audit_id=audit.id,
                             tool_name=canonical_name,
@@ -2391,6 +2634,7 @@ class AgentOrchestrator:
                             wire_name=tc.name,
                             content=json.dumps({"ok": False, "error": err_text}),
                         )
+                        responded_call_ids.add(tc.id)
                         event = ToolEvent(
                             audit_id=audit.id,
                             tool_name=canonical_name,
@@ -2418,6 +2662,70 @@ class AgentOrchestrator:
                         {"session_id": session_id, **trace_entry},
                     )
                     await _emit(on_event, "tool_event", asdict(event))
+                    continue
+
+                # Deterministic write-argument sanity guard BEFORE precheck/approval creation
+                sanity_err = _validate_write_tool_arguments(canonical_name, args)
+                if sanity_err is not None:
+                    safe_sanity = redact_secrets(sanity_err, extra_secrets=extra_secrets)
+                    audit = self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name=canonical_name,
+                        arguments=safe_args,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=safe_sanity,
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
+                    )
+                    self._append_tool_message(
+                        session_id,
+                        tool_call_id=tc.id,
+                        wire_name=tc.name,
+                        content=json.dumps(
+                            {
+                                "ok": False,
+                                "error": "corrupted_or_invalid_arguments",
+                                "detail": safe_sanity,
+                            }
+                        ),
+                    )
+                    responded_call_ids.add(tc.id)
+                    event = ToolEvent(
+                        audit_id=audit.id,
+                        tool_name=canonical_name,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=safe_sanity,
+                    )
+                    tool_events.append(event)
+                    trace_entry = {
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": safe_args,
+                        "output": safe_sanity,
+                        "tier": tier_label,
+                        "decision": PolicyDecision.DENY.value,
+                        "duration_ms": None,
+                        "status": "error",
+                    }
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
+                    await _emit(on_event, "tool_event", asdict(event))
+                    retries = sanity_retries_by_tool.get(canonical_name, 0)
+                    if retries < 1:
+                        sanity_retries_by_tool[canonical_name] = retries + 1
+                        continue
+                    abort_corrupted_tool = canonical_name
+                    abort_corrupted_detail = safe_sanity
                     continue
 
                 # Pre-check Google/GitHub account write guards BEFORE creating approval
@@ -2451,6 +2759,7 @@ class AgentOrchestrator:
                             }
                         ),
                     )
+                    responded_call_ids.add(tc.id)
                     event = ToolEvent(
                         audit_id=audit.id,
                         tool_name=canonical_name,
@@ -2577,6 +2886,7 @@ class AgentOrchestrator:
                         }
                     ),
                 )
+                responded_call_ids.add(tc.id)
                 pending_approvals.append(approval)
                 preview_summary = _truncate_summary(dry_run_preview)
                 event = ToolEvent(
@@ -2619,6 +2929,40 @@ class AgentOrchestrator:
                         "payload_preview": payload_preview or {},
                         "requires_send_pin": approval.requires_send_pin,
                     },
+                )
+
+            if abort_corrupted_detail is not None and not pending_approvals:
+                combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+                corrupted_msg = self.db.add_message(
+                    session_id,
+                    "assistant",
+                    (
+                        f"Stopped before creating an approval request because "
+                        f"`{abort_corrupted_tool}` repeatedly received malformed or "
+                        f"corrupted arguments: {abort_corrupted_detail}"
+                    ),
+                    reasoning_content=combined_reasoning,
+                    tool_trace=tool_trace or None,
+                )
+                await _emit(
+                    on_event,
+                    "assistant_message",
+                    {
+                        "session_id": session_id,
+                        "message_id": corrupted_msg.id,
+                        "content": corrupted_msg.content,
+                        "reasoning_content": combined_reasoning,
+                        "tool_trace": tool_trace,
+                    },
+                )
+                return TurnResult(
+                    session_id=session_id,
+                    status="completed",
+                    assistant_message=corrupted_msg,
+                    tool_events=tuple(tool_events),
+                    pending_approvals=(),
+                    tool_trace=tuple(tool_trace),
+                    connector_warnings=tuple(connector_warnings),
                 )
 
             if pending_approvals:

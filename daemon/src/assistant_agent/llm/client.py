@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from typing import Any
 import httpx
 
 from assistant_agent.config import ModelProfile, default_model_profiles
+
+logger = logging.getLogger(__name__)
 
 VISION_TIMEOUT_SECONDS = 180.0
 EMBED_TIMEOUT_SECONDS = 60.0
@@ -22,6 +25,14 @@ _EFFORT_DEFAULT_MAX_TOKENS: dict[str, int] = {
     "high": 8192,
 }
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+
+
+def _sanitize_error_preview(raw_text: str, limit: int = 500) -> str:
+    """Normalize control characters and bound upstream HTTP error text."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[:limit]
 
 
 def extract_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -206,6 +217,8 @@ class LocalLLMClient:
         }
         if tools:
             payload["tools"] = tools
+            if not profile.supports_parallel_tool_calls:
+                payload["parallel_tool_calls"] = False
         if payload_reasoning_effort is not None:
             payload["reasoning_effort"] = payload_reasoning_effort
         if template_kwargs:
@@ -237,28 +250,47 @@ class LocalLLMClient:
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
         )
-        try:
-            req_timeout = (
-                httpx.Timeout(VISION_TIMEOUT_SECONDS)
-                if profile.supports_vision
-                else httpx.Timeout(self.timeout)
-            )
-            resp = await self._client.post("/chat/completions", json=payload, timeout=req_timeout)
-        except httpx.TimeoutException as exc:
-            raise LocalLLMUnavailableError(
-                f"Local LLM request timed out at {self.base_url}/chat/completions: {exc}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise LocalLLMUnavailableError(
-                f"Local LLM unreachable at {self.base_url}/chat/completions: {exc}"
-            ) from exc
+        req_timeout = (
+            httpx.Timeout(VISION_TIMEOUT_SECONDS)
+            if profile.supports_vision
+            else httpx.Timeout(self.timeout)
+        )
+        resp: httpx.Response | None = None
+        for attempt in (1, 2):
+            try:
+                resp = await self._client.post(
+                    "/chat/completions", json=payload, timeout=req_timeout
+                )
+            except httpx.TimeoutException as exc:
+                raise LocalLLMUnavailableError(
+                    f"Local LLM request timed out at {self.base_url}/chat/completions: {exc}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LocalLLMUnavailableError(
+                    f"Local LLM unreachable at {self.base_url}/chat/completions: {exc}"
+                ) from exc
 
-        if resp.status_code != 200:
-            body_preview = resp.text[:400]
+            if resp.status_code == 200:
+                break
+
+            body_preview = _sanitize_error_preview(resp.text, limit=500)
+            if resp.status_code >= 500:
+                logger.warning(
+                    "Local LLM returned HTTP %d from %s/chat/completions (attempt %d/2): %s",
+                    resp.status_code,
+                    self.base_url,
+                    attempt,
+                    body_preview,
+                )
+                if resp.status_code == 500 and attempt == 1:
+                    continue
+
             raise LocalLLMUnavailableError(
                 f"Local LLM returned HTTP {resp.status_code} from "
-                f"{self.base_url}/chat/completions: {body_preview}"
+                f"{self.base_url}/chat/completions: {body_preview[:400]}"
             )
+
+        assert resp is not None
 
         try:
             data = resp.json()

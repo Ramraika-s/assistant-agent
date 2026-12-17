@@ -1,0 +1,399 @@
+"""Background chat run manager with resource-pool locking, cancellation, and live event replay."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from assistant_agent.llm import LocalLLMUnavailableError
+from assistant_agent.storage import Database, MessageRecord
+
+RunStatus = Literal["running", "completed", "awaiting_approval", "stopped", "error"]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class ResourcePoolBusyError(RuntimeError):
+    """Raised when a session or shared resource pool already has an active run."""
+
+    def __init__(
+        self,
+        *,
+        code: str,
+        active_session_id: str,
+        active_run_id: str,
+        resource_pool: str,
+        message: str,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.active_session_id = active_session_id
+        self.active_run_id = active_run_id
+        self.resource_pool = resource_pool
+        self.message = message
+
+    def to_detail(self) -> dict[str, Any]:
+        """Return structured HTTP 409 conflict payload."""
+        return {
+            "code": self.code,
+            "active_session_id": self.active_session_id,
+            "active_run_id": self.active_run_id,
+            "resource_pool": self.resource_pool,
+            "message": self.message,
+        }
+
+
+@dataclass(slots=True)
+class ManagedRun:
+    """In-memory state and live event buffer for an active or recently finished turn."""
+
+    run_id: str
+    session_id: str
+    resource_pool: str
+    status: RunStatus = "running"
+    started_at: str = field(default_factory=_utc_now_iso)
+    finished_at: str | None = None
+    partial_content: str = ""
+    partial_reasoning: str = ""
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    task: asyncio.Task[Any] | None = None
+    cancel_requested: bool = False
+    result: Any | None = None
+    stopped_message: MessageRecord | None = None
+    error_detail: str | None = None
+    error_status_code: int | None = None
+    _error_exc: BaseException | None = None
+    _subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
+
+    def snapshot(self, *, include_events: bool = False) -> dict[str, Any]:
+        """Return a serializable snapshot of the run state."""
+        data: dict[str, Any] = {
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "resource_pool": self.resource_pool,
+            "status": self.status,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "partial_content": self.partial_content,
+            "partial_reasoning": self.partial_reasoning,
+            "tool_trace": list(self.tool_trace),
+        }
+        if include_events:
+            data["events"] = list(self.events)
+        return data
+
+    def handle_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Buffer an orchestrator lifecycle event and fan out to live subscribers."""
+        event = {"type": event_type, **payload}
+        self.events.append(event)
+
+        if event_type == "reasoning_done":
+            rc = payload.get("reasoning_content")
+            if isinstance(rc, str):
+                self.partial_reasoning = rc
+        elif event_type == "reasoning_chunk":
+            txt = payload.get("text")
+            if isinstance(txt, str) and txt:
+                self.partial_reasoning = (
+                    f"{self.partial_reasoning}\n\n{txt}".strip() if self.partial_reasoning else txt
+                )
+        elif event_type == "content_chunk":
+            txt = payload.get("text")
+            if isinstance(txt, str):
+                self.partial_content += txt
+        elif event_type == "assistant_message":
+            content = payload.get("content")
+            if isinstance(content, str):
+                self.partial_content = content
+            rc = payload.get("reasoning_content")
+            if isinstance(rc, str) and rc:
+                self.partial_reasoning = rc
+            tt = payload.get("tool_trace")
+            if isinstance(tt, list):
+                self.tool_trace = list(tt)
+        elif event_type == "tool_call_started":
+            call_id = str(payload.get("call_id") or "")
+            entry = {
+                "call_id": call_id,
+                "tool_name": str(payload.get("tool_name") or ""),
+                "arguments": payload.get("arguments"),
+                "output": None,
+                "tier": "pending",
+                "decision": "pending",
+                "duration_ms": None,
+                "status": "running",
+            }
+            self.tool_trace.append(entry)
+        elif event_type == "tool_call_finished":
+            call_id = str(payload.get("call_id") or "")
+            finished_entry = {
+                "call_id": call_id,
+                "tool_name": str(payload.get("tool_name") or ""),
+                "arguments": payload.get("arguments"),
+                "output": payload.get("output"),
+                "tier": str(payload.get("tier") or "unknown"),
+                "decision": str(payload.get("decision") or "unknown"),
+                "duration_ms": payload.get("duration_ms"),
+                "status": str(payload.get("status") or "completed"),
+            }
+            replaced = False
+            for idx, existing in enumerate(self.tool_trace):
+                if call_id and existing.get("call_id") == call_id:
+                    self.tool_trace[idx] = finished_entry
+                    replaced = True
+                    break
+            if not replaced:
+                self.tool_trace.append(finished_entry)
+
+        for queue in list(self._subscribers):
+            queue.put_nowait(event)
+
+    def finish_subscribers(self) -> None:
+        """Signal end-of-stream to all currently attached subscribers."""
+        for queue in list(self._subscribers):
+            queue.put_nowait(None)
+
+
+class RunManager:
+    """Manages decoupled background chat runs with resource-pool locking and live reattach."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+        self._active_by_session: dict[str, ManagedRun] = {}
+        self._active_by_pool: dict[str, ManagedRun] = {}
+        self._latest_by_session: dict[str, ManagedRun] = {}
+
+    def get_active_runs(self) -> list[ManagedRun]:
+        """Return all currently running ManagedRun instances."""
+        return [run for run in self._active_by_session.values() if run.status == "running"]
+
+    def get_active_run(self, session_id: str) -> ManagedRun | None:
+        """Return the currently running ManagedRun for a session, if any."""
+        run = self._active_by_session.get(session_id)
+        if run is not None and run.status == "running":
+            return run
+        return None
+
+    def get_latest_run(self, session_id: str) -> ManagedRun | None:
+        """Return the active or most recent ManagedRun for a session, if any."""
+        return self._active_by_session.get(session_id) or self._latest_by_session.get(session_id)
+
+    def check_available(self, session_id: str, resource_pool: str) -> None:
+        """Raise ResourcePoolBusyError if the session or shared pool cannot start a run."""
+        active_sess = self.get_active_run(session_id)
+        if active_sess is not None:
+            code = (
+                "local_model_busy"
+                if active_sess.resource_pool == "local_gpu"
+                else "session_run_active"
+            )
+            raise ResourcePoolBusyError(
+                code=code,
+                active_session_id=active_sess.session_id,
+                active_run_id=active_sess.run_id,
+                resource_pool=active_sess.resource_pool,
+                message=f"Session {session_id} already has an active run ({active_sess.run_id}).",
+            )
+
+        if resource_pool == "local_gpu":
+            active_pool = self._active_by_pool.get(resource_pool)
+            if active_pool is not None and active_pool.status == "running":
+                raise ResourcePoolBusyError(
+                    code="local_model_busy",
+                    active_session_id=active_pool.session_id,
+                    active_run_id=active_pool.run_id,
+                    resource_pool=active_pool.resource_pool,
+                    message=(
+                        f"Local model is currently busy in session {active_pool.session_id} "
+                        f"(run {active_pool.run_id})."
+                    ),
+                )
+
+    def start_run(
+        self,
+        *,
+        session_id: str,
+        resource_pool: str,
+        runner: Callable[[Callable[[str, dict[str, Any]], Awaitable[None]]], Awaitable[Any]],
+    ) -> ManagedRun:
+        """Acquire pool/session locks and launch a background asyncio.Task for the run."""
+        self.check_available(session_id, resource_pool)
+
+        run = ManagedRun(
+            run_id=str(uuid.uuid4()),
+            session_id=session_id,
+            resource_pool=resource_pool,
+        )
+        self._active_by_session[session_id] = run
+        self._latest_by_session[session_id] = run
+        if resource_pool == "local_gpu":
+            self._active_by_pool[resource_pool] = run
+
+        async def _on_event(event_type: str, payload: dict[str, Any]) -> None:
+            run.handle_event(event_type, payload)
+
+        async def _execute() -> Any:
+            try:
+                result = await runner(_on_event)
+                run.result = result
+                run.status = getattr(result, "status", "completed")
+                run.finished_at = _utc_now_iso()
+                return result
+            except asyncio.CancelledError:
+                run.status = "stopped"
+                run.finished_at = _utc_now_iso()
+                has_partial = bool(
+                    run.partial_content.strip() or run.partial_reasoning.strip() or run.tool_trace
+                )
+                if has_partial:
+                    persisted_content = (
+                        run.partial_content if run.partial_content.strip() else "[Stopped by user]"
+                    )
+                    persisted_reasoning = run.partial_reasoning.strip() or None
+                    msg = self._db.add_message(
+                        session_id,
+                        "assistant",
+                        persisted_content,
+                        reasoning_content=persisted_reasoning,
+                        tool_trace=run.tool_trace or None,
+                        stopped=True,
+                    )
+                    run.stopped_message = msg
+                    run.handle_event(
+                        "run_stopped",
+                        {
+                            "session_id": session_id,
+                            "run_id": run.run_id,
+                            "message_id": msg.id,
+                            "content": msg.content,
+                            "reasoning_content": msg.reasoning_content,
+                            "tool_trace": list(run.tool_trace),
+                            "stopped": True,
+                        },
+                    )
+                else:
+                    run.handle_event(
+                        "run_stopped",
+                        {
+                            "session_id": session_id,
+                            "run_id": run.run_id,
+                            "message_id": None,
+                            "stopped": True,
+                        },
+                    )
+                raise
+            except LocalLLMUnavailableError as exc:
+                run.status = "error"
+                run.error_detail = str(exc)
+                run.error_status_code = 503
+                run._error_exc = exc
+                run.finished_at = _utc_now_iso()
+                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                raise
+            except KeyError as exc:
+                run.status = "error"
+                run.error_detail = str(exc)
+                run.error_status_code = 404
+                run._error_exc = exc
+                run.finished_at = _utc_now_iso()
+                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                raise
+            except ValueError as exc:
+                run.status = "error"
+                run.error_detail = str(exc)
+                run.error_status_code = 400
+                run._error_exc = exc
+                run.finished_at = _utc_now_iso()
+                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                raise
+            except Exception as exc:
+                run.status = "error"
+                run.error_detail = str(exc)
+                run.error_status_code = 500
+                run._error_exc = exc
+                run.finished_at = _utc_now_iso()
+                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                raise
+            finally:
+                if self._active_by_session.get(session_id) is run:
+                    del self._active_by_session[session_id]
+                if resource_pool == "local_gpu" and self._active_by_pool.get(resource_pool) is run:
+                    del self._active_by_pool[resource_pool]
+                run.finish_subscribers()
+
+        run.task = asyncio.create_task(_execute(), name=f"chat-run-{run.run_id}")
+
+        def _consume_unretrieved_exc(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()
+
+        run.task.add_done_callback(_consume_unretrieved_exc)
+        return run
+
+    def subscribe(
+        self, session_id: str
+    ) -> tuple[ManagedRun, list[dict[str, Any]], asyncio.Queue[dict[str, Any] | None]] | None:
+        """Attach a live subscriber queue to an active run and return buffered replay events."""
+        run = self.get_active_run(session_id)
+        if run is None:
+            return None
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        replay = list(run.events)
+        run._subscribers.add(queue)
+        return run, replay, queue
+
+    def subscribe_run(
+        self, run: ManagedRun
+    ) -> tuple[list[dict[str, Any]], asyncio.Queue[dict[str, Any] | None]]:
+        """Attach a live subscriber queue to a specific ManagedRun instance."""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        replay = list(run.events)
+        if run.status == "running":
+            run._subscribers.add(queue)
+        else:
+            queue.put_nowait(None)
+        return replay, queue
+
+    @staticmethod
+    def unsubscribe(run: ManagedRun, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+        """Detach a subscriber queue without affecting the background task."""
+        run._subscribers.discard(queue)
+
+    async def await_run(self, run: ManagedRun) -> Any:
+        """Await run completion via asyncio.shield so client disconnect does not cancel it."""
+        if run.task is None:
+            return run.result
+        try:
+            return await asyncio.shield(run.task)
+        except asyncio.CancelledError:
+            if run.cancel_requested or run.status == "stopped":
+                return None
+            raise
+
+    async def stop_run(self, session_id: str) -> tuple[bool, ManagedRun | None]:
+        """Cancel the active run for session_id idempotently and wait for lock release."""
+        run = self.get_active_run(session_id)
+        if run is None or run.task is None:
+            return False, self.get_latest_run(session_id)
+
+        run.cancel_requested = True
+        run.task.cancel()
+        try:
+            await run.task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        return True, run
+
+    async def shutdown(self) -> None:
+        """Cancel all active background runs cleanly on daemon shutdown."""
+        for sid in list(self._active_by_session.keys()):
+            await self.stop_run(sid)
