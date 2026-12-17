@@ -4574,11 +4574,31 @@ body,
   color: var(--ink-muted);
 }
 
-.subagent-detail-value,
-.subagent-summary-text {
+.subagent-detail-value {
   font-size: 12.5px;
   color: var(--ink-primary);
   white-space: pre-wrap;
+}
+
+.subagent-summary-text {
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.subagent-summary-text .md-content {
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.subagent-summary-text .md-content > :first-child {
+  margin-top: 0;
+}
+
+.subagent-summary-text .md-content > :last-child {
+  margin-bottom: 0;
 }
 
 .subagent-connector-pills {
@@ -4698,4 +4718,194 @@ body,
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Task 12B: Web-LLM Browser Fallback, CAPTCHA Banner, Browser Profiles & @web_llm Routing Pill */
+.web-llm-section {
+  gap: 12px;
+}
+
+.web-llm-path-code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.web-llm-alert-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--tier1-bg);
+  color: var(--tier1-ink);
+  border: 1px solid #e2c58d;
+  font-size: 12.5px;
+}
+
+.web-llm-alert-banner.is-compact {
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.web-llm-alert-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.web-llm-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.web-llm-setup-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-warm);
+  background: var(--bg-canvas);
+  font-size: 12.5px;
+}
+
+.web-llm-setup-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.web-llm-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.web-llm-sites-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.web-llm-site-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  min-width: 0;
+}
+
+.web-llm-site-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.web-llm-site-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.web-llm-site-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.web-llm-site-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.web-llm-routing-pill {
+  font-size: 11.5px;
+}
+
+.web-llm-routing-warn-btn {
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.browser-profiles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.browser-profile-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-warm);
+  background: var(--bg-canvas);
+  min-width: 0;
+}
+
+.browser-profile-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.browser-profile-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mono-path {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.browser-profile-sizes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.browser-profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.browser-profile-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }

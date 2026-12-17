@@ -9,9 +9,11 @@ import type {
   AuditEventResponse,
   AuditJobResponse,
   BackupListResponse,
+  BrowserProfilesResponse,
   ChatRequest,
   ChatResponse,
   CleanupResponse,
+  ClearBrowserCacheResponse,
   CloneWorkspaceRepoRequest,
   CloudApiKeySummary,
   CloudBudgetResponse,
@@ -79,6 +81,7 @@ import type {
   OpsStatusResponse,
   PromptSettingsResponse,
   RegenerateMessageRequest,
+  ResetBrowserProfileResponse,
   ResetCloudApiKeyResponse,
   ResetCloudModelResponse,
   ResolveApprovalRequest,
@@ -114,11 +117,17 @@ import type {
   UpdateSessionRequest,
   UpdateSkillRequest,
   UpdateUserProfileRequest,
+  UpdateWebLlmSettingsRequest,
   UploadImageRequest,
   UploadImageResponse,
   UserProfileResponse,
   VerifyBackupResponse,
   VisionInspectResponse,
+  WebLlmChromeActionResponse,
+  WebLlmFocusResponse,
+  WebLlmResumeResponse,
+  WebLlmSiteId,
+  WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
   WorkspaceAttachmentsListResponse,
   WorkspaceRepoResponse,
@@ -1453,6 +1462,72 @@ export class DaemonApiClient {
   getCloudUsage(days = 7): Promise<CloudUsageResponse> {
     return this.requestJson<CloudUsageResponse>(
       `/cloud/usage?days=${encodeURIComponent(String(days))}`,
+    );
+  }
+
+  getWebLlmStatus(): Promise<WebLlmStatusResponse> {
+    return this.requestJson<WebLlmStatusResponse>("/web-llm/status");
+  }
+
+  updateWebLlmSettings(payload: UpdateWebLlmSettingsRequest): Promise<WebLlmStatusResponse> {
+    return this.requestJson<WebLlmStatusResponse>("/web-llm/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  installWebLlmChrome(): Promise<WebLlmChromeActionResponse> {
+    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/install", {
+      method: "POST",
+    });
+  }
+
+  openWebLlmChromeInit(): Promise<WebLlmChromeActionResponse> {
+    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/open-init", {
+      method: "POST",
+    });
+  }
+
+  completeWebLlmChromeInit(): Promise<WebLlmChromeActionResponse> {
+    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/complete-init", {
+      method: "POST",
+    });
+  }
+
+  focusWebLlmBrowser(): Promise<WebLlmFocusResponse> {
+    return this.requestJson<WebLlmFocusResponse>("/web-llm/focus", {
+      method: "POST",
+    });
+  }
+
+  resumeWebLlmProvider(site: WebLlmSiteId): Promise<WebLlmResumeResponse> {
+    return this.requestJson<WebLlmResumeResponse>(
+      `/web-llm/providers/${encodeURIComponent(site)}/resume`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  getBrowserProfiles(): Promise<BrowserProfilesResponse> {
+    return this.requestJson<BrowserProfilesResponse>("/profile/browser-profiles");
+  }
+
+  clearBrowserProfileCache(profileId: string): Promise<ClearBrowserCacheResponse> {
+    return this.requestJson<ClearBrowserCacheResponse>(
+      `/profile/browser-profiles/${encodeURIComponent(profileId)}/clear-cache`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  resetBrowserProfileData(profileId: string): Promise<ResetBrowserProfileResponse> {
+    return this.requestJson<ResetBrowserProfileResponse>(
+      `/profile/browser-profiles/${encodeURIComponent(profileId)}/reset-data`,
+      {
+        method: "POST",
+      },
     );
   }
 

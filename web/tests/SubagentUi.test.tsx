@@ -621,4 +621,108 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     expect(screen.getByText("@fedora_sys")).toBeInTheDocument();
     expect(screen.getByText("All units healthy.")).toBeInTheDocument();
   });
+
+  it("renders expanded subagent SUMMARY through MarkdownContent (tables, bold, inline code)", async () => {
+    const user = userEvent.setup();
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-md",
+        title: "Markdown Summary",
+        model_profile: "primary",
+        mode: "orchestrator",
+        created_at: "2026-12-17T08:00:00Z",
+        updated_at: "2026-12-17T08:05:00Z",
+      },
+    ];
+    const markdownSummary = [
+      "**Audit Complete** for `systemd`:",
+      "",
+      "| Unit | State |",
+      "| --- | --- |",
+      "| daemon.service | active |",
+    ].join("\n");
+
+    const batch: SubagentBatchResponse = {
+      id: "batch-md-1",
+      session_id: "s-md",
+      parent_turn_user_message_id: "m-md-u1",
+      coordinator_tool_call_id: "call-md-1",
+      coordinator_model_profile: "primary",
+      status: "completed",
+      created_at: "2026-12-17T08:01:00Z",
+      updated_at: "2026-12-17T08:02:00Z",
+      runs: [
+        {
+          id: "sub-md-1",
+          batch_id: "batch-md-1",
+          session_id: "s-md",
+          slot_index: 0,
+          role: "Markdown Worker",
+          goal: "Render structured table summary",
+          connectors: [],
+          model_profile: "primary",
+          provider_id: null,
+          key_id: null,
+          key_label: null,
+          status: "completed",
+          pending_approval_id: null,
+          tool_trace: [],
+          summary: markdownSummary,
+          error: null,
+          duration_ms: 310,
+          created_at: "2026-12-17T08:01:00Z",
+          updated_at: "2026-12-17T08:02:00Z",
+        },
+      ],
+    };
+
+    const messages: MessageResponse[] = [
+      {
+        id: "m-md-u1",
+        session_id: "s-md",
+        role: "user",
+        content: "Summarize units",
+        reasoning_content: null,
+        tool_calls_json: null,
+        created_at: "2026-12-17T08:01:00Z",
+      },
+      {
+        id: "m-md-a1",
+        session_id: "s-md",
+        role: "assistant",
+        content: "Done.",
+        reasoning_content: null,
+        tool_calls_json: null,
+        subagent_batches: [batch],
+        created_at: "2026-12-17T08:02:00Z",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/runs/active")) return jsonResponse([]);
+      if (url.endsWith("/sessions/s-md/subagents")) {
+        return jsonResponse({ session_id: "s-md", batches: [batch] });
+      }
+      if (url.endsWith("/sessions/s-md/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions")) return jsonResponse(sessions);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    await user.click(await screen.findByText("Markdown Summary"));
+    await user.click(await screen.findByRole("button", { name: /Subagents \(1\) · 1 Completed/i }));
+    await user.click(screen.getByRole("button", { name: /Markdown Worker/i }));
+
+    const table = screen.getByRole("table");
+    expect(within(table).getByRole("columnheader", { name: "Unit" })).toBeInTheDocument();
+    expect(within(table).getByRole("cell", { name: "daemon.service" })).toBeInTheDocument();
+    expect(screen.queryByText(/\| Unit \| State \|/)).not.toBeInTheDocument();
+    expect(screen.getByText("Audit Complete").tagName).toBe("STRONG");
+  });
 });

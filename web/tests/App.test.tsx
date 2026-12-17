@@ -152,7 +152,8 @@ describe("Operator Console App", () => {
     vi.stubGlobal("WebSocket", undefined);
   });
 
-  it("renders status bar health indicators and model selector from /health and /models", async () => {
+  it("renders status bar health indicators, removes Sidebar Model Profile list, and exposes visible models in Console ModelPicker", async () => {
+    const user = userEvent.setup();
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
@@ -171,13 +172,18 @@ describe("Operator Console App", () => {
     expect(screen.queryByText(/fedora_sys \(8\)/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/dev_ops \(8\)/i)).not.toBeInTheDocument();
 
-    const select = screen.getByLabelText("Model Profile") as HTMLSelectElement;
-    // primary_deep is hidden_in_selector=true, so only 3 models appear
-    expect(select.options).toHaveLength(3);
-    expect(Array.from(select.options).map((o) => o.text)).toEqual([
-      "GPT-OSS (20B)",
-      "Qwen 3.5 (4B)",
-      "Qwen 3.5 (9B)",
+    // Redundant Sidebar Model Profile selector is removed
+    expect(screen.queryByLabelText("Model Profile")).not.toBeInTheDocument();
+
+    // Console ModelPicker remains the sole model switcher (primary_deep is hidden_in_selector=true)
+    await user.click(screen.getByRole("button", { name: "Active model selector" }));
+    const listbox = await screen.findByRole("listbox", { name: "Available models" });
+    const options = Array.from(listbox.querySelectorAll('[role="option"]'));
+    expect(options).toHaveLength(3);
+    expect(options.map((o) => o.getAttribute("data-model-name"))).toEqual([
+      "primary",
+      "fast",
+      "vision",
     ]);
   });
 
@@ -1441,5 +1447,87 @@ describe("Operator Console App", () => {
     const soloBtn = screen.getByRole("button", { name: "Solo" });
     expect(soloBtn).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Pending Approvals · 1 of 2")).toBeInTheDocument();
+  });
+
+  it("offers @web_llm autocomplete hints, inline routing pill, Enable Web-LLM warning, and Console CAPTCHA alert banner", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
+      if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
+      if (url.endsWith("/web-llm/status")) {
+        return jsonResponse({
+          enabled: false,
+          default_provider: "gemini",
+          idle_close_seconds: 300,
+          max_concurrent_tabs: 2,
+          redact_pii: true,
+          chrome_installed: true,
+          chrome_path: "/usr/bin/google-chrome-stable",
+          chrome_initialized: true,
+          needs_chrome_init: false,
+          downloaded_by_daemon: false,
+          browser_open: true,
+          active_tabs: 1,
+          profile_path: "runtime/browser-profiles/web_llm",
+          providers: {
+            gemini: {
+              id: "gemini",
+              label: "Google Gemini",
+              url: "https://gemini.google.com/app",
+              enabled: true,
+              status: "needs_human_login",
+              last_error: "CAPTCHA gate",
+              last_error_at: null,
+              retry_after_seconds: null,
+            },
+            chatgpt: {
+              id: "chatgpt",
+              label: "ChatGPT",
+              url: "https://chatgpt.com",
+              enabled: true,
+              status: "healthy",
+              last_error: null,
+              last_error_at: null,
+              retry_after_seconds: null,
+            },
+          },
+        });
+      }
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
+      if (url.includes("/sessions")) return jsonResponse([]);
+      if (url.includes("/approvals")) return jsonResponse([]);
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // Global CAPTCHA banner above Console composer
+    expect(
+      await screen.findByText(/Action Needed: Solve CAPTCHA \/ Sign in/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Bring Window to Front" })).toBeInTheDocument();
+
+    const composer = screen.getByLabelText("Message");
+    await user.type(composer, "@web");
+    expect(await screen.findByText("@web_llm")).toBeInTheDocument();
+    expect(screen.getByText("@web_llm:gemini")).toBeInTheDocument();
+    expect(screen.getByText("@web_llm:chatgpt")).toBeInTheDocument();
+
+    await user.clear(composer);
+    await user.type(composer, "Explain this @web_llm:chatgpt");
+    expect(screen.getByText("Web-LLM Priority · ChatGPT")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Enable Web-LLM in APIs" }),
+    ).toBeInTheDocument();
   });
 });

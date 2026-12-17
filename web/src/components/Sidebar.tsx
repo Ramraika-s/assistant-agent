@@ -1,6 +1,6 @@
 import { useState, type KeyboardEvent } from "react";
 
-import type { ModelProfileSummary, SessionResponse } from "../types";
+import type { SessionResponse } from "../types";
 import type { ActiveView } from "./StatusBar";
 
 interface SidebarProps {
@@ -9,9 +9,6 @@ interface SidebarProps {
   activeView: ActiveView;
   onChangeView: (view: ActiveView) => void;
   userDisplayName?: string;
-  models: ModelProfileSummary[];
-  selectedProfile: string;
-  onSelectProfile: (profile: string) => void;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onRenameSession: (sessionId: string, title: string) => Promise<void>;
@@ -26,9 +23,6 @@ export function Sidebar({
   activeView,
   onChangeView,
   userDisplayName,
-  models,
-  selectedProfile,
-  onSelectProfile,
   onSelectSession,
   onCreateSession,
   onRenameSession,
@@ -105,64 +99,6 @@ export function Sidebar({
         >
           {creatingSession ? "Creating..." : "+ New Session"}
         </button>
-      </div>
-
-      <div className="sidebar-section">
-        <label className="field-label" htmlFor="sidebar-model-select">
-          Model Profile
-        </label>
-        <select
-          id="sidebar-model-select"
-          name="sidebar_model_profile"
-          className="select-input"
-          value={selectedProfile}
-          onChange={(e) => onSelectProfile(e.target.value)}
-        >
-          {(() => {
-            const visible = models.filter((m) => !m.hidden_in_selector);
-            if (visible.length === 0) {
-              return <option value={selectedProfile}>{selectedProfile}</option>;
-            }
-            const localModels = visible.filter((m) => !m.is_cloud);
-            const freeCloud = visible.filter((m) => m.is_cloud && m.pool !== "paid");
-            const paidCloud = visible.filter((m) => m.is_cloud && m.pool === "paid");
-            const hasSelected = visible.some((m) => m.name === selectedProfile);
-            return (
-              <>
-                {!hasSelected && <option value={selectedProfile}>{selectedProfile}</option>}
-                {localModels.length > 0 && (
-                  <optgroup label="Local Models">
-                    {localModels.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.short_label || m.display_name || m.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {freeCloud.length > 0 && (
-                  <optgroup label="Cloud Models — Free">
-                    {freeCloud.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.short_label || m.display_name || m.name}
-                        {m.provider_id ? ` · ${m.provider_id}` : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {paidCloud.length > 0 && (
-                  <optgroup label="Cloud Models — Paid">
-                    {paidCloud.map((m) => (
-                      <option key={m.name} value={m.name}>
-                        {m.short_label || m.display_name || m.name}
-                        {m.provider_id ? ` · ${m.provider_id}` : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </>
-            );
-          })()}
-        </select>
       </div>
 
       <div className="sidebar-section sidebar-sessions">

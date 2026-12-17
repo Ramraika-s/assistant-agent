@@ -36,6 +36,8 @@ import type {
   ToolTraceItem,
   UploadImageRequest,
   UserProfileResponse,
+  WebLlmSiteId,
+  WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
   WorkspaceRepoResponse,
 } from "./types";
@@ -146,6 +148,7 @@ export function App({ client: injectedClient }: AppProps) {
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
+  const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
@@ -170,6 +173,36 @@ export function App({ client: injectedClient }: AppProps) {
       return next;
     });
   }, []);
+
+  const refreshWebLlmStatus = useCallback(async () => {
+    try {
+      const next = await client.getWebLlmStatus();
+      setWebLlmStatus(next);
+    } catch {
+      /* ignore when /web-llm/status is unavailable */
+    }
+  }, [client]);
+
+  const handleFocusWebLlm = useCallback(async () => {
+    try {
+      const res = await client.focusWebLlmBrowser();
+      setWebLlmStatus(res.status);
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    }
+  }, [client]);
+
+  const handleResumeWebLlm = useCallback(
+    async (site: WebLlmSiteId) => {
+      try {
+        const res = await client.resumeWebLlmProvider(site);
+        setWebLlmStatus(res.status);
+      } catch (err) {
+        setDiagnosticError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client],
+  );
 
   const refreshModels = useCallback(async () => {
     try {
@@ -206,19 +239,23 @@ export function App({ client: injectedClient }: AppProps) {
 
   const refreshGlobals = useCallback(async () => {
     try {
-      const [h, m, s, approvals, prof, runs] = await Promise.all([
+      const [h, m, s, approvals, prof, runs, webLlm] = await Promise.all([
         client.getHealth(),
         client.getModels(),
         client.listSessions(),
         client.listApprovals("pending"),
         client.getProfile().catch(() => null),
         client.getActiveRuns().catch(() => null),
+        client.getWebLlmStatus().catch(() => null),
       ]);
       setHealth(h);
       setDaemonError(null);
       setModels(m);
       setSessions(s);
       setPendingApprovals(approvals);
+      if (webLlm) {
+        setWebLlmStatus(webLlm);
+      }
       if (Array.isArray(runs)) {
         setActiveRuns(runs);
         if (!initialActiveRunAttachedRef.current) {
@@ -1486,9 +1523,6 @@ export function App({ client: injectedClient }: AppProps) {
           activeView={activeView}
           onChangeView={setActiveView}
           userDisplayName={userProfile?.display_name}
-          models={models}
-          selectedProfile={selectedProfile}
-          onSelectProfile={handleSelectProfile}
           onSelectSession={(sid) => {
             setActiveSessionId(sid);
             syncProfileForSession(sid);
@@ -1557,6 +1591,10 @@ export function App({ client: injectedClient }: AppProps) {
             onUpdatePinnedSkills={handleUpdatePinnedSkills}
             connectorWarnings={connectorWarnings}
             onDismissConnectorWarnings={() => setConnectorWarnings([])}
+            webLlmStatus={webLlmStatus}
+            onFocusWebLlm={handleFocusWebLlm}
+            onResumeWebLlm={handleResumeWebLlm}
+            onOpenApis={() => setActiveView("apis")}
           />
         )}
         {activeView === "activity" && (
@@ -1576,6 +1614,7 @@ export function App({ client: injectedClient }: AppProps) {
             activeSessionId={activeSessionId}
             onProfileUpdated={(updated) => setUserProfile(updated)}
             onOpenSettings={() => setActiveView("settings")}
+            onWebLlmReset={() => void refreshWebLlmStatus()}
           />
         )}
         {activeView === "skills" && <SkillsView client={client} />}
@@ -1590,7 +1629,12 @@ export function App({ client: injectedClient }: AppProps) {
           />
         )}
         {activeView === "apis" && (
-          <ApisView client={client} onCloudChanged={() => void refreshModels()} />
+          <ApisView
+            client={client}
+            onCloudChanged={() => void refreshModels()}
+            webLlmStatus={webLlmStatus}
+            onWebLlmChanged={setWebLlmStatus}
+          />
         )}
         {activeView === "system" && (
           <SystemView

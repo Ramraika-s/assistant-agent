@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { DaemonApiClient, DaemonApiError } from "../lib/api";
 import type { MemoryItemResponse, MemoryType, UserProfileResponse } from "../types";
+import { BrowserProfilesCard } from "./BrowserProfilesCard";
 
 interface ProfileViewProps {
   client: DaemonApiClient;
@@ -9,6 +10,7 @@ interface ProfileViewProps {
   activeSessionId: string | null;
   onProfileUpdated: (profile: UserProfileResponse) => void;
   onOpenSettings: () => void;
+  onWebLlmReset?: () => void;
 }
 
 const MEMORY_LAYERS: Array<{ key: "" | MemoryType; label: string }> = [
@@ -25,6 +27,7 @@ export function ProfileView({
   activeSessionId,
   onProfileUpdated,
   onOpenSettings,
+  onWebLlmReset,
 }: ProfileViewProps) {
   const [displayName, setDisplayName] = useState(userProfile?.display_name ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -279,6 +282,8 @@ export function ProfileView({
           </div>
         )}
       </section>
+
+      <BrowserProfilesCard client={client} onWebLlmReset={onWebLlmReset} />
 
       <section className="panel-card" aria-label="Multi-Layer Memory Browser">
         <div className="panel-header-row">

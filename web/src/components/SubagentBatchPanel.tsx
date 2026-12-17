@@ -5,6 +5,7 @@ import type {
   SubagentBatchResponse,
   SubagentRunResponse,
 } from "../types";
+import { MarkdownContent } from "./MarkdownContent";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
 
 interface SubagentBatchPanelProps {
@@ -231,7 +232,9 @@ function SubagentRunCard({
           {run.summary && (
             <div className="subagent-detail-row">
               <span className="subagent-detail-label">Summary</span>
-              <div className="subagent-summary-text">{run.summary}</div>
+              <div className="subagent-summary-text">
+                <MarkdownContent content={run.summary} />
+              </div>
             </div>
           )}
 

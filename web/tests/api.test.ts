@@ -1602,4 +1602,193 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       feedback: "Use friendlier subject line",
     });
   });
+
+  it("supports all 10 Task 12B /web-llm/* and /profile/browser-profiles* endpoints with Bearer auth", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const sampleStatus = {
+      enabled: true,
+      default_provider: "gemini",
+      idle_close_seconds: 300,
+      max_concurrent_tabs: 2,
+      redact_pii: true,
+      chrome_installed: true,
+      chrome_path: "/usr/bin/google-chrome-stable",
+      chrome_initialized: true,
+      needs_chrome_init: false,
+      downloaded_by_daemon: false,
+      browser_open: false,
+      active_tabs: 0,
+      profile_path: "runtime/browser-profiles/web_llm",
+      providers: {
+        gemini: {
+          id: "gemini",
+          label: "Google Gemini",
+          url: "https://gemini.google.com/app",
+          enabled: true,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+        },
+        chatgpt: {
+          id: "chatgpt",
+          label: "ChatGPT",
+          url: "https://chatgpt.com",
+          enabled: true,
+          status: "healthy",
+          last_error: null,
+          last_error_at: null,
+          retry_after_seconds: null,
+        },
+      },
+    };
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+
+      if (url.endsWith("/web-llm/status") || url.endsWith("/web-llm/settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(sampleStatus), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/web-llm/chrome/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              message: "Chrome action ok",
+              chrome_path: "/usr/bin/google-chrome-stable",
+              status: sampleStatus,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/web-llm/focus")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              focused: true,
+              status: sampleStatus,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/web-llm/providers/gemini/resume")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              provider: sampleStatus.providers.gemini,
+              status: sampleStatus,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/profile/browser-profiles")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              profiles: [
+                {
+                  id: "web_llm",
+                  label: "Web-LLM Chrome Profile",
+                  path: "/tmp/runtime/browser-profiles/web_llm",
+                  exists: true,
+                  total_bytes: 1024,
+                  cache_bytes: 512,
+                  is_active: false,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/clear-cache")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              profile_id: "web_llm",
+              cleared_bytes: 512,
+              remaining_bytes: 512,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            profile_id: "browser_mcp",
+            cleared_bytes: 2048,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "webllm-tok");
+
+    const status = await client.getWebLlmStatus();
+    expect(status.default_provider).toBe("gemini");
+
+    await client.updateWebLlmSettings({
+      enabled: true,
+      default_provider: "chatgpt",
+      idle_close_seconds: 600,
+      redact_pii: false,
+      providers: { gemini: { enabled: true } },
+    });
+    await client.installWebLlmChrome();
+    await client.openWebLlmChromeInit();
+    await client.completeWebLlmChromeInit();
+    const focusRes = await client.focusWebLlmBrowser();
+    expect(focusRes.focused).toBe(true);
+    const resumeRes = await client.resumeWebLlmProvider("gemini");
+    expect(resumeRes.provider.id).toBe("gemini");
+
+    const profiles = await client.getBrowserProfiles();
+    expect(profiles.profiles).toHaveLength(1);
+    const clearRes = await client.clearBrowserProfileCache("web_llm");
+    expect(clearRes.cleared_bytes).toBe(512);
+    const resetRes = await client.resetBrowserProfileData("browser_mcp");
+    expect(resetRes.cleared_bytes).toBe(2048);
+
+    expect(calls.every((c) => c.auth === "Bearer webllm-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /web-llm/status",
+      "PATCH /web-llm/settings",
+      "POST /web-llm/chrome/install",
+      "POST /web-llm/chrome/open-init",
+      "POST /web-llm/chrome/complete-init",
+      "POST /web-llm/focus",
+      "POST /web-llm/providers/gemini/resume",
+      "GET /profile/browser-profiles",
+      "POST /profile/browser-profiles/web_llm/clear-cache",
+      "POST /profile/browser-profiles/browser_mcp/reset-data",
+    ]);
+    expect(JSON.parse(calls[1]?.body ?? "{}")).toEqual({
+      enabled: true,
+      default_provider: "chatgpt",
+      idle_close_seconds: 600,
+      redact_pii: false,
+      providers: { gemini: { enabled: true } },
+    });
+  });
 });

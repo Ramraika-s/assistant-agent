@@ -1815,3 +1815,100 @@ export interface CloudUsageResponse {
   daily_breakdown: CloudDailyBreakdownItem[];
   entries: CloudUsageEntryResponse[];
 }
+
+export type WebLlmSiteId = "gemini" | "chatgpt";
+
+export type WebLlmSiteHealthStatus =
+  | "healthy"
+  | "needs_human_login"
+  | "cooling_down"
+  | "disabled";
+
+export interface WebLlmProviderStatus {
+  id: WebLlmSiteId;
+  label: string;
+  url: string;
+  enabled: boolean;
+  status: WebLlmSiteHealthStatus;
+  last_error: string | null;
+  last_error_at: string | null;
+  retry_after_seconds: number | null;
+}
+
+export interface WebLlmStatusResponse {
+  enabled: boolean;
+  default_provider: WebLlmSiteId;
+  idle_close_seconds: number;
+  max_concurrent_tabs: number;
+  redact_pii: boolean;
+  chrome_installed: boolean;
+  chrome_path: string | null;
+  chrome_initialized: boolean;
+  needs_chrome_init: boolean;
+  downloaded_by_daemon: boolean;
+  browser_open: boolean;
+  active_tabs: number;
+  profile_path: string;
+  providers: Record<string, WebLlmProviderStatus>;
+}
+
+export interface UpdateWebLlmProviderPatch {
+  enabled?: boolean | null;
+}
+
+export interface UpdateWebLlmSettingsRequest {
+  enabled?: boolean | null;
+  default_provider?: WebLlmSiteId | null;
+  idle_close_seconds?: number | null;
+  max_concurrent_tabs?: number | null;
+  redact_pii?: boolean | null;
+  providers?: Record<string, UpdateWebLlmProviderPatch> | null;
+}
+
+export interface WebLlmChromeActionResponse {
+  ok: boolean;
+  message: string;
+  chrome_path: string | null;
+  status: WebLlmStatusResponse;
+}
+
+export interface WebLlmFocusResponse {
+  ok: boolean;
+  focused: boolean;
+  status: WebLlmStatusResponse;
+}
+
+export interface WebLlmResumeResponse {
+  ok: boolean;
+  provider: WebLlmProviderStatus;
+  status: WebLlmStatusResponse;
+}
+
+export type BrowserProfileId = "web_llm" | "browser_mcp";
+
+export interface BrowserProfileSummary {
+  id: BrowserProfileId;
+  label: string;
+  path: string;
+  exists: boolean;
+  total_bytes: number;
+  cache_bytes: number;
+  is_active: boolean;
+}
+
+export interface BrowserProfilesResponse {
+  profiles: BrowserProfileSummary[];
+}
+
+export interface ClearBrowserCacheResponse {
+  ok: boolean;
+  profile_id: BrowserProfileId;
+  cleared_bytes: number;
+  remaining_bytes: number;
+}
+
+export interface ResetBrowserProfileResponse {
+  ok: boolean;
+  profile_id: BrowserProfileId;
+  cleared_bytes: number;
+}

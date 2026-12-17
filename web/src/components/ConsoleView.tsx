@@ -30,6 +30,8 @@ import type {
   UploadImageRequest,
   UploadImageResponse,
   VisionInspectResponse,
+  WebLlmSiteId,
+  WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
   WorkspaceRepoResponse,
 } from "../types";
@@ -54,6 +56,7 @@ import { SubagentBatchPanel } from "./SubagentBatchPanel";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
 import { VisionInspectPanel } from "./VisionInspectPanel";
+import { WebLlmLoginAlertBanner } from "./WebLlmSection";
 import { useSpeechRecognition } from "../hooks/useSpeechRecognition";
 
 interface ConsoleViewProps {
@@ -129,6 +132,10 @@ interface ConsoleViewProps {
   onUpdatePinnedSkills?: (nextSlugs: string[]) => Promise<void>;
   connectorWarnings?: string[];
   onDismissConnectorWarnings?: () => void;
+  webLlmStatus?: WebLlmStatusResponse | null;
+  onFocusWebLlm?: () => Promise<void>;
+  onResumeWebLlm?: (site: WebLlmSiteId) => Promise<void>;
+  onOpenApis?: () => void;
 }
 
 function readBlobAsBase64(blob: Blob): Promise<string> {
@@ -197,6 +204,80 @@ const THINKING_OPTION_LABELS: Record<ThinkingLevel, string> = {
   off: "Thinking: Off",
   on: "Thinking: On",
 };
+
+const WEB_LLM_AUTOCOMPLETE_CONNECTORS: AutocompleteOption[] = [
+  {
+    id: "web_llm",
+    key: "conn:web_llm",
+    label: "@web_llm",
+    badge: "Web-LLM",
+    badgeTone: "builtin",
+    description: "Prioritize Web-LLM Chrome tab ahead of cloud APIs.",
+    kind: "connector",
+    connectorId: "web_llm",
+  },
+  {
+    id: "web_llm:gemini",
+    key: "conn:web_llm:gemini",
+    label: "@web_llm:gemini",
+    badge: "Web-LLM",
+    badgeTone: "builtin",
+    description: "Prioritize Google Gemini in a Web-LLM Chrome tab ahead of cloud APIs.",
+    kind: "connector",
+    connectorId: "web_llm:gemini",
+  },
+  {
+    id: "web_llm:chatgpt",
+    key: "conn:web_llm:chatgpt",
+    label: "@web_llm:chatgpt",
+    badge: "Web-LLM",
+    badgeTone: "builtin",
+    description: "Prioritize ChatGPT in a Web-LLM Chrome tab ahead of cloud APIs.",
+    kind: "connector",
+    connectorId: "web_llm:chatgpt",
+  },
+];
+
+function detectWebLlmMention(
+  draft: string,
+  activeConnectors: string[],
+): { active: boolean; site: WebLlmSiteId | null; label: string } | null {
+  let active = false;
+  let site: WebLlmSiteId | null = null;
+
+  for (const conn of activeConnectors) {
+    const low = conn.trim().toLowerCase();
+    if (low === "web_llm") {
+      active = true;
+    } else if (low === "web_llm:gemini") {
+      active = true;
+      site = "gemini";
+    } else if (low === "web_llm:chatgpt") {
+      active = true;
+      site = "chatgpt";
+    }
+  }
+
+  const pattern = /(?:^|\s)@web_llm(?::(gemini|chatgpt))?(?=$|[\s.,;:!?)\]])/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(draft)) !== null) {
+    active = true;
+    const rawSite = match[1]?.toLowerCase();
+    if (rawSite === "gemini" || rawSite === "chatgpt") {
+      site = rawSite;
+    }
+  }
+
+  if (!active) {
+    return null;
+  }
+  const suffix = site === "gemini" ? "Gemini" : site === "chatgpt" ? "ChatGPT" : "Default";
+  return {
+    active: true,
+    site,
+    label: `Web-LLM Priority · ${suffix}`,
+  };
+}
 
 function getThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
   if (!model) {
@@ -598,6 +679,10 @@ export function ConsoleView({
   onUpdatePinnedSkills,
   connectorWarnings = [],
   onDismissConnectorWarnings,
+  webLlmStatus = null,
+  onFocusWebLlm,
+  onResumeWebLlm,
+  onOpenApis,
 }: ConsoleViewProps) {
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
@@ -618,6 +703,7 @@ export function ConsoleView({
   const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
   const [busyRepoId, setBusyRepoId] = useState<string | null>(null);
+  const [webLlmAlertBusy, setWebLlmAlertBusy] = useState<string | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [focusedApprovalId, setFocusedApprovalId] = useState<string | null>(null);
   const [focusRequestNonce, setFocusRequestNonce] = useState(0);
@@ -963,7 +1049,7 @@ export function ConsoleView({
       return [...cmdOpts, ...skillOpts];
     }
 
-    return connectors
+    const backendOpts: AutocompleteOption[] = connectors
       .filter(
         (c) =>
           !q ||
@@ -984,7 +1070,22 @@ export function ConsoleView({
         argumentHint: c.argument_hint,
         connectorId: c.id,
       }));
+    const seenIds = new Set(backendOpts.map((opt) => opt.id));
+    const webLlmOpts = WEB_LLM_AUTOCOMPLETE_CONNECTORS.filter(
+      (opt) =>
+        !seenIds.has(opt.id) &&
+        (!q ||
+          opt.id.toLowerCase().includes(q) ||
+          opt.label.toLowerCase().includes(q) ||
+          opt.description.toLowerCase().includes(q)),
+    );
+    return [...backendOpts, ...webLlmOpts];
   })();
+
+  const webLlmMentionInfo = useMemo(
+    () => detectWebLlmMention(draft, activeConnectors),
+    [draft, activeConnectors],
+  );
 
   const autocompleteOpen =
     Boolean(activeTrigger) &&
@@ -1435,6 +1536,31 @@ export function ConsoleView({
           onInspectVision={onInspectVision}
           onPrefillComposer={(text) => setDraft(text)}
           onClose={() => setVisionOpen(false)}
+        />
+      )}
+
+      {webLlmStatus && onFocusWebLlm && onResumeWebLlm && (
+        <WebLlmLoginAlertBanner
+          status={webLlmStatus}
+          compact={true}
+          busyAction={webLlmAlertBusy}
+          onFocus={async () => {
+            setWebLlmAlertBusy("focus");
+            try {
+              await onFocusWebLlm();
+            } finally {
+              setWebLlmAlertBusy(null);
+            }
+          }}
+          onResume={async (site) => {
+            setWebLlmAlertBusy(`resume:${site}`);
+            try {
+              await onResumeWebLlm(site);
+            } finally {
+              setWebLlmAlertBusy(null);
+            }
+          }}
+          onOpenApis={onOpenApis}
         />
       )}
 
@@ -2009,6 +2135,27 @@ export function ConsoleView({
             >
               {compacting ? "Compacting..." : "Compact"}
             </button>
+
+            {webLlmMentionInfo && (
+              <>
+                <span className="pill pill-mcp web-llm-routing-pill" role="status">
+                  {webLlmMentionInfo.label}
+                </span>
+                {webLlmStatus && !webLlmStatus.enabled && (
+                  onOpenApis ? (
+                    <button
+                      type="button"
+                      className="pill pill-amber web-llm-routing-warn-btn"
+                      onClick={onOpenApis}
+                    >
+                      Enable Web-LLM in APIs
+                    </button>
+                  ) : (
+                    <span className="pill pill-amber">Enable Web-LLM in APIs</span>
+                  )
+                )}
+              </>
+            )}
 
             <button
               type="button"
