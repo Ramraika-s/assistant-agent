@@ -311,6 +311,20 @@ class BrowserDomainHistoryRecord:
     last_decision: str
 
 
+@dataclass(frozen=True, slots=True)
+class CodingCommandHistoryRecord:
+    """Persisted shell/sandbox command history entry for Phase 14 coding tools."""
+
+    id: int
+    command: str
+    cwd: str
+    exit_code: int
+    duration_ms: int
+    decision: str
+    sandboxed: bool
+    created_at: str
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -620,6 +634,20 @@ CREATE TABLE IF NOT EXISTS browser_domain_history (
 
 CREATE INDEX IF NOT EXISTS idx_browser_domain_history_last_visited
     ON browser_domain_history (last_visited_at DESC);
+
+CREATE TABLE IF NOT EXISTS coding_command_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    command TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    sandboxed INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coding_command_history_created
+    ON coding_command_history (created_at DESC, id DESC);
 """
 
 
@@ -3628,5 +3656,79 @@ class Database:
     def clear_domain_history(self) -> int:
         """Delete all entries from browser_domain_history; return deleted row count."""
         cur = self._conn.execute("DELETE FROM browser_domain_history")
+        self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Coding command history (Phase 14)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_coding_command_history(row: sqlite3.Row) -> CodingCommandHistoryRecord:
+        return CodingCommandHistoryRecord(
+            id=int(row["id"]),
+            command=str(row["command"]),
+            cwd=str(row["cwd"]),
+            exit_code=int(row["exit_code"]),
+            duration_ms=int(row["duration_ms"]),
+            decision=str(row["decision"]),
+            sandboxed=bool(row["sandboxed"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def record_coding_command(
+        self,
+        *,
+        command: str,
+        cwd: str,
+        exit_code: int,
+        duration_ms: int,
+        decision: str,
+        sandboxed: bool = True,
+    ) -> CodingCommandHistoryRecord:
+        """Insert a coding command execution record into coding_command_history."""
+        now = _utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO coding_command_history (
+                command, cwd, exit_code, duration_ms, decision, sandboxed, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                command,
+                cwd,
+                int(exit_code),
+                int(duration_ms),
+                decision,
+                1 if sandboxed else 0,
+                now,
+            ),
+        )
+        self._conn.commit()
+        row_id = int(cur.lastrowid or 0)
+        row = self._conn.execute(
+            "SELECT * FROM coding_command_history WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_coding_command_history(row)
+
+    def list_coding_command_history(self, limit: int = 100) -> list[CodingCommandHistoryRecord]:
+        """Return recent coding command history records newest-first."""
+        bounded_limit = max(1, int(limit))
+        rows = self._conn.execute(
+            """
+            SELECT * FROM coding_command_history
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (bounded_limit,),
+        ).fetchall()
+        return [self._row_to_coding_command_history(row) for row in rows]
+
+    def clear_coding_command_history(self) -> int:
+        """Delete all entries from coding_command_history; return deleted row count."""
+        cur = self._conn.execute("DELETE FROM coding_command_history")
         self._conn.commit()
         return int(cur.rowcount or 0)

@@ -1,0 +1,22 @@
+{
+  "telemetry": {
+    "diagnostics": false,
+    "metrics": false
+  },
+  "features": {
+    "edit_prediction_provider": "none"
+  },
+  "session": {
+    "trust_all_worktrees": false
+  },
+  "auto_install_extensions": {},
+  "auto_update_extensions": {},
+  "agent_servers": {
+    "Assistant Agent": {
+      "type": "custom",
+      "command": "/home/shivam/Desktop/assistant-agent/bin/assistant-acp",
+      "args": [],
+      "env": {}
+    }
+  }
+}

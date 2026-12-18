@@ -1,0 +1,174 @@
+"""Enforced-Key Merge synchronization for isolated Zed settings.json."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+from assistant_agent.coding.policy_store import _atomic_write_json
+
+# Top-level keys whose entire value is force-overwritten from the template (download locks).
+_FULL_OVERRIDE_KEYS: frozenset[str] = frozenset(
+    {
+        "auto_install_extensions",
+        "auto_update_extensions",
+    }
+)
+
+
+def _merge_enforced(template: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
+    """Return a new dict preserving user keys while force-enforcing template security keys."""
+    merged = copy.deepcopy(existing)
+
+    # Full-override keys (never retain user-injected entries).
+    for key in _FULL_OVERRIDE_KEYS:
+        if key in template:
+            merged[key] = copy.deepcopy(template[key])
+
+    # Telemetry: force diagnostics/metrics to template values.
+    if isinstance(template.get("telemetry"), dict):
+        telem = merged.get("telemetry")
+        base_telem = copy.deepcopy(telem) if isinstance(telem, dict) else {}
+        base_telem.update(copy.deepcopy(template["telemetry"]))
+        merged["telemetry"] = base_telem
+
+    # Features: force edit_prediction_provider while keeping unrelated user features.
+    if isinstance(template.get("features"), dict):
+        feats = merged.get("features")
+        base_feats = copy.deepcopy(feats) if isinstance(feats, dict) else {}
+        base_feats.update(copy.deepcopy(template["features"]))
+        merged["features"] = base_feats
+
+    # Session: force trust_all_worktrees while keeping unrelated user session options.
+    if isinstance(template.get("session"), dict):
+        sess = merged.get("session")
+        base_sess = copy.deepcopy(sess) if isinstance(sess, dict) else {}
+        base_sess.update(copy.deepcopy(template["session"]))
+        merged["session"] = base_sess
+
+    # agent_servers: force-overwrite "Assistant Agent" while keeping any other user servers.
+    if isinstance(template.get("agent_servers"), dict):
+        servers = merged.get("agent_servers")
+        base_servers = copy.deepcopy(servers) if isinstance(servers, dict) else {}
+        for server_name, server_cfg in template["agent_servers"].items():
+            base_servers[server_name] = copy.deepcopy(server_cfg)
+        merged["agent_servers"] = base_servers
+
+    # Ensure disable_ai is never injected by template or left enabled if not desired.
+    if merged.get("disable_ai") is True:
+        merged.pop("disable_ai", None)
+
+    return merged
+
+
+def _enforced_keys_match(template: dict[str, Any], target: dict[str, Any]) -> bool:
+    """Return True iff target satisfies every enforced key from template."""
+    if target.get("disable_ai") is True:
+        return False
+
+    for key in _FULL_OVERRIDE_KEYS:
+        if key in template and target.get(key) != template[key]:
+            return False
+
+    for section in ("telemetry", "features", "session"):
+        t_sec = template.get(section)
+        if isinstance(t_sec, dict):
+            cur = target.get(section)
+            if not isinstance(cur, dict):
+                return False
+            for k, v in t_sec.items():
+                if cur.get(k) != v:
+                    return False
+
+    t_servers = template.get("agent_servers")
+    if isinstance(t_servers, dict):
+        cur_servers = target.get("agent_servers")
+        if not isinstance(cur_servers, dict):
+            return False
+        for server_name, server_cfg in t_servers.items():
+            if cur_servers.get(server_name) != server_cfg:
+                return False
+
+    return True
+
+
+class ZedConfigSync:
+    """Synchronizes tracked config/zed/settings.json into runtime/zed-data/config/settings.json."""
+
+    def __init__(
+        self,
+        *,
+        template_path: Path | str = Path("config/zed/settings.json"),
+        target_path: Path | str = Path("runtime/zed-data/config/settings.json"),
+    ) -> None:
+        self.template_path = Path(template_path)
+        self.target_path = Path(target_path)
+
+    def load_template(self) -> dict[str, Any]:
+        raw = json.loads(self.template_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Zed template must be a JSON object: {self.template_path}")
+        return raw
+
+    def sync(self) -> dict[str, Any]:
+        """Perform Enforced-Key Merge from template into target atomically."""
+        template = self.load_template()
+        existing: dict[str, Any] = {}
+        if self.target_path.exists():
+            try:
+                loaded = json.loads(self.target_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, json.JSONDecodeError):
+                existing = {}
+        merged = _merge_enforced(template, existing)
+        _atomic_write_json(self.target_path, merged, mode=0o600)
+        return merged
+
+    def reset_to_template(self) -> dict[str, Any]:
+        """Atomically overwrite target settings.json with the exact template defaults."""
+        template = self.load_template()
+        _atomic_write_json(self.target_path, template, mode=0o600)
+        return copy.deepcopy(template)
+
+    def status(self) -> dict[str, Any]:
+        """Return sync health diagnostics for CodingDoctor."""
+        template_exists = self.template_path.is_file()
+        target_exists = self.target_path.is_file()
+        if not template_exists:
+            return {
+                "ok": False,
+                "synced": False,
+                "template_path": str(self.template_path),
+                "target_path": str(self.target_path),
+                "reason": "template missing",
+            }
+        if not target_exists:
+            return {
+                "ok": False,
+                "synced": False,
+                "template_path": str(self.template_path),
+                "target_path": str(self.target_path),
+                "reason": "target settings.json not synced yet",
+            }
+        try:
+            template = self.load_template()
+            target = json.loads(self.target_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "synced": False,
+                "template_path": str(self.template_path),
+                "target_path": str(self.target_path),
+                "reason": str(exc),
+            }
+        in_sync = isinstance(target, dict) and _enforced_keys_match(template, target)
+        return {
+            "ok": in_sync,
+            "synced": in_sync,
+            "template_path": str(self.template_path),
+            "target_path": str(self.target_path),
+            "reason": None if in_sync else "enforced keys drifted from template",
+        }

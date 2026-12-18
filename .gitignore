@@ -4,6 +4,8 @@
 /bin/
 /runtime/
 /skills/
+/zed/
+/crates/target/
 
 # Model weights & binary blobs anywhere
 *.gguf
