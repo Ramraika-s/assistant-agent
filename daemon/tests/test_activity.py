@@ -157,7 +157,7 @@ def test_classify_activity_scopes_and_action_types() -> None:
         "agent_chat",
         "local_write",
     )
-    assert classify_activity("tool_call", "browser.browser_click", 1) == (
+    assert classify_activity("tool_call", "browser.act", 1) == (
         "agent_chat",
         "local_write",
     )
@@ -179,7 +179,7 @@ def test_classify_activity_scopes_and_action_types() -> None:
         "agent_chat",
         "external_send",
     )
-    assert classify_activity("tool_call", "browser.browser_submit_form", 1) == (
+    assert classify_activity("tool_call", "browser.submit_form", 1) == (
         "agent_chat",
         "external_send",
     )

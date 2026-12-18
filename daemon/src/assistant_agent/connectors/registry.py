@@ -47,7 +47,7 @@ _MCP_DESCRIPTIONS: dict[str, str] = {
     "dev_ops": "Prioritize git and rootless Podman development tools.",
     "web_search": "Prioritize live SearXNG web search and page fetching.",
     "files_rag": "Prioritize allowlisted local file search, reading, and FTS5/vector RAG.",
-    "browser": "Prioritize isolated Playwright browser inspection and navigation.",
+    "browser": "Prioritize isolated agent-browser navigation, inspection, and web automation.",
     "kde_wayland": "Prioritize KDE Plasma Wayland audio, display, clipboard, and desktop tools.",
 }
 
@@ -96,6 +96,12 @@ BUILTIN_SLASH_COMMANDS: tuple[SlashCommandDescriptor, ...] = (
         argument_hint="[focus]",
         description="Compact older conversation turns into a lossless summary checkpoint.",
     ),
+    SlashCommandDescriptor(
+        name="browser",
+        command="/browser",
+        argument_hint="<task>",
+        description="Run an isolated autonomous browser mission via BrowserSubagent.",
+    ),
 )
 
 
@@ -119,6 +125,7 @@ class ConnectorRegistry:
         mcp_hub: Any,
         *,
         vision_inspector: Any = None,
+        browser_service: Any = None,
         data_dir: Path | str = Path("data"),
         runtime_dir: Path | str = Path("runtime"),
         repo_root: Path | None = None,
@@ -129,6 +136,7 @@ class ConnectorRegistry:
         self.policy = policy
         self.mcp_hub = mcp_hub
         self.vision_inspector = vision_inspector
+        self.browser_service = browser_service
         self.repo_root = (repo_root or policy._repo_root).resolve(strict=False)
         raw_data = Path(data_dir)
         if not raw_data.is_absolute():
@@ -173,6 +181,24 @@ class ConnectorRegistry:
                     argument_hint="",
                     tool_count=tool_count,
                     available=True,
+                )
+            )
+
+        if "browser" not in connected:
+            browser_ready = bool(
+                self.browser_service is None or getattr(self.browser_service, "is_ready", True)
+            )
+            items.append(
+                ConnectorDescriptor(
+                    id="browser",
+                    mention="@browser",
+                    label="Browser",
+                    kind="builtin",
+                    description=_MCP_DESCRIPTIONS["browser"],
+                    requires_argument=False,
+                    argument_hint="",
+                    tool_count=8,
+                    available=browser_ready,
                 )
             )
 
@@ -580,6 +606,14 @@ class ConnectorRegistry:
                         "ok": block is not None,
                         **({"warning": warning} if warning else {}),
                     }
+                )
+            elif token == "browser" and "browser" not in connected:
+                if "browser" not in result.priority_mcp_servers:
+                    result.priority_mcp_servers.append("browser")
+                if "browser" not in result.preloaded_namespaces:
+                    result.preloaded_namespaces.append("browser")
+                result.resolved_items.append(
+                    {"connector": "@browser", "kind": "builtin", "ok": True}
                 )
             elif token in connected:
                 if token not in result.priority_mcp_servers:

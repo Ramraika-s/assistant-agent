@@ -523,14 +523,13 @@ def test_opt_in_hub_registration_and_config_defaults(tmp_path: Path) -> None:
     assert cfg.google_credentials_dir == Path("runtime/credentials")
     assert cfg.google_mcp_enabled is False
 
-    # Unconfigured -> exact 6 core servers
+    # Unconfigured -> exact 5 core stdio servers (browser is daemon-integrated)
     specs_off = default_server_specs(repo_root=tmp_path)
     assert [s.name for s in specs_off] == [
         "fedora_sys",
         "dev_ops",
         "web_search",
         "files_rag",
-        "browser",
         "kde_wayland",
     ]
 

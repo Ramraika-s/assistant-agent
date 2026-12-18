@@ -52,7 +52,7 @@ class _BrowserStubHub:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._tools: list[tuple[str, str, dict[str, Any]]] = [
             (
-                "browser.browser_navigate",
+                "browser.open",
                 "Navigate to a public URL.",
                 {
                     "type": "object",
@@ -61,35 +61,28 @@ class _BrowserStubHub:
                 },
             ),
             (
-                "browser.browser_snapshot",
+                "browser.snapshot",
                 "Capture accessibility snapshot.",
                 {"type": "object", "properties": {}},
             ),
             (
-                "browser.browser_type",
-                "Type text into a web element.",
+                "browser.act",
+                "Perform an interactive browser action.",
                 {
                     "type": "object",
                     "properties": {
-                        "element": {"type": "string"},
+                        "action": {"type": "string"},
                         "ref": {"type": "string"},
                         "text": {"type": "string"},
                         "submit": {"type": "boolean"},
                     },
-                    "required": ["element", "ref", "text"],
+                    "required": ["action"],
                 },
             ),
             (
-                "browser.browser_click",
-                "Click a web element.",
-                {
-                    "type": "object",
-                    "properties": {
-                        "element": {"type": "string"},
-                        "ref": {"type": "string"},
-                    },
-                    "required": ["element", "ref"],
-                },
+                "browser.read",
+                "Read markdown text from tab.",
+                {"type": "object", "properties": {}},
             ),
             (
                 "fedora_sys.disk_usage",
@@ -152,10 +145,10 @@ def _make_orchestrator(
     )
 
 
-def test_browser_jit_micro_rule_mentions_submit_true() -> None:
+def test_browser_jit_micro_rule_mentions_unified_tools() -> None:
     rule = JIT_SERVER_MICRO_RULES["browser"]
-    assert "browser_type" in rule
-    assert "submit=True" in rule
+    assert "browser__run_task" in rule
+    assert "browser__open" in rule
 
 
 @pytest.mark.anyio
@@ -185,23 +178,23 @@ async def test_approval_resume_restores_browser_namespace_and_continues_loop(
                 tool_calls=(
                     LLMToolCall(
                         id="nav_1",
-                        name="browser__browser_navigate",
+                        name="browser__open",
                         arguments_raw='{"url": "https://example.org"}',
                     ),
                 ),
                 model="primary",
                 usage={},
             ),
-            # Step 3: type with submit=True (Tier 1 -> pauses for approval)
+            # Step 3: act fill with submit=True (Tier 1 -> pauses for approval)
             LLMResponse(
                 content="",
                 reasoning_content=None,
                 tool_calls=(
                     LLMToolCall(
                         id="type_1",
-                        name="browser__browser_type",
+                        name="browser__act",
                         arguments_raw=json.dumps(
-                            {"element": "Search", "ref": "e5", "text": "Fedora 45", "submit": True}
+                            {"action": "fill", "ref": "@e5", "text": "Fedora 45", "submit": True}
                         ),
                     ),
                 ),
@@ -215,7 +208,7 @@ async def test_approval_resume_restores_browser_namespace_and_continues_loop(
                 tool_calls=(
                     LLMToolCall(
                         id="snap_2",
-                        name="browser__browser_snapshot",
+                        name="browser__snapshot",
                         arguments_raw="{}",
                     ),
                 ),
@@ -242,7 +235,7 @@ async def test_approval_resume_restores_browser_namespace_and_continues_loop(
         assert turn.status == "awaiting_approval"
         assert len(turn.pending_approvals) == 1
         ap = turn.pending_approvals[0]
-        assert ap.tool_name == "browser.browser_type"
+        assert ap.tool_name == "browser.act"
 
         resolved = await orch.resolve_approval(ap.id, "approved", approved_by="tester")
         assert resolved.approval.status == ApprovalStatus.APPROVED
@@ -255,19 +248,19 @@ async def test_approval_resume_restores_browser_namespace_and_continues_loop(
         assert resumed_call["tools"] is not None
         resumed_tool_names = {t["function"]["name"] for t in resumed_call["tools"]}
         assert {
-            "browser__browser_navigate",
-            "browser__browser_snapshot",
-            "browser__browser_type",
-            "browser__browser_click",
+            "browser__open",
+            "browser__snapshot",
+            "browser__act",
+            "browser__read",
         }.issubset(resumed_tool_names)
         assert "- **browser**:" in resumed_call["messages"][0]["content"]
         assert "- browser (4, loaded)" in resumed_call["messages"][0]["content"]
 
-        # Snapshot was actually executed on hub after the approved browser_type!
+        # Snapshot was actually executed on hub after the approved browser.act!
         assert [name for name, _ in hub.calls] == [
-            "browser.browser_navigate",
-            "browser.browser_type",
-            "browser.browser_snapshot",
+            "browser.open",
+            "browser.act",
+            "browser.snapshot",
         ]
 
 
@@ -277,12 +270,12 @@ async def test_xml_and_hermes_tool_call_recovery_strips_text_auto_activates_and_
 ) -> None:
     llm = _ScriptedLLM(
         [
-            # Step 1: Standard Qwen XML calling unloaded Tier 0 tool (browser_navigate)
+            # Step 1: Standard Qwen XML calling unloaded Tier 0 tool (browser.open)
             LLMResponse(
                 content=(
                     "Let me open the site.\n"
                     "<tool_call>\n"
-                    "<function=browser__browser_navigate>\n"
+                    "<function=browser__open>\n"
                     "<parameter=url>\nhttps://fedoraproject.org\n</parameter>\n"
                     "</function>\n"
                     "</tool_call>"
@@ -296,7 +289,7 @@ async def test_xml_and_hermes_tool_call_recovery_strips_text_auto_activates_and_
             LLMResponse(
                 content=(
                     "Checking snapshot.\n"
-                    '<tool_call>{"name": "browser_snapshot", "arguments": {}}</tool_call>'
+                    '<tool_call>{"name": "snapshot", "arguments": {}}</tool_call>'
                 ),
                 reasoning_content=None,
                 tool_calls=(),
@@ -308,9 +301,9 @@ async def test_xml_and_hermes_tool_call_recovery_strips_text_auto_activates_and_
                 content=(
                     "Typing query.\n"
                     "<tool_call>\n"
-                    "<function=browser__browser_type>\n"
-                    "<parameter>element</parameter><value>Search box</value>\n"
-                    "<parameter>ref</parameter><value>e12</value>\n"
+                    "<function=browser__act>\n"
+                    "<parameter>action</parameter><value>fill</value>\n"
+                    "<parameter>ref</parameter><value>@e12</value>\n"
                     "<parameter>text</parameter><value>KDE Plasma 6.8</value>\n"
                     "<parameter>submit</parameter><value>true</value>\n"
                     "</function>\n"
@@ -341,19 +334,19 @@ async def test_xml_and_hermes_tool_call_recovery_strips_text_auto_activates_and_
         assert turn.status == "awaiting_approval"
         assert len(turn.pending_approvals) == 1
         ap = turn.pending_approvals[0]
-        assert ap.tool_name == "browser.browser_type"
+        assert ap.tool_name == "browser.act"
         parsed_args = json.loads(ap.arguments_json)
         assert parsed_args == {
-            "element": "Search box",
-            "ref": "e12",
+            "action": "fill",
+            "ref": "@e12",
             "text": "KDE Plasma 6.8",
             "submit": True,
         }
 
-        # Tier 0 calls executed; Tier 1 browser_type did NOT execute before approval
+        # Tier 0 calls executed; Tier 1 browser.act did NOT execute before approval
         assert hub.calls == [
-            ("browser.browser_navigate", {"url": "https://fedoraproject.org"}),
-            ("browser.browser_snapshot", {}),
+            ("browser.open", {"url": "https://fedoraproject.org"}),
+            ("browser.snapshot", {}),
         ]
 
         # Raw <tool_call> XML MUST be stripped from persisted assistant messages
@@ -363,7 +356,7 @@ async def test_xml_and_hermes_tool_call_recovery_strips_text_auto_activates_and_
 
         resolved = await orch.resolve_approval(ap.id, "approved", approved_by="tester")
         assert resolved.approval.status == ApprovalStatus.APPROVED
-        assert hub.calls[-1][0] == "browser.browser_type"
+        assert hub.calls[-1][0] == "browser.act"
         assert hub.calls[-1][1]["submit"] is True
 
 

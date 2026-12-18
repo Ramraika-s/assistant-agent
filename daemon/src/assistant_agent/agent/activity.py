@@ -57,7 +57,6 @@ _EXTERNAL_SEND_PATTERNS: tuple[str, ...] = (
     "*.publish",
     "*.submit_*",
     "*.submit",
-    "browser.browser_submit*",
     "google.*write*",
     "google.*send*",
     "google.*create_event*",
@@ -105,15 +104,7 @@ _LOCAL_WRITE_EXACT_TOOLS: frozenset[str] = frozenset(
         "kde_wayland.clipboard_write",
         "kde_wayland.audio_set_control",
         "kde_wayland.power_profile_set",
-        "browser.browser_click",
-        "browser.browser_type",
-        "browser.browser_fill_form",
-        "browser.browser_press_key",
-        "browser.browser_select_option",
-        "browser.browser_hover",
-        "browser.browser_drag",
-        "browser.browser_drop",
-        "browser.browser_handle_dialog",
+        "browser.act",
     }
 )
 

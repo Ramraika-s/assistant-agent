@@ -353,8 +353,8 @@ async def test_external_tier1_tool_skips_pre_approval_call_and_dry_run_key(tmp_p
                 tool_calls=(
                     LLMToolCall(
                         id="call_click",
-                        name="browser__browser_click",
-                        arguments_raw='{"element": "Submit", "ref": "e1"}',
+                        name="browser__act",
+                        arguments_raw='{"action": "click", "ref": "@e1"}',
                     ),
                 ),
                 model="primary",
@@ -371,7 +371,7 @@ async def test_external_tier1_tool_skips_pre_approval_call_and_dry_run_key(tmp_p
     )
     hub = FakeMCPHub(
         tools_by_canonical={
-            "browser.browser_click": "Click element.",
+            "browser.act": "Perform interactive browser action.",
             "browser.browser_evaluate": "Run JS.",
         }
     )
@@ -390,17 +390,17 @@ async def test_external_tier1_tool_skips_pre_approval_call_and_dry_run_key(tmp_p
         assert hub.calls == []
         # Forbidden tool must be filtered out of tools sent to LLM
         advertised_names = [t["function"]["name"] for t in llm.calls[0]["tools"]]
-        assert "browser__browser_click" in advertised_names
+        assert "browser__act" in advertised_names
         assert "browser__browser_evaluate" not in advertised_names
 
         ap = turn.pending_approvals[0]
         preview = json.loads(ap.dry_run_preview)
         assert preview["external_preview"] is True
-        assert preview["tool_name"] == "browser.browser_click"
+        assert preview["tool_name"] == "browser.act"
 
         resolved = await orch.resolve_approval(ap.id, "approved", approved_by="tester")
         assert resolved.approval.status == ApprovalStatus.APPROVED
-        assert hub.calls == [("browser.browser_click", {"element": "Submit", "ref": "e1"})]
+        assert hub.calls == [("browser.act", {"action": "click", "ref": "@e1"})]
         assert "dry_run" not in hub.calls[0][1]
 
 
@@ -415,8 +415,8 @@ async def test_external_tier1_denial_never_calls_mcp_hub(tmp_path: Path) -> None
                 tool_calls=(
                     LLMToolCall(
                         id="call_type",
-                        name="browser__browser_type",
-                        arguments_raw='{"element": "Search", "ref": "e2", "text": "fedora"}',
+                        name="browser__act",
+                        arguments_raw='{"action": "fill", "ref": "@e2", "text": "fedora"}',
                     ),
                 ),
                 model="primary",
@@ -424,7 +424,7 @@ async def test_external_tier1_denial_never_calls_mcp_hub(tmp_path: Path) -> None
             )
         ]
     )
-    hub = FakeMCPHub(tools_by_canonical={"browser.browser_type": "Type text."})
+    hub = FakeMCPHub(tools_by_canonical={"browser.act": "Perform interactive browser action."})
 
     with Database(cfg.db_path) as db:
         session = db.create_session("External browser deny")

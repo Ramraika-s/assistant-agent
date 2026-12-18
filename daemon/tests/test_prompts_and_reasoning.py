@@ -106,12 +106,12 @@ class CatalogStubHub:
             {
                 "type": "function",
                 "function": {
-                    "name": canonical_to_wire_name("browser.browser_click"),
-                    "description": "Click an element.",
+                    "name": canonical_to_wire_name("browser.act"),
+                    "description": "Perform an interactive browser action.",
                     "parameters": {
                         "type": "object",
-                        "properties": {"ref": {"type": "string"}},
-                        "required": ["ref"],
+                        "properties": {"action": {"type": "string"}},
+                        "required": ["action"],
                     },
                 },
             },
@@ -504,9 +504,7 @@ def test_prompt_profile_system_tools_and_trace_endpoints(tmp_path: Path) -> None
             "subagent",
         }
         browser_by_name = {t["canonical_name"]: t for t in servers["browser"]["tools"]}
-        assert (
-            browser_by_name["browser.browser_click"]["category"] == "Local Write / Sensitive Read"
-        )
+        assert browser_by_name["browser.act"]["category"] == "Local Write / Sensitive Read"
         assert browser_by_name["browser.browser_evaluate"]["category"] == "Denied"
 
 

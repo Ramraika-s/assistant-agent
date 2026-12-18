@@ -1,9 +1,0 @@
-{
-  "name": "mcp-browser",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Self-contained Playwright MCP server for headed KDE Wayland with isolated runtime profile",
-  "dependencies": {
-    "@playwright/mcp": "^0.0.87"
-  }
-}

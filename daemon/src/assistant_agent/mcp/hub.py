@@ -266,13 +266,6 @@ def default_server_specs(
             cwd=root / "mcp_servers" / "files_rag",
         ),
         MCPServerSpec(
-            name="browser",
-            command=str(root / "mcp_servers" / "browser" / "run_browser_mcp.sh"),
-            args=(),
-            cwd=root / "mcp_servers" / "browser",
-            inherit_env=True,
-        ),
-        MCPServerSpec(
             name="kde_wayland",
             command=str(root / "mcp_servers" / "kde_wayland" / ".venv" / "bin" / "python"),
             args=("-m", "mcp_kde_wayland.server"),

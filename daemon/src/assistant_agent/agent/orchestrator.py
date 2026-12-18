@@ -18,6 +18,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from assistant_agent.browser import (
+    BrowserDomainApprovalRequiredError,
+    BrowserDomainBlockedError,
+    BrowserPolicyStore,
+    BrowserService,
+    BrowserSubagentResult,
+    BrowserSubagentRunState,
+)
 from assistant_agent.cloud import (
     CloudBudgetExceededError,
     CloudProviderRegistry,
@@ -374,6 +382,190 @@ DATA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
+BROWSER_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__run_task",
+            "description": (
+                "Run an autonomous isolated BrowserSubagent mission (navigation, snapshot, "
+                "click, fill, form submit, read, vision-on-demand) with domain allowlist "
+                "and sensitive-action guardrails."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Clear browser goal and expected result.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Optional starting public http(s) URL.",
+                    },
+                    "max_steps": {
+                        "type": "integer",
+                        "description": "Optional step checkpoint override.",
+                    },
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__open",
+            "description": (
+                "Open a public http(s) URL in the isolated browser "
+                "(defaults to wait_until='domcontentloaded')."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public http:// or https:// URL."},
+                    "wait_until": {
+                        "type": "string",
+                        "enum": ["domcontentloaded", "load"],
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__snapshot",
+            "description": "Capture an interactive accessibility snapshot (@eN refs) of the tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "interactive": {"type": "boolean"},
+                    "compact": {"type": "boolean"},
+                    "delta": {"type": "boolean"},
+                    "selector": {"type": "string"},
+                    "depth": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__read",
+            "description": "Extract clean Markdown/text from the active tab or a public URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "filter_text": {"type": "string"},
+                    "outline": {"type": "boolean"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__act",
+            "description": (
+                "Perform a single interactive browser action (click, fill, type, press, select, "
+                "hover, scroll, wait, upload, pdf, tabs). Requires Tier 1 approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "click",
+                            "fill",
+                            "type",
+                            "press",
+                            "select",
+                            "hover",
+                            "scroll",
+                            "wait",
+                            "upload",
+                            "pdf",
+                            "tabs",
+                        ],
+                    },
+                    "ref": {"type": "string"},
+                    "text": {"type": "string"},
+                    "key": {"type": "string"},
+                    "value": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
+                        ]
+                    },
+                    "submit": {"type": "boolean"},
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                    "pixels": {"type": "integer"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "path": {"type": "string"},
+                    "tab_action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
+                    "target": {"type": "string"},
+                    "url": {"type": "string"},
+                    "wait_ms": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__inspect",
+            "description": (
+                "Inspect browser diagnostics (console, errors, network, a11y, vitals, url, title)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["console", "errors", "network", "a11y", "vitals", "url", "title"],
+                    },
+                    "clear": {"type": "boolean"},
+                    "filter_pattern": {"type": "string"},
+                },
+                "required": ["kind"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__screenshot",
+            "description": "Capture a screenshot (annotated with @eN refs by default).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "annotate": {"type": "boolean"},
+                    "full_page": {"type": "boolean"},
+                    "selector": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser__close",
+            "description": "Close the active isolated browser session cleanly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "close_all": {"type": "boolean"},
+                },
+            },
+        },
+    },
+)
+
 CLOUD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
@@ -707,14 +899,17 @@ def _has_other_connector_mentions(
     user_content: str,
     *,
     known_servers: Iterable[str] = (),
+    ignored_tokens: Iterable[str] = ("web_llm",),
 ) -> bool:
-    """Return True if user_content contains non-web_llm @connector mentions."""
-    allowed = _BUILTIN_CONNECTOR_TOKENS | {
-        str(s).strip().lstrip("@").lower() for s in known_servers if str(s).strip()
-    }
+    """Return True if user_content contains @connector mentions outside ignored_tokens."""
+    ignored = {str(t).strip().lstrip("@").lower() for t in ignored_tokens if str(t).strip()}
+    allowed = (
+        _BUILTIN_CONNECTOR_TOKENS
+        | {str(s).strip().lstrip("@").lower() for s in known_servers if str(s).strip()}
+    ) - ignored
     for match in _INLINE_CONNECTOR_MENTION_RE.finditer(user_content or ""):
         token = match.group(1).strip().lower()
-        if token == "web_llm":
+        if token in ignored:
             continue
         if token in allowed:
             return True
@@ -726,6 +921,56 @@ def _clean_web_llm_prompt(user_content: str) -> str:
     stripped_lines: list[str] = []
     for line in (user_content or "").replace("\r\n", "\n").split("\n"):
         cleaned = _WEB_LLM_MENTION_RE.sub("", line)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        if cleaned:
+            stripped_lines.append(cleaned)
+    result = "\n".join(stripped_lines).strip()
+    return result or (user_content or "").strip()
+
+
+class _BrowserPauseRequired(Exception):
+    def __init__(
+        self,
+        *,
+        state: BrowserSubagentRunState,
+        result: BrowserSubagentResult,
+    ) -> None:
+        self.state = state
+        self.result = result
+        super().__init__(result.summary)
+
+
+class _BrowserDirectDomainPauseRequired(Exception):
+    def __init__(
+        self,
+        *,
+        canonical_name: str,
+        arguments: dict[str, Any],
+        exc: BrowserDomainApprovalRequiredError,
+    ) -> None:
+        self.canonical_name = canonical_name
+        self.arguments = dict(arguments)
+        self.exc = exc
+        super().__init__(str(exc))
+
+
+_BROWSER_MENTION_RE = re.compile(
+    r"(?:^|(?<=\s))@browser(?=$|[\s.,;:!?)\]])",
+    re.IGNORECASE,
+)
+
+
+def _has_browser_mention(user_content: str, connectors: Sequence[str] | None) -> bool:
+    for raw in connectors or ():
+        if isinstance(raw, str) and raw.strip().lstrip("@").lower() == "browser":
+            return True
+    return bool(_BROWSER_MENTION_RE.search(user_content or ""))
+
+
+def _clean_browser_prompt(user_content: str) -> str:
+    stripped_lines: list[str] = []
+    for line in (user_content or "").replace("\r\n", "\n").split("\n"):
+        cleaned = _BROWSER_MENTION_RE.sub("", line)
         cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
         if cleaned:
             stripped_lines.append(cleaned)
@@ -1181,6 +1426,7 @@ class AgentOrchestrator:
         connector_registry: ConnectorRegistry | None = None,
         custom_mcp_registry: CustomMcpRegistry | None = None,
         cloud_router: CloudRouter | None = None,
+        browser_service: BrowserService | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -1219,6 +1465,25 @@ class AgentOrchestrator:
                 repo_root=policy._repo_root,
             )
         )
+        if browser_service is not None:
+            self.browser_service = browser_service
+        else:
+            runtime_dir = config.db_path.parent.resolve(strict=False)
+            policy_path = (runtime_dir / "browser_policy.json").resolve(strict=False)
+            default_prof = (
+                config.get_profile(config.default_profile)
+                if config.default_profile in config.model_profiles
+                else None
+            )
+            self.browser_service = BrowserService(
+                policy_store=BrowserPolicyStore(policy_path),
+                db=db,
+                llm_client=llm_client,
+                vision_inspector=self.vision_inspector,
+                repo_root=policy._repo_root,
+                runtime_dir=runtime_dir,
+                default_profile=default_prof,
+            )
         self.connector_registry = (
             connector_registry
             if connector_registry is not None
@@ -1227,6 +1492,7 @@ class AgentOrchestrator:
                 policy=policy,
                 mcp_hub=mcp_hub,
                 vision_inspector=self.vision_inspector,
+                browser_service=self.browser_service,
                 data_dir=config.data_dir,
                 runtime_dir=config.db_path.parent,
                 repo_root=policy._repo_root,
@@ -1861,6 +2127,11 @@ class AgentOrchestrator:
         if allow_subagent_delegate:
             builtin_schemas.append(SUBAGENT_DELEGATE_TOOL_SCHEMA)
         existing_wires = {(item.get("function") or {}).get("name") for item in filtered}
+        has_hub_browser = any(
+            isinstance(w, str) and w.startswith("browser__") for w in existing_wires
+        )
+        if not has_hub_browser:
+            builtin_schemas.extend(BROWSER_TOOL_SCHEMAS)
         for schema in builtin_schemas:
             wire = (schema.get("function") or {}).get("name")
             if not isinstance(wire, str) or wire in existing_wires:
@@ -2107,7 +2378,84 @@ class AgentOrchestrator:
         session_id: str | None = None,
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
+        on_event: EventCallback | None = None,
+        extra_allowed_domains: Sequence[str] | None = None,
     ) -> str:
+        if canonical_name.startswith("browser."):
+            connected = (
+                self.mcp_hub.list_connected_servers()
+                if hasattr(self.mcp_hub, "list_connected_servers")
+                else {}
+            )
+            if isinstance(connected, dict) and "browser" in connected:
+                return await self.mcp_hub.call_tool(canonical_name, arguments)
+
+            if canonical_name == "browser.run_task":
+                task_text = str(arguments.get("task") or "").strip()
+                url_hint = arguments.get("url")
+                if (
+                    isinstance(url_hint, str)
+                    and url_hint.strip()
+                    and url_hint.strip() not in task_text
+                ):
+                    task_text = f"Start at {url_hint.strip()} and complete: {task_text}"
+                raw_max_steps = arguments.get("max_steps")
+                max_steps = (
+                    int(raw_max_steps)
+                    if isinstance(raw_max_steps, int) and not isinstance(raw_max_steps, bool)
+                    else None
+                )
+
+                async def _forward_step(step_payload: dict[str, Any]) -> None:
+                    await _emit(on_event, "browser_subagent_step", step_payload)
+
+                state, res = await self.browser_service.start_subagent_task(
+                    task_text,
+                    session_id=session_id,
+                    max_steps=max_steps,
+                    on_step=_forward_step if on_event is not None else None,
+                    extra_allowed_domains=extra_allowed_domains,
+                )
+                if res.status == "awaiting_approval" and res.pending_approval is not None:
+                    raise _BrowserPauseRequired(state=state, result=res)
+                return json.dumps(
+                    {
+                        "ok": res.status
+                        in {"completed", "checkpoint_reached", "takeover_requested"},
+                        "status": res.status,
+                        "run_id": res.run_id,
+                        "steps_completed": res.steps_completed,
+                        "step_limit": res.step_limit,
+                        "current_url": res.current_url,
+                        "summary": res.summary,
+                        "error": res.error,
+                    }
+                )
+
+            try:
+                return await self.browser_service.execute_direct_tool(
+                    canonical_name,
+                    arguments,
+                    session_id=session_id,
+                    extra_allowed_domains=extra_allowed_domains,
+                )
+            except BrowserDomainApprovalRequiredError as exc:
+                raise _BrowserDirectDomainPauseRequired(
+                    canonical_name=canonical_name,
+                    arguments=arguments,
+                    exc=exc,
+                ) from exc
+            except BrowserDomainBlockedError as exc:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "blocked": True,
+                        "domain": exc.domain,
+                        "url": exc.url,
+                        "error": str(exc),
+                    }
+                )
+
         if canonical_name == "vision.inspect_image":
             raw_prompt = arguments.get("prompt")
             prompt = (
@@ -2547,6 +2895,25 @@ class AgentOrchestrator:
                 compaction=outcome,
             )
 
+        if stripped_input == "/browser" or stripped_input.startswith("/browser "):
+            browser_task = stripped_input[len("/browser") :].strip()
+            if not skip_user_message_append:
+                user_msg = self.db.add_message(session_id, "user", user_content)
+                parent_msg_id = user_msg.id
+            else:
+                parent_msg_id = None
+            return await self._run_solo_browser_turn(
+                session_id=session_id,
+                browser_task=browser_task,
+                parent_turn_user_message_id=parent_msg_id,
+                profile=profile,
+                profile_name=profile_name,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                connector_warnings=[],
+                on_event=on_event,
+            )
+
         # Auto-compact before the user turn if context fill >= threshold (75% thinking / 80% std)
         pre_usage, _ = self.get_session_context(
             session_id,
@@ -2576,6 +2943,11 @@ class AgentOrchestrator:
         prefer_web_llm, preferred_web_llm_site, remaining_connectors, web_llm_items = (
             _parse_web_llm_mentions(user_content, connectors)
         )
+        prefer_browser = _has_browser_mention(user_content, remaining_connectors)
+        non_browser_connectors = [
+            c for c in remaining_connectors if str(c).strip().lstrip("@").lower() != "browser"
+        ]
+        remaining_connectors_for_turn = remaining_connectors
 
         turn_connectors_context = ""
         connector_warnings: list[str] = []
@@ -2583,10 +2955,10 @@ class AgentOrchestrator:
         preloaded_connector_namespaces: list[str] = []
         resolved_items_all: list[dict[str, Any]] = list(web_llm_items)
         ctx_parts: list[str] = []
-        if remaining_connectors:
+        if remaining_connectors_for_turn:
             resolved_connectors = await self.connector_registry.resolve_connectors(
                 session_id,
-                remaining_connectors,
+                remaining_connectors_for_turn,
                 supports_vision=profile.supports_vision,
             )
             connector_warnings = list(resolved_connectors.warnings)
@@ -2726,14 +3098,44 @@ class AgentOrchestrator:
                         tool_trace=(),
                     )
 
-        has_other_connectors = bool(remaining_connectors) or _has_other_connector_mentions(
+        known_tokens = self._known_connector_tokens()
+        has_other_for_browser = bool(non_browser_connectors) or _has_other_connector_mentions(
             user_content,
-            known_servers=self._known_connector_tokens(),
+            known_servers=known_tokens - {"browser"},
+            ignored_tokens=("browser",),
+        )
+        has_other_for_web_llm = bool(remaining_connectors) or _has_other_connector_mentions(
+            user_content,
+            known_servers=known_tokens,
+            ignored_tokens=("web_llm",),
         )
         if (
             effective_mode == "solo"
+            and prefer_browser
+            and not prefer_web_llm
+            and not has_other_for_browser
+            and not clean_attachments
+            and not (
+                isinstance(self.mcp_hub.list_connected_servers(), dict)
+                and "browser" in self.mcp_hub.list_connected_servers()
+            )
+        ):
+            return await self._run_solo_browser_turn(
+                session_id=session_id,
+                browser_task=_clean_browser_prompt(user_content),
+                parent_turn_user_message_id=parent_turn_user_message_id,
+                profile=profile,
+                profile_name=profile_name,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                connector_warnings=connector_warnings,
+                on_event=on_event,
+            )
+        if (
+            effective_mode == "solo"
             and prefer_web_llm
-            and not has_other_connectors
+            and not has_other_for_web_llm
+            and not prefer_browser
             and not clean_attachments
         ):
             return await self._run_solo_web_llm_turn(
@@ -2828,6 +3230,448 @@ class AgentOrchestrator:
                 if isinstance(server_id, str) and server_id.strip():
                     tokens.add(server_id.strip().lower())
         return tokens
+
+    def _build_browser_pause_payload(
+        self,
+        *,
+        canonical_name: str,
+        pause_exc: _BrowserPauseRequired | _BrowserDirectDomainPauseRequired,
+        solo_browser_turn: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        if isinstance(pause_exc, _BrowserPauseRequired):
+            pending = pause_exc.result.pending_approval
+            assert pending is not None
+            payload_preview: dict[str, Any] = {
+                "kind": pending.kind,
+                "domain": pending.domain,
+                "url": pending.url,
+                "allowed_decisions": list(pending.allowed_decisions),
+                "reason": pending.reason,
+                "browser_run_id": pause_exc.state.run_id,
+                "action": pending.tool_name,
+                "arguments": pending.arguments,
+                "solo_browser_turn": solo_browser_turn,
+            }
+            if pending.guardrail_key:
+                payload_preview["guardrail_key"] = pending.guardrail_key
+            exec_args: dict[str, Any] = {
+                "browser_run_id": pause_exc.state.run_id,
+                "kind": pending.kind,
+                "domain": pending.domain,
+                "url": pending.url,
+                "action": pending.tool_name,
+                "arguments": pending.arguments,
+            }
+        else:
+            payload_preview = {
+                "kind": "browser_domain",
+                "domain": pause_exc.exc.domain,
+                "url": pause_exc.exc.url,
+                "allowed_decisions": ["allow_once", "always_allow", "block"],
+                "reason": pause_exc.exc.reason,
+                "browser_run_id": None,
+                "solo_browser_turn": False,
+            }
+            exec_args = dict(pause_exc.arguments)
+
+        preview_doc = {
+            "ok": True,
+            "dry_run": True,
+            "external_preview": True,
+            "tool_name": canonical_name,
+            **payload_preview,
+        }
+        return payload_preview, exec_args, json.dumps(preview_doc, indent=2)
+
+    async def _run_solo_browser_turn(
+        self,
+        *,
+        session_id: str,
+        browser_task: str,
+        parent_turn_user_message_id: str | None,
+        profile: ModelProfile,
+        profile_name: str,
+        resolved_effort: str | None,
+        user_profile: dict[str, Any],
+        connector_warnings: list[str],
+        on_event: EventCallback | None,
+    ) -> TurnResult:
+        """Deterministically execute BrowserSubagent for /browser or solo @browser turns."""
+        del parent_turn_user_message_id, resolved_effort
+        cleaned_task = browser_task.strip()
+        if not cleaned_task:
+            msg_text = (
+                "Provide a browser task, e.g. "
+                "`/browser Open https://docs.python.org and summarize asyncio.TaskGroup`."
+            )
+            assistant_msg = self.db.add_message(session_id, "assistant", msg_text)
+            await _emit(
+                on_event,
+                "assistant_message",
+                {
+                    "session_id": session_id,
+                    "message_id": assistant_msg.id,
+                    "content": assistant_msg.content,
+                    "reasoning_content": None,
+                    "tool_trace": [],
+                },
+            )
+            return TurnResult(
+                session_id=session_id,
+                status="completed",
+                assistant_message=assistant_msg,
+                tool_events=(),
+                pending_approvals=(),
+                tool_trace=(),
+                connector_warnings=tuple(connector_warnings),
+            )
+
+        canonical_name = "browser.run_task"
+        wire_name = canonical_to_wire_name(canonical_name)
+        call_id = f"call_browser_{uuid.uuid4().hex[:12]}"
+        exec_args: dict[str, Any] = {"task": cleaned_task}
+        extra_secrets = self.memory_manager._extra_secrets()
+        safe_args = _redact_audit_value(exec_args, extra_secrets)
+
+        await _emit(
+            on_event,
+            "tool_call_started",
+            {
+                "session_id": session_id,
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+            },
+        )
+
+        evaluation = self._evaluate_policy(canonical_name, exec_args)
+        tier_label = evaluation.tier.value if evaluation.tier is not None else "tier_0_read_only"
+        _, activity_action = classify_activity(
+            "tool_call",
+            canonical_name,
+            tier_label,
+            session_id=session_id,
+        )
+        target_res = extract_target_resource(
+            canonical_name,
+            exec_args,
+            extra_secrets=extra_secrets,
+        )
+        if evaluation.decision is PolicyDecision.DENY:
+            safe_reason = redact_secrets(evaluation.reason, extra_secrets=extra_secrets)
+            audit = self.db.record_audit_event(
+                session_id=session_id,
+                tool_name=canonical_name,
+                arguments=safe_args,
+                policy_tier=tier_label,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text=safe_reason,
+                event_scope="agent_chat",
+                action_type=activity_action,
+                target_resource=target_res,
+                model_profile=profile_name,
+            )
+            assistant_msg = self.db.add_message(
+                session_id,
+                "assistant",
+                f"Browser request blocked by policy: {safe_reason}",
+            )
+            event = ToolEvent(
+                audit_id=audit.id,
+                tool_name=canonical_name,
+                policy_tier=tier_label,
+                decision=PolicyDecision.DENY.value,
+                approval_status="denied",
+                error_text=safe_reason,
+            )
+            await _emit(
+                on_event,
+                "assistant_message",
+                {
+                    "session_id": session_id,
+                    "message_id": assistant_msg.id,
+                    "content": assistant_msg.content,
+                    "reasoning_content": None,
+                    "tool_trace": [],
+                },
+            )
+            return TurnResult(
+                session_id=session_id,
+                status="completed",
+                assistant_message=assistant_msg,
+                tool_events=(event,),
+                pending_approvals=(),
+                tool_trace=(),
+                connector_warnings=tuple(connector_warnings),
+            )
+
+        audit = self.db.record_audit_event(
+            session_id=session_id,
+            tool_name=canonical_name,
+            arguments=safe_args,
+            policy_tier=tier_label,
+            decision=evaluation.decision.value,
+            approval_status="auto_allowed",
+            event_scope="agent_chat",
+            action_type=activity_action,
+            target_resource=target_res,
+            model_profile=profile_name,
+        )
+
+        self.db.add_message(
+            session_id,
+            "assistant",
+            "",
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": wire_name,
+                        "arguments": json.dumps(exec_args),
+                    },
+                }
+            ],
+        )
+
+        async def _forward_step(step_payload: dict[str, Any]) -> None:
+            await _emit(on_event, "browser_subagent_step", step_payload)
+
+        t0 = time.perf_counter()
+        try:
+            state, res = await self.browser_service.start_subagent_task(
+                cleaned_task,
+                session_id=session_id,
+                profile=profile,
+                on_step=_forward_step if on_event is not None else None,
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+            tool_output = json.dumps({"ok": False, "error": err_text})
+            self.db.update_audit_result(audit.id, error_text=err_text, duration_ms=elapsed_ms)
+            self._append_tool_message(
+                session_id, tool_call_id=call_id, wire_name=wire_name, content=tool_output
+            )
+            event = ToolEvent(
+                audit_id=audit.id,
+                tool_name=canonical_name,
+                policy_tier=tier_label,
+                decision=evaluation.decision.value,
+                approval_status="auto_allowed",
+                error_text=err_text,
+                duration_ms=elapsed_ms,
+            )
+            trace_entry = {
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+                "output": _truncate_summary(err_text),
+                "tier": tier_label,
+                "decision": evaluation.decision.value,
+                "duration_ms": elapsed_ms,
+                "status": "error",
+            }
+            await _emit(on_event, "tool_call_finished", {"session_id": session_id, **trace_entry})
+            await _emit(on_event, "tool_event", asdict(event))
+            assistant_msg = self.db.add_message(
+                session_id, "assistant", err_text, tool_trace=[trace_entry]
+            )
+            await _emit(
+                on_event,
+                "assistant_message",
+                {
+                    "session_id": session_id,
+                    "message_id": assistant_msg.id,
+                    "content": assistant_msg.content,
+                    "reasoning_content": None,
+                    "tool_trace": [trace_entry],
+                },
+            )
+            return TurnResult(
+                session_id=session_id,
+                status="completed",
+                assistant_message=assistant_msg,
+                tool_events=(event,),
+                pending_approvals=(),
+                tool_trace=(trace_entry,),
+                connector_warnings=tuple(connector_warnings),
+            )
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if res.status == "awaiting_approval" and res.pending_approval is not None:
+            pause_exc = _BrowserPauseRequired(state=state, result=res)
+            payload_preview, ap_args, dry_run_preview = self._build_browser_pause_payload(
+                canonical_name=canonical_name,
+                pause_exc=pause_exc,
+                solo_browser_turn=True,
+            )
+            ap_audit = self.db.record_audit_event(
+                session_id=session_id,
+                tool_name=canonical_name,
+                arguments=_redact_audit_value(ap_args, extra_secrets),
+                policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                dry_run_preview=dry_run_preview,
+                approval_status=ApprovalStatus.PENDING.value,
+                event_scope="agent_chat",
+                action_type="local_write",
+                target_resource=res.pending_approval.domain
+                or res.pending_approval.url
+                or target_res,
+                model_profile=profile_name,
+            )
+            approval = self.db.create_approval(
+                audit_id=ap_audit.id,
+                session_id=session_id,
+                tool_name=canonical_name,
+                arguments=ap_args,
+                policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                dry_run_preview=dry_run_preview,
+                payload_preview=payload_preview,
+                requires_send_pin=False,
+            )
+            self._append_tool_message(
+                session_id,
+                tool_call_id=call_id,
+                wire_name=wire_name,
+                content=json.dumps(
+                    {
+                        "ok": True,
+                        "status": "awaiting_approval",
+                        "approval_id": approval.id,
+                        **payload_preview,
+                    }
+                ),
+            )
+            event = ToolEvent(
+                audit_id=ap_audit.id,
+                tool_name=canonical_name,
+                policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                approval_status=ApprovalStatus.PENDING.value,
+                result_summary=_truncate_summary(dry_run_preview),
+                duration_ms=elapsed_ms,
+            )
+            trace_entry = {
+                "call_id": call_id,
+                "tool_name": canonical_name,
+                "arguments": safe_args,
+                "output": _truncate_summary(dry_run_preview),
+                "tier": PolicyTier.TIER_1_LOCAL_WRITE.value,
+                "decision": PolicyDecision.REQUIRE_APPROVAL.value,
+                "duration_ms": elapsed_ms,
+                "status": "awaiting_approval",
+            }
+            await _emit(on_event, "tool_call_finished", {"session_id": session_id, **trace_entry})
+            await _emit(on_event, "tool_event", asdict(event))
+            await _emit(
+                on_event,
+                "approval_required",
+                {
+                    "approval_id": approval.id,
+                    "audit_id": approval.audit_id,
+                    "session_id": session_id,
+                    "tool_name": approval.tool_name,
+                    "policy_tier": approval.policy_tier,
+                    "dry_run_preview": approval.dry_run_preview,
+                    "payload_sha256": approval.payload_sha256,
+                    "payload_preview": payload_preview,
+                    "requires_send_pin": False,
+                },
+            )
+            return TurnResult(
+                session_id=session_id,
+                status="awaiting_approval",
+                assistant_message=None,
+                tool_events=(event,),
+                pending_approvals=(approval,),
+                tool_trace=(trace_entry,),
+                connector_warnings=tuple(connector_warnings),
+            )
+
+        tool_output = redact_secrets(
+            json.dumps(
+                {
+                    "ok": res.status in {"completed", "checkpoint_reached", "takeover_requested"},
+                    "status": res.status,
+                    "run_id": res.run_id,
+                    "steps_completed": res.steps_completed,
+                    "step_limit": res.step_limit,
+                    "current_url": res.current_url,
+                    "summary": res.summary,
+                    "error": res.error,
+                }
+            ),
+            extra_secrets=extra_secrets,
+        )
+        summary = _truncate_summary(tool_output)
+        self.db.update_audit_result(
+            audit.id,
+            result_summary=summary,
+            error_text=res.error,
+            duration_ms=elapsed_ms,
+        )
+        self._append_tool_message(
+            session_id, tool_call_id=call_id, wire_name=wire_name, content=tool_output
+        )
+        event = ToolEvent(
+            audit_id=audit.id,
+            tool_name=canonical_name,
+            policy_tier=tier_label,
+            decision=evaluation.decision.value,
+            approval_status="auto_allowed",
+            result_summary=summary,
+            error_text=res.error,
+            duration_ms=elapsed_ms,
+        )
+        trace_entry = {
+            "call_id": call_id,
+            "tool_name": canonical_name,
+            "arguments": safe_args,
+            "output": summary,
+            "tier": tier_label,
+            "decision": evaluation.decision.value,
+            "duration_ms": elapsed_ms,
+            "status": "completed"
+            if res.status in {"completed", "checkpoint_reached", "takeover_requested"}
+            else "error",
+        }
+        await _emit(on_event, "tool_call_finished", {"session_id": session_id, **trace_entry})
+        await _emit(on_event, "tool_event", asdict(event))
+
+        final_text = redact_secrets(res.summary or "", extra_secrets=extra_secrets)
+        await _emit(on_event, "content_chunk", {"session_id": session_id, "text": final_text})
+        assistant_msg = self.db.add_message(
+            session_id,
+            "assistant",
+            final_text,
+            reasoning_content=None,
+            tool_trace=[trace_entry],
+        )
+        await _emit(
+            on_event,
+            "assistant_message",
+            {
+                "session_id": session_id,
+                "message_id": assistant_msg.id,
+                "content": assistant_msg.content,
+                "reasoning_content": None,
+                "tool_trace": [trace_entry],
+                "connector_warnings": connector_warnings,
+            },
+        )
+        self._schedule_episodic_summary(session_id, user_profile)
+        return TurnResult(
+            session_id=session_id,
+            status="completed",
+            assistant_message=assistant_msg,
+            tool_events=(event,),
+            pending_approvals=(),
+            tool_trace=(trace_entry,),
+            connector_warnings=tuple(connector_warnings),
+        )
 
     async def _run_solo_web_llm_turn(
         self,
@@ -3709,6 +4553,7 @@ class AgentOrchestrator:
                                 session_id=session_id,
                                 prefer_web_llm=prefer_web_llm,
                                 preferred_web_llm_site=preferred_web_llm_site,
+                                on_event=on_event,
                             )
                             tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                             elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -3744,6 +4589,101 @@ class AgentOrchestrator:
                             "duration_ms": elapsed_ms,
                             "status": "completed",
                         }
+                    except (_BrowserPauseRequired, _BrowserDirectDomainPauseRequired) as pause_exc:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        payload_preview, ap_args, dry_run_preview = (
+                            self._build_browser_pause_payload(
+                                canonical_name=canonical_name,
+                                pause_exc=pause_exc,
+                                solo_browser_turn=False,
+                            )
+                        )
+                        ap_audit = self.db.record_audit_event(
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=_redact_audit_value(ap_args, extra_secrets),
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                            dry_run_preview=dry_run_preview,
+                            approval_status=ApprovalStatus.PENDING.value,
+                            event_scope="agent_chat",
+                            action_type="local_write",
+                            target_resource=str(
+                                payload_preview.get("domain")
+                                or payload_preview.get("url")
+                                or target_res
+                            ),
+                            model_profile=profile_name,
+                        )
+                        approval = self.db.create_approval(
+                            audit_id=ap_audit.id,
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=ap_args,
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            dry_run_preview=dry_run_preview,
+                            payload_preview=payload_preview,
+                            requires_send_pin=False,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=json.dumps(
+                                {
+                                    "ok": True,
+                                    "status": "awaiting_approval",
+                                    "approval_id": approval.id,
+                                    **payload_preview,
+                                }
+                            ),
+                        )
+                        responded_call_ids.add(tc.id)
+                        pending_approvals.append(approval)
+                        preview_summary = _truncate_summary(dry_run_preview)
+                        event = ToolEvent(
+                            audit_id=ap_audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                            approval_status=ApprovalStatus.PENDING.value,
+                            result_summary=preview_summary,
+                            duration_ms=elapsed_ms,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": preview_summary,
+                            "tier": PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            "decision": PolicyDecision.REQUIRE_APPROVAL.value,
+                            "duration_ms": elapsed_ms,
+                            "status": "awaiting_approval",
+                        }
+                        tool_events.append(event)
+                        tool_trace.append(trace_entry)
+                        await _emit(
+                            on_event,
+                            "tool_call_finished",
+                            {"session_id": session_id, **trace_entry},
+                        )
+                        await _emit(on_event, "tool_event", asdict(event))
+                        await _emit(
+                            on_event,
+                            "approval_required",
+                            {
+                                "approval_id": approval.id,
+                                "audit_id": approval.audit_id,
+                                "session_id": session_id,
+                                "tool_name": approval.tool_name,
+                                "policy_tier": approval.policy_tier,
+                                "dry_run_preview": approval.dry_run_preview,
+                                "payload_sha256": approval.payload_sha256,
+                                "payload_preview": payload_preview,
+                                "requires_send_pin": False,
+                            },
+                        )
+                        continue
                     except Exception as exc:
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
@@ -4267,10 +5207,412 @@ class AgentOrchestrator:
 
         self.db.reset_failed_pin_attempts()
 
+    async def _resolve_browser_approval(
+        self,
+        *,
+        existing: ApprovalRecord,
+        payload_preview: dict[str, Any],
+        decision: str,
+        approved_by: str,
+        on_event: EventCallback | None,
+    ) -> ApprovalResolutionResult:
+        """Resolve a browser_domain (allow_once/always_allow/block) or browser_action approval."""
+        if not self.db.mark_approval_consumed(existing.id):
+            raise ApprovalAlreadyConsumedError(
+                f"Approval {existing.id!r} has already been consumed; replay rejected."
+            )
+
+        preview_kind = str(payload_preview.get("kind") or "browser_domain")
+        browser_run_id = payload_preview.get("browser_run_id")
+        domain = str(payload_preview.get("domain") or "")
+        extra_secrets = self.memory_manager._extra_secrets()
+        is_deny = decision in {"block", "denied", "deny", "request_changes"}
+
+        if isinstance(browser_run_id, str) and browser_run_id.strip():
+            run_id = browser_run_id.strip()
+            target_status = ApprovalStatus.DENIED if is_deny else ApprovalStatus.APPROVED
+            resolved = self.db.resolve_approval(
+                existing.id,
+                target_status,
+                resolved_by=f"{approved_by}:{decision}",
+            )
+
+            sub_decision: Literal[
+                "allow_once",
+                "always_allow",
+                "block",
+                "approved",
+                "denied",
+            ]
+            if decision == "always_allow":
+                sub_decision = "always_allow"
+            elif decision == "allow_once":
+                sub_decision = "allow_once"
+            elif decision == "block":
+                sub_decision = "block"
+            elif is_deny:
+                sub_decision = "denied"
+            else:
+                sub_decision = "allow_once" if preview_kind == "browser_domain" else "approved"
+
+            async def _forward_step(step_payload: dict[str, Any]) -> None:
+                await _emit(on_event, "browser_subagent_step", step_payload)
+
+            t0 = time.perf_counter()
+            res = await self.browser_service.resume_subagent_after_approval(
+                run_id,
+                decision=sub_decision,
+                on_step=_forward_step if on_event is not None else None,
+            )
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+            await _emit(
+                on_event,
+                "approval_resolved",
+                {
+                    "approval_id": resolved.id,
+                    "status": resolved.status.value,
+                    "decision": decision,
+                    "tool_name": resolved.tool_name,
+                    "browser_run_id": run_id,
+                },
+            )
+
+            if res.status == "awaiting_approval" and res.pending_approval is not None:
+                run_state = self.browser_service.get_run(run_id)
+                assert run_state is not None
+                pause_exc = _BrowserPauseRequired(state=run_state, result=res)
+                next_preview, next_args, next_dry = self._build_browser_pause_payload(
+                    canonical_name=resolved.tool_name,
+                    pause_exc=pause_exc,
+                    solo_browser_turn=bool(payload_preview.get("solo_browser_turn")),
+                )
+                next_audit = self.db.record_audit_event(
+                    session_id=resolved.session_id,
+                    tool_name=resolved.tool_name,
+                    arguments=_redact_audit_value(next_args, extra_secrets),
+                    policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                    decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                    dry_run_preview=next_dry,
+                    approval_status=ApprovalStatus.PENDING.value,
+                    event_scope="agent_chat",
+                    action_type="local_write",
+                    target_resource=res.pending_approval.domain or res.pending_approval.url or "",
+                )
+                next_ap = self.db.create_approval(
+                    audit_id=next_audit.id,
+                    session_id=resolved.session_id,
+                    tool_name=resolved.tool_name,
+                    arguments=next_args,
+                    policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                    dry_run_preview=next_dry,
+                    payload_preview=next_preview,
+                    requires_send_pin=False,
+                )
+                await _emit(
+                    on_event,
+                    "approval_required",
+                    {
+                        "approval_id": next_ap.id,
+                        "audit_id": next_ap.audit_id,
+                        "session_id": resolved.session_id,
+                        "tool_name": next_ap.tool_name,
+                        "policy_tier": next_ap.policy_tier,
+                        "dry_run_preview": next_ap.dry_run_preview,
+                        "payload_sha256": next_ap.payload_sha256,
+                        "payload_preview": next_preview,
+                        "requires_send_pin": False,
+                    },
+                )
+                return ApprovalResolutionResult(
+                    approval=resolved,
+                    assistant_message=None,
+                    result_summary=_truncate_summary(next_dry),
+                    duration_ms=elapsed_ms,
+                    status="awaiting_approval",
+                    pending_approvals=(next_ap,),
+                )
+
+            tool_output = redact_secrets(
+                json.dumps(
+                    {
+                        "ok": res.status
+                        in {"completed", "checkpoint_reached", "takeover_requested"},
+                        "status": res.status,
+                        "run_id": res.run_id,
+                        "steps_completed": res.steps_completed,
+                        "step_limit": res.step_limit,
+                        "current_url": res.current_url,
+                        "summary": res.summary,
+                        "error": res.error,
+                    }
+                ),
+                extra_secrets=extra_secrets,
+            )
+            summary = _truncate_summary(tool_output)
+            self.db.update_audit_result(
+                existing.audit_id,
+                result_summary=summary,
+                error_text=res.error,
+                duration_ms=elapsed_ms,
+            )
+
+            assistant_msg: MessageRecord | None = None
+            resume_status: Literal["completed", "awaiting_approval"] = "completed"
+            resume_pending: tuple[ApprovalRecord, ...] = ()
+            resume_trace: tuple[dict[str, Any], ...] = ()
+            if resolved.session_id is not None:
+                try:
+                    wire_name = canonical_to_wire_name(resolved.tool_name)
+                except ValueError:
+                    wire_name = resolved.tool_name
+                self._append_tool_message(
+                    resolved.session_id,
+                    tool_call_id=f"approval_{resolved.id}",
+                    wire_name=wire_name,
+                    content=tool_output,
+                )
+                if payload_preview.get("solo_browser_turn"):
+                    final_text = redact_secrets(res.summary or "", extra_secrets=extra_secrets)
+                    await _emit(
+                        on_event,
+                        "content_chunk",
+                        {"session_id": resolved.session_id, "text": final_text},
+                    )
+                    assistant_msg = self.db.add_message(
+                        resolved.session_id, "assistant", final_text
+                    )
+                    await _emit(
+                        on_event,
+                        "assistant_message",
+                        {
+                            "session_id": resolved.session_id,
+                            "message_id": assistant_msg.id,
+                            "content": assistant_msg.content,
+                            "reasoning_content": None,
+                            "tool_trace": [],
+                        },
+                    )
+                else:
+                    session = self._get_session(resolved.session_id)
+                    user_profile = self.db.get_user_profile()
+                    profile, resolved_effort = self.resolve_model_profile(
+                        session.model_profile,
+                        user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+                    )
+                    active_namespaces = self._reconstruct_turn_active_namespaces(
+                        resolved.session_id,
+                        extra_tool_name=resolved.tool_name,
+                    )
+                    turn_res = await self._run_turn_loop(
+                        session_id=resolved.session_id,
+                        profile=profile,
+                        profile_name=session.model_profile,
+                        resolved_effort=resolved_effort,
+                        user_profile=user_profile,
+                        clean_attachments=[],
+                        multimodal_uris=[],
+                        active_namespaces=active_namespaces,
+                        turn_memory_context="",
+                        turn_skills_context="",
+                        turn_workspace_context="",
+                        turn_connectors_context="",
+                        priority_connectors_block="",
+                        connector_warnings=[],
+                        tool_events=[],
+                        tool_trace=[],
+                        pending_approvals=[],
+                        accumulated_reasoning=[],
+                        sanity_retries_by_tool={},
+                        active_batch_calls=[],
+                        responded_call_ids=set(),
+                        on_event=on_event,
+                        ephemeral_step0_user_message=(
+                            f"The user resolved browser approval ({decision}) and the browser "
+                            "subagent finished. Summarize the outcome concisely."
+                        ),
+                    )
+                    assistant_msg = turn_res.assistant_message
+                    resume_status = turn_res.status
+                    resume_pending = turn_res.pending_approvals
+                    resume_trace = turn_res.tool_trace
+
+            return ApprovalResolutionResult(
+                approval=resolved,
+                assistant_message=assistant_msg,
+                result_summary=summary,
+                error_text=res.error,
+                duration_ms=elapsed_ms,
+                status=resume_status,
+                pending_approvals=resume_pending,
+                tool_trace=resume_trace,
+            )
+
+        # Direct browser tool domain approval (browser.open / browser.read)
+        if is_deny:
+            if decision == "block" and domain:
+                self.browser_service.policy_store.add_blocklist(domain)
+            resolved = self.db.resolve_approval(
+                existing.id,
+                ApprovalStatus.DENIED,
+                resolved_by=f"{approved_by}:{decision}",
+            )
+            deny_msg = (
+                f"Blocked domain `{domain}` and cancelled `{resolved.tool_name}`."
+                if decision == "block" and domain
+                else (
+                    f"Browser navigation to `{domain or resolved.tool_name}` "
+                    f"was denied by {approved_by}."
+                )
+            )
+            self.db.update_audit_result(existing.audit_id, error_text=deny_msg)
+            if resolved.session_id is not None:
+                self.db.add_message(resolved.session_id, "assistant", deny_msg)
+            await _emit(
+                on_event,
+                "approval_resolved",
+                {
+                    "approval_id": resolved.id,
+                    "status": resolved.status.value,
+                    "decision": decision,
+                    "tool_name": resolved.tool_name,
+                },
+            )
+            return ApprovalResolutionResult(
+                approval=resolved, assistant_message=None, error_text=deny_msg
+            )
+
+        if decision == "always_allow" and domain:
+            self.browser_service.policy_store.add_allowlist(domain)
+        elif domain:
+            self.browser_service.allow_domain_for_session(existing.session_id, domain)
+
+        args = json.loads(existing.arguments_json)
+        t0 = time.perf_counter()
+        result_summary: str | None = None
+        error_text: str | None = None
+        try:
+            raw_output = await self._execute_tool(
+                existing.tool_name,
+                args,
+                session_id=existing.session_id,
+                extra_allowed_domains=[domain] if domain else None,
+            )
+            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            result_summary = _truncate_summary(tool_output)
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            error_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+            tool_output = json.dumps({"ok": False, "error": error_text})
+
+        resolved = self.db.resolve_approval(
+            existing.id,
+            ApprovalStatus.APPROVED,
+            resolved_by=f"{approved_by}:{decision}",
+        )
+        self.db.update_audit_result(
+            existing.audit_id,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=elapsed_ms,
+        )
+        await _emit(
+            on_event,
+            "approval_resolved",
+            {
+                "approval_id": resolved.id,
+                "status": resolved.status.value,
+                "decision": decision,
+                "tool_name": resolved.tool_name,
+                "result_summary": result_summary,
+                "error_text": error_text,
+                "duration_ms": elapsed_ms,
+            },
+        )
+
+        assistant_msg = None
+        resume_status = "completed"
+        resume_pending = ()
+        resume_trace = ()
+        if resolved.session_id is not None:
+            try:
+                wire_name = canonical_to_wire_name(resolved.tool_name)
+            except ValueError:
+                wire_name = resolved.tool_name
+            self._append_tool_message(
+                resolved.session_id,
+                tool_call_id=f"approval_{resolved.id}",
+                wire_name=wire_name,
+                content=tool_output,
+            )
+            session = self._get_session(resolved.session_id)
+            user_profile = self.db.get_user_profile()
+            profile, resolved_effort = self.resolve_model_profile(
+                session.model_profile,
+                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+            )
+            active_namespaces = self._reconstruct_turn_active_namespaces(
+                resolved.session_id,
+                extra_tool_name=resolved.tool_name,
+            )
+            turn_res = await self._run_turn_loop(
+                session_id=resolved.session_id,
+                profile=profile,
+                profile_name=session.model_profile,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                clean_attachments=[],
+                multimodal_uris=[],
+                active_namespaces=active_namespaces,
+                turn_memory_context="",
+                turn_skills_context="",
+                turn_workspace_context="",
+                turn_connectors_context="",
+                priority_connectors_block="",
+                connector_warnings=[],
+                tool_events=[],
+                tool_trace=[],
+                pending_approvals=[],
+                accumulated_reasoning=[],
+                sanity_retries_by_tool={},
+                active_batch_calls=[],
+                responded_call_ids=set(),
+                on_event=on_event,
+                ephemeral_step0_user_message=(
+                    f"The user resolved `{resolved.tool_name}` ({decision}) and it finished. "
+                    "Continue or summarize based on the tool result."
+                ),
+            )
+            assistant_msg = turn_res.assistant_message
+            resume_status = turn_res.status
+            resume_pending = turn_res.pending_approvals
+            resume_trace = turn_res.tool_trace
+
+        return ApprovalResolutionResult(
+            approval=resolved,
+            assistant_message=assistant_msg,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=elapsed_ms,
+            status=resume_status,
+            pending_approvals=resume_pending,
+            tool_trace=resume_trace,
+        )
+
     async def resolve_approval(
         self,
         approval_id: str,
-        decision: Literal["approved", "denied", "approve", "deny", "request_changes"],
+        decision: Literal[
+            "approved",
+            "denied",
+            "approve",
+            "deny",
+            "request_changes",
+            "allow_once",
+            "always_allow",
+            "block",
+        ],
         *,
         approved_by: str = "user",
         send_pin: str | None = None,
@@ -4279,14 +5621,16 @@ class AgentOrchestrator:
         on_event: EventCallback | None = None,
     ) -> ApprovalResolutionResult:
         """Resolve a pending approval and execute with dry_run=False if approved."""
-        norm_decision: Literal["approved", "denied", "request_changes"]
-        if decision in {"approved", "approve"}:
-            norm_decision = "approved"
-        elif decision in {"denied", "deny"}:
-            norm_decision = "denied"
-        elif decision == "request_changes":
-            norm_decision = "request_changes"
-        else:
+        if decision not in {
+            "approved",
+            "denied",
+            "approve",
+            "deny",
+            "request_changes",
+            "allow_once",
+            "always_allow",
+            "block",
+        }:
             raise ValueError(f"Unsupported approval decision: {decision!r}")
 
         existing = self._get_approval_record(approval_id)
@@ -4299,6 +5643,30 @@ class AgentOrchestrator:
             raise ValueError(
                 f"Approval {approval_id!r} is already {existing.status.value!r}; cannot be resolved"
             )
+
+        try:
+            payload_preview = json.loads(existing.payload_preview_json or "{}")
+        except ValueError:
+            payload_preview = {}
+        preview_kind = payload_preview.get("kind") if isinstance(payload_preview, dict) else None
+        if decision in {"allow_once", "always_allow", "block"} and preview_kind != "browser_domain":
+            raise ValueError(f"Decision {decision!r} is only valid for browser_domain approvals")
+        if preview_kind in {"browser_domain", "browser_action"}:
+            return await self._resolve_browser_approval(
+                existing=existing,
+                payload_preview=payload_preview,
+                decision=decision,
+                approved_by=approved_by,
+                on_event=on_event,
+            )
+
+        norm_decision: Literal["approved", "denied", "request_changes"]
+        if decision in {"approved", "approve"}:
+            norm_decision = "approved"
+        elif decision in {"denied", "deny"}:
+            norm_decision = "denied"
+        else:
+            norm_decision = "request_changes"
 
         if existing.subagent_id is not None and existing.batch_id is not None:
             return await self._resolve_subagent_approval(

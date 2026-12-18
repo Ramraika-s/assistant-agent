@@ -159,7 +159,7 @@ class _StubHub:
                 {"type": "object", "properties": {"query": {"type": "string"}}},
             ),
             (
-                "browser.browser_close",
+                "browser.close",
                 "Close browser.",
                 {"type": "object", "properties": {}},
             ),
@@ -695,13 +695,13 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
         assert (driver.profile_dir / "Default" / "Local Storage" / "ls.ldb").is_file()
         assert not (driver.profile_dir / "Default" / "Cache").exists()
 
-        # Clear cache on browser_mcp -> calls browser_close, deletes caches, preserves Cookies
+        # Clear cache on browser_mcp -> calls browser.close, deletes caches, preserves Cookies
         r_cc_mcp = client.post(
             "/profile/browser-profiles/browser_mcp/clear-cache", headers=AUTH_HEADERS
         )
         assert r_cc_mcp.status_code == 200
         assert r_cc_mcp.json()["cleared_bytes"] == 350
-        assert any(call[0] == "browser.browser_close" for call in hub.calls)
+        assert any(call[0] == "browser.close" for call in hub.calls)
         assert (mcp_profile_dir / "Default" / "Cookies").read_bytes() == b"COOKIE_DATA_12345"
         assert not (mcp_profile_dir / "Default" / "Cache").exists()
 

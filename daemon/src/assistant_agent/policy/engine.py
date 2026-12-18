@@ -253,151 +253,62 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
         description="Discard an unapplied staged workspace job or restore original backup.",
         requires_dry_run=True,
     ),
-    # Phase 3: browser (Playwright MCP — Tier 0 Read/Observe, Tier 1 Interactive)
+    # Phase 13B: Unified daemon-integrated agent-browser toolset
     ToolPolicyRule(
-        tool_name="browser.browser_navigate",
+        tool_name="browser.run_task",
+        tier=PolicyTier.TIER_0_READ_ONLY,
+        description=(
+            "Run an isolated BrowserSubagent mission with domain allowlist and action guardrails."
+        ),
+        requires_dry_run=False,
+        tool_supports_dry_run=False,
+    ),
+    ToolPolicyRule(
+        tool_name="browser.open",
         tier=PolicyTier.TIER_0_READ_ONLY,
         description="Navigate the isolated browser to a public http(s) URL.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_navigate_back",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Navigate back to the previous page in browser history.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_snapshot",
+        tool_name="browser.snapshot",
         tier=PolicyTier.TIER_0_READ_ONLY,
         description="Capture accessibility snapshot of the active browser page.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_find",
+        tool_name="browser.read",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Find elements in the active page accessibility snapshot.",
+        description="Extract clean Markdown/text from the active tab or a public URL.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_tabs",
+        tool_name="browser.inspect",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="List browser tabs (mutating tab actions escalate to Tier 1).",
+        description="Inspect browser console, errors, network requests, a11y, or vitals.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_wait_for",
+        tool_name="browser.screenshot",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Wait for text or time in the active browser page.",
+        description="Capture a screenshot of the active browser page.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_console_messages",
+        tool_name="browser.close",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Read browser console messages.",
+        description="Close the active isolated browser session.",
         requires_dry_run=False,
         tool_supports_dry_run=False,
     ),
     ToolPolicyRule(
-        tool_name="browser.browser_network_requests",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Inspect browser network requests.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_take_screenshot",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Take a screenshot of the active browser page.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_close",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Close the active browser page.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_resize",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Resize the browser viewport.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_emulate_media",
-        tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Emulate media features in the browser.",
-        requires_dry_run=False,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_click",
+        tool_name="browser.act",
         tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Click an element in the browser (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_type",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Type text into a browser element (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_fill_form",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Fill multiple browser form fields (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_press_key",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Press a keyboard key in the browser (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_select_option",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Select a dropdown option in the browser (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_hover",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Hover over a browser element (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_drag",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Drag and drop between browser elements (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_drop",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Drop onto a browser element (requires explicit user approval).",
-        requires_dry_run=True,
-        tool_supports_dry_run=False,
-    ),
-    ToolPolicyRule(
-        tool_name="browser.browser_handle_dialog",
-        tier=PolicyTier.TIER_1_LOCAL_WRITE,
-        description="Accept or dismiss a browser dialog (requires explicit user approval).",
+        description="Perform an interactive browser action (requires explicit user approval).",
         requires_dry_run=True,
         tool_supports_dry_run=False,
     ),
@@ -1710,14 +1621,14 @@ class PolicyEngine:
                     tool_supports_dry_run=rule.tool_supports_dry_run,
                 )
 
-        if tool_name == "browser.browser_navigate":
+        if tool_name == "browser.open":
             url_val = args.get("url")
             if not isinstance(url_val, str) or not url_val.strip():
                 return PolicyEvaluation(
                     tool_name=tool_name,
                     tier=rule.tier,
                     decision=PolicyDecision.DENY,
-                    reason="browser.browser_navigate requires a non-empty 'url' argument.",
+                    reason="browser.open requires a non-empty 'url' argument.",
                     requires_dry_run=False,
                     requires_pkexec=False,
                     tool_supports_dry_run=rule.tool_supports_dry_run,
@@ -1733,7 +1644,7 @@ class PolicyEngine:
                     requires_pkexec=False,
                     tool_supports_dry_run=rule.tool_supports_dry_run,
                 )
-        elif "url" in args and isinstance(args["url"], str):
+        elif "url" in args and isinstance(args["url"], str) and args["url"].strip():
             ssrf_reason = _check_browser_url_ssrf(args["url"])
             if ssrf_reason is not None:
                 return PolicyEvaluation(
@@ -1746,21 +1657,20 @@ class PolicyEngine:
                     tool_supports_dry_run=rule.tool_supports_dry_run,
                 )
 
-        if tool_name == "browser.browser_tabs":
-            action = args.get("action")
-            if action != "list":
-                return PolicyEvaluation(
-                    tool_name=tool_name,
-                    tier=PolicyTier.TIER_1_LOCAL_WRITE,
-                    decision=PolicyDecision.REQUIRE_APPROVAL,
-                    reason=(
-                        "Mutating browser tab action requires explicit user approval "
-                        f"(action={action!r})."
-                    ),
-                    requires_dry_run=True,
-                    requires_pkexec=False,
-                    tool_supports_dry_run=rule.tool_supports_dry_run,
-                )
+        if (
+            tool_name == "browser.act"
+            and args.get("action") == "tabs"
+            and args.get("tab_action") == "list"
+        ):
+            return PolicyEvaluation(
+                tool_name=tool_name,
+                tier=PolicyTier.TIER_0_READ_ONLY,
+                decision=PolicyDecision.AUTO_ALLOW,
+                reason="Listing browser tabs is read-only.",
+                requires_dry_run=False,
+                requires_pkexec=False,
+                tool_supports_dry_run=False,
+            )
 
         return None
 

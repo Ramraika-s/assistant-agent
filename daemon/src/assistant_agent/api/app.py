@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
+    BROWSER_TOOL_SCHEMAS,
     CLOUD_TOOL_SCHEMAS,
     DATA_TOOL_SCHEMAS,
     MEMORY_TOOL_SCHEMAS,
@@ -53,6 +54,11 @@ from assistant_agent.agent.orchestrator import (
 )
 from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.agent.runs import ManagedRun, ResourcePoolBusyError, RunManager
+from assistant_agent.browser import (
+    BrowserPolicyStore,
+    BrowserService,
+    BrowserServiceUnavailableError,
+)
 from assistant_agent.cloud import (
     CloudModelNotFoundError,
     CloudModelRecord,
@@ -192,8 +198,17 @@ from .schemas import (
     AuditEventResponse,
     AuditJobResponse,
     BackupListResponse,
+    BrowserCloseResponse,
+    BrowserContinueRunRequest,
+    BrowserDoctorRequest,
+    BrowserDoctorResponse,
+    BrowserDomainRequest,
+    BrowserHistoryDeleteResponse,
+    BrowserPolicyResponse,
     BrowserProfileItemResponse,
     BrowserProfilesListResponse,
+    BrowserRunActionResponse,
+    BrowserStatusResponse,
     BuiltinExternalMcpStatusResponse,
     ChatRequest,
     ChatResponse,
@@ -316,6 +331,7 @@ from .schemas import (
     ToggleSkillRequest,
     ToolEventResponse,
     ToolTraceItem,
+    UpdateBrowserSettingsRequest,
     UpdateCloudApiKeyRequest,
     UpdateCloudBudgetRequest,
     UpdateCloudModelRequest,
@@ -410,6 +426,7 @@ class AppState:
     web_llm_chrome_manager: ChromeManager
     web_llm_driver: WebLlmDriver
     browser_profile_manager: BrowserProfileManager
+    browser_service: BrowserService
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     ops_service: OpsService
@@ -1262,6 +1279,7 @@ def create_app(
     web_llm_chrome_manager: ChromeManager | None = None,
     web_llm_driver: WebLlmDriver | None = None,
     browser_profile_manager: BrowserProfileManager | None = None,
+    browser_service: BrowserService | None = None,
     enable_cloud_auto_sync: bool = True,
     api_token: str | None = None,
 ) -> FastAPI:
@@ -1378,6 +1396,28 @@ def create_app(
                 repo_root=resolved_root,
             )
         )
+        resolved_browser_service = (
+            browser_service
+            if browser_service is not None
+            else BrowserService(
+                policy_store=BrowserPolicyStore(
+                    (resolved_db_path.parent / "browser_policy.json").resolve(strict=False)
+                ),
+                db=db,
+                llm_client=resolved_llm,
+                vision_inspector=resolved_vision,
+                repo_root=resolved_root,
+                runtime_dir=resolved_db_path.parent,
+                default_profile=cfg.get_profile(cfg.default_profile),
+            )
+        )
+        if resolved_browser_service.db is None:
+            resolved_browser_service.db = db
+        if (
+            resolved_browser_service._client is not None
+            and resolved_browser_service._client.db is None
+        ):
+            resolved_browser_service._client.db = db
         resolved_connectors = (
             connector_registry
             if connector_registry is not None
@@ -1386,6 +1426,7 @@ def create_app(
                 policy=resolved_policy,
                 mcp_hub=resolved_hub,
                 vision_inspector=resolved_vision,
+                browser_service=resolved_browser_service,
                 data_dir=cfg.data_dir,
                 runtime_dir=resolved_db_path.parent,
                 repo_root=resolved_root,
@@ -1443,6 +1484,7 @@ def create_app(
                 registry=resolved_web_llm_registry,
                 driver=resolved_web_llm_driver,
                 mcp_hub=resolved_hub,
+                browser_service=resolved_browser_service,
             )
         )
         resolved_cloud_router = CloudRouter(
@@ -1546,6 +1588,7 @@ def create_app(
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
             cloud_router=resolved_cloud_router,
+            browser_service=resolved_browser_service,
         )
         run_manager = RunManager(db)
         app.state.sync_google_mcp = sync_google_mcp
@@ -1572,6 +1615,7 @@ def create_app(
             web_llm_chrome_manager=resolved_web_llm_chrome,
             web_llm_driver=resolved_web_llm_driver,
             browser_profile_manager=resolved_browser_profiles,
+            browser_service=resolved_browser_service,
             orchestrator=orchestrator,
             run_manager=run_manager,
             ops_service=resolved_ops,
@@ -1587,6 +1631,7 @@ def create_app(
             await resolved_cloud_discovery.stop_auto_sync_loop()
             await resolved_cloud_router.aclose()
             await resolved_web_llm_driver.aclose()
+            await resolved_browser_service.aclose()
             await run_manager.shutdown()
             await resolved_google_oauth.aclose()
             await resolved_ops.aclose()
@@ -1648,6 +1693,13 @@ def create_app(
     async def get_health() -> HealthResponse:
         st = _state()
         llm_ok = await st.llm_client.health_check()
+        servers = dict(st.mcp_hub.list_connected_servers())
+        if (
+            "browser" not in servers
+            and (owns_hub or browser_service is not None)
+            and st.browser_service.is_ready
+        ):
+            servers["browser"] = len(BROWSER_TOOL_SCHEMAS)
         return HealthResponse(
             status="ok",
             daemon_host=st.config.daemon_host,
@@ -1655,7 +1707,7 @@ def create_app(
             db_path=str(st.config.db_path),
             llm_base_url=st.config.llm_base_url,
             llm_reachable=llm_ok,
-            mcp_servers=st.mcp_hub.list_connected_servers(),
+            mcp_servers=servers,
         )
 
     @app.get("/models", response_model=list[ModelProfileSummary])
@@ -3036,6 +3088,9 @@ def create_app(
         }
 
         raw_tools = list(st.mcp_hub.list_openai_tools())
+        if "browser" not in grouped:
+            raw_tools.extend(BROWSER_TOOL_SCHEMAS)
+            grouped["browser"] = []
         raw_tools.append(VISION_INSPECT_TOOL_SCHEMA)
         raw_tools.extend(MEMORY_TOOL_SCHEMAS)
         raw_tools.extend(SKILL_TOOL_SCHEMAS)
@@ -4578,6 +4633,206 @@ def create_app(
         )
 
     @app.get(
+        "/browser/status",
+        response_model=BrowserStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_browser_status() -> BrowserStatusResponse:
+        return BrowserStatusResponse(**_state().browser_service.get_status())
+
+    @app.patch(
+        "/browser/settings",
+        response_model=BrowserStatusResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def update_browser_settings(
+        req: UpdateBrowserSettingsRequest,
+    ) -> BrowserStatusResponse:
+        st = _state()
+        guardrails_patch = (
+            req.action_guardrails.model_dump(exclude_none=True)
+            if req.action_guardrails is not None
+            else None
+        )
+        try:
+            updated = st.browser_service.update_settings(
+                headless=req.headless,
+                profile_mode=req.profile_mode,
+                idle_close_seconds=req.idle_close_seconds,
+                step_checkpoint=req.step_checkpoint,
+                max_identical_failures=req.max_identical_failures,
+                action_guardrails=guardrails_patch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return BrowserStatusResponse(**updated)
+
+    @app.get(
+        "/browser/policy",
+        response_model=BrowserPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_browser_policy() -> BrowserPolicyResponse:
+        return BrowserPolicyResponse(**_state().browser_service.get_policy())
+
+    @app.post(
+        "/browser/policy/allowlist",
+        response_model=BrowserPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def add_browser_allowlist(req: BrowserDomainRequest) -> BrowserPolicyResponse:
+        try:
+            return BrowserPolicyResponse(**_state().browser_service.add_allowlist(req.domain))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete(
+        "/browser/policy/allowlist/{domain}",
+        response_model=BrowserPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_browser_allowlist(domain: str) -> BrowserPolicyResponse:
+        try:
+            return BrowserPolicyResponse(**_state().browser_service.remove_allowlist(domain))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post(
+        "/browser/policy/blocklist",
+        response_model=BrowserPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def add_browser_blocklist(req: BrowserDomainRequest) -> BrowserPolicyResponse:
+        try:
+            return BrowserPolicyResponse(**_state().browser_service.add_blocklist(req.domain))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete(
+        "/browser/policy/blocklist/{domain}",
+        response_model=BrowserPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_browser_blocklist(domain: str) -> BrowserPolicyResponse:
+        try:
+            return BrowserPolicyResponse(**_state().browser_service.remove_blocklist(domain))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete(
+        "/browser/history",
+        response_model=BrowserHistoryDeleteResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def clear_browser_history() -> BrowserHistoryDeleteResponse:
+        count = _state().browser_service.clear_history()
+        return BrowserHistoryDeleteResponse(ok=True, deleted_count=count)
+
+    @app.delete(
+        "/browser/history/{domain}",
+        response_model=BrowserHistoryDeleteResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def delete_browser_history_entry(domain: str) -> BrowserHistoryDeleteResponse:
+        try:
+            norm, deleted = _state().browser_service.delete_history_entry(domain)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return BrowserHistoryDeleteResponse(ok=True, deleted=deleted, domain=norm)
+
+    @app.post(
+        "/browser/close",
+        response_model=BrowserCloseResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def close_browser_session() -> BrowserCloseResponse:
+        st = _state()
+        try:
+            closed = await st.browser_service.close_browser()
+        except BrowserServiceUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return BrowserCloseResponse(
+            ok=True,
+            closed=bool(closed),
+            status=BrowserStatusResponse(**st.browser_service.get_status()),
+        )
+
+    @app.post(
+        "/browser/doctor",
+        response_model=BrowserDoctorResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def run_browser_doctor_endpoint(
+        req: BrowserDoctorRequest | None = None,
+    ) -> BrowserDoctorResponse:
+        st = _state()
+        run_live = True if req is None else bool(req.run_live_check)
+        report = await st.browser_service.run_doctor(run_live_check=run_live)
+        return BrowserDoctorResponse(
+            ok=bool(report.get("ok")),
+            binary_check=dict(report.get("binary_check") or {}),
+            chrome_check=dict(report.get("chrome_check") or {}),
+            live_snapshot_check=dict(report.get("live_snapshot_check") or {}),
+            status=BrowserStatusResponse(**st.browser_service.get_status()),
+        )
+
+    @app.post(
+        "/browser/runs/{run_id}/continue",
+        response_model=BrowserRunActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def continue_browser_run(
+        run_id: str,
+        req: BrowserContinueRunRequest | None = None,
+    ) -> BrowserRunActionResponse:
+        st = _state()
+        extra_steps = req.extra_steps if req is not None else None
+        try:
+            res = await st.browser_service.continue_run(run_id, extra_steps=extra_steps)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LocalLLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return BrowserRunActionResponse(
+            ok=res.status in {"completed", "checkpoint_reached", "takeover_requested"},
+            run_id=res.run_id,
+            status=res.status,
+            steps_completed=res.steps_completed,
+            step_limit=res.step_limit,
+            current_url=res.current_url,
+            summary=res.summary,
+            error=res.error,
+            repeated_failure=res.repeated_failure,
+            run_allowed_domains=list(res.run_allowed_domains),
+        )
+
+    @app.post(
+        "/browser/runs/{run_id}/takeover",
+        response_model=BrowserRunActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def takeover_browser_run(run_id: str) -> BrowserRunActionResponse:
+        st = _state()
+        try:
+            res = st.browser_service.takeover_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return BrowserRunActionResponse(
+            ok=True,
+            run_id=res.run_id,
+            status=res.status,
+            steps_completed=res.steps_completed,
+            step_limit=res.step_limit,
+            current_url=res.current_url,
+            summary=res.summary,
+            error=res.error,
+            repeated_failure=res.repeated_failure,
+            run_allowed_domains=list(res.run_allowed_domains),
+        )
+
+    @app.get(
         "/memories",
         response_model=MemoryListResponse,
         dependencies=[Depends(require_bearer_auth)],
@@ -5747,6 +6002,9 @@ def create_app(
                         "approve",
                         "deny",
                         "request_changes",
+                        "allow_once",
+                        "always_allow",
+                        "block",
                     }:
                         await _send_event(
                             "error",

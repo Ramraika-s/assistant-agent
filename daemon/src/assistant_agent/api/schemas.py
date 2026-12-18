@@ -371,7 +371,16 @@ class RegenerateMessageRequest(BaseModel):
 class ResolveApprovalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    decision: Literal["approved", "denied", "approve", "deny", "request_changes"]
+    decision: Literal[
+        "approved",
+        "denied",
+        "approve",
+        "deny",
+        "request_changes",
+        "allow_once",
+        "always_allow",
+        "block",
+    ]
     approved_by: str = Field(default="user", min_length=1, max_length=64)
     send_pin: str | None = Field(default=None, max_length=128)
     payload_sha256: str | None = Field(default=None, max_length=128)
@@ -1752,3 +1761,135 @@ class ResetBrowserProfileDataResponse(BaseModel):
     ok: bool = True
     profile_id: Literal["web_llm", "browser_mcp"]
     cleared_bytes: int
+
+
+class ActionGuardrailsResponse(BaseModel):
+    confirm_uploads: bool = True
+    confirm_downloads: bool = True
+    confirm_auth_or_checkout_submits: bool = True
+
+
+class ActionGuardrailsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_uploads: bool | None = None
+    confirm_downloads: bool | None = None
+    confirm_auth_or_checkout_submits: bool | None = None
+
+
+class BrowserActiveRunSummary(BaseModel):
+    run_id: str
+    session_id: str | None = None
+    status: str
+    steps_completed: int
+    step_limit: int
+    current_url: str = ""
+    summary: str = ""
+
+
+class BrowserPolicySummary(BaseModel):
+    allowlist_count: int
+    blocklist_count: int
+    history_count: int
+
+
+class BrowserStatusResponse(BaseModel):
+    ready: bool
+    error: str | None = None
+    binary_available: bool
+    binary_path: str | None = None
+    chrome_installed: bool
+    chrome_path: str | None = None
+    profile_mode: Literal["isolated", "attach"]
+    headless: bool
+    idle_close_seconds: int
+    step_checkpoint: int
+    max_identical_failures: int
+    action_guardrails: ActionGuardrailsResponse
+    browser_open: bool
+    session_name: str
+    profile_path: str
+    active_tabs: list[dict[str, Any]] = Field(default_factory=list)
+    active_run: BrowserActiveRunSummary | None = None
+    policy_summary: BrowserPolicySummary
+
+
+class UpdateBrowserSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    headless: bool | None = None
+    profile_mode: Literal["isolated", "attach"] | None = None
+    idle_close_seconds: int | None = Field(default=None, ge=0, le=86400)
+    step_checkpoint: int | None = Field(default=None, ge=1, le=500)
+    max_identical_failures: int | None = Field(default=None, ge=1, le=50)
+    action_guardrails: ActionGuardrailsPatch | None = None
+
+
+class BrowserDomainHistoryItemResponse(BaseModel):
+    domain: str
+    first_visited_at: str
+    last_visited_at: str
+    visit_count: int
+    last_url: str
+    last_mode: str
+    last_decision: str
+
+
+class BrowserPolicyResponse(BaseModel):
+    ok: bool = True
+    allowlist: list[str] = Field(default_factory=list)
+    blocklist: list[str] = Field(default_factory=list)
+    history: list[BrowserDomainHistoryItemResponse] = Field(default_factory=list)
+    action_guardrails: ActionGuardrailsResponse
+
+
+class BrowserDomainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(min_length=1, max_length=512)
+
+
+class BrowserHistoryDeleteResponse(BaseModel):
+    ok: bool = True
+    deleted: bool | None = None
+    deleted_count: int | None = None
+    domain: str | None = None
+
+
+class BrowserCloseResponse(BaseModel):
+    ok: bool = True
+    closed: bool
+    status: BrowserStatusResponse
+
+
+class BrowserDoctorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_live_check: bool = True
+
+
+class BrowserDoctorResponse(BaseModel):
+    ok: bool
+    binary_check: dict[str, Any]
+    chrome_check: dict[str, Any]
+    live_snapshot_check: dict[str, Any]
+    status: BrowserStatusResponse
+
+
+class BrowserContinueRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    extra_steps: int | None = Field(default=None, ge=1, le=100)
+
+
+class BrowserRunActionResponse(BaseModel):
+    ok: bool = True
+    run_id: str
+    status: str
+    steps_completed: int
+    step_limit: int
+    current_url: str = ""
+    summary: str = ""
+    error: str | None = None
+    repeated_failure: dict[str, Any] | None = None
+    run_allowed_domains: list[str] = Field(default_factory=list)

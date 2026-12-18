@@ -171,10 +171,11 @@ def test_get_connectors_discovers_mcp_servers_builtins_and_commands(tmp_path: Pa
         assert res.status_code == 200, res.text
         body = res.json()
         assert body["mcp_count"] == 4
-        assert body["builtin_count"] == 6
-        assert body["total"] == 10
+        assert body["builtin_count"] == 7
+        assert body["total"] == 11
         ids = {c["id"] for c in body["connectors"]}
         assert {
+            "browser",
             "custom_blender",
             "dev_ops",
             "fedora_sys",
@@ -187,6 +188,7 @@ def test_get_connectors_discovers_mcp_servers_builtins_and_commands(tmp_path: Pa
             "screen",
         }.issubset(ids)
         assert any(c["command"] == "/compact" for c in body["commands"])
+        assert any(c["command"] == "/browser" for c in body["commands"])
 
 
 def test_connectors_file_dlp_blocks_git_directives_and_screen_multimodal_vs_text(

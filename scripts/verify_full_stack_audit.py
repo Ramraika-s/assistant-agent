@@ -35,7 +35,7 @@ EXPECTED_MCP_COUNTS = {
     "dev_ops": 8,
     "web_search": 2,
     "files_rag": 8,
-    "browser": 25,
+    "browser": 8,
     "kde_wayland": 8,
 }
 EXPECTED_PROFILES = {"primary", "primary_deep", "fast", "vision"}
@@ -326,16 +326,16 @@ def check_mcp_servers_and_policy() -> None:
         assert "web_search.web_search" in {a.get("tool_name") for a in ws_audits}
         print("[3/4] Tier 0 (web_search via SearXNG) OK")
 
-        # 3) Tier 0 + Tier 1: browser Playwright MCP
-        browser_session_id = _create_session("Full-Stack Audit Browser MCP", "primary")
+        # 3) Tier 0 + Tier 1: unified agent-browser toolset
+        browser_session_id = _create_session("Full-Stack Audit Browser", "primary")
         _, nav_chat = request_json(
             "POST",
             f"/sessions/{browser_session_id}/chat",
             {
                 "content": (
-                    "First call browser.browser_navigate to open https://example.com, "
-                    "then call browser.browser_snapshot with NO filename argument so the "
-                    "snapshot is returned inline. Do not call files_rag or any other tool, "
+                    "First call browser.open to open https://example.com, "
+                    "then call browser.snapshot so the snapshot is returned inline. "
+                    "Do not call files_rag or any other tool, "
                     "and do not click anything; just report the page title."
                 )
             },
@@ -345,23 +345,23 @@ def check_mcp_servers_and_policy() -> None:
                 if isinstance(ap, dict) and ap.get("id"):
                     pending_tracker.add(ap["id"])
             nav_tools = [ev.get("tool_name") for ev in (nav_chat.get("tool_events") or [])]
-            if "browser.browser_navigate" in nav_tools:
+            if "browser.open" in nav_tools:
                 browser_opened = True
         else:
             nav_tools = []
         assert isinstance(nav_chat, dict) and nav_chat.get("status") == "completed", (
-            f"Expected completed browser navigate+snapshot turn: {nav_chat}"
+            f"Expected completed browser open+snapshot turn: {nav_chat}"
         )
-        assert "browser.browser_navigate" in nav_tools, f"Missing browser_navigate: {nav_tools}"
-        assert "browser.browser_snapshot" in nav_tools, f"Missing browser_snapshot: {nav_tools}"
+        assert "browser.open" in nav_tools, f"Missing browser.open: {nav_tools}"
+        assert "browser.snapshot" in nav_tools, f"Missing browser.snapshot: {nav_tools}"
 
         _, click_chat = request_json(
             "POST",
             f"/sessions/{browser_session_id}/chat",
-            {"content": "Now use browser.browser_click to click the link on example.com."},
+            {"content": "Now use browser.act with action='click' to click the link on example.com."},
         )
         assert isinstance(click_chat, dict) and click_chat.get("status") == "awaiting_approval", (
-            f"Expected awaiting_approval for browser_click: {click_chat}"
+            f"Expected awaiting_approval for browser.act: {click_chat}"
         )
         click_pending = click_chat.get("pending_approvals") or []
         for ap in click_pending:
@@ -369,12 +369,12 @@ def check_mcp_servers_and_policy() -> None:
                 pending_tracker.add(ap["id"])
         assert len(click_pending) == 1, f"Expected 1 pending browser approval, got: {click_pending}"
         click_ap = click_pending[0]
-        assert click_ap.get("tool_name") == "browser.browser_click", f"Unexpected tool: {click_ap}"
+        assert click_ap.get("tool_name") == "browser.act", f"Unexpected tool: {click_ap}"
         click_preview = json.loads(click_ap.get("dry_run_preview") or "{}")
         assert click_preview.get("dry_run") is True, f"Unexpected preview: {click_preview}"
         assert click_preview.get("external_preview") is True, f"Expected external_preview: {click_preview}"
         _deny_approval(click_ap["id"], pending_tracker)
-        print("[3/4] Browser MCP Tier 0 + Tier 1 gate OK")
+        print("[3/4] Browser Tier 0 + Tier 1 gate OK")
 
         # 4) Tier 1 Elevated File + Clipboard Gates
         read_sid = _create_session("Full-Stack Audit Elevated Read", "primary")
@@ -460,7 +460,7 @@ def check_mcp_servers_and_policy() -> None:
                     "POST",
                     f"/sessions/{browser_session_id}/chat",
                     {
-                        "content": "Use browser.browser_close to close the active browser page.",
+                        "content": "Use browser.close to close the active browser session.",
                         "model_profile": "fast",
                     },
                 )

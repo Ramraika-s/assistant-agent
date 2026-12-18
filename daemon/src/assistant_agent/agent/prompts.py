@@ -120,10 +120,11 @@ JIT_SERVER_MICRO_RULES: dict[str, str] = {
         "to stage local edits for user approval."
     ),
     "browser": (
-        "- **browser**: Call `browser__browser_navigate` then `browser__browser_snapshot` to "
-        "inspect public pages and element refs. Pass only public `http://` or `https://` URLs. "
-        "Use `browser__browser_type(..., submit=True)` when filling search or chat inputs that "
-        "should be submitted immediately."
+        "- **browser**: Call `browser__run_task(task=...)` for multi-step web tasks (uses the "
+        "isolated BrowserSubagent with domain allowlists and action guardrails), or use "
+        "`browser__open`, `browser__snapshot`, `browser__read`, `browser__act`, "
+        "`browser__inspect`, `browser__screenshot`, and `browser__close` for single steps. "
+        "Pass only public `http://` or `https://` URLs."
     ),
     "kde_wayland": (
         "- **kde_wayland**: Use `audio_status`, `display_and_session_info`, and `desktop_notify` "

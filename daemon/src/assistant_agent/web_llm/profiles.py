@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import shutil
 from collections.abc import Awaitable, Callable
@@ -36,36 +35,19 @@ def resolve_browser_mcp_profile_dir(
     runtime_dir: Path,
     explicit_dir: Path | None = None,
 ) -> Path:
-    """Resolve the persistent userDataDir configured for the browser MCP server."""
+    """Resolve the persistent userDataDir for the isolated browser automation profile."""
     if explicit_dir is not None:
         return explicit_dir.resolve(strict=False)
 
-    resolved_root = repo_root.resolve(strict=False)
+    del repo_root
     resolved_runtime = runtime_dir.resolve(strict=False)
-    default_runtime = (resolved_root / "runtime").resolve(strict=False)
-
-    # Read mcp_servers/browser/playwright-mcp.config.json when running against the real repo runtime
-    if resolved_runtime == default_runtime:
-        cfg_file = resolved_root / "mcp_servers" / "browser" / "playwright-mcp.config.json"
-        if cfg_file.is_file():
-            try:
-                parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-                raw_dir = (
-                    ((parsed.get("browser") or {}).get("userDataDir"))
-                    if isinstance(parsed, dict)
-                    else None
-                )
-                if isinstance(raw_dir, str) and raw_dir.strip():
-                    cand = Path(raw_dir.strip())
-                    resolved_cand = (
-                        cand if cand.is_absolute() else (cfg_file.parent / cand)
-                    ).resolve(strict=False)
-                    if resolved_cand.is_relative_to(resolved_root):
-                        return resolved_cand
-            except (OSError, ValueError):
-                pass
-
-    return (resolved_runtime / "browser-profile").resolve(strict=False)
+    agent_dir = (resolved_runtime / "browser-profiles" / "browser_agent").resolve(strict=False)
+    if agent_dir.exists():
+        return agent_dir
+    legacy_dir = (resolved_runtime / "browser-profile").resolve(strict=False)
+    if legacy_dir.exists():
+        return legacy_dir
+    return agent_dir
 
 
 def compute_dir_size_bytes(path: Path) -> int:
@@ -141,6 +123,7 @@ class BrowserProfileManager:
         registry: WebLlmRegistry,
         driver: WebLlmDriver,
         mcp_hub: Any = None,
+        browser_service: Any = None,
         browser_mcp_profile_dir: Path | None = None,
         close_wait_seconds: float = 0.25,
         browser_mcp_close_fn: Callable[[], Awaitable[None]] | None = None,
@@ -150,6 +133,7 @@ class BrowserProfileManager:
         self.registry = registry
         self.driver = driver
         self.mcp_hub = mcp_hub
+        self.browser_service = browser_service
         self.web_llm_profile_dir = driver.profile_dir
         self.browser_mcp_profile_dir = resolve_browser_mcp_profile_dir(
             repo_root=self.repo_root,
@@ -212,6 +196,13 @@ class BrowserProfileManager:
                 await asyncio.sleep(self._close_wait_seconds)
             return
 
+        if self.browser_service is not None:
+            with contextlib.suppress(Exception):
+                await self.browser_service.close_browser()
+            if self._close_wait_seconds > 0:
+                await asyncio.sleep(self._close_wait_seconds)
+            return
+
         if self.mcp_hub is not None:
             connected_fn = getattr(self.mcp_hub, "list_connected_servers", None)
             connected = connected_fn() if callable(connected_fn) else {}
@@ -219,7 +210,7 @@ class BrowserProfileManager:
                 call_fn = getattr(self.mcp_hub, "call_tool", None)
                 if callable(call_fn):
                     with contextlib.suppress(Exception):
-                        await call_fn("browser.browser_close", {})
+                        await call_fn("browser.close", {})
                     if self._close_wait_seconds > 0:
                         await asyncio.sleep(self._close_wait_seconds)
 

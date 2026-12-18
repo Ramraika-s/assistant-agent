@@ -123,7 +123,7 @@ class _MultiServerStubHub:
                 {"type": "object", "properties": {"owner": {"type": "string"}}},
             ),
             (
-                "browser.browser_navigate",
+                "browser.open",
                 "Navigate to a public URL.",
                 {
                     "type": "object",
@@ -394,7 +394,7 @@ async def test_tools_activate_by_server_query_and_3_server_cap(tmp_path: Path) -
         assert "github__list_repos" in step3_names
         assert "dev_ops__git_status" in step3_names
         assert "fedora_sys__disk_usage" in step3_names
-        assert "browser__browser_navigate" not in step3_names
+        assert "browser__open" not in step3_names
 
 
 @pytest.mark.anyio
@@ -464,7 +464,7 @@ async def test_connector_scoping_escape_hatch_turn_reset_and_kv_cache_prefix(
             "google__gmail_list",
         }.issubset(t1_step1_names)
         assert "github__list_repos" not in t1_step1_names
-        assert "browser__browser_navigate" not in t1_step1_names
+        assert "browser__open" not in t1_step1_names
 
         t1_sys = llm.calls[0]["messages"][0]["content"]
         assert "Priority connector for this turn: @google (schemas pre-loaded)." in t1_sys
