@@ -298,6 +298,19 @@ class CloudUsageRecord:
     key_label: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BrowserDomainHistoryRecord:
+    """Persisted browser navigation domain visit history."""
+
+    domain: str
+    first_visited_at: str
+    last_visited_at: str
+    visit_count: int
+    last_url: str
+    last_mode: str
+    last_decision: str
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -594,6 +607,19 @@ CREATE INDEX IF NOT EXISTS idx_cloud_usage_created
     ON cloud_usage_log (created_at);
 CREATE INDEX IF NOT EXISTS idx_cloud_usage_pool_created
     ON cloud_usage_log (pool, created_at);
+
+CREATE TABLE IF NOT EXISTS browser_domain_history (
+    domain TEXT PRIMARY KEY,
+    first_visited_at TEXT NOT NULL,
+    last_visited_at TEXT NOT NULL,
+    visit_count INTEGER NOT NULL DEFAULT 1,
+    last_url TEXT NOT NULL,
+    last_mode TEXT NOT NULL,
+    last_decision TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_browser_domain_history_last_visited
+    ON browser_domain_history (last_visited_at DESC);
 """
 
 
@@ -3521,3 +3547,86 @@ class Database:
                 "success_rate": round(passes / float(calls), 4),
             }
         return out
+
+    # ------------------------------------------------------------------
+    # Browser domain visit history
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_browser_domain_history(row: sqlite3.Row) -> BrowserDomainHistoryRecord:
+        return BrowserDomainHistoryRecord(
+            domain=str(row["domain"]),
+            first_visited_at=str(row["first_visited_at"]),
+            last_visited_at=str(row["last_visited_at"]),
+            visit_count=int(row["visit_count"]),
+            last_url=str(row["last_url"]),
+            last_mode=str(row["last_mode"]),
+            last_decision=str(row["last_decision"]),
+        )
+
+    def record_domain_visit(
+        self,
+        domain: str,
+        url: str,
+        mode: str,
+        decision: str,
+    ) -> BrowserDomainHistoryRecord:
+        """Insert or increment a visited domain entry in browser_domain_history."""
+        norm_domain = domain.strip().lower().rstrip(".")
+        if not norm_domain:
+            raise ValueError("domain must be non-empty")
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO browser_domain_history (
+                domain, first_visited_at, last_visited_at, visit_count,
+                last_url, last_mode, last_decision
+            )
+            VALUES (?, ?, ?, 1, ?, ?, ?)
+            ON CONFLICT(domain) DO UPDATE SET
+                last_visited_at = excluded.last_visited_at,
+                visit_count = browser_domain_history.visit_count + 1,
+                last_url = excluded.last_url,
+                last_mode = excluded.last_mode,
+                last_decision = excluded.last_decision
+            """,
+            (norm_domain, now, now, url, mode, decision),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM browser_domain_history WHERE domain = ?",
+            (norm_domain,),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_browser_domain_history(row)
+
+    def list_domain_history(self, limit: int = 100) -> list[BrowserDomainHistoryRecord]:
+        """Return visited domain records ordered by most recently visited first."""
+        bounded_limit = max(1, int(limit))
+        rows = self._conn.execute(
+            """
+            SELECT * FROM browser_domain_history
+            ORDER BY last_visited_at DESC, domain ASC
+            LIMIT ?
+            """,
+            (bounded_limit,),
+        ).fetchall()
+        return [self._row_to_browser_domain_history(row) for row in rows]
+
+    def delete_domain_history_entry(self, domain: str) -> bool:
+        """Delete a single domain from browser_domain_history; return True if deleted."""
+        norm_domain = domain.strip().lower().rstrip(".")
+        if not norm_domain:
+            return False
+        cur = self._conn.execute(
+            "DELETE FROM browser_domain_history WHERE domain = ?",
+            (norm_domain,),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def clear_domain_history(self) -> int:
+        """Delete all entries from browser_domain_history; return deleted row count."""
+        cur = self._conn.execute("DELETE FROM browser_domain_history")
+        self._conn.commit()
+        return int(cur.rowcount or 0)
