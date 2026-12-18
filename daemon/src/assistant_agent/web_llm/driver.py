@@ -1374,9 +1374,10 @@ class WebLlmDriver:
             return True
         return False
 
-    async def close_browser(self) -> None:
+    async def close_browser(self) -> bool:
         """Close the visible Chrome context and Playwright instance cleanly."""
         async with self._context_lock:
+            was_open = self.is_browser_open
             self._handoff_pages.clear()
             self._stale_handoff_pages.clear()
             self._init_pages.clear()
@@ -1391,6 +1392,14 @@ class WebLlmDriver:
             if pw is not None:
                 with contextlib.suppress(Exception):
                     await pw.stop()
+        task = self._watchdog_task
+        if task is not None and task is not asyncio.current_task():
+            self._watchdog_task = None
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        return was_open
 
     async def aclose(self) -> None:
         """Cancel idle watchdog and shut down any open Chrome context cleanly."""

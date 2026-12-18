@@ -124,6 +124,9 @@ import type {
   VerifyBackupResponse,
   VisionInspectResponse,
   WebLlmChromeActionResponse,
+  WebLlmCloseBrowserResponse,
+  WebLlmDiagnosticsRequest,
+  WebLlmDiagnosticsResponse,
   WebLlmFocusResponse,
   WebLlmResumeResponse,
   WebLlmSiteId,
@@ -1497,6 +1500,19 @@ export class DaemonApiClient {
   focusWebLlmBrowser(): Promise<WebLlmFocusResponse> {
     return this.requestJson<WebLlmFocusResponse>("/web-llm/focus", {
       method: "POST",
+    });
+  }
+
+  closeWebLlmBrowser(): Promise<WebLlmCloseBrowserResponse> {
+    return this.requestJson<WebLlmCloseBrowserResponse>("/web-llm/close-browser", {
+      method: "POST",
+    });
+  }
+
+  runWebLlmDiagnostics(opts?: WebLlmDiagnosticsRequest): Promise<WebLlmDiagnosticsResponse> {
+    return this.requestJson<WebLlmDiagnosticsResponse>("/web-llm/diagnostics", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
     });
   }
 

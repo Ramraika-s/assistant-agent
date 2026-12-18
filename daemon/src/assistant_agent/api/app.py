@@ -39,6 +39,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
@@ -158,6 +159,10 @@ from assistant_agent.web_llm import (
     WebLlmChromeMissingError,
     WebLlmDriver,
     WebLlmRegistry,
+)
+from assistant_agent.web_llm.diagnostics import (
+    WebLlmDiagnosticsConflictError,
+    run_web_llm_diagnostics,
 )
 from assistant_agent.web_llm.driver import create_fast_llm_aria_resolver
 from assistant_agent.workspace import (
@@ -341,6 +346,45 @@ from .schemas import (
     WorkspaceRepoResponse,
     WorkspaceReposListResponse,
 )
+
+
+class WebLlmCloseBrowserResponse(BaseModel):
+    ok: bool = True
+    closed: bool
+    status: WebLlmStatusResponse
+
+
+class WebLlmDiagnosticsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    include_relaunch: bool = True
+    close_browser_after: bool = True
+
+
+class WebLlmDiagnosticCheckResponse(BaseModel):
+    id: str
+    label: str
+    target_site: Literal["gemini", "chatgpt"]
+    actual_site: str | None = None
+    status: Literal["pass", "failover_pass", "fail", "skipped"]
+    latency_ms: int
+    snippet: str = ""
+    failover_attempts: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class WebLlmDiagnosticsResponse(BaseModel):
+    ok: bool
+    error: str | None = None
+    started_at: str
+    finished_at: str
+    duration_ms: int
+    passed: int
+    failover_passed: int
+    failed: int
+    skipped: int
+    checks: list[WebLlmDiagnosticCheckResponse] = Field(default_factory=list)
+    status: WebLlmStatusResponse
 
 
 @dataclass(slots=True)
@@ -4480,6 +4524,41 @@ def create_app(
             focused=focused,
             status=_build_web_llm_status(st),
         )
+
+    @app.post(
+        "/web-llm/close-browser",
+        response_model=WebLlmCloseBrowserResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def close_web_llm_browser() -> WebLlmCloseBrowserResponse:
+        st = _state()
+        closed = await st.web_llm_driver.close_browser()
+        return WebLlmCloseBrowserResponse(
+            ok=True,
+            closed=bool(closed),
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/diagnostics",
+        response_model=WebLlmDiagnosticsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def run_web_llm_diagnostics_endpoint(
+        req: WebLlmDiagnosticsRequest | None = None,
+    ) -> WebLlmDiagnosticsResponse:
+        st = _state()
+        payload = req if req is not None else WebLlmDiagnosticsRequest()
+        try:
+            report = await run_web_llm_diagnostics(
+                st.web_llm_driver,
+                include_relaunch=payload.include_relaunch,
+                close_browser_after=payload.close_browser_after,
+            )
+        except WebLlmDiagnosticsConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        report["status"] = _build_web_llm_status(st)
+        return WebLlmDiagnosticsResponse(**report)
 
     @app.post(
         "/web-llm/providers/{site}/resume",

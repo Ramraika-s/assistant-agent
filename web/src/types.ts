@@ -1884,6 +1884,45 @@ export interface WebLlmResumeResponse {
   status: WebLlmStatusResponse;
 }
 
+export interface WebLlmCloseBrowserResponse {
+  ok: boolean;
+  closed: boolean;
+  status: WebLlmStatusResponse;
+}
+
+export type WebLlmDiagnosticCheckStatus = "pass" | "failover_pass" | "fail" | "skipped";
+
+export interface WebLlmDiagnosticsRequest {
+  include_relaunch?: boolean;
+  close_browser_after?: boolean;
+}
+
+export interface WebLlmDiagnosticCheckResult {
+  id: string;
+  label: string;
+  target_site: WebLlmSiteId;
+  actual_site: string | null;
+  status: WebLlmDiagnosticCheckStatus;
+  latency_ms: number;
+  snippet: string;
+  failover_attempts: string[];
+  error: string | null;
+}
+
+export interface WebLlmDiagnosticsResponse {
+  ok: boolean;
+  error: string | null;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  passed: number;
+  failover_passed: number;
+  failed: number;
+  skipped: number;
+  checks: WebLlmDiagnosticCheckResult[];
+  status: WebLlmStatusResponse;
+}
+
 export type BrowserProfileId = "web_llm" | "browser_mcp";
 
 export interface BrowserProfileSummary {

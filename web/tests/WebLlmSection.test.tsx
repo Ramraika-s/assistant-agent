@@ -331,4 +331,170 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
     ]);
     assertUniqueFormIdsAndNames(container);
   });
+
+  it("runs live diagnostics with loading state and renders Pass / Failover / Fail check results", async () => {
+    const user = userEvent.setup();
+    let current = makeStatus({ enabled: true });
+
+    const pending: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname === "/web-llm/diagnostics" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          pending.resolve = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    const { rerender } = render(
+      <WebLlmSection
+        client={client}
+        status={current}
+        onStatusChange={(next) => {
+          current = next;
+        }}
+      />,
+    );
+
+    const runBtn = screen.getByRole("button", { name: "Run Live Diagnostics" });
+    expect(runBtn).toBeEnabled();
+
+    await user.click(runBtn);
+    expect(
+      screen.getByRole("button", { name: "Running live Chrome diagnostics (5 checks)..." }),
+    ).toBeDisabled();
+
+    pending.resolve?.(
+      jsonResponse({
+        ok: false,
+        error: null,
+        started_at: "2026-12-18T00:00:00Z",
+        finished_at: "2026-12-18T00:00:08Z",
+        duration_ms: 8400,
+        passed: 3,
+        failover_passed: 1,
+        failed: 1,
+        skipped: 0,
+        checks: [
+          {
+            id: "chatgpt_arithmetic",
+            label: "ChatGPT Arithmetic",
+            target_site: "chatgpt",
+            actual_site: "chatgpt",
+            status: "pass",
+            latency_ms: 1200,
+            snippet: "14 x 26 = 364",
+            failover_attempts: [],
+            error: null,
+          },
+          {
+            id: "gemini_arithmetic",
+            label: "Gemini Arithmetic",
+            target_site: "gemini",
+            actual_site: "chatgpt",
+            status: "failover_pass",
+            latency_ms: 2100,
+            snippet: "364",
+            failover_attempts: ["gemini: transient site error"],
+            error: null,
+          },
+          {
+            id: "gemini_latex",
+            label: "Gemini LaTeX / KaTeX",
+            target_site: "gemini",
+            actual_site: null,
+            status: "fail",
+            latency_ms: 3000,
+            snippet: "",
+            failover_attempts: [],
+            error: "gemini: prompt textbox not found",
+          },
+        ],
+        status: { ...current, browser_open: false },
+      }),
+    );
+
+    const resultsRegion = await screen.findByRole("region", { name: "Live Diagnostics Results" });
+    rerender(
+      <WebLlmSection
+        client={client}
+        status={current}
+        onStatusChange={(next) => {
+          current = next;
+        }}
+      />,
+    );
+
+    expect(within(resultsRegion).getByText("4/3 passed")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("1 failover")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("8.4s")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("Pass")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("Failover")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("Fail")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("14 x 26 = 364")).toBeInTheDocument();
+    expect(within(resultsRegion).getByText("gemini: prompt textbox not found")).toBeInTheDocument();
+    expect(
+      within(resultsRegion).getByText(/Failover: gemini: transient site error/i),
+    ).toBeInTheDocument();
+  });
+
+  it("shows Close Chrome button only when browser_open is true and refreshes status on click", async () => {
+    const user = userEvent.setup();
+    let current = makeStatus({ enabled: true, browser_open: false });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname === "/web-llm/close-browser" && init?.method === "POST") {
+        current = { ...current, browser_open: false, active_tabs: 0 };
+        return jsonResponse({
+          ok: true,
+          closed: true,
+          status: current,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    const { rerender } = render(
+      <WebLlmSection
+        client={client}
+        status={current}
+        onStatusChange={(next) => {
+          current = next;
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Close Chrome" })).not.toBeInTheDocument();
+
+    current = makeStatus({ enabled: true, browser_open: true });
+    rerender(
+      <WebLlmSection
+        client={client}
+        status={current}
+        onStatusChange={(next) => {
+          current = next;
+        }}
+      />,
+    );
+
+    const closeBtn = screen.getByRole("button", { name: "Close Chrome" });
+    await user.click(closeBtn);
+    rerender(
+      <WebLlmSection
+        client={client}
+        status={current}
+        onStatusChange={(next) => {
+          current = next;
+        }}
+      />,
+    );
+
+    expect(current.browser_open).toBe(false);
+    expect(screen.getByText("Closed Web-LLM Chrome window.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close Chrome" })).not.toBeInTheDocument();
+  });
 });

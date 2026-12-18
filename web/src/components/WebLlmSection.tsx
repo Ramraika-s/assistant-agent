@@ -2,6 +2,8 @@ import { useState } from "react";
 
 import { DaemonApiClient } from "../lib/api";
 import type {
+  WebLlmDiagnosticCheckStatus,
+  WebLlmDiagnosticsResponse,
   WebLlmProviderStatus,
   WebLlmSiteHealthStatus,
   WebLlmSiteId,
@@ -52,6 +54,30 @@ function healthPillMeta(health: WebLlmSiteHealthStatus): { label: string; classN
     default:
       return { label: "Disabled", className: "pill pill-neutral" };
   }
+}
+
+function diagnosticStatusMeta(status: WebLlmDiagnosticCheckStatus): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case "pass":
+      return { label: "Pass", className: "pill pill-ok" };
+    case "failover_pass":
+      return { label: "Failover", className: "pill pill-amber" };
+    case "fail":
+      return { label: "Fail", className: "pill pill-err" };
+    case "skipped":
+    default:
+      return { label: "Skipped", className: "pill pill-neutral" };
+  }
+}
+
+function formatDurationMs(durationMs: number): string {
+  if (durationMs >= 1000) {
+    return `${(durationMs / 1000).toFixed(1)}s`;
+  }
+  return `${durationMs} ms`;
 }
 
 interface WebLlmLoginAlertBannerProps {
@@ -141,6 +167,7 @@ export function WebLlmSection({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [diagResult, setDiagResult] = useState<WebLlmDiagnosticsResponse | null>(null);
 
   const runAction = async (
     actionKey: string,
@@ -236,6 +263,44 @@ export function WebLlmSection({
       onStatusChange(res.status);
       setNotice(`${res.provider.label} marked ready.`);
     });
+
+  const handleCloseBrowser = () =>
+    runAction("close_browser", async () => {
+      const res = await client.closeWebLlmBrowser();
+      onStatusChange(res.status);
+      setNotice(
+        res.closed
+          ? "Closed Web-LLM Chrome window."
+          : "Web-LLM Chrome window was already closed.",
+      );
+    });
+
+  const handleRunDiagnostics = () =>
+    runAction("diagnostics", async () => {
+      const res = await client.runWebLlmDiagnostics();
+      onStatusChange(res.status);
+      setDiagResult(res);
+      const passedCount = res.passed + res.failover_passed;
+      if (res.error) {
+        setErrorMsg(res.error);
+      } else if (res.ok) {
+        setNotice(
+          `Live Chrome diagnostics finished: ${passedCount}/${res.checks.length} passed.`,
+        );
+      } else {
+        setErrorMsg(
+          `Live Chrome diagnostics completed with ${res.failed} failed check(s).`,
+        );
+      }
+    });
+
+  const canRunDiagnostics = Boolean(
+    status &&
+      status.enabled &&
+      status.chrome_installed &&
+      status.chrome_initialized &&
+      !status.needs_chrome_init,
+  );
 
   const idlePresets = status
     ? IDLE_CLOSE_PRESETS.some((p) => p.seconds === status.idle_close_seconds)
@@ -458,7 +523,103 @@ export function WebLlmSection({
                   {busyAction === "open_init" ? "Opening..." : "Open Sign-In Window"}
                 </button>
               )}
+
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              disabled={isBusy || !canRunDiagnostics}
+              onClick={() => void handleRunDiagnostics()}
+            >
+              {busyAction === "diagnostics"
+                ? "Running live Chrome diagnostics (5 checks)..."
+                : "Run Live Diagnostics"}
+            </button>
+
+            {status.browser_open && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={isBusy}
+                onClick={() => void handleCloseBrowser()}
+              >
+                {busyAction === "close_browser" ? "Closing Chrome..." : "Close Chrome"}
+              </button>
+            )}
           </div>
+
+          {diagResult && (
+            <div className="ops-backup-card" role="region" aria-label="Live Diagnostics Results">
+              <div className="ops-backup-top">
+                <div className="web-llm-site-title-line">
+                  <strong>Live Diagnostics Results</strong>
+                  <span className={diagResult.ok ? "pill pill-ok" : "pill pill-err"}>
+                    {diagResult.passed + diagResult.failover_passed}/{diagResult.checks.length}{" "}
+                    passed
+                  </span>
+                  {diagResult.failover_passed > 0 && (
+                    <span className="pill pill-amber">
+                      {diagResult.failover_passed} failover
+                    </span>
+                  )}
+                  <span className="pill pill-neutral">
+                    {formatDurationMs(diagResult.duration_ms)}
+                  </span>
+                </div>
+              </div>
+
+              {diagResult.error && diagResult.checks.length === 0 ? (
+                <p className="tool-error-text">{diagResult.error}</p>
+              ) : (
+                <div className="audit-table-wrap">
+                  <table className="audit-table">
+                    <thead>
+                      <tr>
+                        <th>Check</th>
+                        <th>Status</th>
+                        <th>Site</th>
+                        <th>Latency</th>
+                        <th>Output / Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diagResult.checks.map((chk) => {
+                        const meta = diagnosticStatusMeta(chk.status);
+                        return (
+                          <tr key={chk.id}>
+                            <td>
+                              <strong>{chk.label}</strong>
+                              <div className="mono-cell">{chk.id}</div>
+                            </td>
+                            <td>
+                              <span className={meta.className}>{meta.label}</span>
+                            </td>
+                            <td>
+                              <code className="tool-name">
+                                {chk.actual_site ?? chk.target_site}
+                              </code>
+                              {chk.actual_site && chk.actual_site !== chk.target_site && (
+                                <div className="muted-note">target: {chk.target_site}</div>
+                              )}
+                            </td>
+                            <td className="mono-cell">{chk.latency_ms} ms</td>
+                            <td>
+                              {chk.snippet && <div>{chk.snippet}</div>}
+                              {chk.error && <div className="tool-error-text">{chk.error}</div>}
+                              {chk.failover_attempts.length > 0 && (
+                                <div className="muted-note">
+                                  Failover: {chk.failover_attempts.join("; ")}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="web-llm-sites-list" aria-label="Web-LLM sites">
             {SITE_ORDER.map((siteId) => {
