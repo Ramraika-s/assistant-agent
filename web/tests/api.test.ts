@@ -1791,4 +1791,181 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       providers: { gemini: { enabled: true } },
     });
   });
+
+  it("supports Phase 13B/13C /browser/* endpoints, /web-llm/test, and 3-choice resolveApproval decisions", async () => {
+    const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
+    const sampleBrowserStatus = {
+      ready: true,
+      error: null,
+      binary_available: true,
+      binary_path: "/tmp/agent-browser",
+      chrome_installed: true,
+      chrome_path: "/usr/bin/google-chrome-stable",
+      profile_mode: "isolated",
+      headless: false,
+      idle_close_seconds: 300,
+      step_checkpoint: 25,
+      max_identical_failures: 4,
+      action_guardrails: {
+        confirm_uploads: true,
+        confirm_downloads: true,
+        confirm_auth_or_checkout_submits: true,
+      },
+      browser_open: false,
+      session_name: "browser_agent",
+      profile_path: "runtime/browser-profiles/browser_agent",
+      active_tabs: [],
+      active_run: null,
+      policy_summary: { allowlist_count: 4, blocklist_count: 0, history_count: 0 },
+    };
+    const samplePolicy = {
+      ok: true,
+      allowlist: ["localhost", "127.0.0.1", "chatgpt.com", "gemini.google.com"],
+      blocklist: [],
+      history: [],
+      action_guardrails: sampleBrowserStatus.action_guardrails,
+    };
+
+    const fetchMock: typeof fetch = (input, init) => {
+      const headers = (init?.headers as Record<string, string>) ?? {};
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.Authorization ?? "",
+        body: String(init?.body ?? ""),
+      });
+
+      if (url.endsWith("/browser/status") || url.endsWith("/browser/settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(sampleBrowserStatus), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/browser/policy")) {
+        return Promise.resolve(
+          new Response(JSON.stringify(samplePolicy), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/browser/history")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, deleted_count: 1, deleted: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.endsWith("/browser/close")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ok: true, closed: true, status: sampleBrowserStatus }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/browser/doctor")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              binary_check: { ok: true, version: "0.45.1" },
+              chrome_check: { ok: true, version: "157.0" },
+              live_snapshot_check: { ok: true, refs_count: 2, closed: true, stray_pids: [] },
+              status: sampleBrowserStatus,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/browser/runs/")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              run_id: "brun-1",
+              status: url.endsWith("/takeover") ? "takeover_requested" : "completed",
+              steps_completed: 25,
+              step_limit: 40,
+              current_url: "https://docs.python.org",
+              summary: "done",
+              error: null,
+              repeated_failure: null,
+              run_allowed_domains: ["docs.python.org"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.endsWith("/web-llm/test")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              site: "gemini",
+              latency_ms: 150,
+              snippet: "4",
+              failover_attempts: [],
+              error: null,
+              status: { enabled: true },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            approval: { id: "ap-1", status: "approved" },
+            assistant_message: null,
+            result_summary: null,
+            error_text: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    };
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "br-tok");
+
+    await client.getBrowserStatus();
+    await client.updateBrowserSettings({ headless: true, profile_mode: "attach" });
+    await client.getBrowserPolicy();
+    await client.addBrowserAllowlist("docs.python.org");
+    await client.removeBrowserAllowlist("docs.python.org");
+    await client.addBrowserBlocklist("spam.example");
+    await client.removeBrowserBlocklist("spam.example");
+    await client.clearBrowserHistory();
+    await client.deleteBrowserHistoryEntry("example.com");
+    await client.closeBrowser();
+    await client.runBrowserDoctor({ run_live_check: true });
+    await client.continueBrowserRun("brun-1", { extra_steps: 15 });
+    await client.takeoverBrowserRun("brun-1");
+    const testRes = await client.testWebLlm();
+    expect(testRes.snippet).toBe("4");
+    await client.resolveApproval("ap-1", { decision: "allow_once" });
+
+    expect(calls.every((c) => c.auth === "Bearer br-tok")).toBe(true);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /browser/status",
+      "PATCH /browser/settings",
+      "GET /browser/policy",
+      "POST /browser/policy/allowlist",
+      "DELETE /browser/policy/allowlist/docs.python.org",
+      "POST /browser/policy/blocklist",
+      "DELETE /browser/policy/blocklist/spam.example",
+      "DELETE /browser/history",
+      "DELETE /browser/history/example.com",
+      "POST /browser/close",
+      "POST /browser/doctor",
+      "POST /browser/runs/brun-1/continue",
+      "POST /browser/runs/brun-1/takeover",
+      "POST /web-llm/test",
+      "POST /approvals/ap-1/resolve",
+    ]);
+  });
 });

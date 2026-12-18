@@ -1736,6 +1736,22 @@ class WebLlmResumeProviderResponse(BaseModel):
     status: WebLlmStatusResponse
 
 
+class WebLlmTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    close_browser_after: bool = True
+
+
+class WebLlmTestResponse(BaseModel):
+    ok: bool
+    site: Literal["gemini", "chatgpt"] | str | None = None
+    latency_ms: int
+    snippet: str = ""
+    failover_attempts: list[str] = Field(default_factory=list)
+    error: str | None = None
+    status: WebLlmStatusResponse
+
+
 class BrowserProfileItemResponse(BaseModel):
     id: Literal["web_llm", "browser_mcp"]
     label: str

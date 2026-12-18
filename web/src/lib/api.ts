@@ -9,7 +9,14 @@ import type {
   AuditEventResponse,
   AuditJobResponse,
   BackupListResponse,
+  BrowserCloseResponse,
+  BrowserContinueRunRequest,
+  BrowserDoctorRequest,
+  BrowserDoctorResponse,
+  BrowserPolicyResponse,
   BrowserProfilesResponse,
+  BrowserRunActionResponse,
+  BrowserStatusResponse,
   ChatRequest,
   ChatResponse,
   CleanupResponse,
@@ -106,6 +113,7 @@ import type {
   TestCloudModelResponse,
   TestGitHubAccountResponse,
   TestGoogleAccountResponse,
+  UpdateBrowserSettingsRequest,
   UpdateCloudBudgetRequest,
   UpdateCloudApiKeyRequest,
   UpdateCloudModelRequest,
@@ -125,12 +133,12 @@ import type {
   VisionInspectResponse,
   WebLlmChromeActionResponse,
   WebLlmCloseBrowserResponse,
-  WebLlmDiagnosticsRequest,
-  WebLlmDiagnosticsResponse,
   WebLlmFocusResponse,
   WebLlmResumeResponse,
   WebLlmSiteId,
   WebLlmStatusResponse,
+  WebLlmTestRequest,
+  WebLlmTestResponse,
   WorkspaceAttachmentResponse,
   WorkspaceAttachmentsListResponse,
   WorkspaceRepoResponse,
@@ -1509,11 +1517,115 @@ export class DaemonApiClient {
     });
   }
 
-  runWebLlmDiagnostics(opts?: WebLlmDiagnosticsRequest): Promise<WebLlmDiagnosticsResponse> {
-    return this.requestJson<WebLlmDiagnosticsResponse>("/web-llm/diagnostics", {
+  testWebLlm(opts?: WebLlmTestRequest): Promise<WebLlmTestResponse> {
+    return this.requestJson<WebLlmTestResponse>("/web-llm/test", {
       method: "POST",
       body: JSON.stringify(opts ?? {}),
     });
+  }
+
+  getBrowserStatus(): Promise<BrowserStatusResponse> {
+    return this.requestJson<BrowserStatusResponse>("/browser/status");
+  }
+
+  updateBrowserSettings(payload: UpdateBrowserSettingsRequest): Promise<BrowserStatusResponse> {
+    return this.requestJson<BrowserStatusResponse>("/browser/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getBrowserPolicy(): Promise<BrowserPolicyResponse> {
+    return this.requestJson<BrowserPolicyResponse>("/browser/policy");
+  }
+
+  addBrowserAllowlist(domain: string): Promise<BrowserPolicyResponse> {
+    return this.requestJson<BrowserPolicyResponse>("/browser/policy/allowlist", {
+      method: "POST",
+      body: JSON.stringify({ domain }),
+    });
+  }
+
+  removeBrowserAllowlist(domain: string): Promise<BrowserPolicyResponse> {
+    return this.requestJson<BrowserPolicyResponse>(
+      `/browser/policy/allowlist/${encodeURIComponent(domain)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  addBrowserBlocklist(domain: string): Promise<BrowserPolicyResponse> {
+    return this.requestJson<BrowserPolicyResponse>("/browser/policy/blocklist", {
+      method: "POST",
+      body: JSON.stringify({ domain }),
+    });
+  }
+
+  removeBrowserBlocklist(domain: string): Promise<BrowserPolicyResponse> {
+    return this.requestJson<BrowserPolicyResponse>(
+      `/browser/policy/blocklist/${encodeURIComponent(domain)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  clearBrowserHistory(): Promise<{
+    ok: boolean;
+    deleted_count?: number | null;
+  }> {
+    return this.requestJson<{ ok: boolean; deleted_count?: number | null }>("/browser/history", {
+      method: "DELETE",
+    });
+  }
+
+  deleteBrowserHistoryEntry(domain: string): Promise<{
+    ok: boolean;
+    deleted?: boolean | null;
+    domain?: string | null;
+  }> {
+    return this.requestJson<{ ok: boolean; deleted?: boolean | null; domain?: string | null }>(
+      `/browser/history/${encodeURIComponent(domain)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  closeBrowser(): Promise<BrowserCloseResponse> {
+    return this.requestJson<BrowserCloseResponse>("/browser/close", {
+      method: "POST",
+    });
+  }
+
+  runBrowserDoctor(opts?: BrowserDoctorRequest): Promise<BrowserDoctorResponse> {
+    return this.requestJson<BrowserDoctorResponse>("/browser/doctor", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    });
+  }
+
+  continueBrowserRun(
+    runId: string,
+    opts?: BrowserContinueRunRequest,
+  ): Promise<BrowserRunActionResponse> {
+    return this.requestJson<BrowserRunActionResponse>(
+      `/browser/runs/${encodeURIComponent(runId)}/continue`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts ?? {}),
+      },
+    );
+  }
+
+  takeoverBrowserRun(runId: string): Promise<BrowserRunActionResponse> {
+    return this.requestJson<BrowserRunActionResponse>(
+      `/browser/runs/${encodeURIComponent(runId)}/takeover`,
+      {
+        method: "POST",
+      },
+    );
   }
 
   resumeWebLlmProvider(site: WebLlmSiteId): Promise<WebLlmResumeResponse> {

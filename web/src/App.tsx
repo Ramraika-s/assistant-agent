@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ActivityView } from "./components/ActivityView";
 import { ApisView } from "./components/ApisView";
+import { BrowserView } from "./components/BrowserView";
 import { ConsoleView, getWebLlmAlertFingerprint } from "./components/ConsoleView";
 import { McpsView } from "./components/McpsView";
 import { OperationsView } from "./components/OperationsView";
@@ -18,12 +19,14 @@ import type {
   ActiveRunResponse,
   ApprovalDecision,
   ApprovalResponse,
+  BrowserSubagentStepEvent,
   ChatResponse,
   CloneWorkspaceRepoRequest,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
   HealthResponse,
+  LiveBrowserRunState,
   MessageResponse,
   ModelProfileSummary,
   SessionMode,
@@ -156,6 +159,92 @@ function hasSuccessfulCloudConsultEvents(toolEvents: ToolEventResponse[] | null 
   );
 }
 
+function browserRunStateFromStep(
+  event: BrowserSubagentStepEvent,
+  prev: LiveBrowserRunState | null,
+): LiveBrowserRunState {
+  const stepsCompleted =
+    typeof event.steps_completed === "number"
+      ? event.steps_completed
+      : typeof event.step === "number"
+        ? event.step
+        : (prev?.steps_completed ?? 0);
+  const stepLimit =
+    typeof event.step_limit === "number" ? event.step_limit : (prev?.step_limit ?? 25);
+  return {
+    run_id: event.run_id,
+    session_id: event.session_id ?? prev?.session_id ?? null,
+    step: typeof event.step === "number" ? event.step : stepsCompleted,
+    steps_completed: stepsCompleted,
+    step_limit: stepLimit,
+    action: event.action || prev?.action || "",
+    target: event.target ?? prev?.target ?? "",
+    status: event.status || prev?.status || "running",
+    url: event.url ?? prev?.url ?? "",
+    summary: event.summary ?? prev?.summary ?? "",
+    error: null,
+  };
+}
+
+function extractCheckpointFromToolTrace(
+  sessionId: string,
+  toolTrace: ToolTraceItem[] | null | undefined,
+): LiveBrowserRunState | null {
+  if (!Array.isArray(toolTrace) || toolTrace.length === 0) {
+    return null;
+  }
+  for (let i = toolTrace.length - 1; i >= 0; i -= 1) {
+    const item = toolTrace[i];
+    if (!item || typeof item.output !== "string") {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(item.output) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.status === "checkpoint_reached" &&
+        typeof parsed.run_id === "string"
+      ) {
+        const stepsCompleted =
+          typeof parsed.steps_completed === "number" ? parsed.steps_completed : 25;
+        const stepLimit = typeof parsed.step_limit === "number" ? parsed.step_limit : stepsCompleted;
+        return {
+          run_id: parsed.run_id,
+          session_id: sessionId,
+          step: stepsCompleted,
+          steps_completed: stepsCompleted,
+          step_limit: stepLimit,
+          action: "checkpoint",
+          target: typeof parsed.current_url === "string" ? parsed.current_url : "",
+          status: "checkpoint_reached",
+          url: typeof parsed.current_url === "string" ? parsed.current_url : "",
+          summary: typeof parsed.summary === "string" ? parsed.summary : "",
+          error: typeof parsed.error === "string" ? parsed.error : null,
+        };
+      }
+    } catch {
+      /* ignore non-JSON outputs */
+    }
+  }
+  return null;
+}
+
+function extractLatestBrowserStepFromEvents(
+  events: Array<Record<string, unknown>> | null | undefined,
+): LiveBrowserRunState | null {
+  if (!Array.isArray(events) || events.length === 0) {
+    return null;
+  }
+  let state: LiveBrowserRunState | null = null;
+  for (const ev of events) {
+    if (ev && ev.type === "browser_subagent_step" && typeof ev.run_id === "string") {
+      state = browserRunStateFromStep(ev as unknown as BrowserSubagentStepEvent, state);
+    }
+  }
+  return state;
+}
+
 interface AppProps {
   client?: DaemonApiClient;
 }
@@ -181,6 +270,8 @@ export function App({ client: injectedClient }: AppProps) {
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
   const [liveSubagentBatches, setLiveSubagentBatches] = useState<SubagentBatchResponse[]>([]);
+  const [liveBrowserRun, setLiveBrowserRun] = useState<LiveBrowserRunState | null>(null);
+  const [browserRunBusy, setBrowserRunBusy] = useState<string | null>(null);
   const [persistedSubagentBatches, setPersistedSubagentBatches] = useState<SubagentBatchResponse[]>(
     [],
   );
@@ -628,6 +719,10 @@ export function App({ client: injectedClient }: AppProps) {
           if (Array.isArray(run.subagent_batches) && run.subagent_batches.length > 0) {
             setLiveSubagentBatches(normalizeLiveSubagentBatches(sessionId, run.subagent_batches));
           }
+          const latestStep = extractLatestBrowserStepFromEvents(run.events);
+          if (latestStep) {
+            setLiveBrowserRun(latestStep);
+          }
         } else if (
           sessionId in inFlightSessionsRef.current &&
           (localHttpSendCountRef.current[sessionId] ?? 0) === 0
@@ -637,6 +732,7 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveReasoning(null);
           setLiveToolTrace([]);
           setLiveSubagentBatches([]);
+          setLiveBrowserRun((prev) => (prev?.status === "checkpoint_reached" ? prev : null));
         }
       } catch {
         /* ignore when /sessions/{id}/run is unavailable in minimal test mocks */
@@ -668,6 +764,7 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveReasoning(null);
       setLiveToolTrace([]);
       setLiveSubagentBatches([]);
+      setLiveBrowserRun(null);
       return;
     }
     setPersistedSubagentBatches([]);
@@ -676,6 +773,7 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveReasoning(null);
       setLiveToolTrace([]);
       setLiveSubagentBatches([]);
+      setLiveBrowserRun(null);
     }
     void loadSessionMessages(activeSessionId);
     void loadSessionSubagents(activeSessionId);
@@ -705,12 +803,22 @@ export function App({ client: injectedClient }: AppProps) {
                 normalizeLiveSubagentBatches(event.session_id, event.subagent_batches),
               );
             }
+            const snapBrowserStep = extractLatestBrowserStepFromEvents(event.events);
+            if (snapBrowserStep) {
+              setLiveBrowserRun(snapBrowserStep);
+            }
           } else if ((localHttpSendCountRef.current[event.session_id] ?? 0) === 0) {
             clearSessionInFlight(event.session_id);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
             setLiveSubagentBatches([]);
+            const snapStep = extractLatestBrowserStepFromEvents(event.events);
+            if (snapStep?.status === "checkpoint_reached") {
+              setLiveBrowserRun(snapStep);
+            } else {
+              setLiveBrowserRun((prev) => (prev?.status === "checkpoint_reached" ? prev : null));
+            }
             void loadSessionMessages(activeSessionId);
             void loadSessionSubagents(activeSessionId);
             void syncActiveRuns();
@@ -724,7 +832,10 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveReasoning(null);
           setLiveToolTrace([]);
           setLiveSubagentBatches([]);
+          setLiveBrowserRun(null);
           void syncActiveRuns();
+        } else if (event.type === "browser_subagent_step") {
+          setLiveBrowserRun((prev) => browserRunStateFromStep(event, prev));
         } else if (event.type === "subagent_batch_started") {
           const startedBatch: SubagentBatchResponse = {
             id: event.batch_id,
@@ -932,6 +1043,18 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveReasoning(null);
           setLiveToolTrace([]);
           setLiveSubagentBatches([]);
+          const cpFromTrace =
+            extractCheckpointFromToolTrace(event.session_id, event.tool_trace) ??
+            extractCheckpointFromToolTrace(event.session_id, liveToolTraceRef.current);
+          if (cpFromTrace) {
+            setLiveBrowserRun(cpFromTrace);
+          } else {
+            setLiveBrowserRun((prev) =>
+              prev?.status === "checkpoint_reached" || prev?.status === "takeover_requested"
+                ? prev
+                : null,
+            );
+          }
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           if (event.connector_warnings && event.connector_warnings.length > 0) {
             setConnectorWarnings(event.connector_warnings);
@@ -946,6 +1069,18 @@ export function App({ client: injectedClient }: AppProps) {
           setLiveReasoning(null);
           setLiveToolTrace([]);
           setLiveSubagentBatches([]);
+          const cpFromTrace =
+            extractCheckpointFromToolTrace(event.session_id, event.tool_trace) ??
+            extractCheckpointFromToolTrace(event.session_id, liveToolTraceRef.current);
+          if (cpFromTrace) {
+            setLiveBrowserRun(cpFromTrace);
+          } else {
+            setLiveBrowserRun((prev) =>
+              prev?.status === "checkpoint_reached" || prev?.status === "takeover_requested"
+                ? prev
+                : null,
+            );
+          }
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
@@ -1397,6 +1532,18 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveReasoning(null);
       setLiveToolTrace([]);
       setLiveSubagentBatches([]);
+      const cpFromResp =
+        extractCheckpointFromToolTrace(sid, resp.tool_trace) ??
+        extractCheckpointFromToolTrace(sid, resp.assistant_message?.tool_trace);
+      if (cpFromResp) {
+        setLiveBrowserRun(cpFromResp);
+      } else {
+        setLiveBrowserRun((prev) =>
+          prev?.status === "checkpoint_reached" || prev?.status === "takeover_requested"
+            ? prev
+            : null,
+        );
+      }
       setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
       if (activeSessionIdRef.current === sid) {
         await loadSessionMessages(sid);
@@ -1458,6 +1605,7 @@ export function App({ client: injectedClient }: AppProps) {
     setLiveContent("");
     setLiveReasoning(null);
     setLiveToolTrace([]);
+    setLiveBrowserRun(null);
     const activeSkills = options?.activeSkills ?? [];
     const activeConnectors = options?.connectors ?? [];
     const effectiveEffort = resolveEffectiveEffort();
@@ -1534,6 +1682,56 @@ export function App({ client: injectedClient }: AppProps) {
     }
   };
 
+  const handleContinueBrowserRun = async (runId: string) => {
+    setBrowserRunBusy("continue");
+    setDiagnosticError(null);
+    try {
+      const res = await client.continueBrowserRun(runId, { extra_steps: 15 });
+      setLiveBrowserRun({
+        run_id: res.run_id,
+        session_id: activeSessionIdRef.current,
+        step: res.steps_completed,
+        steps_completed: res.steps_completed,
+        step_limit: res.step_limit,
+        action: res.status === "checkpoint_reached" ? "checkpoint" : "finish",
+        target: res.current_url,
+        status: res.status,
+        url: res.current_url,
+        summary: res.summary,
+        error: res.error,
+      });
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowserRunBusy(null);
+    }
+  };
+
+  const handleTakeoverBrowserRun = async (runId: string) => {
+    setBrowserRunBusy("takeover");
+    setDiagnosticError(null);
+    try {
+      const res = await client.takeoverBrowserRun(runId);
+      setLiveBrowserRun({
+        run_id: res.run_id,
+        session_id: activeSessionIdRef.current,
+        step: res.steps_completed,
+        steps_completed: res.steps_completed,
+        step_limit: res.step_limit,
+        action: "takeover",
+        target: res.current_url,
+        status: res.status,
+        url: res.current_url,
+        summary: res.summary,
+        error: res.error,
+      });
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowserRunBusy(null);
+    }
+  };
+
   const handleStopRun = async (targetSessionId?: string) => {
     const sid = targetSessionId ?? activeSessionId;
     if (!sid || stoppingRun) {
@@ -1548,6 +1746,11 @@ export function App({ client: injectedClient }: AppProps) {
       setLiveReasoning(null);
       setLiveToolTrace([]);
       setLiveSubagentBatches([]);
+      setLiveBrowserRun((prev) =>
+        prev?.status === "checkpoint_reached" || prev?.status === "takeover_requested"
+          ? prev
+          : null,
+      );
       setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
       setBusyConflict((prev) => (prev?.activeSessionId === sid ? null : prev));
       if (activeSessionIdRef.current === sid) {
@@ -1872,6 +2075,11 @@ export function App({ client: injectedClient }: AppProps) {
             onDismissCompactionNotice={() => setCompactionNotice(null)}
             onCompactSession={handleCompactSession}
             liveContent={liveContent}
+            liveBrowserRun={liveBrowserRun}
+            browserRunBusy={browserRunBusy}
+            onContinueBrowserRun={handleContinueBrowserRun}
+            onTakeoverBrowserRun={handleTakeoverBrowserRun}
+            onDismissBrowserRun={() => setLiveBrowserRun(null)}
             liveReasoning={liveReasoning}
             liveToolTrace={liveToolTrace}
             liveSubagentBatches={liveSubagentBatches}
@@ -1902,7 +2110,7 @@ export function App({ client: injectedClient }: AppProps) {
             onDismissWebLlmAlerts={handleDismissWebLlmAlerts}
             onFocusWebLlm={handleFocusWebLlm}
             onResumeWebLlm={handleResumeWebLlm}
-            onOpenApis={() => setActiveView("apis")}
+            onOpenBrowser={() => setActiveView("browser")}
           />
         )}
         {activeView === "activity" && (
@@ -1940,6 +2148,12 @@ export function App({ client: injectedClient }: AppProps) {
           <ApisView
             client={client}
             onCloudChanged={() => void refreshModels()}
+            onOpenBrowser={() => setActiveView("browser")}
+          />
+        )}
+        {activeView === "browser" && (
+          <BrowserView
+            client={client}
             webLlmStatus={webLlmStatus}
             onWebLlmChanged={applyWebLlmStatus}
           />

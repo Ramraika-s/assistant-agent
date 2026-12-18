@@ -447,3 +447,130 @@ def test_browser_domain_3_choice_approvals_and_checkpoint_continue_takeover(
         # 404 on unknown run_id
         assert tc.post("/browser/runs/missing_id/continue").status_code == 404
         assert tc.post("/browser/runs/missing_id/takeover").status_code == 404
+
+
+def test_web_llm_test_endpoint_hermetic(tmp_path: Path) -> None:
+    from assistant_agent.web_llm.chrome_manager import ChromeManager
+    from assistant_agent.web_llm.driver import WebLlmQueryResult, WebLlmUnavailableError
+    from assistant_agent.web_llm.registry import WebLlmRegistry
+
+    runtime_dir = tmp_path / "runtime"
+    chrome_path = _make_executable(tmp_path / "bin" / "chrome" / "chrome")
+    registry = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
+    registry.update_settings(enabled=True)
+    registry.mark_complete_init()
+    chrome_mgr = ChromeManager(
+        repo_root=tmp_path,
+        runtime_dir=runtime_dir,
+        registry=registry,
+        system_chrome_paths=(chrome_path,),
+        which_fn=lambda _name: None,
+    )
+
+    class _FakeWebLlmDriver:
+        def __init__(self) -> None:
+            self.registry = registry
+            self.chrome_manager = chrome_mgr
+            self.profile_dir = runtime_dir / "browser-profiles" / "web_llm"
+            self.is_browser_open = False
+            self.active_tabs = 0
+            self.close_calls = 0
+            self.queries: list[str] = []
+            self.mode: str = "ok"
+
+        async def query(self, prompt: str) -> WebLlmQueryResult:
+            self.queries.append(prompt)
+            self.is_browser_open = True
+            if self.mode == "error":
+                raise WebLlmUnavailableError("All enabled Web-LLM providers failed: timeout")
+            if self.mode == "failover":
+                return WebLlmQueryResult(
+                    site="chatgpt",
+                    content="4",
+                    latency_ms=420,
+                    url="https://chatgpt.com",
+                    failover_attempts=("gemini: cooling down",),
+                )
+            return WebLlmQueryResult(
+                site="gemini",
+                content="4",
+                latency_ms=185,
+                url="https://gemini.google.com/app",
+                failover_attempts=(),
+            )
+
+        async def close_browser(self) -> bool:
+            self.close_calls += 1
+            was_open = self.is_browser_open
+            self.is_browser_open = False
+            return was_open
+
+        async def aclose(self) -> None:
+            return None
+
+    fake_driver = _FakeWebLlmDriver()
+    cfg = DaemonConfig(
+        db_path=runtime_dir / "assistant_agent.db",
+        token_path=runtime_dir / "daemon.token",
+        uploads_dir=runtime_dir / "uploads",
+        google_credentials_dir=runtime_dir / "credentials",
+        github_credentials_dir=runtime_dir / "credentials",
+        skills_dir=tmp_path / "skills",
+        data_dir=tmp_path / "data",
+    )
+    app = create_app(
+        config=cfg,
+        repo_root=tmp_path,
+        llm_client=_ScriptedLLM([]),  # type: ignore[arg-type]
+        mcp_hub=_EmptyMCPHub(),  # type: ignore[arg-type]
+        web_llm_registry=registry,
+        web_llm_chrome_manager=chrome_mgr,
+        web_llm_driver=fake_driver,  # type: ignore[arg-type]
+        enable_cloud_auto_sync=False,
+        api_token=TEST_API_TOKEN,
+    )
+
+    with TestClient(app, headers=AUTH_HEADERS) as tc:
+        assert TestClient(app).post("/web-llm/test").status_code == 401
+
+        # 1. Default close_browser_after=True closes browser when active_tabs == 0
+        r1 = tc.post("/web-llm/test")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["ok"] is True
+        assert d1["site"] == "gemini"
+        assert d1["latency_ms"] == 185
+        assert d1["snippet"] == "4"
+        assert d1["failover_attempts"] == []
+        assert d1["error"] is None
+        assert d1["status"]["browser_open"] is False
+        assert fake_driver.close_calls == 1
+        assert fake_driver.queries[-1] == "Reply with just the number: what is 2 + 2?"
+
+        # 2. close_browser_after=False leaves browser open; failover attempts surfaced
+        fake_driver.mode = "failover"
+        r2 = tc.post("/web-llm/test", json={"close_browser_after": False})
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["ok"] is True
+        assert d2["site"] == "chatgpt"
+        assert d2["failover_attempts"] == ["gemini: cooling down"]
+        assert d2["status"]["browser_open"] is True
+        assert fake_driver.close_calls == 1
+
+        # 3. active_tabs > 0 prevents closing underneath other tabs
+        fake_driver.active_tabs = 1
+        r3 = tc.post("/web-llm/test", json={"close_browser_after": True})
+        assert r3.status_code == 200
+        assert fake_driver.close_calls == 1
+        fake_driver.active_tabs = 0
+
+        # 4. Driver exception returns structured ok=False payload and closes browser
+        fake_driver.mode = "error"
+        r4 = tc.post("/web-llm/test")
+        assert r4.status_code == 200
+        d4 = r4.json()
+        assert d4["ok"] is False
+        assert d4["site"] is None
+        assert "timeout" in (d4["error"] or "")
+        assert fake_driver.close_calls == 2

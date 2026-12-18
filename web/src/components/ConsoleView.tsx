@@ -18,6 +18,7 @@ import type {
   ConnectorItem,
   ContextUsage,
   EditImpactResponse,
+  LiveBrowserRunState,
   MessageResponse,
   ModelProfileSummary,
   SessionMode,
@@ -85,6 +86,11 @@ interface ConsoleViewProps {
   liveSubagentBatches?: SubagentBatchResponse[];
   persistedSubagentBatches?: SubagentBatchResponse[];
   liveContent?: string;
+  liveBrowserRun?: LiveBrowserRunState | null;
+  browserRunBusy?: string | null;
+  onContinueBrowserRun?: (runId: string) => Promise<void>;
+  onTakeoverBrowserRun?: (runId: string) => Promise<void>;
+  onDismissBrowserRun?: () => void;
   stopping?: boolean;
   onStopRun?: (sessionId?: string) => Promise<void>;
   localGpuBusyNotice?: {
@@ -138,7 +144,7 @@ interface ConsoleViewProps {
   onDismissWebLlmAlerts?: (fingerprints: string[]) => void;
   onFocusWebLlm?: () => Promise<void>;
   onResumeWebLlm?: (site: WebLlmSiteId) => Promise<void>;
-  onOpenApis?: () => void;
+  onOpenBrowser?: () => void;
 }
 
 function readBlobAsBase64(blob: Blob): Promise<string> {
@@ -913,6 +919,11 @@ export function ConsoleView({
   liveSubagentBatches = [],
   persistedSubagentBatches = [],
   liveContent = "",
+  liveBrowserRun = null,
+  browserRunBusy = null,
+  onContinueBrowserRun,
+  onTakeoverBrowserRun,
+  onDismissBrowserRun,
   stopping = false,
   onStopRun,
   localGpuBusyNotice = null,
@@ -947,7 +958,7 @@ export function ConsoleView({
   onDismissWebLlmAlerts,
   onFocusWebLlm,
   onResumeWebLlm,
-  onOpenApis,
+  onOpenBrowser,
 }: ConsoleViewProps) {
   const [draft, setDraft] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
@@ -1741,6 +1752,34 @@ export function ConsoleView({
               <span className="pill pill-generating">Generating...</span>
             </div>
             <ThinkingDropdown reasoningContent={liveReasoning} isStreaming={true} />
+            {liveBrowserRun &&
+              liveBrowserRun.status !== "checkpoint_reached" &&
+              liveBrowserRun.status !== "takeover_requested" && (
+                <div className="browser-live-step-strip" role="status" aria-label="Live browser subagent step">
+                  <div className="browser-live-step-info">
+                    <span className="pill pill-mcp">
+                      Step {liveBrowserRun.step}/{liveBrowserRun.step_limit}
+                    </span>
+                    <span className="browser-live-step-summary">
+                      {liveBrowserRun.summary ||
+                        `${liveBrowserRun.action}${liveBrowserRun.target ? ` · ${liveBrowserRun.target}` : ""}`}
+                    </span>
+                    {liveBrowserRun.url && (
+                      <code className="tool-name">{liveBrowserRun.url}</code>
+                    )}
+                  </div>
+                  {onTakeoverBrowserRun && (
+                    <button
+                      type="button"
+                      className="btn-deny btn-xs"
+                      disabled={Boolean(browserRunBusy)}
+                      onClick={() => void onTakeoverBrowserRun(liveBrowserRun.run_id)}
+                    >
+                      {browserRunBusy === "takeover" ? "Stopping..." : "Stop & Take Over"}
+                    </button>
+                  )}
+                </div>
+              )}
             {liveToolTrace.length > 0 && <ToolCallsRow toolTrace={liveToolTrace} />}
             {unattachedBatches.length > 0 && (
               <SubagentBatchPanel
@@ -1791,6 +1830,100 @@ export function ConsoleView({
             ))}
           </section>
         )}
+
+        {liveBrowserRun && liveBrowserRun.status === "checkpoint_reached" && (
+          <section
+            className="browser-checkpoint-card"
+            role="region"
+            aria-label="Browser Checkpoint Reached"
+          >
+            <div className="browser-checkpoint-head">
+              <div className="web-llm-site-title-line">
+                <strong>Browser Checkpoint Reached</strong>
+                <span className="pill pill-amber">
+                  Step {liveBrowserRun.steps_completed}/{liveBrowserRun.step_limit}
+                </span>
+                {liveBrowserRun.url && <code className="tool-name">{liveBrowserRun.url}</code>}
+              </div>
+            </div>
+            {liveBrowserRun.summary && <p className="browser-checkpoint-summary">{liveBrowserRun.summary}</p>}
+            <div className="approval-actions">
+              {onContinueBrowserRun && (
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  disabled={Boolean(browserRunBusy)}
+                  onClick={() => void onContinueBrowserRun(liveBrowserRun.run_id)}
+                >
+                  {browserRunBusy === "continue" ? "Continuing..." : "Continue (+15 Steps)"}
+                </button>
+              )}
+              {onTakeoverBrowserRun && (
+                <button
+                  type="button"
+                  className="btn-deny btn-xs"
+                  disabled={Boolean(browserRunBusy)}
+                  onClick={() => void onTakeoverBrowserRun(liveBrowserRun.run_id)}
+                >
+                  {browserRunBusy === "takeover" ? "Stopping..." : "Stop & Take Over"}
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
+        {!sending &&
+          liveBrowserRun &&
+          (liveBrowserRun.status === "takeover_requested" ||
+            liveBrowserRun.status === "completed" ||
+            liveBrowserRun.status === "failed" ||
+            liveBrowserRun.status === "loop_breaker_triggered") && (
+            <section
+              className="browser-checkpoint-card"
+              role="status"
+              aria-label="Browser Subagent Status"
+            >
+              <div className="browser-checkpoint-head">
+                <div className="web-llm-site-title-line">
+                  <strong>
+                    {liveBrowserRun.status === "takeover_requested"
+                      ? "Human Takeover Active"
+                      : liveBrowserRun.status === "completed"
+                        ? "Browser Subagent Completed"
+                        : "Browser Subagent Paused"}
+                  </strong>
+                  <span
+                    className={`pill ${
+                      liveBrowserRun.status === "completed"
+                        ? "pill-ok"
+                        : liveBrowserRun.status === "takeover_requested"
+                          ? "pill-amber"
+                          : "pill-err"
+                    }`}
+                  >
+                    {liveBrowserRun.status}
+                  </span>
+                  {liveBrowserRun.url && <code className="tool-name">{liveBrowserRun.url}</code>}
+                </div>
+                {onDismissBrowserRun && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    aria-label="Dismiss browser run status"
+                    onClick={onDismissBrowserRun}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+              {liveBrowserRun.summary && (
+                <p className="browser-checkpoint-summary">{liveBrowserRun.summary}</p>
+              )}
+              {liveBrowserRun.error && (
+                <div className="tool-error-text">{liveBrowserRun.error}</div>
+              )}
+            </section>
+          )}
 
         {pendingApprovals.length > 0 && (
           <div ref={approvalDeckRef} className="approval-deck-anchor">
@@ -1859,9 +1992,9 @@ export function ConsoleView({
                       : `Resume / Mark Ready (${prov.label})`}
                 </button>
               ))}
-              {onOpenApis && (
-                <button type="button" className="btn-ghost btn-xs" onClick={onOpenApis}>
-                  APIs
+              {onOpenBrowser && (
+                <button type="button" className="btn-ghost btn-xs" onClick={onOpenBrowser}>
+                  Browser
                 </button>
               )}
               {onDismissWebLlmAlerts && (
@@ -2460,16 +2593,16 @@ export function ConsoleView({
                   {webLlmMentionInfo.label}
                 </span>
                 {webLlmStatus && !webLlmStatus.enabled && (
-                  onOpenApis ? (
+                  onOpenBrowser ? (
                     <button
                       type="button"
                       className="pill pill-amber web-llm-routing-warn-btn"
-                      onClick={onOpenApis}
+                      onClick={onOpenBrowser}
                     >
-                      Enable Web-LLM in APIs
+                      Enable Web-LLM in Browser
                     </button>
                   ) : (
-                    <span className="pill pill-amber">Enable Web-LLM in APIs</span>
+                    <span className="pill pill-amber">Enable Web-LLM in Browser</span>
                   )
                 )}
               </>

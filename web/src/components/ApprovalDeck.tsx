@@ -158,6 +158,28 @@ function formatResolveError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function getBrowserDomainPreview(approval: ApprovalResponse): {
+  isBrowserDomain: boolean;
+  domain: string;
+  url: string;
+  reason: string;
+} {
+  const preview = approval.payload_preview;
+  if (!preview || typeof preview !== "object" || Array.isArray(preview)) {
+    return { isBrowserDomain: false, domain: "", url: "", reason: "" };
+  }
+  const rec = preview as Record<string, unknown>;
+  if (rec.kind !== "browser_domain") {
+    return { isBrowserDomain: false, domain: "", url: "", reason: "" };
+  }
+  return {
+    isBrowserDomain: true,
+    domain: typeof rec.domain === "string" ? rec.domain : "",
+    url: typeof rec.url === "string" ? rec.url : "",
+    reason: typeof rec.reason === "string" ? rec.reason : "",
+  };
+}
+
 function SingleApprovalCard({
   approval,
   cardState,
@@ -174,15 +196,99 @@ function SingleApprovalCard({
     options?: ResolveApprovalOptions,
   ) => Promise<void>;
 }) {
+  const browserDomainInfo = getBrowserDomainPreview(approval);
   const isTier3 = Boolean(
-    approval.requires_send_pin || approval.policy_tier === "tier_3_external_send",
+    !browserDomainInfo.isBrowserDomain &&
+      (approval.requires_send_pin || approval.policy_tier === "tier_3_external_send"),
   );
-  const isTier2 = approval.policy_tier === "tier_2_privileged";
-  const isDraftCard = isDraftPreviewTool(approval.tool_name);
+  const isTier2 = !browserDomainInfo.isBrowserDomain && approval.policy_tier === "tier_2_privileged";
+  const isDraftCard = !browserDomainInfo.isBrowserDomain && isDraftPreviewTool(approval.tool_name);
   const { summaryFields, fullSha256, shortFingerprint } = extractPayloadSummary(approval);
   const summaryEntries = Object.entries(summaryFields);
   const pinValid = cardState.sendPin.length >= 6 && Boolean(cardState.sendPin.trim());
   const shortModel = approval.subagent_model ? formatShortModel(approval.subagent_model) : "";
+
+  if (browserDomainInfo.isBrowserDomain) {
+    return (
+      <section
+        className="approval-card approval-tier1 approval-browser-domain"
+        aria-label={`Unknown domain approval for ${browserDomainInfo.domain || approval.tool_name}`}
+      >
+        <div className="approval-header">
+          <div className="approval-title-group">
+            <span className="approval-kicker">Unknown Domain Approval</span>
+            <code className="tool-name">{approval.tool_name}</code>
+          </div>
+          <PolicyBadge tier={approval.policy_tier} />
+        </div>
+
+        <div className="browser-domain-approval-body">
+          <dl className="payload-preview-grid">
+            <div className="payload-preview-row">
+              <dt className="payload-preview-key">Domain</dt>
+              <dd className="payload-preview-val">
+                <code className="tool-name">{browserDomainInfo.domain || "unknown"}</code>
+              </dd>
+            </div>
+            {browserDomainInfo.url && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">URL</dt>
+                <dd className="payload-preview-val">{browserDomainInfo.url}</dd>
+              </div>
+            )}
+            {browserDomainInfo.reason && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Reason</dt>
+                <dd className="payload-preview-val">{browserDomainInfo.reason}</dd>
+              </div>
+            )}
+          </dl>
+        </div>
+
+        {cardState.errorMsg && (
+          <div className="status-banner status-err tier3-security-alert" role="alert">
+            {cardState.errorMsg}
+          </div>
+        )}
+
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="btn-approve"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("allow_once");
+            }}
+          >
+            {submitting ? "Resolving..." : "Allow Once (This Run)"}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("always_allow");
+            }}
+          >
+            Always Allow
+          </button>
+          <button
+            type="button"
+            className="btn-deny"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("block");
+            }}
+          >
+            Block Domain
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   const handleApprove = async () => {
     if (submitting) {

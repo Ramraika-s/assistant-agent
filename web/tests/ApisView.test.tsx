@@ -1177,4 +1177,98 @@ describe("ApisView — Cloud APIs & Model Control Plane", () => {
     expect(nimCard.getByText("P100")).toBeInTheDocument();
     expect(nimCard.queryByText("Custom")).not.toBeInTheDocument();
   });
+
+  it("renders moved Web-LLM callout without mounting WebLlmSection and opens Browser view on click", async () => {
+    const user = userEvent.setup();
+    const onOpenBrowser = vi.fn();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/cloud/presets")) {
+        return jsonResponse({ presets: SAMPLE_PRESETS });
+      }
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers: [],
+          models: [],
+          budgets: {
+            daily_usd_cap: 2.0,
+            daily_token_cap: 200000,
+            auto_spillover_to_paid: false,
+          },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-18",
+            free: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-18",
+            free: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            paid: {
+              utc_date: "2026-12-18",
+              prompt_tokens: 0,
+              completion_tokens: 0,
+              total_tokens: 0,
+              total_cost_usd: 0,
+              request_count: 0,
+              success_count: 0,
+              error_count: 0,
+            },
+            remaining_paid_usd: 2.0,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<ApisView client={client} onOpenBrowser={onOpenBrowser} />);
+
+    expect(
+      await screen.findByText(/Web-LLM Browser Fallback & domain controls have moved to/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Web-LLM Browser Fallback (Tier 3)" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open Browser Settings" }));
+    expect(onOpenBrowser).toHaveBeenCalledTimes(1);
+  });
 });

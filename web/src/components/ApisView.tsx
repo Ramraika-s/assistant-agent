@@ -8,16 +8,13 @@ import type {
   CloudPoolKind,
   CloudProviderPresetResponse,
   CloudUsageResponse,
-  WebLlmStatusResponse,
 } from "../types";
 import { CloudProviderCard } from "./CloudProviderCard";
-import { WebLlmSection } from "./WebLlmSection";
 
 interface ApisViewProps {
   client: DaemonApiClient;
   onCloudChanged?: () => void;
-  webLlmStatus?: WebLlmStatusResponse | null;
-  onWebLlmChanged?: (next: WebLlmStatusResponse) => void;
+  onOpenBrowser?: () => void;
 }
 
 function formatUsd(val: number): string {
@@ -38,15 +35,11 @@ function clampPercent(used: number, cap: number): number {
 export function ApisView({
   client,
   onCloudChanged,
-  webLlmStatus: externalWebLlmStatus,
-  onWebLlmChanged,
+  onOpenBrowser,
 }: ApisViewProps) {
   const [presets, setPresets] = useState<CloudProviderPresetResponse[]>([]);
   const [overview, setOverview] = useState<CloudOverviewResponse | null>(null);
   const [usage, setUsage] = useState<CloudUsageResponse | null>(null);
-  const [localWebLlmStatus, setLocalWebLlmStatus] = useState<WebLlmStatusResponse | null>(
-    externalWebLlmStatus ?? null,
-  );
   const [usageDays, setUsageDays] = useState(7);
 
   const [loading, setLoading] = useState(false);
@@ -90,30 +83,19 @@ export function ApisView({
     setAnthropicVersionDraft(preset.default_anthropic_version || "2023-06-01");
   }, []);
 
-  useEffect(() => {
-    if (externalWebLlmStatus !== undefined) {
-      setLocalWebLlmStatus(externalWebLlmStatus);
-    }
-  }, [externalWebLlmStatus]);
-
   const loadAll = useCallback(
     async (days = usageDays) => {
       setLoading(true);
       setErrorMsg(null);
       try {
-        const [presetsRes, overviewRes, usageRes, webLlmRes] = await Promise.all([
+        const [presetsRes, overviewRes, usageRes] = await Promise.all([
           client.getCloudPresets(),
           client.getCloudOverview(),
           client.getCloudUsage(days),
-          client.getWebLlmStatus().catch(() => null),
         ]);
         setPresets(presetsRes.presets);
         setOverview(overviewRes);
         setUsage(usageRes);
-        if (webLlmRes !== null) {
-          setLocalWebLlmStatus(webLlmRes);
-          onWebLlmChanged?.(webLlmRes);
-        }
         setDailyUsdDraft(overviewRes.budgets.daily_usd_cap.toFixed(2));
         setDailyTokenDraft(String(overviewRes.budgets.daily_token_cap));
         setAutoSpilloverDraft(overviewRes.budgets.auto_spillover_to_paid);
@@ -123,7 +105,7 @@ export function ApisView({
         setLoading(false);
       }
     },
-    [client, onWebLlmChanged, usageDays],
+    [client, usageDays],
   );
 
   useEffect(() => {
@@ -892,16 +874,19 @@ export function ApisView({
         )}
       </section>
 
-      {/* 4. Web-LLM Browser Fallback (Tier 3) */}
-      <WebLlmSection
-        client={client}
-        status={localWebLlmStatus}
-        loading={loading}
-        onStatusChange={(next) => {
-          setLocalWebLlmStatus(next);
-          onWebLlmChanged?.(next);
-        }}
-      />
+      {/* 4. Web-LLM Browser Fallback Moved Callout */}
+      <section className="panel-card browser-moved-callout" aria-label="Web-LLM Browser Fallback Moved">
+        <div className="browser-moved-row">
+          <span>
+            Web-LLM Browser Fallback &amp; domain controls have moved to <strong>Browser</strong>.
+          </span>
+          {onOpenBrowser && (
+            <button type="button" className="btn-ghost btn-xs" onClick={onOpenBrowser}>
+              Open Browser Settings
+            </button>
+          )}
+        </div>
+      </section>
 
       {/* 5. Recent Cloud Usage & Cost Log */}
       <section className="panel-card" aria-label="Recent Cloud Usage and Cost Log">

@@ -357,6 +357,8 @@ from .schemas import (
     WebLlmProviderStatusResponse,
     WebLlmResumeProviderResponse,
     WebLlmStatusResponse,
+    WebLlmTestRequest,
+    WebLlmTestResponse,
     WorkspaceAttachmentResponse,
     WorkspaceAttachmentsListResponse,
     WorkspaceRepoResponse,
@@ -4591,6 +4593,62 @@ def create_app(
         return WebLlmCloseBrowserResponse(
             ok=True,
             closed=bool(closed),
+            status=_build_web_llm_status(st),
+        )
+
+    @app.post(
+        "/web-llm/test",
+        response_model=WebLlmTestResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def run_web_llm_test_endpoint(
+        req: WebLlmTestRequest | None = None,
+    ) -> WebLlmTestResponse:
+        st = _state()
+        payload = req if req is not None else WebLlmTestRequest()
+        prompt = "Reply with just the number: what is 2 + 2?"
+        t0 = time.monotonic()
+        ok = False
+        site: str | None = None
+        latency_ms = 0
+        snippet = ""
+        failover_attempts: list[str] = []
+        error: str | None = None
+
+        try:
+            res = await st.web_llm_driver.query(prompt)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            raw_content = " ".join((res.content or "").split())
+            snippet = raw_content[:219].rstrip() + "…" if len(raw_content) > 220 else raw_content
+            site = res.site
+            latency_ms = max(0, int(getattr(res, "latency_ms", elapsed_ms)))
+            failover_attempts = list(getattr(res, "failover_attempts", ()) or ())
+            if not snippet:
+                ok = False
+                error = "Web-LLM returned an empty response."
+            else:
+                ok = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            error = str(exc)
+        finally:
+            if (
+                payload.close_browser_after
+                and getattr(st.web_llm_driver, "active_tabs", 0) == 0
+                and getattr(st.web_llm_driver, "is_browser_open", False)
+            ):
+                with suppress(Exception):
+                    await st.web_llm_driver.close_browser()
+
+        return WebLlmTestResponse(
+            ok=ok,
+            site=site,
+            latency_ms=latency_ms,
+            snippet=snippet,
+            failover_attempts=failover_attempts,
+            error=error,
             status=_build_web_llm_status(st),
         )
 

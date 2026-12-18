@@ -1528,7 +1528,7 @@ describe("Operator Console App", () => {
     await user.type(composer, "Explain this @web_llm:chatgpt");
     expect(screen.getByText("Web-LLM Priority · ChatGPT")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Enable Web-LLM in APIs" }),
+      screen.getByRole("button", { name: "Enable Web-LLM in Browser" }),
     ).toBeInTheDocument();
   });
 
@@ -1594,12 +1594,12 @@ describe("Operator Console App", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     render(<App client={client} />);
 
-    // Banner appears with Dismiss button next to APIs
+    // Banner appears with Dismiss button next to Browser
     const banner = await screen.findByRole("alert");
     expect(banner).toHaveTextContent(/Action Needed: Solve CAPTCHA \/ Sign in/i);
-    const apisBtn = within(banner).getByRole("button", { name: "APIs" });
+    const browserBtn = within(banner).getByRole("button", { name: "Browser" });
     const dismissBtn = within(banner).getByRole("button", { name: "Dismiss" });
-    expect(apisBtn).toBeInTheDocument();
+    expect(browserBtn).toBeInTheDocument();
     expect(dismissBtn).toBeInTheDocument();
 
     // Clicking Dismiss hides the banner immediately
@@ -1674,7 +1674,7 @@ describe("Operator Console App", () => {
     ).toBeInTheDocument();
   });
 
-  it("auto-clears Console Action Needed banner on successful cloud.consult failover while preserving real status in APIs", async () => {
+  it("auto-clears Console Action Needed banner on successful cloud.consult failover while preserving real status in Browser", async () => {
     const user = userEvent.setup();
     const sockets: Array<{
       onopen: (() => void) | null;
@@ -1946,9 +1946,9 @@ describe("Operator Console App", () => {
     expect(screen.getByText(/web_llm:gemini · failover/i)).toBeInTheDocument();
     expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
 
-    // Navigating to APIs still shows ChatGPT's real needs_human_login status and Resume button
+    // Navigating to Browser shows ChatGPT's real needs_human_login status and Resume button
     const sidebarNav = screen.getByRole("navigation", { name: "Workspace pages" });
-    await user.click(within(sidebarNav).getByRole("button", { name: /APIs/i }));
+    await user.click(within(sidebarNav).getByRole("button", { name: /Browser/i }));
     const webLlmSection = await screen.findByRole("region", {
       name: "Web-LLM Browser Fallback (Tier 3)",
     });
@@ -1956,5 +1956,402 @@ describe("Operator Console App", () => {
     expect(
       within(webLlmSection).getByRole("button", { name: "Resume / Mark Ready" }),
     ).toBeInTheDocument();
+  });
+
+  it("navigates to Browser from sidebar and APIs callout, renders 3-choice browser_domain approval card, and handles live browser_subagent_step + checkpoint controls", async () => {
+    const user = userEvent.setup();
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+
+    class MockWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-browser",
+        title: "Browser Session",
+        model_profile: "primary",
+        created_at: "2026-12-18T10:00:00Z",
+        updated_at: "2026-12-18T10:00:00Z",
+      },
+    ];
+    let pendingApprovals: ApprovalResponse[] = [
+      {
+        id: "ap-dom-1",
+        audit_id: "aud-dom-1",
+        session_id: "s-browser",
+        tool_name: "browser.run_task",
+        arguments_json: '{"domain":"docs.python.org"}',
+        policy_tier: "tier_1_local_write",
+        dry_run_preview: "Open https://docs.python.org/3/",
+        status: "pending",
+        created_at: "2026-12-18T10:00:01Z",
+        resolved_at: null,
+        payload_preview: {
+          kind: "browser_domain",
+          domain: "docs.python.org",
+          url: "https://docs.python.org/3/",
+          allowed_decisions: ["allow_once", "always_allow", "block"],
+          reason: "Domain is not on allowlist.",
+          browser_run_id: "brun-1",
+        },
+      },
+    ];
+    const resolvedDecisions: Array<{ id: string; decision: string }> = [];
+    const runActionCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const pathname = new URL(url).pathname;
+      const method = init?.method ?? "GET";
+      if (pathname === "/health") return jsonResponse(SAMPLE_HEALTH);
+      if (pathname === "/models") return jsonResponse(SAMPLE_MODELS);
+      if (pathname === "/sessions") return jsonResponse(sessions);
+      if (pathname === "/sessions/s-browser/messages") return jsonResponse([]);
+      if (pathname === "/sessions/s-browser/subagents") return jsonResponse({ session_id: "s-browser", batches: [] });
+      if (pathname === "/sessions/s-browser/context") {
+        return jsonResponse({
+          session_id: "s-browser",
+          context_usage: {
+            prompt_tokens: 100,
+            context_window: 32768,
+            fill_ratio: 0.01,
+            auto_compact_threshold: 0.78,
+            compaction_count: 0,
+            last_compacted_at: null,
+          },
+          compactions: [],
+        });
+      }
+      if (url.includes("/sessions/s-browser/workspace")) {
+        return jsonResponse({ session_id: "s-browser", attachments: [], repos: [] });
+      }
+      if (url.endsWith("/sessions/s-browser/run")) {
+        return jsonResponse({
+          active: false,
+          run_id: null,
+          session_id: "s-browser",
+          resource_pool: null,
+          status: "idle",
+          started_at: null,
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        });
+      }
+      if (url.endsWith("/runs/active")) return jsonResponse([]);
+      if (url.includes("/approvals") && method === "GET") return jsonResponse(pendingApprovals);
+      if (url.includes("/approvals/") && url.endsWith("/resolve") && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as { decision: string };
+        const parts = new URL(url).pathname.split("/");
+        const apId = parts[2] ?? "";
+        resolvedDecisions.push({ id: apId, decision: body.decision });
+        pendingApprovals = pendingApprovals.filter((a) => a.id !== apId);
+        return jsonResponse({
+          approval: {
+            id: apId,
+            audit_id: "aud-dom-1",
+            session_id: "s-browser",
+            tool_name: "browser.run_task",
+            arguments_json: "{}",
+            policy_tier: "tier_1_local_write",
+            dry_run_preview: null,
+            status: body.decision === "block" ? "denied" : "approved",
+            created_at: "2026-12-18T10:00:01Z",
+            resolved_at: "2026-12-18T10:00:02Z",
+          },
+          assistant_message: null,
+          result_summary: null,
+          error_text: null,
+        });
+      }
+      if (url.endsWith("/connectors")) {
+        return jsonResponse({
+          connectors: [],
+          commands: [],
+          total: 0,
+          mcp_count: 0,
+          builtin_count: 0,
+        });
+      }
+      if (url.endsWith("/skills")) return jsonResponse({ skills: [] });
+      if (url.endsWith("/cloud/presets")) return jsonResponse({ presets: [] });
+      if (url.endsWith("/cloud/overview")) {
+        return jsonResponse({
+          providers: [],
+          models: [],
+          budgets: { daily_usd_cap: 2, daily_token_cap: 200000, auto_spillover_to_paid: false },
+          paid_within_budget: true,
+          today_usage: {
+            utc_date: "2026-12-18",
+            free: { utc_date: "2026-12-18", prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost_usd: 0, request_count: 0, success_count: 0, error_count: 0 },
+            paid: { utc_date: "2026-12-18", prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost_usd: 0, request_count: 0, success_count: 0, error_count: 0 },
+            remaining_paid_usd: 2,
+            remaining_paid_tokens: 200000,
+          },
+        });
+      }
+      if (url.includes("/cloud/usage")) {
+        return jsonResponse({
+          days: 7,
+          today: {
+            utc_date: "2026-12-18",
+            free: { utc_date: "2026-12-18", prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost_usd: 0, request_count: 0, success_count: 0, error_count: 0 },
+            paid: { utc_date: "2026-12-18", prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, total_cost_usd: 0, request_count: 0, success_count: 0, error_count: 0 },
+            remaining_paid_usd: 2,
+            remaining_paid_tokens: 200000,
+          },
+          daily_breakdown: [],
+          entries: [],
+        });
+      }
+      if (url.endsWith("/browser/status")) {
+        return jsonResponse({
+          ready: true,
+          error: null,
+          binary_available: true,
+          binary_path: "/tmp/agent-browser",
+          chrome_installed: true,
+          chrome_path: "/usr/bin/google-chrome-stable",
+          profile_mode: "isolated",
+          headless: false,
+          idle_close_seconds: 300,
+          step_checkpoint: 25,
+          max_identical_failures: 4,
+          action_guardrails: {
+            confirm_uploads: true,
+            confirm_downloads: true,
+            confirm_auth_or_checkout_submits: true,
+          },
+          browser_open: false,
+          session_name: "browser_agent",
+          profile_path: "runtime/browser-profiles/browser_agent",
+          active_tabs: [],
+          active_run: null,
+          policy_summary: { allowlist_count: 4, blocklist_count: 0, history_count: 0 },
+        });
+      }
+      if (url.endsWith("/browser/policy")) {
+        return jsonResponse({
+          ok: true,
+          allowlist: ["localhost", "127.0.0.1", "chatgpt.com", "gemini.google.com"],
+          blocklist: [],
+          history: [],
+          action_guardrails: {
+            confirm_uploads: true,
+            confirm_downloads: true,
+            confirm_auth_or_checkout_submits: true,
+          },
+        });
+      }
+      if (url.endsWith("/browser/runs/brun-live/continue") && method === "POST") {
+        runActionCalls.push("continue:brun-live");
+        return jsonResponse({
+          ok: true,
+          run_id: "brun-live",
+          status: "checkpoint_reached",
+          steps_completed: 40,
+          step_limit: 40,
+          current_url: "https://docs.python.org/3/",
+          summary: "Reached 40-step checkpoint",
+          error: null,
+          repeated_failure: null,
+          run_allowed_domains: ["docs.python.org"],
+        });
+      }
+      if (url.endsWith("/browser/runs/brun-live/takeover") && method === "POST") {
+        runActionCalls.push("takeover:brun-live");
+        return jsonResponse({
+          ok: true,
+          run_id: "brun-live",
+          status: "takeover_requested",
+          steps_completed: 40,
+          step_limit: 40,
+          current_url: "https://docs.python.org/3/",
+          summary: "Stopped for human takeover; live Chrome tab left open for manual control.",
+          error: null,
+          repeated_failure: null,
+          run_allowed_domains: ["docs.python.org"],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
+    render(<App client={client} />);
+
+    // 1. Verify ApisView no longer renders WebLlmSection and links to Browser view
+    const sidebarNav = await screen.findByRole("navigation", { name: "Workspace pages" });
+    await user.click(within(sidebarNav).getByRole("button", { name: /APIs/i }));
+    expect(
+      await screen.findByText(/Web-LLM Browser Fallback & domain controls have moved to/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Web-LLM Browser Fallback (Tier 3)" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open Browser Settings" }));
+    expect(
+      await screen.findByRole("heading", { name: "Browser Agent & Domains" }),
+    ).toBeInTheDocument();
+
+    // 2. Navigate back to Console session & resolve 3-choice browser_domain approval
+    await user.click(await screen.findByText("Browser Session"));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    const domainCard = await screen.findByRole("region", {
+      name: "Unknown domain approval for docs.python.org",
+    });
+    expect(within(domainCard).getByText("https://docs.python.org/3/")).toBeInTheDocument();
+    expect(within(domainCard).getByRole("button", { name: "Allow Once (This Run)" })).toBeInTheDocument();
+    expect(within(domainCard).getByRole("button", { name: "Always Allow" })).toBeInTheDocument();
+    expect(within(domainCard).getByRole("button", { name: "Block Domain" })).toBeInTheDocument();
+
+    await user.click(within(domainCard).getByRole("button", { name: "Allow Once (This Run)" }));
+    expect(resolvedDecisions).toEqual([{ id: "ap-dom-1", decision: "allow_once" }]);
+
+    // Send two more approvals via WS to verify Always Allow and Block Domain payloads
+    const ws = sockets[0];
+    await act(async () => {
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "approval_required",
+            approval_id: "ap-dom-2",
+            audit_id: "aud-dom-2",
+            session_id: "s-browser",
+            tool_name: "browser.open",
+            policy_tier: "tier_1_local_write",
+            dry_run_preview: "Open https://fastapi.tiangolo.com/",
+            payload_preview: {
+              kind: "browser_domain",
+              domain: "fastapi.tiangolo.com",
+              url: "https://fastapi.tiangolo.com/",
+            },
+          }),
+        }),
+      );
+    });
+    await user.click(await screen.findByRole("button", { name: "Always Allow" }));
+    expect(resolvedDecisions[1]).toEqual({ id: "ap-dom-2", decision: "always_allow" });
+
+    await act(async () => {
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "approval_required",
+            approval_id: "ap-dom-3",
+            audit_id: "aud-dom-3",
+            session_id: "s-browser",
+            tool_name: "browser.open",
+            policy_tier: "tier_1_local_write",
+            dry_run_preview: "Open https://spam.example/",
+            payload_preview: {
+              kind: "browser_domain",
+              domain: "spam.example",
+              url: "https://spam.example/",
+            },
+          }),
+        }),
+      );
+    });
+    await user.click(await screen.findByRole("button", { name: "Block Domain" }));
+    expect(resolvedDecisions[2]).toEqual({ id: "ap-dom-3", decision: "block" });
+
+    // 3. Live browser_subagent_step progress strip -> checkpoint_reached -> Continue (+15 Steps) & Stop & Take Over
+    await act(async () => {
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "turn_started",
+            session_id: "s-browser",
+            model_profile: "primary",
+          }),
+        }),
+      );
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "browser_subagent_step",
+            run_id: "brun-live",
+            session_id: "s-browser",
+            step: 3,
+            steps_completed: 2,
+            step_limit: 25,
+            action: "browser_click",
+            target: "Submit",
+            status: "started",
+            url: "https://docs.python.org/3/",
+            summary: "Step 3: Clicking Submit",
+          }),
+        }),
+      );
+    });
+
+    const stepStrip = await screen.findByRole("status", { name: "Live browser subagent step" });
+    expect(within(stepStrip).getByText("Step 3/25")).toBeInTheDocument();
+    expect(within(stepStrip).getByText("Step 3: Clicking Submit")).toBeInTheDocument();
+    expect(within(stepStrip).getByRole("button", { name: "Stop & Take Over" })).toBeInTheDocument();
+
+    // Reach checkpoint at Step 25
+    await act(async () => {
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "browser_subagent_step",
+            run_id: "brun-live",
+            session_id: "s-browser",
+            step: 25,
+            steps_completed: 25,
+            step_limit: 25,
+            action: "checkpoint",
+            target: "https://docs.python.org/3/",
+            status: "checkpoint_reached",
+            url: "https://docs.python.org/3/",
+            summary: "Reached 25-step checkpoint on https://docs.python.org/3/.",
+          }),
+        }),
+      );
+      ws.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "assistant_message",
+            session_id: "s-browser",
+            message_id: "m-cp",
+            content: "Paused at 25-step checkpoint.",
+            reasoning_content: null,
+            tool_trace: [],
+          }),
+        }),
+      );
+    });
+
+    const cpCard = await screen.findByRole("region", { name: "Browser Checkpoint Reached" });
+    expect(within(cpCard).getByText("Step 25/25")).toBeInTheDocument();
+    await user.click(within(cpCard).getByRole("button", { name: "Continue (+15 Steps)" }));
+    expect(await within(cpCard).findByText("Step 40/40")).toBeInTheDocument();
+
+    await user.click(within(cpCard).getByRole("button", { name: "Stop & Take Over" }));
+    expect(await screen.findByText("Human Takeover Active")).toBeInTheDocument();
+    expect(runActionCalls).toEqual(["continue:brun-live", "takeover:brun-live"]);
   });
 });

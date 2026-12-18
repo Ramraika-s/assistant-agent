@@ -599,20 +599,21 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<App client={client} />);
 
-    // Verify sidebar navigation includes Profile, Skills, MCPs, APIs, Activity, System, Operations, Settings in order
+    // Verify sidebar navigation includes Profile, Skills, MCPs, APIs, Browser, Activity, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
     const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
       b.textContent?.trim(),
     );
-    expect(navButtons).toHaveLength(8);
+    expect(navButtons).toHaveLength(9);
     expect(navButtons[0]).toContain("Profile");
     expect(navButtons[1]).toContain("Skills");
     expect(navButtons[2]).toContain("MCPs");
     expect(navButtons[3]).toContain("APIs");
-    expect(navButtons[4]).toContain("Activity");
-    expect(navButtons[5]).toContain("System");
-    expect(navButtons[6]).toContain("Operations");
-    expect(navButtons[7]).toContain("Settings");
+    expect(navButtons[4]).toContain("Browser");
+    expect(navButtons[5]).toContain("Activity");
+    expect(navButtons[6]).toContain("System");
+    expect(navButtons[7]).toContain("Operations");
+    expect(navButtons[8]).toContain("Settings");
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
     // 1. Navigate to Profile page

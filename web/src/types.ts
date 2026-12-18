@@ -370,7 +370,10 @@ export type ApprovalDecision =
   | "denied"
   | "approve"
   | "deny"
-  | "request_changes";
+  | "request_changes"
+  | "allow_once"
+  | "always_allow"
+  | "block";
 
 export interface ResolveApprovalRequest {
   decision: ApprovalDecision;
@@ -456,6 +459,35 @@ export interface UploadImageResponse {
   mime_type: "image/png" | "image/jpeg" | "image/webp";
   size_bytes: number;
   url: string;
+}
+
+export interface BrowserSubagentStepEvent {
+  type: "browser_subagent_step";
+  run_id: string;
+  session_id?: string | null;
+  step: number;
+  action: string;
+  target?: string;
+  status: string;
+  url?: string;
+  summary?: string;
+  steps_completed?: number;
+  step_limit?: number;
+  repeated_failure?: Record<string, unknown> | null;
+}
+
+export interface LiveBrowserRunState {
+  run_id: string;
+  session_id: string | null;
+  step: number;
+  steps_completed: number;
+  step_limit: number;
+  action: string;
+  target: string;
+  status: string;
+  url: string;
+  summary: string;
+  error?: string | null;
 }
 
 export type SessionWsEvent =
@@ -635,6 +667,7 @@ export type SessionWsEvent =
       compaction: CompactionRecord | null;
       context_usage: ContextUsage;
     }
+  | BrowserSubagentStepEvent
   | {
       type: "error";
       detail: string;
@@ -1890,37 +1923,167 @@ export interface WebLlmCloseBrowserResponse {
   status: WebLlmStatusResponse;
 }
 
-export type WebLlmDiagnosticCheckStatus = "pass" | "failover_pass" | "fail" | "skipped";
-
-export interface WebLlmDiagnosticsRequest {
-  include_relaunch?: boolean;
+export interface WebLlmTestRequest {
   close_browser_after?: boolean;
 }
 
-export interface WebLlmDiagnosticCheckResult {
-  id: string;
-  label: string;
-  target_site: WebLlmSiteId;
-  actual_site: string | null;
-  status: WebLlmDiagnosticCheckStatus;
+export interface WebLlmTestResponse {
+  ok: boolean;
+  site: WebLlmSiteId | string | null;
   latency_ms: number;
   snippet: string;
   failover_attempts: string[];
   error: string | null;
+  status: WebLlmStatusResponse;
 }
 
-export interface WebLlmDiagnosticsResponse {
-  ok: boolean;
+export type BrowserProfileMode = "isolated" | "attach";
+
+export interface ActionGuardrails {
+  confirm_uploads: boolean;
+  confirm_downloads: boolean;
+  confirm_auth_or_checkout_submits: boolean;
+}
+
+export interface ActionGuardrailsPatch {
+  confirm_uploads?: boolean | null;
+  confirm_downloads?: boolean | null;
+  confirm_auth_or_checkout_submits?: boolean | null;
+}
+
+export interface BrowserActiveRunSummary {
+  run_id: string;
+  session_id: string | null;
+  status: string;
+  steps_completed: number;
+  step_limit: number;
+  current_url: string;
+  summary: string;
+}
+
+export interface BrowserPolicySummary {
+  allowlist_count: number;
+  blocklist_count: number;
+  history_count: number;
+}
+
+export interface BrowserStatusResponse {
+  ready: boolean;
   error: string | null;
-  started_at: string;
-  finished_at: string;
-  duration_ms: number;
-  passed: number;
-  failover_passed: number;
-  failed: number;
-  skipped: number;
-  checks: WebLlmDiagnosticCheckResult[];
-  status: WebLlmStatusResponse;
+  binary_available: boolean;
+  binary_path: string | null;
+  chrome_installed: boolean;
+  chrome_path: string | null;
+  profile_mode: BrowserProfileMode;
+  headless: boolean;
+  idle_close_seconds: number;
+  step_checkpoint: number;
+  max_identical_failures: number;
+  action_guardrails: ActionGuardrails;
+  browser_open: boolean;
+  session_name: string;
+  profile_path: string;
+  active_tabs: Array<Record<string, unknown>>;
+  active_run: BrowserActiveRunSummary | null;
+  policy_summary: BrowserPolicySummary;
+}
+
+export interface UpdateBrowserSettingsRequest {
+  headless?: boolean | null;
+  profile_mode?: BrowserProfileMode | null;
+  idle_close_seconds?: number | null;
+  step_checkpoint?: number | null;
+  max_identical_failures?: number | null;
+  action_guardrails?: ActionGuardrailsPatch | null;
+}
+
+export interface BrowserDomainHistoryItem {
+  domain: string;
+  first_visited_at: string;
+  last_visited_at: string;
+  visit_count: number;
+  last_url: string;
+  last_mode: string;
+  last_decision: string;
+}
+
+export interface BrowserPolicyResponse {
+  ok: boolean;
+  allowlist: string[];
+  blocklist: string[];
+  history: BrowserDomainHistoryItem[];
+  action_guardrails: ActionGuardrails;
+}
+
+export interface BrowserDomainRequest {
+  domain: string;
+}
+
+export interface BrowserHistoryDeleteResponse {
+  ok: boolean;
+  deleted?: boolean | null;
+  deleted_count?: number | null;
+  domain?: string | null;
+}
+
+export interface BrowserCloseResponse {
+  ok: boolean;
+  closed: boolean;
+  status: BrowserStatusResponse;
+}
+
+export interface BrowserDoctorRequest {
+  run_live_check?: boolean;
+}
+
+export interface BrowserDoctorBinaryCheck {
+  ok: boolean;
+  path?: string | null;
+  version?: string;
+  error?: string | null;
+}
+
+export interface BrowserDoctorChromeCheck {
+  ok: boolean;
+  path?: string | null;
+  version?: string;
+  error?: string | null;
+}
+
+export interface BrowserDoctorLiveSnapshotCheck {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  url?: string;
+  refs_count?: number;
+  closed?: boolean;
+  stray_pids?: number[];
+  error?: string | null;
+}
+
+export interface BrowserDoctorResponse {
+  ok: boolean;
+  binary_check: BrowserDoctorBinaryCheck;
+  chrome_check: BrowserDoctorChromeCheck;
+  live_snapshot_check: BrowserDoctorLiveSnapshotCheck;
+  status: BrowserStatusResponse;
+}
+
+export interface BrowserContinueRunRequest {
+  extra_steps?: number | null;
+}
+
+export interface BrowserRunActionResponse {
+  ok: boolean;
+  run_id: string;
+  status: string;
+  steps_completed: number;
+  step_limit: number;
+  current_url: string;
+  summary: string;
+  error: string | null;
+  repeated_failure: Record<string, unknown> | null;
+  run_allowed_domains: string[];
 }
 
 export type BrowserProfileId = "web_llm" | "browser_mcp";
