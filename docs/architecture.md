@@ -2,69 +2,162 @@
 
 ## 1. Mission & Target Host
 
-`assistant-agent` is a self-contained, local-first AI agent daemon for Fedora Linux and KDE Plasma (Wayland) built on a 4-layer Hub-and-Spoke architecture.
+`assistant-agent` is a self-contained, local-first AI agent daemon for **Fedora Linux 45** and **KDE Plasma 6 (Wayland)** built on a Hub-and-Spoke architecture.
 
-- **Hardware:** HP EliteBook 845 14-inch G11 — AMD Ryzen 7 8840HS (Zen 4, 8C/16T, AVX-512) + Radeon 780M (`gfx1103`, RDNA3), 32 GiB RAM (30.6 GiB usable unified memory).
-- **OS & Desktop:** Fedora Linux 45 (`fc45.x86_64`), SELinux enforcing, `dnf5`, `systemd --user`, rootless Podman, KDE Plasma 6.8+ on Wayland (Qt 6, Frameworks 6, PipeWire, D-Bus, Polkit).
+- **Hardware:** HP EliteBook 845 14-inch G11 — AMD Ryzen 7 8840HS (Zen 4, 8C/16T, AVX-512) + Radeon 780M (`gfx1103`, RDNA3), 32 GiB unified RAM (~30.6 GiB usable).
+- **OS & Desktop:** Fedora Linux 45 (`fc45.x86_64`), SELinux enforcing, `dnf5`, `systemd --user`, rootless Podman, KDE Plasma 6.8+ on **Wayland** (Qt 6, Frameworks 6, PipeWire, D-Bus, Polkit).
 
 ---
 
-## 2. 4-Layer Hub-and-Spoke Architecture
+## 2. System Overview
 
 ```text
-+-------------------------------------------------------------------+
-| Layer 4: Thin Clients                                             |
-|   - Local Web UI (web/)                                           |
-|   - KRunner D-Bus + StatusNotifier Tray + Notifications (clients/) |
-|   - Push-to-Talk Voice: PipeWire + whisper.cpp + Kokoro/Piper     |
-+---------------------------------+---------------------------------+
-                                  | 127.0.0.1 / runtime/*.sock
-                                  v
-+-------------------------------------------------------------------+
-| Layer 2: Core Daemon & Policy Gatekeeper (daemon/)                |
-|   - Python 3.13+ (uv), FastAPI                                    |
-|   - Deterministic Policy Engine (assistant_agent/policy/)         |
-|   - SQLite Audit Log (runtime/*.db)                               |
-+----------------+---------------------------------+----------------+
-                 | 127.0.0.1                       | MCP (stdio / local)
-                 v                                 v
-+---------------------------------+ +-------------------------------+
-| Layer 1: Local Inference Engine | | Layer 3: Isolated MCP Servers |
-|   - llama-swap (on-demand load  | |   - fedora_sys                |
-|     & idle unload)              | |   - dev_ops                   |
-|   - llama-server (source-built  | |   - files_rag                 |
-|     Vulkan RADV + Zen 4 LTO)    | |   - kde_wayland               |
-+---------------------------------+ |   - mcp-web-search (SearXNG)  |
-                                    |   - mcp-browser (Playwright)  |
-                                    +-------------------------------+
++-----------------------------------------------------------------------------+
+| Thin Clients (Loopback HTTP/WS & D-Bus)                                     |
+|   - Local Web UI (web/, http://127.0.0.1:8787/)                             |
+|       Console | Profile | Skills | MCPs | APIs | Browser | Activity |       |
+|       System | Operations | Settings                                        |
+|   - KDE KRunner D-Bus (clients/kde_krunner/, org.assistantagent.KRunner)    |
+|   - KDE StatusNotifier Tray & Notifications (clients/kde_tray/)             |
++--------------------------------------+--------------------------------------+
+                                       | 127.0.0.1:8787 (Bearer + Host/Origin)
+                                       v
++-----------------------------------------------------------------------------+
+| Core Daemon, Orchestrator & Policy Gatekeeper (daemon/, FastAPI + WS)       |
+|   - RunManager (per-pool locking, stop/reattach, edit/regenerate/branch)    |
+|   - AgentOrchestrator (Solo / Orchestrator subagents) + PolicyEngine (T0-T4)|
+|   - Built-ins: BrowserService, WebLlmDriver, CloudRouter, VisionInspector,  |
+|                MemoryManager, DataVault, SkillsRegistry, ConnectorRegistry  |
+|   - SQLite WAL Storage (runtime/assistant_agent.db)                         |
++-------------------+-----------------------------------+---------------------+
+                    | 127.0.0.1:8080                    | stdio MCP / local CLI
+                    v                                   v
++-----------------------------------+   +-------------------------------------+
+| Local Inference Router            |   | 7 Managed MCP Servers + Custom MCPs |
+|   - llama-swap (on-demand load    |   | Core (5):                           |
+|     & TTL idle unload)            |   |   - fedora_sys   (9 tools)          |
+|   - llama-server (source-built    |   |   - dev_ops      (8 tools)          |
+|     Vulkan RADV + Zen 4 LTO,      |   |   - web_search   (2 tools ->        |
+|     ./bin/)                       |   |       SearXNG 127.0.0.1:8888)       |
++-----------------------------------+   |   - files_rag    (8 tools)          |
+                                        |   - kde_wayland  (8 tools)          |
++-----------------------------------+   | Opt-In Multi-Account (2):           |
+| Unified Browser & Web-LLM Engine  |   |   - google       (12 tools)         |
+|   - runtime/tools/agent-browser   |   |   - github       (12 tools)         |
+|   - System Google Chrome          |   | Custom Declarative:                 |
+|     (/usr/bin/google-chrome-stable|   |   - runtime/custom_mcps.json        |
++-----------------------------------+   +-------------------------------------+
 ```
 
-1. **Layer 1 — Local Inference Engine:** `llama-server` (built from source in `./llama.cpp` with Vulkan `RADV`, `-DGGML_NATIVE=ON`, `-DGGML_LTO=ON`, exposed via `./bin/`) managed on demand by `llama-swap` bound to `127.0.0.1` with automatic idle unloading.
-2. **Layer 2 — Core Daemon & Policy Gatekeeper:** Python 3.13+ (`uv`) FastAPI daemon in `daemon/src/assistant_agent/` bound strictly to `127.0.0.1` or `runtime/*.sock`. Evaluates every tool call through deterministic policy logic in `daemon/src/assistant_agent/policy/` and records all requests, tiers, approvals, and outcomes in a SQLite audit log under `runtime/`.
-3. **Layer 3 — Isolated MCP Tool Servers:** Scoped tool servers (`fedora_sys`, `dev_ops`, `files_rag`, `kde_wayland`), plus explicit outbound-network tools (`mcp-web-search` backed by rootless Podman SearXNG on `127.0.0.1`, and `mcp-browser` backed by Playwright MCP using `runtime/browser-profile/`).
-4. **Layer 4 — Thin Clients:** Local Web UI (`web/`), KDE KRunner D-Bus runner + StatusNotifier tray + Approve/Deny notifications (`clients/krunner/`), and Push-to-Talk Voice (`clients/voice/` via PipeWire + `whisper.cpp` + Kokoro/Piper).
+### Core Layers & Services
+
+1. **Local Inference Engine (`127.0.0.1:8080`, `infra/llama-swap/config.yaml`):**
+   - `llama-server` built from source in `./llama.cpp` with Vulkan `RADV`, `-DGGML_NATIVE=ON`, and `-DGGML_LTO=ON`, symlinked under `./bin/`.
+   - `llama-swap` (`assistant-agent-llm.service`) loads models on demand and unloads after idle TTL:
+     - `primary`: `gpt-oss-20b-Derestricted-MXFP4_MOE.gguf` (`20B`, `32768` ctx, `300s` TTL, tools + `reasoning_effort` `low|medium|high`, `supports_parallel_tool_calls=False`). Legacy `primary_deep` maps here with `high`.
+     - `fast`: `Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf` + `mmproj` (`4B`, `32768` ctx, `600s` TTL, multimodal + tools + thinking toggle `off|on`).
+     - `vision`: `Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf` + `mmproj` (`9B`, `65536` ctx, `300s` TTL, multimodal + tools + thinking toggle; also powers `VisionInspector`).
+     - `embed`: `nomic-embed-text-v1.5.Q8_0.gguf` (`768`-dim, `8192` ctx, `300s` TTL, non-exclusive embeddings for `files_rag` and `memory`).
+
+2. **Core Daemon & Policy Gatekeeper (`127.0.0.1:8787`, `daemon/src/assistant_agent/`):**
+   - Python 3.13+ (`uv`) FastAPI + WebSocket server (`assistant-agent-daemon.service`).
+   - `RunManager` (`agent/runs.py`) decouples turns from HTTP/WS disconnects, enforces single-active-run locking on `local_gpu` while permitting concurrent cloud runs, and supports stop, WebSocket `run_snapshot` reattach, edit, regenerate, and branch.
+   - `AgentOrchestrator` (`agent/orchestrator.py`) supports `solo` and `orchestrator` modes (`SubagentExecutor`, `max_parallel_subagents = 4`, `max_depth = 1`, surgical batch approval barrier), dynamic `tools.activate` discovery, lossless `/compact` checkpoints, and `<tool_call>` XML recovery.
+   - Built-in daemon namespaces (`_RESERVED_BUILTIN_SERVERS` in `policy/engine.py`): `browser` (8 tools), `vision` (`vision.inspect_image`), `memory` (`memory.search`, `memory.save`, `memory.forget`), `skills` (`skills.load`, `skills.read_resource`), `data` (`data.list`, `data.search`, `data.read`), `tools` (`tools.activate`), `subagent` (`subagent.delegate`), and `cloud` (`cloud.consult`, `cloud.status`).
+   - Persists sessions, messages, approvals, audit/activity ledger, subagent batches, memories, `data/` vault index, cloud usage logs, and `browser_domain_history` in SQLite WAL (`runtime/assistant_agent.db`).
+
+3. **Stdio MCP Tool Servers (`daemon/src/assistant_agent/mcp/hub.py`, `mcp_servers/`):**
+   - **Core always-on (5):**
+     - `fedora_sys` (`9` tools): `systemd`, `journalctl`, `dnf5`, disk, system health, time.
+     - `dev_ops` (`8` tools): `git` read/commit and rootless Podman inspection/containers/sandbox.
+     - `web_search` (`2` tools): `web_search`, `fetch_page` backed by rootless Podman SearXNG (`127.0.0.1:8888`, `assistant-agent-searxng.service`) with outbound DLP and SSRF guards.
+     - `files_rag` (`8` tools): allowlisted directory listing/reading/search, SQLite FTS5 + `sqlite-vec` RAG, and Copy-on-Write workspace staging under `runtime/workspace/`.
+     - `kde_wayland` (`8` tools): PipeWire audio, Wayland display/session info, `notify-send`, `wl-clipboard`, `spectacle` screenshots (`runtime/screenshots/`), and `powerprofilesctl`.
+   - **Opt-in multi-account external connectors (2):**
+     - `google` (`12` tools, `mcp_servers/google_workspace/`): Gmail, Calendar, Drive with loopback PKCE OAuth (`runtime/credentials/google_accounts.json`).
+     - `github` (`12` tools, `mcp_servers/github_mcp/`): repos, issues, PRs, CI runs (`runtime/credentials/github_accounts.json`).
+   - **Custom stdio MCPs:** Declaratively configured in `runtime/custom_mcps.json` (`CustomMcpRegistry`), fault-isolated on startup/reload, defaulting to `tier_1_local_write` and `untrusted_output=True`.
+
+4. **Thin Clients:**
+   - **Local Web UI (`web/`, `http://127.0.0.1:8787/`):** React + TypeScript SPA featuring **Console** (with `ModelPicker`, `@` / `/` autocomplete, folded `Tool Calls`, `SubagentBatchPanel`, `ApprovalDeck`, GFM Markdown + local KaTeX, live speech dictation, and browser step/checkpoint controls) plus 9 workspace pages: **Profile**, **Skills**, **MCPs**, **APIs**, **Browser**, **Activity**, **System**, **Operations**, and **Settings**.
+   - **KDE Plasma 6 Clients (`clients/`):** `assistant-agent-krunner.service` (`org.assistantagent.KRunner`, `Alt+Space` -> `ai <prompt>`) and `assistant-agent-tray.service` (`org.assistantagent.Tray`, StatusNotifierItem + interactive Polkit/Tier 1 desktop notifications).
 
 ---
 
-## 3. Deterministic Tiered Policy Table
+## 3. Unified Browser & `@web_llm` Architecture
 
-Every tool call MUST pass through deterministic policy logic in `daemon/src/assistant_agent/policy/` before execution; the LLM never self-polices. Every tool request, policy tier, approval outcome, and execution result is persisted to the SQLite audit log.
+Browser automation and Web-LLM access share a single local browser stack (`daemon/src/assistant_agent/browser/` and `daemon/src/assistant_agent/web_llm/`) without Playwright or separate Chromium downloads.
 
-| Tier | Risk Class | Gate / Approval Mechanism | Example Operations | Audit Requirement |
-| --- | --- | --- | --- | --- |
-| **Tier 0** | Read-Only | Auto-runs without user prompt | `systemctl status`, `journalctl`, `dnf5 check-update`, `git status`, file search/read, `browser_snapshot`, explicit web search | Logged to SQLite |
-| **Tier 1** | Local Write / State Change | Generates dry-run preview/diff; requires explicit user approval | File edits/writes in allowlisted paths, local git operations, non-privileged service/container state changes | Logged to SQLite (with outcome) |
-| **Tier 2** | Privileged / Destructive | Requires explicit user approval AND invokes `pkexec` (native KDE Polkit prompt) | System package installs (`dnf5`), privileged system configuration or destructive actions | Logged to SQLite (with outcome) |
+### Engine, Client & `BrowserSubagent`
 
-- **No `sudo` workarounds:** NEVER configure passwordless `sudo`, cache passwords, or use `sudo -S`.
+- **Binary & Chrome:** `AgentBrowserClient` (`browser/client.py`) wraps the local Rust `agent-browser` CLI (`runtime/tools/agent-browser`) driving Fedora's system Google Chrome (`/usr/bin/google-chrome-stable` via `resolve_chrome_executable`).
+- **Daemon Browser Tools (`BROWSER_TOOL_SCHEMAS`):** `BrowserService` (`browser/service.py`) exposes 8 tools to the orchestrator: `browser.run_task`, `browser.open`, `browser.snapshot`, `browser.read`, `browser.inspect`, `browser.screenshot`, `browser.close` (Tier 0), and `browser.act` (Tier 1 approval-gated interactive action).
+- **Isolated `BrowserSubagent` (`browser/subagent.py`):**
+  - Reuses the warm local model on `127.0.0.1:8080` (`default_profile`, avoiding extra model loads).
+  - Uses SPA-friendly `wait_until="domcontentloaded"` navigation, `--observe` action deltas, and a sliding snapshot window (`DEFAULT_SNAPSHOT_WINDOW = 2`) to keep context bounded.
+  - **25-Step Soft Checkpoint (`step_checkpoint = 25`):** Pauses in `checkpoint_reached` so the user can inspect progress and choose **Continue (+15 Steps)** (`POST /browser/runs/{run_id}/continue`, extending by `DEFAULT_CHECKPOINT_EXTENSION = 15`) or **Stop & Take Over** (`POST /browser/runs/{run_id}/takeover`).
+  - **4-Identical-Failure Loop Breaker (`max_identical_failures = 4`):** Halts repeated failing actions cleanly (`loop_breaker_triggered`).
+  - **Vision-on-Demand:** `browser_visual_inspect` captures an annotated screenshot and delegates visual analysis to `VisionInspector` for canvas, charts, layout issues, or visual CAPTCHAs.
+
+### Domain Governance, Profile Modes & Guardrails
+
+- **Atomic Policy Store (`browser/policy.py`):** Persisted with `0600` atomic writes to `runtime/browser_policy.json`, pre-seeded with `allowlist: ["localhost", "127.0.0.1", "chatgpt.com", "gemini.google.com"]`, empty `blocklist`, `headless: false`, `profile_mode: "isolated"`, and `idle_close_seconds: 300`.
+- **Navigation & Redirect Enforcement:** Dangerous schemes (`file`, `javascript`, `chrome`, `chrome-extension`, `data`, `vbscript`, `blob`, `view-source`, `filesystem`, `about`) and non-public-IP SSRF targets fail closed. Both initial navigation and HTTP/JS redirects are checked against blocklist/allowlist rules.
+- **3-Choice Unknown-Domain Approvals:** Navigating to an unknown domain pauses the run for a `browser_domain` approval (`ApprovalDeck.tsx`) with three decisions:
+  - `allow_once`: allows the domain for the current session only.
+  - `always_allow`: persists the domain to `runtime/browser_policy.json` `allowlist`.
+  - `block`: persists the domain to `blocklist` and aborts navigation.
+- **Visit History & Action Guardrails:** Every visited domain is logged in SQLite `browser_domain_history`. Configurable `ActionGuardrails` (`confirm_uploads`, `confirm_downloads`, `confirm_auth_or_checkout_submits`, all `true` by default) require Tier 1 user confirmation even on allowlisted domains.
+- **Profile & Visibility Modes:** Supports **Isolated Agent Profile** (`runtime/browser-profiles/browser_agent/`, with `BrowserProfileManager` also inspecting legacy `runtime/browser-profile/` if present) or **Attach to My Chrome** (`--auto-connect` via `chrome://inspect/#remote-debugging`), plus a **Headless / Visible** toggle.
+
+### Unified `@web_llm` & Dedicated **Browser** View
+
+- **Unified `@web_llm` Driver (`web_llm/driver.py`, `web_llm/registry.py`):**
+  - Runs over `AgentBrowserClient` (`--session web_llm`, isolated `runtime/browser-profiles/web_llm/`, `0600` config at `runtime/credentials/web_llm.json`) and `BrowserSubagent` (`fast` Qwen 3.5 4B profile) with KaTeX-aware reply extraction.
+  - Supports `gemini` (`https://gemini.google.com/app`) and `chatgpt` (`https://chatgpt.com`), enforces mandatory exact-secret DLP + optional `redact_pii` before submitting prompts, and performs automatic `chatgpt` <-> `gemini` sibling failover on transient errors or human-login blocks.
+  - When login or CAPTCHA verification is needed, the tab stays open (`needs_human_login`) and surfaces `WebLlmLoginAlertBanner` (**Bring Window to Front** + **Resume / Mark Ready**).
+  - Acts as a Tier 3 cloud fallback in `CloudRouter.consult()` or can be prioritized explicitly via `@web_llm`, `@web_llm:gemini`, or `@web_llm:chatgpt` (including Smart Hybrid orchestrator routing for prompt-only workers).
+- **Dedicated Browser Sidebar View (`web/src/components/BrowserView.tsx` & `WebLlmSection.tsx`):**
+  - **Engine & Session Control:** Binary/Chrome readiness pills, Headless & Profile Mode selectors, **Run Browser Doctor** (`POST /browser/doctor` verifying binary, Chrome, live loopback snapshot, and `0` stray PIDs), and **Close Chrome**.
+  - **Domain Allowlist, Blocklist & Visit History:** Add/remove domains and clear visit history.
+  - **Agent Loop & Action Guardrails:** Tune `step_checkpoint`, `max_identical_failures`, `idle_close_seconds`, and upload/download/auth-checkout confirmation toggles.
+  - **Web-LLM Browser Fallback (Tier 3):** Relocated here from `APIs`, providing master enablement, default provider (`gemini` / `chatgpt`), idle auto-close, PII redaction, per-site health status, and 1-click **Open Sign-In Window**, **Test Web-LLM**, **Bring Window to Front**, and **Close Chrome** controls.
+
+### Key Daemon Route Groups (`daemon/src/assistant_agent/api/app.py`)
+
+- `/browser/*`: `GET /status`, `PATCH /settings`, `GET /policy`, `POST|DELETE /policy/allowlist`, `POST|DELETE /policy/blocklist`, `DELETE /history`, `DELETE /history/{domain}`, `POST /close`, `POST /doctor`, `POST /runs/{run_id}/continue`, `POST /runs/{run_id}/takeover`.
+- `/web-llm/*`: `GET /status`, `PATCH /settings`, `POST /open-signin`, `POST /focus`, `POST /close-browser`, `POST /test`, `POST /providers/{site}/resume`.
+- Other core route groups: `/health`, `/models`, `/sessions/*` (+ `WS /ws/sessions/{session_id}`), `/runs/active`, `/approvals/*`, `/activity*`, `/mcps/*` (`/custom`, `/google/*`, `/github/*`), `/cloud/*`, `/profile/*` (including `/browser-profiles*`), `/skills/*`, `/data/*`, `/workspace/*`, `/ops/*`, `/security/*`, `/settings/*`, `/system/tools`, `/connectors`, `/memories*`, `/vision/inspect`.
 
 ---
 
-## 4. Hard Invariants
+## 4. Deterministic Policy Gatekeeper (Tiers 0–4)
 
-- **Local-First, Zero Silent Cloud Fallbacks:** All LLM inference runs locally via `llama-server` / `llama-swap` on `127.0.0.1`. If local inference is down or unreachable, fail loudly with an explicit error. Outbound network requests are permitted ONLY inside explicit, user-visible tools (`mcp-web-search`, `mcp-browser`).
-- **Strict Localhost / Socket Binding:** Bind inference, daemon HTTP/WebSocket, and SearXNG strictly to `127.0.0.1` or `runtime/*.sock`. Never bind to `0.0.0.0`.
-- **Wayland & PipeWire Native Only:** Never introduce X11-only tools or assumptions (`xdotool`, `xclip`, `xsel`, `DISPLAY`, `xrandr`, X11 keygrabs). Use KDE D-Bus (`org.kde.*`, `org.freedesktop.*`), KRunner D-Bus, `wl-clipboard`, XDG Desktop Portals, and PipeWire (`pw-record`, `pw-play`).
-- **SELinux Enforcing:** Respect SELinux enforcing mode (`:Z` / `:z` bind-mount labels on rootless Podman volumes; never disable SELinux).
-- **Sandboxing & Repo Hygiene:** Playwright MCP runs against an isolated profile under `runtime/browser-profile/`. File tools enforce an explicit directory allowlist and resolve symlinks (`Path.resolve()`) before access. `llama.cpp/`, `models/`, `bin/`, and `runtime/` remain strictly gitignored.
-- **Memory & Battery Discipline:** Keep active AI memory under ~10–12 GiB via on-demand model loading and idle unloading in `llama-swap`.
+Every tool call passes through deterministic rules in `daemon/src/assistant_agent/policy/engine.py` before execution; the LLM never self-polices. Every request, tier, approval decision, and outcome is logged in SQLite.
+
+| Tier (`PolicyTier`) | Mechanism | Behavior & Examples |
+| --- | --- | --- |
+| **Tier 0 (`tier_0_read_only`)** | `AUTO_ALLOW` | Auto-runs read-only & bounded tools (`fedora_sys` queries, `git_status`, `web_search`, common-folder reads, `browser.open`/`snapshot`/`read`/`run_task`, `kde_wayland.audio_status`, `vision.inspect_image` on safe paths, `memory.*`, `skills.*`, `data.*`, `tools.activate`, `subagent.delegate`, `cloud.consult`/`status`, read-only `google.*`/`github.*`). |
+| **Tier 1 (`tier_1_local_write`)** | `REQUIRE_APPROVAL` | Produces a dry-run preview/diff or action preview and pauses for explicit user approval (`git_commit`, `systemd_user_action`, `files_rag` CoW writes & elevated reads, `kde_wayland` clipboard/screenshot/audio/power writes, `browser.act`, `google.gmail_create_draft`, custom MCP default, unknown-domain & guardrail confirmations). |
+| **Tier 2 (`tier_2_privileged`)** | `REQUIRE_APPROVAL_AND_PKEXEC` | Requires explicit user approval AND executes via `pkexec` (native KDE Polkit prompt) for `fedora_sys.systemd_system_action` and `fedora_sys.dnf_install_upgrade`. Never uses `sudo` or cached credentials. |
+| **Tier 3 (`tier_3_external_send`)** | `REQUIRE_APPROVAL` + External Auth | Gated by external-send kill switch, optional `scrypt` Send PIN, and SHA-256 payload binding (`google.gmail_send`, `google.calendar_create_event`, `github.create_pr`, `github.merge_pr`, wildcard `*.send_*` / `*.publish_*`). |
+| **Tier 4 (`tier_4_forbidden`)** | Fail-closed `DENY` | Blocks unregistered tools, `sudo`, `setenforce`, `rm -rf /`, X11 tools (`xdotool`, `xclip`, `xsel`), `0.0.0.0`, private-IP SSRF, `/etc/shadow`, and any reference to `runtime/credentials/`, `daemon.token`, or registered runtime secrets. |
+
+---
+
+## 5. Cloud Gateway & `@` Connectors
+
+- **Explicit Cloud Gateway (`daemon/src/assistant_agent/cloud/`):** User-configured providers and multi-key pools stored in `0600` `runtime/credentials/cloud_providers.json` (8 presets including `nvidia_nim`, `openrouter`, `gemini`, `openai`, `groq`, `deepseek`, `anthropic`, `custom`). Uses `OpenAICompatibleAdapter` and `AnthropicMessagesAdapter` (`anthropic-version: 2026-10-21`), headroom-first load spreading, 3-layer catalog enrichment (`models.dev` + NGC + provider APIs), 24h Bayesian penalty-only reliability scoring, Paid Pool USD/token caps, and mandatory exact-secret DLP + optional `redact_pii`.
+- **Connectors & Slash Commands (`daemon/src/assistant_agent/connectors/registry.py`):**
+  - `@` mentions: `@fedora_sys`, `@dev_ops`, `@web_search`, `@files_rag`, `@kde_wayland`, `@google`, `@github` (when connected), `@browser`, `@data`, `@memory`, `@web`, `@file:<path>`, `@git`, `@screen`, and `@web_llm[:gemini|:chatgpt]`.
+  - `/` commands: `/compact [focus]` and `/browser <task>`.
+
+---
+
+## 6. Security & Operational Invariants
+
+- **Local-First, Zero Silent Cloud Fallbacks:** Default inference runs locally on `127.0.0.1:8080`; if unreachable, the daemon fails loudly. Cloud APIs and `@web_llm` run only when explicitly configured or selected by the user.
+- **Loopback Binding & Auth:** Inference (`127.0.0.1:8080`), daemon (`127.0.0.1:8787`), and SearXNG (`127.0.0.1:8888`) bind strictly to loopback. Protected routes enforce `Authorization: Bearer <token>` from `0600` `runtime/daemon.token`, `Host`/`Origin` DNS-rebinding checks (`403`), and `nosniff` / `DENY` / `no-referrer` headers.
+- **Wayland, PipeWire & SELinux Native:** Zero X11 tooling; uses KDE D-Bus, KRunner, `wl-clipboard`, `spectacle`, PipeWire, and SELinux `:Z` labels on rootless Podman volumes.
+- **Credentials & State Integrity:** `runtime/credentials/` files retain `0600` permissions (`0700` dir) and are registered in the in-memory exact-secret DLP scrubber (`memory/dlp.py`). Persistent JSON vaults/policies write atomically (`mkstemp` + `fsync` + `os.replace`). File tools enforce allowlists and `Path.resolve()`.
+- **Memory & Hygiene:** Subagents and `BrowserSubagent` reuse the warm local model or cloud pools without extra local model swaps, `llama-swap` / `agent-browser` auto-unload on idle, and `llama.cpp/`, `models/`, `bin/`, and `runtime/` remain strictly gitignored.

@@ -57,7 +57,7 @@ Machine-readable JSON output:
 python3 scripts/doctor.py --json
 ```
 
-Full-stack live audit (services, loopback sockets, auth `401`/`403`, 6 MCPs, Tier 0/1 policy gates, Vision, KDE D-Bus):
+Full-stack live audit (services, loopback sockets, auth `401`/`403`, core MCPs & browser service, Tier 0/1 policy gates, Vision, KDE D-Bus):
 ```bash
 python3 scripts/verify_full_stack_audit.py
 ```
@@ -143,8 +143,8 @@ The daemon authenticates HTTP/WebSocket clients using `runtime/daemon.token` (`0
   Check `systemctl --user status assistant-agent-llm.service` and `curl -sS http://127.0.0.1:8080/v1/models`. Inspect `journalctl --user -u assistant-agent-llm.service -n 50 --no-pager`.
 - **`web_search` fails or SearXNG unreachable:**
   Check `systemctl --user status assistant-agent-searxng.service` and `curl -sS "http://127.0.0.1:8888/search?q=fedora&format=json" | head -c 200`. Ensure `runtime/searxng` retains SELinux `:Z` labeling.
-- **Browser MCP fails to launch or Wayland error:**
-  Verify `WAYLAND_DISPLAY` is active in the user systemd environment (`systemctl --user show-environment | grep WAYLAND_DISPLAY`) and `runtime/playwright-browsers/` exists.
+- **Browser (`agent-browser` / `@web_llm`) fails to launch or Wayland error:**
+  Verify `WAYLAND_DISPLAY` is active in the user systemd environment (`systemctl --user show-environment | grep WAYLAND_DISPLAY`), `runtime/tools/agent-browser` is executable, and `/usr/bin/google-chrome-stable` exists. Run **Run Browser Doctor** in the **Browser** Web UI view (`POST /browser/doctor`) to verify binary, Chrome, live snapshot, and zero stray PIDs.
 - **HTTP `401 Unauthorized` or `403 Forbidden`:**
   Ensure requests target `127.0.0.1:8787` or `localhost:8787` (non-loopback `Host`/`Origin` headers return `403`) and include `Authorization: Bearer $(cat runtime/daemon.token)`.
 - **Tier 2 `pkexec` fails:**
@@ -172,5 +172,5 @@ cd clients/kde_krunner && .venv/bin/ruff check . && .venv/bin/ruff format --chec
 cd clients/kde_tray && .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/pytest -v
 
 # Web UI
-cd web && pnpm typecheck && pnpm lint && pnpm test --run
+cd web && pnpm typecheck && pnpm test --run && pnpm build
 ```
