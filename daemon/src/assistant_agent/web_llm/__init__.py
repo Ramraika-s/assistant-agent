@@ -1,15 +1,13 @@
-"""Web-LLM browser driver, Chrome manager, 0600 registry, and profile lifecycle management."""
+"""Web-LLM browser driver, 0600 registry, and profile lifecycle management."""
 
-from .chrome_manager import GOOGLE_CHROME_RPM_URL, ChromeInstallError, ChromeManager
 from .driver import (
-    WebLlmChromeMissingError,
+    WebLlmBrowserClosedError,
     WebLlmDriver,
     WebLlmDriverError,
     WebLlmNeedsHumanError,
-    WebLlmNotInitializedError,
     WebLlmQueryResult,
+    WebLlmTransientError,
     WebLlmUnavailableError,
-    clean_extracted_response,
 )
 from .profiles import (
     CHROME_CACHE_SUBDIRS,
@@ -33,23 +31,19 @@ __all__ = [
     "BrowserProfileInfo",
     "BrowserProfileManager",
     "CHROME_CACHE_SUBDIRS",
-    "ChromeInstallError",
-    "ChromeManager",
-    "GOOGLE_CHROME_RPM_URL",
     "WEB_LLM_SITES",
-    "WebLlmChromeMissingError",
+    "WebLlmBrowserClosedError",
     "WebLlmConfig",
     "WebLlmDriver",
     "WebLlmDriverError",
     "WebLlmNeedsHumanError",
-    "WebLlmNotInitializedError",
     "WebLlmProviderConfig",
     "WebLlmQueryResult",
     "WebLlmRegistry",
     "WebLlmSiteHealth",
     "WebLlmSiteId",
     "WebLlmSiteStatus",
+    "WebLlmTransientError",
     "WebLlmUnavailableError",
-    "clean_extracted_response",
     "resolve_browser_mcp_profile_dir",
 ]

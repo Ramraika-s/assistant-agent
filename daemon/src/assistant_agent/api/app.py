@@ -39,7 +39,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel
 
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
@@ -158,19 +158,11 @@ from assistant_agent.vision import (
 )
 from assistant_agent.vision.inspector import SUPPORTED_IMAGE_MIME_TYPES
 from assistant_agent.web_llm import (
-    WEB_LLM_SITES,
     BrowserProfileManager,
-    ChromeInstallError,
-    ChromeManager,
-    WebLlmChromeMissingError,
     WebLlmDriver,
     WebLlmRegistry,
+    WebLlmUnavailableError,
 )
-from assistant_agent.web_llm.diagnostics import (
-    WebLlmDiagnosticsConflictError,
-    run_web_llm_diagnostics,
-)
-from assistant_agent.web_llm.driver import create_fast_llm_aria_resolver
 from assistant_agent.workspace import (
     PrivateRepoAuthRequiredError,
     WorkspaceAssetsService,
@@ -352,10 +344,11 @@ from .schemas import (
     VerifyBackupResponse,
     VisionInspectRequest,
     VisionInspectResponse,
-    WebLlmChromeActionResponse,
     WebLlmFocusResponse,
+    WebLlmOpenSignInRequest,
     WebLlmProviderStatusResponse,
     WebLlmResumeProviderResponse,
+    WebLlmSignInResponse,
     WebLlmStatusResponse,
     WebLlmTestRequest,
     WebLlmTestResponse,
@@ -369,39 +362,6 @@ from .schemas import (
 class WebLlmCloseBrowserResponse(BaseModel):
     ok: bool = True
     closed: bool
-    status: WebLlmStatusResponse
-
-
-class WebLlmDiagnosticsRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    include_relaunch: bool = True
-    close_browser_after: bool = True
-
-
-class WebLlmDiagnosticCheckResponse(BaseModel):
-    id: str
-    label: str
-    target_site: Literal["gemini", "chatgpt"]
-    actual_site: str | None = None
-    status: Literal["pass", "failover_pass", "fail", "skipped"]
-    latency_ms: int
-    snippet: str = ""
-    failover_attempts: list[str] = Field(default_factory=list)
-    error: str | None = None
-
-
-class WebLlmDiagnosticsResponse(BaseModel):
-    ok: bool
-    error: str | None = None
-    started_at: str
-    finished_at: str
-    duration_ms: int
-    passed: int
-    failover_passed: int
-    failed: int
-    skipped: int
-    checks: list[WebLlmDiagnosticCheckResponse] = Field(default_factory=list)
     status: WebLlmStatusResponse
 
 
@@ -425,7 +385,6 @@ class AppState:
     cloud_router: CloudRouter
     cloud_discovery: CloudCatalogSyncService
     web_llm_registry: WebLlmRegistry
-    web_llm_chrome_manager: ChromeManager
     web_llm_driver: WebLlmDriver
     browser_profile_manager: BrowserProfileManager
     browser_service: BrowserService
@@ -1278,7 +1237,6 @@ def create_app(
     cloud_registry: CloudProviderRegistry | None = None,
     cloud_transport: httpx.AsyncBaseTransport | None = None,
     web_llm_registry: WebLlmRegistry | None = None,
-    web_llm_chrome_manager: ChromeManager | None = None,
     web_llm_driver: WebLlmDriver | None = None,
     browser_profile_manager: BrowserProfileManager | None = None,
     browser_service: BrowserService | None = None,
@@ -1455,26 +1413,20 @@ def create_app(
             if web_llm_registry is not None
             else WebLlmRegistry(resolved_web_llm_vault_path)
         )
-        resolved_web_llm_chrome = (
-            web_llm_chrome_manager
-            if web_llm_chrome_manager is not None
-            else ChromeManager(
-                repo_root=resolved_root,
-                runtime_dir=resolved_db_path.parent,
-                registry=resolved_web_llm_registry,
-            )
-        )
         resolved_web_llm_driver = (
             web_llm_driver
             if web_llm_driver is not None
             else WebLlmDriver(
                 runtime_dir=resolved_db_path.parent,
                 registry=resolved_web_llm_registry,
-                chrome_manager=resolved_web_llm_chrome,
-                llm_aria_resolver=create_fast_llm_aria_resolver(
-                    resolved_llm,
-                    cfg.get_profile("fast" if "fast" in cfg.model_profiles else None),
+                policy_store=resolved_browser_service.policy_store,
+                db=db,
+                llm_client=resolved_llm,
+                vision_inspector=resolved_vision,
+                default_profile=cfg.get_profile(
+                    "fast" if "fast" in cfg.model_profiles else cfg.default_profile
                 ),
+                repo_root=resolved_root,
             )
         )
         resolved_browser_profiles = (
@@ -1614,7 +1566,6 @@ def create_app(
             cloud_router=resolved_cloud_router,
             cloud_discovery=resolved_cloud_discovery,
             web_llm_registry=resolved_web_llm_registry,
-            web_llm_chrome_manager=resolved_web_llm_chrome,
             web_llm_driver=resolved_web_llm_driver,
             browser_profile_manager=resolved_browser_profiles,
             browser_service=resolved_browser_service,
@@ -4453,28 +4404,24 @@ def create_app(
         )
 
     def _build_web_llm_status(st: AppState) -> WebLlmStatusResponse:
-        cfg = st.web_llm_registry.get_config()
-        chrome_exe = st.web_llm_chrome_manager.resolve_chrome_executable()
+        snap = st.web_llm_driver.status_snapshot()
         providers_map: dict[str, WebLlmProviderStatusResponse] = {
-            site: WebLlmProviderStatusResponse(
-                **st.web_llm_registry.get_effective_site_status(site)
-            )
-            for site in WEB_LLM_SITES
+            site: WebLlmProviderStatusResponse(**prov)
+            for site, prov in dict(snap.get("providers") or {}).items()
         }
         return WebLlmStatusResponse(
-            enabled=cfg.enabled,
-            default_provider=cfg.default_provider,
-            idle_close_seconds=cfg.idle_close_seconds,
-            max_concurrent_tabs=cfg.max_concurrent_tabs,
-            redact_pii=cfg.redact_pii,
-            chrome_installed=chrome_exe is not None,
-            chrome_path=str(chrome_exe) if chrome_exe is not None else None,
-            chrome_initialized=cfg.chrome_initialized,
-            needs_chrome_init=cfg.needs_chrome_init,
-            downloaded_by_daemon=cfg.downloaded_by_daemon,
-            browser_open=st.web_llm_driver.is_browser_open,
-            active_tabs=st.web_llm_driver.active_tabs,
-            profile_path=str(st.web_llm_driver.profile_dir),
+            enabled=bool(snap["enabled"]),
+            default_provider=snap["default_provider"],
+            idle_close_seconds=int(snap["idle_close_seconds"]),
+            max_concurrent_tabs=int(snap["max_concurrent_tabs"]),
+            redact_pii=bool(snap["redact_pii"]),
+            engine=str(snap.get("engine") or "agent-browser"),
+            chrome_installed=bool(snap["chrome_installed"]),
+            chrome_path=snap.get("chrome_path"),
+            chrome_initialized=bool(snap["chrome_initialized"]),
+            browser_open=bool(snap["browser_open"]),
+            active_tabs=int(snap["active_tabs"]),
+            profile_path=str(snap["profile_path"]),
             providers=providers_map,
         )
 
@@ -4514,58 +4461,25 @@ def create_app(
         return _build_web_llm_status(st)
 
     @app.post(
-        "/web-llm/chrome/install",
-        response_model=WebLlmChromeActionResponse,
+        "/web-llm/open-signin",
+        response_model=WebLlmSignInResponse,
         dependencies=[Depends(require_bearer_auth)],
     )
-    async def install_web_llm_chrome() -> WebLlmChromeActionResponse:
+    async def open_web_llm_sign_in(
+        req: WebLlmOpenSignInRequest | None = None,
+    ) -> WebLlmSignInResponse:
         st = _state()
+        site = req.site if req is not None else None
         try:
-            exe = await st.web_llm_chrome_manager.install_chrome()
-        except ChromeInstallError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return WebLlmChromeActionResponse(
-            ok=True,
-            message=f"Extracted userspace Google Chrome at {exe}",
-            chrome_path=str(exe),
-            status=_build_web_llm_status(st),
-        )
-
-    @app.post(
-        "/web-llm/chrome/open-init",
-        response_model=WebLlmChromeActionResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def open_web_llm_chrome_init() -> WebLlmChromeActionResponse:
-        st = _state()
-        try:
-            profile_dir = await st.web_llm_driver.open_init_window()
-        except WebLlmChromeMissingError as exc:
+            profile_dir = await st.web_llm_driver.open_sign_in_window(site=site)
+        except WebLlmUnavailableError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return WebLlmChromeActionResponse(
+        status_obj = _build_web_llm_status(st)
+        return WebLlmSignInResponse(
             ok=True,
-            message=f"Opened visible Chrome init window on {profile_dir}",
-            chrome_path=str(st.web_llm_chrome_manager.resolve_chrome_executable() or ""),
-            status=_build_web_llm_status(st),
-        )
-
-    @app.post(
-        "/web-llm/chrome/complete-init",
-        response_model=WebLlmChromeActionResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def complete_web_llm_chrome_init() -> WebLlmChromeActionResponse:
-        st = _state()
-        await st.web_llm_driver.complete_init()
-        return WebLlmChromeActionResponse(
-            ok=True,
-            message="Chrome first-run initialization marked complete.",
-            chrome_path=(
-                str(exe)
-                if (exe := st.web_llm_chrome_manager.resolve_chrome_executable()) is not None
-                else None
-            ),
-            status=_build_web_llm_status(st),
+            message=f"Opened visible Chrome sign-in window on {profile_dir}",
+            chrome_path=status_obj.chrome_path,
+            status=status_obj,
         )
 
     @app.post(
@@ -4651,27 +4565,6 @@ def create_app(
             error=error,
             status=_build_web_llm_status(st),
         )
-
-    @app.post(
-        "/web-llm/diagnostics",
-        response_model=WebLlmDiagnosticsResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def run_web_llm_diagnostics_endpoint(
-        req: WebLlmDiagnosticsRequest | None = None,
-    ) -> WebLlmDiagnosticsResponse:
-        st = _state()
-        payload = req if req is not None else WebLlmDiagnosticsRequest()
-        try:
-            report = await run_web_llm_diagnostics(
-                st.web_llm_driver,
-                include_relaunch=payload.include_relaunch,
-                close_browser_after=payload.close_browser_after,
-            )
-        except WebLlmDiagnosticsConflictError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        report["status"] = _build_web_llm_status(st)
-        return WebLlmDiagnosticsResponse(**report)
 
     @app.post(
         "/web-llm/providers/{site}/resume",

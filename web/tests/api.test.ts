@@ -1603,7 +1603,7 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     });
   });
 
-  it("supports all 10 Task 12B /web-llm/* and /profile/browser-profiles* endpoints with Bearer auth", async () => {
+  it("supports /web-llm/* and /profile/browser-profiles* endpoints with Bearer auth", async () => {
     const calls: Array<{ url: string; method: string; auth: string; body: string }> = [];
     const sampleStatus = {
       enabled: true,
@@ -1611,11 +1611,10 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       idle_close_seconds: 300,
       max_concurrent_tabs: 2,
       redact_pii: true,
+      engine: "agent-browser",
       chrome_installed: true,
       chrome_path: "/usr/bin/google-chrome-stable",
       chrome_initialized: true,
-      needs_chrome_init: false,
-      downloaded_by_daemon: false,
       browser_open: false,
       active_tabs: 0,
       profile_path: "runtime/browser-profiles/web_llm",
@@ -1661,12 +1660,12 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
           }),
         );
       }
-      if (url.includes("/web-llm/chrome/")) {
+      if (url.endsWith("/web-llm/open-signin")) {
         return Promise.resolve(
           new Response(
             JSON.stringify({
               ok: true,
-              message: "Chrome action ok",
+              message: "Opened sign-in window",
               chrome_path: "/usr/bin/google-chrome-stable",
               status: sampleStatus,
             }),
@@ -1755,9 +1754,7 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
       redact_pii: false,
       providers: { gemini: { enabled: true } },
     });
-    await client.installWebLlmChrome();
-    await client.openWebLlmChromeInit();
-    await client.completeWebLlmChromeInit();
+    await client.openWebLlmSignIn("gemini");
     const focusRes = await client.focusWebLlmBrowser();
     expect(focusRes.focused).toBe(true);
     const resumeRes = await client.resumeWebLlmProvider("gemini");
@@ -1774,9 +1771,7 @@ describe("DaemonApiClient bearer token and WebSocket auth", () => {
     expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
       "GET /web-llm/status",
       "PATCH /web-llm/settings",
-      "POST /web-llm/chrome/install",
-      "POST /web-llm/chrome/open-init",
-      "POST /web-llm/chrome/complete-init",
+      "POST /web-llm/open-signin",
       "POST /web-llm/focus",
       "POST /web-llm/providers/gemini/resume",
       "GET /profile/browser-profiles",

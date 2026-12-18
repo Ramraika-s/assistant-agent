@@ -1874,11 +1874,10 @@ export interface WebLlmStatusResponse {
   idle_close_seconds: number;
   max_concurrent_tabs: number;
   redact_pii: boolean;
+  engine?: string;
   chrome_installed: boolean;
   chrome_path: string | null;
   chrome_initialized: boolean;
-  needs_chrome_init: boolean;
-  downloaded_by_daemon: boolean;
   browser_open: boolean;
   active_tabs: number;
   profile_path: string;
@@ -1898,7 +1897,7 @@ export interface UpdateWebLlmSettingsRequest {
   providers?: Record<string, UpdateWebLlmProviderPatch> | null;
 }
 
-export interface WebLlmChromeActionResponse {
+export interface WebLlmSignInResponse {
   ok: boolean;
   message: string;
   chrome_path: string | null;

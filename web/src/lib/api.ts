@@ -131,10 +131,10 @@ import type {
   UserProfileResponse,
   VerifyBackupResponse,
   VisionInspectResponse,
-  WebLlmChromeActionResponse,
   WebLlmCloseBrowserResponse,
   WebLlmFocusResponse,
   WebLlmResumeResponse,
+  WebLlmSignInResponse,
   WebLlmSiteId,
   WebLlmStatusResponse,
   WebLlmTestRequest,
@@ -1487,21 +1487,10 @@ export class DaemonApiClient {
     });
   }
 
-  installWebLlmChrome(): Promise<WebLlmChromeActionResponse> {
-    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/install", {
+  openWebLlmSignIn(site?: WebLlmSiteId): Promise<WebLlmSignInResponse> {
+    return this.requestJson<WebLlmSignInResponse>("/web-llm/open-signin", {
       method: "POST",
-    });
-  }
-
-  openWebLlmChromeInit(): Promise<WebLlmChromeActionResponse> {
-    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/open-init", {
-      method: "POST",
-    });
-  }
-
-  completeWebLlmChromeInit(): Promise<WebLlmChromeActionResponse> {
-    return this.requestJson<WebLlmChromeActionResponse>("/web-llm/chrome/complete-init", {
-      method: "POST",
+      body: JSON.stringify(site ? { site } : {}),
     });
   }
 

@@ -207,25 +207,11 @@ export function WebLlmSection({
       setNotice(`${label} ${enabled ? "enabled" : "disabled"} for Web-LLM.`);
     });
 
-  const handleInstallChrome = () =>
-    runAction("install_chrome", async () => {
-      const res = await client.installWebLlmChrome();
+  const handleOpenSignIn = () =>
+    runAction("open_signin", async () => {
+      const res = await client.openWebLlmSignIn();
       onStatusChange(res.status);
-      setNotice(res.message || "Google Chrome installed.");
-    });
-
-  const handleOpenInit = () =>
-    runAction("open_init", async () => {
-      const res = await client.openWebLlmChromeInit();
-      onStatusChange(res.status);
-      setNotice(res.message || "Opened visible Chrome setup window.");
-    });
-
-  const handleCompleteInit = () =>
-    runAction("complete_init", async () => {
-      const res = await client.completeWebLlmChromeInit();
-      onStatusChange(res.status);
-      setNotice(res.message || "Chrome setup marked complete.");
+      setNotice(res.message || "Opened visible Chrome sign-in window.");
     });
 
   const handleFocusWindow = () =>
@@ -271,12 +257,9 @@ export function WebLlmSection({
       }
     });
 
+  const hasHumanLoginAlert = getNeedsHumanLoginProviders(status).length > 0;
   const canRunTest = Boolean(
-    status &&
-      status.enabled &&
-      status.chrome_installed &&
-      status.chrome_initialized &&
-      !status.needs_chrome_init,
+    status && status.enabled && status.chrome_installed && status.chrome_initialized,
   );
 
   const idlePresets = status
@@ -296,10 +279,10 @@ export function WebLlmSection({
         <div>
           <h2 className="panel-title">Web-LLM Browser Fallback (Tier 3)</h2>
           <p className="page-subtitle">
-            Runs in a visible Google Chrome window (auto-closes tabs after each answer and closes
-            Chrome after idle timeout) with mandatory secret DLP + PII redaction. Activates as an
-            automatic fallback when cloud APIs are exhausted, or prioritized via{" "}
-            <code>@web_llm</code>.
+            Runs in a visible Google Chrome window via <code>agent-browser</code> (auto-closes
+            query tabs after each answer and closes Chrome after idle timeout) with mandatory secret
+            DLP + PII redaction. Activates as an automatic fallback when cloud APIs are exhausted,
+            or prioritized via <code>@web_llm</code>.
           </p>
         </div>
 
@@ -340,7 +323,7 @@ export function WebLlmSection({
           <div className="overview-strip" aria-label="Web-LLM runtime status">
             <span
               className={status.chrome_installed ? "pill pill-ok" : "pill pill-err"}
-              title={status.chrome_path ?? "Google Chrome executable not found"}
+              title={status.chrome_path ?? "System Google Chrome executable not found"}
             >
               {status.chrome_installed ? "Chrome Detected" : "Chrome Missing"}
             </span>
@@ -349,16 +332,10 @@ export function WebLlmSection({
                 {status.chrome_path}
               </code>
             )}
-            <span
-              className={
-                status.chrome_initialized && !status.needs_chrome_init
-                  ? "pill pill-ok"
-                  : "pill pill-amber"
-              }
-            >
-              {status.chrome_initialized && !status.needs_chrome_init
-                ? "Initialized"
-                : "Setup Needed"}
+            <span className={status.chrome_initialized ? "pill pill-ok" : "pill pill-amber"}>
+              {status.chrome_initialized
+                ? `Engine: ${status.engine ?? "agent-browser"}`
+                : "Engine Unavailable"}
             </span>
             <span className={status.browser_open ? "pill pill-mcp" : "pill pill-neutral"}>
               {status.browser_open ? "Browser Open" : "Closed"}
@@ -375,61 +352,18 @@ export function WebLlmSection({
             onResume={handleResumeProvider}
           />
 
-          {!status.chrome_installed && (
-            <div className="web-llm-setup-banner" role="region" aria-label="Chrome installation">
+          {(!status.chrome_installed || !status.chrome_initialized) && (
+            <div className="web-llm-setup-banner" role="region" aria-label="Browser engine status">
               <div className="web-llm-setup-text">
-                <strong>Google Chrome is not installed or detected.</strong>{" "}
+                <strong>
+                  {!status.chrome_installed
+                    ? "System Google Chrome not detected."
+                    : "agent-browser binary not ready."}
+                </strong>{" "}
                 <span className="muted-note">
-                  Install a userspace Google Chrome binary under <code>bin/chrome/</code> for
-                  Web-LLM browser fallback.
+                  Ensure system Google Chrome (<code>/usr/bin/google-chrome-stable</code>) and{" "}
+                  <code>runtime/tools/agent-browser</code> are installed on the host.
                 </span>
-              </div>
-              <button
-                type="button"
-                className="btn-primary btn-xs"
-                disabled={isBusy}
-                onClick={() => void handleInstallChrome()}
-              >
-                {busyAction === "install_chrome"
-                  ? "Installing Chrome..."
-                  : "Install Google Chrome"}
-              </button>
-            </div>
-          )}
-
-          {status.chrome_installed && (!status.chrome_initialized || status.needs_chrome_init) && (
-            <div
-              className="web-llm-setup-banner"
-              role="region"
-              aria-label="Chrome first-run setup"
-            >
-              <div className="web-llm-setup-text">
-                <strong>First-run Chrome setup required:</strong>{" "}
-                <span>
-                  Open the isolated Chrome window, accept Chrome&apos;s first-run privacy prompt
-                  (and optionally sign in to Google Gemini / ChatGPT), then click{" "}
-                  <strong>Done</strong>.
-                </span>
-              </div>
-              <div className="web-llm-setup-actions">
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={isBusy}
-                  onClick={() => void handleOpenInit()}
-                >
-                  {busyAction === "open_init"
-                    ? "Opening..."
-                    : "Open Chrome Setup / Sign In"}
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary btn-xs"
-                  disabled={isBusy}
-                  onClick={() => void handleCompleteInit()}
-                >
-                  {busyAction === "complete_init" ? "Completing..." : "Done"}
-                </button>
               </div>
             </div>
           )}
@@ -488,18 +422,16 @@ export function WebLlmSection({
               <span>PII Redaction</span>
             </label>
 
-            {status.chrome_installed &&
-              status.chrome_initialized &&
-              !status.needs_chrome_init && (
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={isBusy}
-                  onClick={() => void handleOpenInit()}
-                >
-                  {busyAction === "open_init" ? "Opening..." : "Open Sign-In Window"}
-                </button>
-              )}
+            {status.chrome_installed && status.chrome_initialized && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={isBusy}
+                onClick={() => void handleOpenSignIn()}
+              >
+                {busyAction === "open_signin" ? "Opening..." : "Open Sign-In Window"}
+              </button>
+            )}
 
             <button
               type="button"
@@ -509,6 +441,17 @@ export function WebLlmSection({
             >
               {busyAction === "test_web_llm" ? "Testing Web-LLM..." : "Test Web-LLM"}
             </button>
+
+            {status.browser_open && !hasHumanLoginAlert && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={isBusy}
+                onClick={() => void handleFocusWindow()}
+              >
+                {busyAction === "focus" ? "Focusing..." : "Bring Window to Front"}
+              </button>
+            )}
 
             {status.browser_open && (
               <button

@@ -1292,14 +1292,7 @@ class CloudRouter:
         """Return setup/config reason if Web-LLM cannot be used before runtime queries."""
         if self.web_llm_driver is None:
             return "Web-LLM browser driver is not configured."
-        cfg = self.web_llm_driver.registry.get_config()
-        if not cfg.enabled:
-            return "Web-LLM is disabled in APIs settings."
-        if not self.web_llm_driver.chrome_manager.is_chrome_installed():
-            return "Google Chrome is not installed."
-        if not cfg.chrome_initialized or cfg.needs_chrome_init:
-            return "Chrome first-run initialization has not been completed."
-        return None
+        return self.web_llm_driver.setup_block_reason()
 
     async def _consult_web_llm(
         self,
@@ -1360,6 +1353,10 @@ class CloudRouter:
                 key_id=res.site,
                 key_label=provider_label,
             )
+            merged_attempts = list(attempts)
+            for item in res.failover_attempts or ():
+                if item not in merged_attempts:
+                    merged_attempts.append(item)
             return {
                 "ok": True,
                 "provider_id": "web_llm",
@@ -1370,7 +1367,7 @@ class CloudRouter:
                 "upstream_model_id": res.site,
                 "estimated_cost_usd": 0.0,
                 "pii_redacted": sanitized.pii_redacted,
-                "failover_attempts": list(attempts),
+                "failover_attempts": merged_attempts,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "total_tokens": 0,

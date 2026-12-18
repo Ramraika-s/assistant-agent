@@ -31,11 +31,10 @@ function makeStatus(overrides?: Partial<WebLlmStatusResponse>): WebLlmStatusResp
     idle_close_seconds: 300,
     max_concurrent_tabs: 2,
     redact_pii: true,
+    engine: "agent-browser",
     chrome_installed: true,
     chrome_path: "/usr/bin/google-chrome-stable",
     chrome_initialized: true,
-    needs_chrome_init: false,
-    downloaded_by_daemon: false,
     browser_open: false,
     active_tabs: 0,
     profile_path: "runtime/browser-profiles/web_llm",
@@ -125,8 +124,9 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
 
     assertUniqueFormIdsAndNames(container);
     expect(screen.getByText("Chrome Detected")).toBeInTheDocument();
-    expect(screen.getByText("Initialized")).toBeInTheDocument();
+    expect(screen.getByText("Engine: agent-browser")).toBeInTheDocument();
     expect(screen.getByText("Active Tabs: 0 / 2")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Install Google Chrome/i })).not.toBeInTheDocument();
 
     // Toggle master Enabled
     const section = screen.getByRole("region", { name: "Web-LLM Browser Fallback (Tier 3)" });
@@ -173,48 +173,19 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
     ]);
   });
 
-  it("handles missing Chrome install, first-run init handshake, and CAPTCHA/login-wall focus + resume", async () => {
+  it("handles Open Sign-In Window, Bring Window to Front, and CAPTCHA/login-wall Resume", async () => {
     const user = userEvent.setup();
-    let current = makeStatus({
-      enabled: true,
-      chrome_installed: false,
-      chrome_path: null,
-      chrome_initialized: false,
-      needs_chrome_init: true,
-    });
+    let current = makeStatus({ enabled: true });
     const calledPaths: string[] = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const pathname = new URL(String(input)).pathname;
       calledPaths.push(pathname);
-      if (pathname === "/web-llm/chrome/install") {
+      if (pathname === "/web-llm/open-signin") {
         current = {
           ...current,
-          chrome_installed: true,
-          chrome_path: "/tmp/bin/chrome/chrome",
-          downloaded_by_daemon: true,
-        };
-        return jsonResponse({
-          ok: true,
-          message: "Extracted userspace Google Chrome",
-          chrome_path: current.chrome_path,
-          status: current,
-        });
-      }
-      if (pathname === "/web-llm/chrome/open-init") {
-        current = { ...current, browser_open: true };
-        return jsonResponse({
-          ok: true,
-          message: "Opened visible Chrome init window",
-          chrome_path: current.chrome_path,
-          status: current,
-        });
-      }
-      if (pathname === "/web-llm/chrome/complete-init") {
-        current = {
-          ...current,
-          chrome_initialized: true,
-          needs_chrome_init: false,
+          browser_open: true,
+          active_tabs: 1,
           providers: {
             ...current.providers,
             gemini: {
@@ -226,7 +197,7 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
         };
         return jsonResponse({
           ok: true,
-          message: "Chrome first-run initialization marked complete.",
+          message: "Opened visible Chrome sign-in window",
           chrome_path: current.chrome_path,
           status: current,
         });
@@ -241,6 +212,7 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
       if (pathname === "/web-llm/providers/gemini/resume") {
         current = {
           ...current,
+          active_tabs: 0,
           providers: {
             ...current.providers,
             gemini: {
@@ -270,33 +242,7 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
       />,
     );
 
-    expect(screen.getByText("Chrome Missing")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Install Google Chrome" }));
-    rerender(
-      <WebLlmSection
-        client={client}
-        status={current}
-        onStatusChange={(next) => {
-          current = next;
-        }}
-      />,
-    );
-
-    expect(screen.getByText("Chrome Detected")).toBeInTheDocument();
-    expect(screen.getByText("Setup Needed")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Open Chrome Setup / Sign In" }));
-    rerender(
-      <WebLlmSection
-        client={client}
-        status={current}
-        onStatusChange={(next) => {
-          current = next;
-        }}
-      />,
-    );
-
-    await user.click(screen.getByRole("button", { name: "Done" }));
+    await user.click(screen.getByRole("button", { name: "Open Sign-In Window" }));
     rerender(
       <WebLlmSection
         client={client}
@@ -323,13 +269,28 @@ describe("WebLlmSection — Web-LLM Browser Fallback (Tier 3)", () => {
 
     expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
     expect(calledPaths).toEqual([
-      "/web-llm/chrome/install",
-      "/web-llm/chrome/open-init",
-      "/web-llm/chrome/complete-init",
+      "/web-llm/open-signin",
       "/web-llm/focus",
       "/web-llm/providers/gemini/resume",
     ]);
     assertUniqueFormIdsAndNames(container);
+  });
+
+  it("shows missing Chrome / engine warning without legacy installer buttons and disables Test Web-LLM", () => {
+    const client = new DaemonApiClient("http://127.0.0.1:8787");
+    const status = makeStatus({
+      enabled: true,
+      chrome_installed: false,
+      chrome_path: null,
+      chrome_initialized: false,
+    });
+    render(<WebLlmSection client={client} status={status} onStatusChange={vi.fn()} />);
+
+    expect(screen.getByText("Chrome Missing")).toBeInTheDocument();
+    expect(screen.getByText("Engine Unavailable")).toBeInTheDocument();
+    expect(screen.getByText("System Google Chrome not detected.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Test Web-LLM" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Install Google Chrome/i })).not.toBeInTheDocument();
   });
 
   it("runs lean 1-click Test Web-LLM with loading state and renders compact Pass/Fail result", async () => {

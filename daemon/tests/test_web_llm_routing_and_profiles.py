@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.api import create_app
+from assistant_agent.browser.client import AgentBrowserClient
+from assistant_agent.browser.policy import BrowserPolicyStore
 from assistant_agent.cloud import CloudProviderRegistry, CloudRouter
 from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall
@@ -25,7 +27,6 @@ from assistant_agent.policy import PolicyEngine
 from assistant_agent.storage import Database
 from assistant_agent.web_llm import (
     BrowserProfileManager,
-    ChromeManager,
     WebLlmDriver,
     WebLlmNeedsHumanError,
     WebLlmQueryResult,
@@ -62,36 +63,39 @@ class _FakeWebLlmDriver(WebLlmDriver):
         *,
         runtime_dir: Path,
         registry: WebLlmRegistry,
-        chrome_manager: ChromeManager,
+        browser_client: AgentBrowserClient,
         responder: Any = None,
     ) -> None:
         super().__init__(
             runtime_dir=runtime_dir,
             registry=registry,
-            chrome_manager=chrome_manager,
+            browser_client=browser_client,
         )
         self.prompts_seen: list[tuple[str, str | None]] = []
         self._responder = responder
         self._fake_open = False
         self.closed_calls = 0
-        self.complete_init_calls = 0
+        self.open_signin_calls = 0
 
     @property
     def is_browser_open(self) -> bool:
         return self._fake_open
 
-    async def open_init_window(self) -> Path:
-        self.registry.mark_open_init()
+    async def open_sign_in_window(self, site: Any = None) -> Path:
+        del site
+        self.open_signin_calls += 1
         self._fake_open = True
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         return self.profile_dir
 
-    async def complete_init(self) -> None:
-        self.complete_init_calls += 1
-        await super().complete_init()
-
     async def focus_window(self) -> bool:
         return self._fake_open
+
+    async def close_browser(self) -> bool:
+        was_open = self._fake_open
+        self.closed_calls += 1
+        self._fake_open = False
+        return was_open
 
     async def aclose(self) -> None:
         self.closed_calls += 1
@@ -124,29 +128,32 @@ def _setup_ready_web_llm(
     *,
     responder: Any = None,
     redact_pii: bool = True,
-) -> tuple[Path, WebLlmRegistry, ChromeManager, _FakeWebLlmDriver]:
+) -> tuple[Path, WebLlmRegistry, _FakeWebLlmDriver]:
     runtime_dir = tmp_path / "runtime"
     reg = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
     reg.update_settings(enabled=True, default_provider="gemini", redact_pii=redact_pii)
-    reg.mark_complete_init()
 
+    fake_bin = tmp_path / "agent-browser"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
     fake_chrome = tmp_path / "google-chrome-stable"
     fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(fake_chrome, 0o755)
-    cm = ChromeManager(
+    client = AgentBrowserClient(
+        session_name="web_llm",
+        policy_store=BrowserPolicyStore(runtime_dir / "browser_policy.json"),
+        binary_path=fake_bin,
+        chrome_executable=fake_chrome,
+        profile_dir=runtime_dir / "browser-profiles" / "web_llm",
         repo_root=tmp_path,
-        runtime_dir=runtime_dir,
-        registry=reg,
-        system_chrome_paths=(fake_chrome,),
-        which_fn=lambda _name: None,
     )
     driver = _FakeWebLlmDriver(
         runtime_dir=runtime_dir,
         registry=reg,
-        chrome_manager=cm,
+        browser_client=client,
         responder=responder,
     )
-    return runtime_dir, reg, cm, driver
+    return runtime_dir, reg, driver
 
 
 class _StubHub:
@@ -228,7 +235,7 @@ class _CallbackLLM:
 async def test_web_llm_dlp_and_pii_scrubbing_before_chrome(tmp_path: Path) -> None:
     db = Database(tmp_path / "runtime" / "dlp.db")
     cloud_reg = CloudProviderRegistry(tmp_path / "runtime" / "credentials" / "cloud.json")
-    _, web_reg, _, driver = _setup_ready_web_llm(tmp_path, redact_pii=True)
+    _, web_reg, driver = _setup_ready_web_llm(tmp_path, redact_pii=True)
 
     router = CloudRouter(registry=cloud_reg, db=db, web_llm_driver=driver)
     res = await router.consult(
@@ -294,7 +301,7 @@ async def test_cloud_router_tier3_fallback_and_prefer_web_llm_order(tmp_path: Pa
             },
         )
 
-    _, _, _, driver = _setup_ready_web_llm(tmp_path)
+    _, _, driver = _setup_ready_web_llm(tmp_path)
     router = CloudRouter(
         registry=cloud_reg,
         db=db,
@@ -330,6 +337,22 @@ async def test_cloud_router_tier3_fallback_and_prefer_web_llm_order(tmp_path: Pa
     assert r2["provider_id"] == "web_llm"
     assert r2["model_slug"] == "web_llm:chatgpt"
 
+    # 2b. Sibling failover attempts from WebLlmQueryResult propagate into CloudRouter result
+    def sibling_failover_responder(_prompt: str, _site: Any) -> WebLlmQueryResult:
+        return WebLlmQueryResult(
+            site="chatgpt",
+            content="from-chatgpt-after-failover",
+            latency_ms=42,
+            url="https://chatgpt.com/",
+            failover_attempts=("gemini: Something went wrong",),
+        )
+
+    driver._responder = sibling_failover_responder
+    r2b = await router.consult(task="Explain failover", prefer_web_llm=True)
+    assert r2b["provider_id"] == "web_llm"
+    assert r2b["model_slug"] == "web_llm:chatgpt"
+    assert "gemini: Something went wrong" in r2b["failover_attempts"]
+
     # 3. If web_llm fails under prefer_web_llm=True, fall back to Cloud API cleanly!
     def failing_responder(_prompt: str, _site: Any) -> WebLlmQueryResult:
         raise WebLlmNeedsHumanError("gemini", "CAPTCHA detected")
@@ -349,7 +372,7 @@ async def test_smart_hybrid_web_llm_solo_and_orchestrator_modes(tmp_path: Path) 
     hub = _StubHub()
     policy = PolicyEngine(repo_root=tmp_path)
     cloud_reg = CloudProviderRegistry(tmp_path / "runtime" / "credentials" / "cloud.json")
-    _, _, _, driver = _setup_ready_web_llm(tmp_path)
+    _, _, driver = _setup_ready_web_llm(tmp_path)
 
     # Add a tool-capable cloud provider so MCP-tool subagent uses Cloud API!
     nim = cloud_reg.create_provider(preset="nvidia_nim", api_key="nvapi-test-1234567890")
@@ -555,29 +578,24 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
     # Ensure 0600 permissions on web_llm.json
     assert stat.S_IMODE(os.stat(reg.path).st_mode) == 0o600
 
-    # Mock RPM download + extractor for POST /web-llm/chrome/install
-    def rpm_handler(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"MOCK_RPM")
-
-    async def fake_extractor(_rpm: Path, extract_dir: Path) -> None:
-        exe = extract_dir / "opt" / "google" / "chrome" / "google-chrome"
-        exe.parent.mkdir(parents=True, exist_ok=True)
-        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(exe, 0o755)
-
-    cm = ChromeManager(
+    fake_bin = tmp_path / "agent-browser"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_bin, 0o755)
+    fake_chrome = tmp_path / "google-chrome-stable"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_chrome, 0o755)
+    browser_cli = AgentBrowserClient(
+        session_name="web_llm",
+        policy_store=BrowserPolicyStore(runtime_dir / "browser_policy.json"),
+        binary_path=fake_bin,
+        chrome_executable=fake_chrome,
+        profile_dir=runtime_dir / "browser-profiles" / "web_llm",
         repo_root=tmp_path,
-        runtime_dir=runtime_dir,
-        registry=reg,
-        transport=httpx.MockTransport(rpm_handler),
-        system_chrome_paths=(tmp_path / "no-sys-chrome",),
-        which_fn=lambda _n: None,
-        rpm_extractor=fake_extractor,
     )
     driver = _FakeWebLlmDriver(
         runtime_dir=runtime_dir,
         registry=reg,
-        chrome_manager=cm,
+        browser_client=browser_cli,
     )
     hub = _StubHub()
     mcp_profile_dir = runtime_dir / "browser-profile"
@@ -596,7 +614,6 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
         repo_root=tmp_path,
         mcp_hub=hub,  # type: ignore[arg-type]
         web_llm_registry=reg,
-        web_llm_chrome_manager=cm,
         web_llm_driver=driver,
         browser_profile_manager=profile_mgr,
         enable_cloud_auto_sync=False,
@@ -604,38 +621,44 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
     )
 
     with TestClient(app) as client:
-        # 1. Initial status
+        # 1. Initial status (agent-browser + system Chrome ready, no separate install/init)
         r_status = client.get("/web-llm/status", headers=AUTH_HEADERS)
         assert r_status.status_code == 200
         st0 = r_status.json()
         assert st0["enabled"] is False
-        assert st0["chrome_installed"] is False
-        assert st0["chrome_initialized"] is False
+        assert st0["engine"] == "agent-browser"
+        assert st0["chrome_installed"] is True
+        assert st0["chrome_initialized"] is True
         assert st0["providers"]["gemini"]["status"] == "healthy"
 
-        # 2. Install Chrome via RPM endpoint
-        r_inst = client.post("/web-llm/chrome/install", headers=AUTH_HEADERS)
-        assert r_inst.status_code == 200
-        assert r_inst.json()["status"]["chrome_installed"] is True
-        assert r_inst.json()["status"]["downloaded_by_daemon"] is True
-        assert r_inst.json()["status"]["needs_chrome_init"] is True
+        # Legacy Playwright/diagnostics routes are cleanly gone (404)
+        for dead_path in (
+            "/web-llm/diagnostics",
+            "/web-llm/chrome/install",
+            "/web-llm/chrome/open-init",
+            "/web-llm/chrome/complete-init",
+        ):
+            assert client.post(dead_path, headers=AUTH_HEADERS).status_code == 404
 
-        # 3. Open-init & complete-init handshake
-        r_open = client.post("/web-llm/chrome/open-init", headers=AUTH_HEADERS)
+        # 2. Open sign-in window, focus, and close browser
+        r_open = client.post("/web-llm/open-signin", headers=AUTH_HEADERS)
         assert r_open.status_code == 200
+        assert driver.open_signin_calls == 1
         assert r_open.json()["status"]["browser_open"] is True
 
         r_focus = client.post("/web-llm/focus", headers=AUTH_HEADERS)
         assert r_focus.status_code == 200
         assert r_focus.json()["focused"] is True
 
-        r_done = client.post("/web-llm/chrome/complete-init", headers=AUTH_HEADERS)
-        assert r_done.status_code == 200
-        assert driver.complete_init_calls == 1
-        assert r_done.json()["status"]["chrome_initialized"] is True
-        assert r_done.json()["status"]["needs_chrome_init"] is False
+        r_close = client.post("/web-llm/close-browser", headers=AUTH_HEADERS)
+        assert r_close.status_code == 200
+        assert r_close.json()["closed"] is True
+        assert r_close.json()["status"]["browser_open"] is False
 
-        # 4. Patch settings + provider resume
+        # Re-open for active profile assertions below
+        client.post("/web-llm/open-signin", headers=AUTH_HEADERS)
+
+        # 3. Patch settings + provider resume
         r_patch = client.patch(
             "/web-llm/settings",
             headers=AUTH_HEADERS,
@@ -665,7 +688,7 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
         assert r_res.status_code == 200
         assert r_res.json()["provider"]["status"] == "healthy"
 
-        # 5. Populate both profiles with cookies/storage + cache dirs
+        # 4. Populate both profiles with cookies/storage + cache dirs
         for pdir in (driver.profile_dir, mcp_profile_dir):
             (pdir / "Default" / "Cache").mkdir(parents=True, exist_ok=True)
             (pdir / "Default" / "Code Cache").mkdir(parents=True, exist_ok=True)
@@ -705,13 +728,12 @@ def test_dual_browser_profiles_and_web_llm_rest_endpoints(tmp_path: Path) -> Non
         assert (mcp_profile_dir / "Default" / "Cookies").read_bytes() == b"COOKIE_DATA_12345"
         assert not (mcp_profile_dir / "Default" / "Cache").exists()
 
-        # Reset data on web_llm -> wipes directory & resets chrome_initialized=False
+        # Reset data on web_llm -> wipes directory cleanly
         r_reset = client.post("/profile/browser-profiles/web_llm/reset-data", headers=AUTH_HEADERS)
         assert r_reset.status_code == 200
         assert r_reset.json()["cleared_bytes"] > 0
         assert driver.profile_dir.is_dir()
         assert not (driver.profile_dir / "Default" / "Cookies").exists()
-        assert reg.get_config().chrome_initialized is False
 
 
 @pytest.mark.anyio
@@ -721,7 +743,7 @@ async def test_solo_web_llm_deterministic_and_cotagged_hybrid_loop(tmp_path: Pat
     hub = _StubHub()
     policy = PolicyEngine(repo_root=tmp_path)
     cloud_reg = CloudProviderRegistry(tmp_path / "runtime" / "credentials" / "cloud.json")
-    _, web_reg, _, driver = _setup_ready_web_llm(tmp_path)
+    _, web_reg, driver = _setup_ready_web_llm(tmp_path)
 
     cloud_calls = 0
 
@@ -890,7 +912,7 @@ async def test_cloud_consult_places_failover_attempts_before_long_content(
     def failing_responder(_prompt: str, _site: Any) -> WebLlmQueryResult:
         raise WebLlmNeedsHumanError("gemini", "Session expired")
 
-    _, _, _, driver = _setup_ready_web_llm(tmp_path, responder=failing_responder)
+    _, _, driver = _setup_ready_web_llm(tmp_path, responder=failing_responder)
     router = CloudRouter(
         registry=cloud_reg,
         db=db,

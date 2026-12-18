@@ -990,10 +990,10 @@ async def test_rolling_24h_bayesian_penalty_only_reliability_and_recovery(
 @pytest.mark.anyio
 async def test_consult_prefer_web_llm_disabled_or_uninitialized_does_not_fallback_to_cloud(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import os
-
-    from assistant_agent.web_llm import ChromeManager, WebLlmDriver, WebLlmRegistry
+    from assistant_agent.browser.client import AgentBrowserNotFoundError
+    from assistant_agent.web_llm import WebLlmDriver, WebLlmRegistry
 
     db = Database(tmp_path / "router_webllm.db")
     reg = CloudProviderRegistry(tmp_path / "cloud.json")
@@ -1022,17 +1022,11 @@ async def test_consult_prefer_web_llm_disabled_or_uninitialized_does_not_fallbac
 
     runtime_dir = tmp_path / "runtime"
     web_reg = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
-    fake_chrome = tmp_path / "google-chrome"
-    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    os.chmod(fake_chrome, 0o755)
-    cm = ChromeManager(
-        repo_root=tmp_path,
-        runtime_dir=runtime_dir,
-        registry=web_reg,
-        system_chrome_paths=(fake_chrome,),
-        which_fn=lambda _n: None,
+    monkeypatch.setattr(
+        "assistant_agent.web_llm.driver.resolve_agent_browser_binary",
+        lambda **_kw: (_ for _ in ()).throw(AgentBrowserNotFoundError("agent-browser missing")),
     )
-    driver = WebLlmDriver(runtime_dir=runtime_dir, registry=web_reg, chrome_manager=cm)
+    driver = WebLlmDriver(runtime_dir=runtime_dir, registry=web_reg, repo_root=tmp_path)
     router = CloudRouter(
         registry=reg,
         db=db,
@@ -1048,7 +1042,7 @@ async def test_consult_prefer_web_llm_disabled_or_uninitialized_does_not_fallbac
     assert "APIs -> Web-LLM Browser Fallback" in res_disabled["error"]
     assert cloud_calls == 0
 
-    # 2. Enabled but Chrome not initialized -> ok=False, 0 Cloud API calls
+    # 2. Enabled but agent-browser / Chrome unavailable -> ok=False, 0 Cloud API calls
     web_reg.update_settings(enabled=True)
     res_uninit = await router.consult(
         task="2 x 6",
@@ -1056,7 +1050,7 @@ async def test_consult_prefer_web_llm_disabled_or_uninitialized_does_not_fallbac
         preferred_web_llm_site="gemini",
     )
     assert res_uninit["ok"] is False
-    assert "initialization" in res_uninit["error"].lower()
+    assert "agent-browser" in res_uninit["error"].lower()
     assert "APIs -> Web-LLM Browser Fallback" in res_uninit["error"]
     assert cloud_calls == 0
 

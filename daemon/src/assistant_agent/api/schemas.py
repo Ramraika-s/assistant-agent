@@ -1689,11 +1689,10 @@ class WebLlmStatusResponse(BaseModel):
     idle_close_seconds: int
     max_concurrent_tabs: int
     redact_pii: bool
+    engine: str = "agent-browser"
     chrome_installed: bool
     chrome_path: str | None = None
     chrome_initialized: bool
-    needs_chrome_init: bool
-    downloaded_by_daemon: bool
     browser_open: bool
     active_tabs: int
     profile_path: str
@@ -1717,7 +1716,13 @@ class UpdateWebLlmSettingsRequest(BaseModel):
     providers: dict[str, UpdateWebLlmProviderPatch] | None = None
 
 
-class WebLlmChromeActionResponse(BaseModel):
+class WebLlmOpenSignInRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    site: Literal["gemini", "chatgpt"] | None = None
+
+
+class WebLlmSignInResponse(BaseModel):
     ok: bool = True
     message: str = ""
     chrome_path: str | None = None

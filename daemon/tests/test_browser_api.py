@@ -450,33 +450,43 @@ def test_browser_domain_3_choice_approvals_and_checkpoint_continue_takeover(
 
 
 def test_web_llm_test_endpoint_hermetic(tmp_path: Path) -> None:
-    from assistant_agent.web_llm.chrome_manager import ChromeManager
     from assistant_agent.web_llm.driver import WebLlmQueryResult, WebLlmUnavailableError
-    from assistant_agent.web_llm.registry import WebLlmRegistry
+    from assistant_agent.web_llm.registry import WEB_LLM_SITES, WebLlmRegistry
 
     runtime_dir = tmp_path / "runtime"
     chrome_path = _make_executable(tmp_path / "bin" / "chrome" / "chrome")
     registry = WebLlmRegistry(runtime_dir / "credentials" / "web_llm.json")
     registry.update_settings(enabled=True)
-    registry.mark_complete_init()
-    chrome_mgr = ChromeManager(
-        repo_root=tmp_path,
-        runtime_dir=runtime_dir,
-        registry=registry,
-        system_chrome_paths=(chrome_path,),
-        which_fn=lambda _name: None,
-    )
 
     class _FakeWebLlmDriver:
         def __init__(self) -> None:
             self.registry = registry
-            self.chrome_manager = chrome_mgr
             self.profile_dir = runtime_dir / "browser-profiles" / "web_llm"
             self.is_browser_open = False
             self.active_tabs = 0
             self.close_calls = 0
             self.queries: list[str] = []
             self.mode: str = "ok"
+
+        def status_snapshot(self) -> dict[str, Any]:
+            cfg = self.registry.get_config()
+            return {
+                "enabled": cfg.enabled,
+                "default_provider": cfg.default_provider,
+                "idle_close_seconds": cfg.idle_close_seconds,
+                "max_concurrent_tabs": cfg.max_concurrent_tabs,
+                "redact_pii": cfg.redact_pii,
+                "engine": "agent-browser",
+                "chrome_installed": True,
+                "chrome_path": str(chrome_path),
+                "chrome_initialized": True,
+                "browser_open": self.is_browser_open,
+                "active_tabs": self.active_tabs,
+                "profile_path": str(self.profile_dir),
+                "providers": {
+                    site: self.registry.get_effective_site_status(site) for site in WEB_LLM_SITES
+                },
+            }
 
         async def query(self, prompt: str) -> WebLlmQueryResult:
             self.queries.append(prompt)
@@ -524,7 +534,6 @@ def test_web_llm_test_endpoint_hermetic(tmp_path: Path) -> None:
         llm_client=_ScriptedLLM([]),  # type: ignore[arg-type]
         mcp_hub=_EmptyMCPHub(),  # type: ignore[arg-type]
         web_llm_registry=registry,
-        web_llm_chrome_manager=chrome_mgr,
         web_llm_driver=fake_driver,  # type: ignore[arg-type]
         enable_cloud_auto_sync=False,
         api_token=TEST_API_TOKEN,
@@ -532,6 +541,7 @@ def test_web_llm_test_endpoint_hermetic(tmp_path: Path) -> None:
 
     with TestClient(app, headers=AUTH_HEADERS) as tc:
         assert TestClient(app).post("/web-llm/test").status_code == 401
+        assert tc.post("/web-llm/diagnostics").status_code == 404
 
         # 1. Default close_browser_after=True closes browser when active_tabs == 0
         r1 = tc.post("/web-llm/test")
