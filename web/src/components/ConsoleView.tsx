@@ -14,6 +14,10 @@ import type {
   ApprovalDecision,
   ApprovalResponse,
   CloneWorkspaceRepoRequest,
+  CodingChangeActionResponse,
+  CodingMode,
+  CodingStagedChange,
+  CodingZedOpenResponse,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
@@ -54,6 +58,7 @@ import {
 } from "./MessageActions";
 import { PolicyBadge } from "./PolicyBadge";
 import { ModelPicker } from "./ModelPicker";
+import { PendingChangesCard } from "./PendingChangesCard";
 import { SubagentBatchPanel } from "./SubagentBatchPanel";
 import { ThinkingDropdown } from "./ThinkingDropdown";
 import { ToolCallsDropdown } from "./ToolCallsDropdown";
@@ -66,6 +71,25 @@ interface ConsoleViewProps {
   sessionMode?: SessionMode;
   updatingMode?: boolean;
   onChangeSessionMode?: (mode: SessionMode) => Promise<void> | void;
+  codingMode?: CodingMode;
+  updatingCodingMode?: boolean;
+  onChangeCodingMode?: (mode: CodingMode) => Promise<void> | void;
+  activeWorkspace?: string | null;
+  onOpenWorkspace?: () => void;
+  webLlmMainActive?: boolean;
+  onSelectWebLlmMain?: (active: boolean) => void;
+  pendingChanges?: CodingStagedChange[];
+  onAcceptChange?: (changeId: string) => Promise<CodingChangeActionResponse>;
+  onRevertChange?: (
+    changeId: string,
+    opts?: { force?: boolean },
+  ) => Promise<CodingChangeActionResponse>;
+  onAcceptAllChanges?: () => Promise<CodingChangeActionResponse>;
+  onRevertAllChanges?: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
+  onOpenInZed?: (opts: {
+    path?: string;
+    diff_change_ids?: string[];
+  }) => Promise<CodingZedOpenResponse>;
   messages: MessageResponse[];
   toolEvents: ToolEventResponse[];
   pendingApprovals: ApprovalResponse[];
@@ -899,6 +923,19 @@ export function ConsoleView({
   sessionMode = "solo",
   updatingMode = false,
   onChangeSessionMode,
+  codingMode = "ask",
+  updatingCodingMode = false,
+  onChangeCodingMode,
+  activeWorkspace = null,
+  onOpenWorkspace,
+  webLlmMainActive = false,
+  onSelectWebLlmMain,
+  pendingChanges = [],
+  onAcceptChange,
+  onRevertChange,
+  onAcceptAllChanges,
+  onRevertAllChanges,
+  onOpenInZed,
   messages,
   toolEvents,
   pendingApprovals,
@@ -1498,6 +1535,9 @@ export function ConsoleView({
     dictationBaseDraftRef.current = "";
     const { cleanedText, fileConnectors } = extractInlineFileConnectors(trimmed);
     const outgoingConnectors = [...activeConnectors];
+    if (webLlmMainActive && !outgoingConnectors.includes("web_llm")) {
+      outgoingConnectors.push("web_llm");
+    }
     for (const fc of fileConnectors) {
       if (!outgoingConnectors.includes(fc)) {
         outgoingConnectors.push(fc);
@@ -1923,6 +1963,22 @@ export function ConsoleView({
                 <div className="tool-error-text">{liveBrowserRun.error}</div>
               )}
             </section>
+          )}
+
+        {pendingChanges.length > 0 &&
+          onAcceptChange &&
+          onRevertChange &&
+          onAcceptAllChanges &&
+          onRevertAllChanges &&
+          onOpenInZed && (
+            <PendingChangesCard
+              changes={pendingChanges}
+              onAccept={onAcceptChange}
+              onRevert={onRevertChange}
+              onAcceptAll={onAcceptAllChanges}
+              onRevertAll={onRevertAllChanges}
+              onOpenInZed={onOpenInZed}
+            />
           )}
 
         {pendingApprovals.length > 0 && (
@@ -2521,18 +2577,43 @@ export function ConsoleView({
               selectedProfile={selectedProfile}
               onSelectProfile={onSelectProfile}
               disabled={sending}
+              includeWebLlm={Boolean(onSelectWebLlmMain)}
+              webLlmActive={webLlmMainActive}
+              onSelectWebLlm={onSelectWebLlmMain}
             />
+
+            <div className="mode-segmented-control" role="group" aria-label="Coding mode">
+              {(["plan", "ask", "code"] as CodingMode[]).map((cm) => (
+                <button
+                  key={cm}
+                  type="button"
+                  className={codingMode === cm ? "mode-seg-btn is-active" : "mode-seg-btn"}
+                  aria-pressed={codingMode === cm}
+                  title={
+                    cm === "plan"
+                      ? "Plan: read-only exploration"
+                      : cm === "ask"
+                        ? "Ask: approve file writes and commands"
+                        : "Code: auto-write inside active workspace"
+                  }
+                  disabled={sending || updatingCodingMode}
+                  onClick={() => void onChangeCodingMode?.(cm)}
+                >
+                  {cm === "plan" ? "Plan" : cm === "ask" ? "Ask" : "Code"}
+                </button>
+              ))}
+            </div>
 
             <div className="mode-segmented-control" role="group" aria-label="Execution mode">
               <button
                 type="button"
                 className={sessionMode === "solo" ? "mode-seg-btn is-active" : "mode-seg-btn"}
                 aria-pressed={sessionMode === "solo"}
-                title="Solo: direct execution + cloud.consult"
+                title="Individual: direct execution + cloud.consult"
                 disabled={sending || updatingMode}
                 onClick={() => void onChangeSessionMode?.("solo")}
               >
-                Solo
+                Individual
               </button>
               <button
                 type="button"
@@ -2547,6 +2628,21 @@ export function ConsoleView({
                 Orchestrator
               </button>
             </div>
+
+            <button
+              type="button"
+              className={
+                activeWorkspace
+                  ? "pill pill-mcp composer-workspace-pill"
+                  : "pill pill-neutral composer-workspace-pill"
+              }
+              title={activeWorkspace ? `Active workspace: ${activeWorkspace}` : "Configure workspace"}
+              onClick={() => onOpenWorkspace?.()}
+            >
+              {activeWorkspace
+                ? activeWorkspace.split("/").filter(Boolean).pop() || activeWorkspace
+                : "No workspace"}
+            </button>
 
             {thinkingOptions.length > 0 && (
               <div className="reasoning-control">

@@ -45,7 +45,7 @@ ss -tlnp | grep -E ':(8080|8787|8888)\b'
 
 ---
 
-## 2. Health Checks & Audits
+## 2. Health Checks, Coding Diagnostics & Audits
 
 Single-command read-only stack diagnostic:
 ```bash
@@ -55,6 +55,28 @@ python3 scripts/doctor.py
 Machine-readable JSON output:
 ```bash
 python3 scripts/doctor.py --json
+```
+
+Coding & isolated Zed diagnostics (requires daemon bearer token):
+```bash
+TOKEN="$(cat runtime/daemon.token)"
+curl -sS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:8787/coding/doctor
+```
+
+### Isolated Zed Workflow & Launcher Verification
+
+Compiled Zed binaries are built in `/home/shivam/Desktop/zed` and copied into gitignored `./zed/bin/zed` and `./zed/libexec/zed-editor` (see [docs/zed/README.md](zed/README.md)).
+
+```bash
+# Sync enforced security/privacy/ACP keys into runtime/zed-data/config/settings.json
+TOKEN="$(cat runtime/daemon.token)"
+curl -sS -X POST -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:8787/coding/zed/sync
+
+# Print the exact rootless bwrap argv without launching GUI Zed
+./bin/zed --print-bwrap-cmd
+
+# Verify Zed runs cleanly inside bwrap --unshare-net without touching ~/.config/zed
+./bin/zed --version
 ```
 
 Full-stack live audit (services, loopback sockets, auth `401`/`403`, core MCPs & browser service, Tier 0/1 policy gates, Vision, KDE D-Bus):
@@ -157,6 +179,9 @@ The daemon authenticates HTTP/WebSocket clients using `runtime/daemon.token` (`0
 Run lint, formatting, and unit tests for each component:
 
 ```bash
+# Rust Crates (assistant-policy, assistant-code)
+cd crates && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+
 # Core Daemon
 cd daemon && .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/pytest -v
 
@@ -172,5 +197,8 @@ cd clients/kde_krunner && .venv/bin/ruff check . && .venv/bin/ruff format --chec
 cd clients/kde_tray && .venv/bin/ruff check . && .venv/bin/ruff format --check . && .venv/bin/pytest -v
 
 # Web UI
-cd web && pnpm typecheck && pnpm test --run && pnpm build
+cd web && pnpm typecheck && pnpm exec vitest run && pnpm build
+
+# Shell Launcher Check
+bash -n infra/zed/zed-launcher.sh
 ```

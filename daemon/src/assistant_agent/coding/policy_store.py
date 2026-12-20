@@ -27,7 +27,7 @@ DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
     "git log",
 )
 
-ZedWindowMode = Literal["sidebar", "floating", "window"]
+ZedWindowMode = Literal["sidebar", "replace", "new"]
 CodingMode = Literal["plan", "ask", "code"]
 
 

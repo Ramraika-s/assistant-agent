@@ -137,6 +137,10 @@ class CodingDoctor:
             self.repo_root / "bin" / "assistant-acp",
             not_built_message="not built yet",
         )
+        zed_launcher = _check_binary(
+            self.repo_root / "bin" / "zed",
+            not_built_message="missing launcher",
+        )
         zed_bin = _check_binary(
             self.repo_root / "zed" / "bin" / "zed",
             not_built_message="not built yet",
@@ -173,6 +177,7 @@ class CodingDoctor:
             "cargo": cargo,
             "assistant_code": assistant_code,
             "assistant_acp": assistant_acp,
+            "zed_launcher": zed_launcher,
             "zed_bin": zed_bin,
             "zed_editor": zed_editor,
             "inotify_max_user_watches": inotify,

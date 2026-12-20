@@ -18,6 +18,20 @@ import type {
   BrowserRunActionResponse,
   BrowserStatusResponse,
   ChatRequest,
+  CodingCacheClearResponse,
+  CodingChangeActionResponse,
+  CodingChangesListResponse,
+  CodingDoctorResponse,
+  CodingHistoryDeleteResponse,
+  CodingHistoryListResponse,
+  CodingPolicyResponse,
+  CodingZedOpenRequest,
+  CodingZedOpenResponse,
+  CodingZedSyncResponse,
+  OrchestratorSettingsResponse,
+  UpdateCodingPolicyRequest,
+  UpdateOrchestratorSettingsRequest,
+  UpdateProtectedCodingPolicyRequest,
   ChatResponse,
   CleanupResponse,
   ClearBrowserCacheResponse,
@@ -1646,6 +1660,150 @@ export class DaemonApiClient {
         method: "POST",
       },
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 14C: Coding Workspace, History, Changes, Zed & Orchestrator API
+  // -------------------------------------------------------------------------
+
+  getCodingPolicy(): Promise<CodingPolicyResponse> {
+    return this.requestJson<CodingPolicyResponse>("/coding/policy");
+  }
+
+  updateCodingPolicy(payload: UpdateCodingPolicyRequest): Promise<CodingPolicyResponse> {
+    return this.requestJson<CodingPolicyResponse>("/coding/policy", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateProtectedCodingPolicy(
+    payload: UpdateProtectedCodingPolicyRequest,
+  ): Promise<CodingPolicyResponse> {
+    return this.requestJson<CodingPolicyResponse>("/coding/policy/protected", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getCodingHistory(limit = 100): Promise<CodingHistoryListResponse> {
+    return this.requestJson<CodingHistoryListResponse>(
+      `/coding/history?limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
+  clearCodingHistory(): Promise<CodingHistoryDeleteResponse> {
+    return this.requestJson<CodingHistoryDeleteResponse>("/coding/history", {
+      method: "DELETE",
+    });
+  }
+
+  getCodingChanges(sessionId?: string | null): Promise<CodingChangesListResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson<CodingChangesListResponse>(`/coding/changes${qs}`);
+  }
+
+  acceptCodingChange(changeId: string): Promise<CodingChangeActionResponse> {
+    return this.requestJson<CodingChangeActionResponse>(
+      `/coding/changes/${encodeURIComponent(changeId)}/accept`,
+      { method: "POST" },
+    );
+  }
+
+  async revertCodingChange(
+    changeId: string,
+    opts?: { force?: boolean },
+  ): Promise<CodingChangeActionResponse> {
+    const url = `${this.baseUrl}/coding/changes/${encodeURIComponent(changeId)}/revert`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+    const resp = await this.fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ force: Boolean(opts?.force) }),
+    });
+    const text = await resp.text();
+    let parsed: CodingChangeActionResponse | null = null;
+    try {
+      parsed = text ? (JSON.parse(text) as CodingChangeActionResponse) : null;
+    } catch {
+      parsed = null;
+    }
+    if (resp.status === 409 && parsed && parsed.conflict) {
+      return parsed;
+    }
+    if (!resp.ok) {
+      const detail =
+        (parsed as unknown as { detail?: string } | null)?.detail ||
+        parsed?.error ||
+        parsed?.reason ||
+        text ||
+        `HTTP ${resp.status}`;
+      throw new DaemonApiError(resp.status, detail);
+    }
+    return parsed ?? { ok: true };
+  }
+
+  acceptAllCodingChanges(sessionId?: string | null): Promise<CodingChangeActionResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson<CodingChangeActionResponse>(`/coding/changes/accept-all${qs}`, {
+      method: "POST",
+    });
+  }
+
+  revertAllCodingChanges(opts?: {
+    sessionId?: string | null;
+    force?: boolean;
+  }): Promise<CodingChangeActionResponse> {
+    const qs = opts?.sessionId ? `?session_id=${encodeURIComponent(opts.sessionId)}` : "";
+    return this.requestJson<CodingChangeActionResponse>(`/coding/changes/revert-all${qs}`, {
+      method: "POST",
+      body: JSON.stringify({ force: Boolean(opts?.force) }),
+    });
+  }
+
+  getCodingDoctor(): Promise<CodingDoctorResponse> {
+    return this.requestJson<CodingDoctorResponse>("/coding/doctor");
+  }
+
+  clearCodingSandboxCache(): Promise<CodingCacheClearResponse> {
+    return this.requestJson<CodingCacheClearResponse>("/coding/cache/clear", {
+      method: "POST",
+    });
+  }
+
+  syncZedConfig(): Promise<CodingZedSyncResponse> {
+    return this.requestJson<CodingZedSyncResponse>("/coding/zed/sync", {
+      method: "POST",
+    });
+  }
+
+  resetZedConfig(): Promise<CodingZedSyncResponse> {
+    return this.requestJson<CodingZedSyncResponse>("/coding/zed/reset", {
+      method: "POST",
+    });
+  }
+
+  openInZed(payload?: CodingZedOpenRequest): Promise<CodingZedOpenResponse> {
+    return this.requestJson<CodingZedOpenResponse>("/coding/zed/open", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    });
+  }
+
+  getOrchestratorSettings(): Promise<OrchestratorSettingsResponse> {
+    return this.requestJson<OrchestratorSettingsResponse>("/orchestrator/settings");
+  }
+
+  updateOrchestratorSettings(
+    payload: UpdateOrchestratorSettingsRequest,
+  ): Promise<OrchestratorSettingsResponse> {
+    return this.requestJson<OrchestratorSettingsResponse>("/orchestrator/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
   }
 
   connectSessionWebSocket(

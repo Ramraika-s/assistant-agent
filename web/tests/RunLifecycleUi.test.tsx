@@ -815,7 +815,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(screen.getByText("llama-3.3 · Key A")).toBeInTheDocument();
 
     // Execution mode segmented control is disabled while streaming
-    expect(screen.getByRole("button", { name: "Solo" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Individual" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Orchestrator" })).toBeDisabled();
   });
 

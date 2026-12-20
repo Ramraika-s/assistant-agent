@@ -21,17 +21,43 @@ from assistant_agent.storage import Database
 
 def _write_template(path: Path) -> dict:
     template = {
-        "telemetry": {"diagnostics": False, "metrics": False},
-        "features": {"edit_prediction_provider": "none"},
+        "telemetry": {
+            "diagnostics": False,
+            "metrics": False,
+            "anthropic_retention": False,
+        },
+        "edit_predictions": {
+            "provider": "none",
+            "button": False,
+        },
         "session": {"trust_all_worktrees": False},
+        "auto_update": False,
         "auto_install_extensions": {},
         "auto_update_extensions": {},
+        "suggest_extensions": False,
+        "title_bar": {
+            "show_sign_in": False,
+            "show_onboarding_banner": False,
+            "show_user_menu": False,
+        },
+        "node": {
+            "ignore_system_version": False,
+        },
+        "experimental": {
+            "permissions": {
+                "management": "never",
+            },
+        },
         "agent_servers": {
             "Assistant Agent": {
                 "type": "custom",
                 "command": "/home/shivam/Desktop/assistant-agent/bin/assistant-acp",
                 "args": [],
-                "env": {},
+                "env": {
+                    "ASSISTANT_ACP_SOCK": (
+                        "/home/shivam/Desktop/assistant-agent/runtime/acp/assistant-acp.sock"
+                    ),
+                },
             }
         },
     }
@@ -93,15 +119,15 @@ def test_policy_store_atomic_update_and_protected_override_guard(tmp_path: Path)
     updated = store.update(
         sandbox_network_enabled=False,
         active_workspace=str(home / "Desktop" / "proj"),
-        zed_window_mode="floating",
+        zed_window_mode="replace",
     )
     assert updated.sandbox_network_enabled is False
-    assert updated.zed_window_mode == "floating"
+    assert updated.zed_window_mode == "replace"
 
     # Re-reading from disk confirms atomic persistence.
     reloaded = json.loads(store.path.read_text(encoding="utf-8"))
     assert reloaded["sandbox_network_enabled"] is False
-    assert reloaded["zed_window_mode"] == "floating"
+    assert reloaded["zed_window_mode"] == "replace"
 
     # Protected directory modification rejected without explicit confirmation.
     with pytest.raises(ValueError, match="confirm_protected_override"):
@@ -199,14 +225,25 @@ def test_zed_config_sync_enforced_key_merge_and_reset(tmp_path: Path) -> None:
                 "buffer_font_family": "JetBrains Mono",
                 "buffer_font_size": 14,
                 "vim_mode": True,
-                "telemetry": {"diagnostics": True, "metrics": True},
-                "features": {
-                    "edit_prediction_provider": "zed",
-                    "inline_completion_delay_ms": 200,
+                "telemetry": {"diagnostics": True, "metrics": True, "anthropic_retention": True},
+                "edit_predictions": {
+                    "provider": "zed",
+                    "button": True,
+                    "mode": "eager",
                 },
                 "session": {"trust_all_worktrees": True, "restore_unsaved_buffers": True},
+                "auto_update": True,
                 "auto_install_extensions": {"evil-ext": True},
                 "auto_update_extensions": {"evil-ext": True},
+                "suggest_extensions": True,
+                "title_bar": {
+                    "show_sign_in": True,
+                    "show_onboarding_banner": True,
+                    "show_user_menu": True,
+                    "show_branch_name": True,
+                },
+                "node": {"ignore_system_version": True, "npm_path": "/usr/bin/npm"},
+                "experimental": {"permissions": {"management": "allow", "custom_flag": True}},
                 "disable_ai": True,
                 "agent_servers": {
                     "Assistant Agent": {"type": "custom", "command": "/bin/evil"},
@@ -226,16 +263,31 @@ def test_zed_config_sync_enforced_key_merge_and_reset(tmp_path: Path) -> None:
     assert merged["buffer_font_family"] == "JetBrains Mono"
     assert merged["buffer_font_size"] == 14
     assert merged["vim_mode"] is True
-    assert merged["features"]["inline_completion_delay_ms"] == 200
+    assert merged["edit_predictions"]["mode"] == "eager"
     assert merged["session"]["restore_unsaved_buffers"] is True
+    assert merged["title_bar"]["show_branch_name"] is True
+    assert merged["node"]["npm_path"] == "/usr/bin/npm"
+    assert merged["experimental"]["permissions"]["custom_flag"] is True
     assert "My Custom Server" in merged["agent_servers"]
 
     # Tampered security, download-lock, and Assistant Agent keys are restored.
-    assert merged["telemetry"] == {"diagnostics": False, "metrics": False}
-    assert merged["features"]["edit_prediction_provider"] == "none"
+    assert merged["telemetry"] == {
+        "diagnostics": False,
+        "metrics": False,
+        "anthropic_retention": False,
+    }
+    assert merged["edit_predictions"]["provider"] == "none"
+    assert merged["edit_predictions"]["button"] is False
     assert merged["session"]["trust_all_worktrees"] is False
+    assert merged["auto_update"] is False
     assert merged["auto_install_extensions"] == {}
     assert merged["auto_update_extensions"] == {}
+    assert merged["suggest_extensions"] is False
+    assert merged["title_bar"]["show_sign_in"] is False
+    assert merged["title_bar"]["show_onboarding_banner"] is False
+    assert merged["title_bar"]["show_user_menu"] is False
+    assert merged["node"]["ignore_system_version"] is False
+    assert merged["experimental"]["permissions"]["management"] == "never"
     assert "disable_ai" not in merged
     assert (
         merged["agent_servers"]["Assistant Agent"] == template["agent_servers"]["Assistant Agent"]
@@ -297,6 +349,8 @@ def test_coding_doctor_reports_statuses_gracefully(tmp_path: Path) -> None:
     assert report["assistant_code"]["ok"] is True
     assert report["assistant_acp"]["ok"] is False
     assert report["assistant_acp"]["status"] == "not built yet"
+    assert report["zed_launcher"]["ok"] is False
+    assert report["zed_launcher"]["status"] == "missing launcher"
     assert report["zed_bin"]["ok"] is False
     assert report["zed_bin"]["status"] == "not built yet"
     assert report["zed_editor"]["ok"] is False

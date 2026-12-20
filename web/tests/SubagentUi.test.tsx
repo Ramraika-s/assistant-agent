@@ -131,7 +131,7 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     // Select Solo Chat -> mode toggle shows Solo active
     await user.click(screen.getByText("Solo Chat"));
     const modeGroup = screen.getByRole("group", { name: "Execution mode" });
-    const soloBtn = within(modeGroup).getByRole("button", { name: "Solo" });
+    const soloBtn = within(modeGroup).getByRole("button", { name: "Individual" });
     const orchBtn = within(modeGroup).getByRole("button", { name: "Orchestrator" });
     expect(soloBtn).toHaveAttribute("aria-pressed", "true");
     expect(orchBtn).toHaveAttribute("aria-pressed", "false");

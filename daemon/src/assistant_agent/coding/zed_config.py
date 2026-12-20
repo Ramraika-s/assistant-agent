@@ -9,13 +9,48 @@ from typing import Any
 
 from assistant_agent.coding.policy_store import _atomic_write_json
 
-# Top-level keys whose entire value is force-overwritten from the template (download locks).
+# Top-level keys whose entire value is force-overwritten from the template (download locks & flags).
 _FULL_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
+        "auto_update",
         "auto_install_extensions",
         "auto_update_extensions",
+        "suggest_extensions",
     }
 )
+
+# Top-level dict sections whose keys present in the template are force-enforced recursively,
+# while preserving unrelated personal user keys inside those sections.
+_MERGED_ENFORCED_SECTIONS: tuple[str, ...] = (
+    "telemetry",
+    "edit_predictions",
+    "session",
+    "title_bar",
+    "node",
+    "experimental",
+)
+
+
+def _deep_merge_enforced(template_val: dict[str, Any], existing_val: Any) -> dict[str, Any]:
+    base = copy.deepcopy(existing_val) if isinstance(existing_val, dict) else {}
+    for key, t_item in template_val.items():
+        if isinstance(t_item, dict):
+            base[key] = _deep_merge_enforced(t_item, base.get(key))
+        else:
+            base[key] = copy.deepcopy(t_item)
+    return base
+
+
+def _deep_keys_match(template_val: dict[str, Any], target_val: Any) -> bool:
+    if not isinstance(target_val, dict):
+        return False
+    for key, t_item in template_val.items():
+        if isinstance(t_item, dict):
+            if not _deep_keys_match(t_item, target_val.get(key)):
+                return False
+        elif target_val.get(key) != t_item:
+            return False
+    return True
 
 
 def _merge_enforced(template: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
@@ -27,26 +62,12 @@ def _merge_enforced(template: dict[str, Any], existing: dict[str, Any]) -> dict[
         if key in template:
             merged[key] = copy.deepcopy(template[key])
 
-    # Telemetry: force diagnostics/metrics to template values.
-    if isinstance(template.get("telemetry"), dict):
-        telem = merged.get("telemetry")
-        base_telem = copy.deepcopy(telem) if isinstance(telem, dict) else {}
-        base_telem.update(copy.deepcopy(template["telemetry"]))
-        merged["telemetry"] = base_telem
-
-    # Features: force edit_prediction_provider while keeping unrelated user features.
-    if isinstance(template.get("features"), dict):
-        feats = merged.get("features")
-        base_feats = copy.deepcopy(feats) if isinstance(feats, dict) else {}
-        base_feats.update(copy.deepcopy(template["features"]))
-        merged["features"] = base_feats
-
-    # Session: force trust_all_worktrees while keeping unrelated user session options.
-    if isinstance(template.get("session"), dict):
-        sess = merged.get("session")
-        base_sess = copy.deepcopy(sess) if isinstance(sess, dict) else {}
-        base_sess.update(copy.deepcopy(template["session"]))
-        merged["session"] = base_sess
+    # Section merges: enforce every security/privacy/UI/permission key from template while
+    # preserving unrelated personal user preferences.
+    for section in _MERGED_ENFORCED_SECTIONS:
+        t_sec = template.get(section)
+        if isinstance(t_sec, dict):
+            merged[section] = _deep_merge_enforced(t_sec, merged.get(section))
 
     # agent_servers: force-overwrite "Assistant Agent" while keeping any other user servers.
     if isinstance(template.get("agent_servers"), dict):
@@ -72,15 +93,10 @@ def _enforced_keys_match(template: dict[str, Any], target: dict[str, Any]) -> bo
         if key in template and target.get(key) != template[key]:
             return False
 
-    for section in ("telemetry", "features", "session"):
+    for section in _MERGED_ENFORCED_SECTIONS:
         t_sec = template.get(section)
-        if isinstance(t_sec, dict):
-            cur = target.get(section)
-            if not isinstance(cur, dict):
-                return False
-            for k, v in t_sec.items():
-                if cur.get(k) != v:
-                    return False
+        if isinstance(t_sec, dict) and not _deep_keys_match(t_sec, target.get(section)):
+            return False
 
     t_servers = template.get("agent_servers")
     if isinstance(t_servers, dict):

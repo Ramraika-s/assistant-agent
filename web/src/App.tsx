@@ -14,6 +14,7 @@ import { StatusBar, type ActiveView } from "./components/StatusBar";
 import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
 import { SystemView } from "./components/SystemView";
 import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
+import { WorkspaceView } from "./components/WorkspaceView";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import type {
   ActiveRunResponse,
@@ -22,6 +23,9 @@ import type {
   BrowserSubagentStepEvent,
   ChatResponse,
   CloneWorkspaceRepoRequest,
+  CodingMode,
+  CodingPolicyResponse,
+  CodingStagedChange,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
@@ -264,6 +268,13 @@ export function App({ client: injectedClient }: AppProps) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>("solo");
   const [updatingMode, setUpdatingMode] = useState(false);
+  const [draftCodingMode, setDraftCodingMode] = useState<CodingMode>("ask");
+  const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
+  const codingModeInitializedRef = useRef(false);
+  const lastDefaultCodingModeRef = useRef<CodingMode | null>(null);
+  const [webLlmMainActive, setWebLlmMainActive] = useState(false);
+  const [codingPolicy, setCodingPolicy] = useState<CodingPolicyResponse | null>(null);
+  const [pendingChanges, setPendingChanges] = useState<CodingStagedChange[]>([]);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
   const [liveContent, setLiveContent] = useState<string>("");
@@ -545,6 +556,15 @@ export function App({ client: injectedClient }: AppProps) {
     }
   }, [client]);
 
+  const refreshPendingChanges = useCallback(async () => {
+    try {
+      const res = await client.getCodingChanges();
+      setPendingChanges(Array.isArray(res.changes) ? res.changes : []);
+    } catch {
+      /* ignore when /coding/changes is unavailable in minimal mocks */
+    }
+  }, [client]);
+
   const syncActiveRuns = useCallback(
     async (clearStaleConflict = true): Promise<ActiveRunResponse[] | null> => {
       try {
@@ -572,15 +592,19 @@ export function App({ client: injectedClient }: AppProps) {
   const refreshGlobals = useCallback(
     async (options?: { autoDismissWebLlm?: boolean }) => {
       try {
-        const [h, m, s, approvals, prof, runs, webLlm] = await Promise.all([
-          client.getHealth(),
-          client.getModels(),
-          client.listSessions(),
-          client.listApprovals("pending"),
-          client.getProfile().catch(() => null),
-          client.getActiveRuns().catch(() => null),
-          client.getWebLlmStatus().catch(() => null),
-        ]);
+        const [h, m, s, approvals, prof, runs, webLlm, cPol, orchCfg, cChanges] =
+          await Promise.all([
+            client.getHealth(),
+            client.getModels(),
+            client.listSessions(),
+            client.listApprovals("pending"),
+            client.getProfile().catch(() => null),
+            client.getActiveRuns().catch(() => null),
+            client.getWebLlmStatus().catch(() => null),
+            client.getCodingPolicy().catch(() => null),
+            client.getOrchestratorSettings().catch(() => null),
+            client.getCodingChanges().catch(() => null),
+          ]);
         setHealth(h);
         setDaemonError(null);
         setModels(m);
@@ -588,6 +612,24 @@ export function App({ client: injectedClient }: AppProps) {
         setPendingApprovals(approvals);
         if (webLlm) {
           applyWebLlmStatus(webLlm, { autoDismiss: Boolean(options?.autoDismissWebLlm) });
+        }
+        if (cPol) {
+          setCodingPolicy(cPol);
+          lastDefaultCodingModeRef.current = cPol.default_coding_mode;
+          if (!codingModeInitializedRef.current && activeSessionIdRef.current === null) {
+            codingModeInitializedRef.current = true;
+            setDraftCodingMode(cPol.default_coding_mode);
+          }
+        }
+        if (orchCfg) {
+          if (activeSessionIdRef.current === null) {
+            setDraftSessionMode(
+              orchCfg.default_execution_mode === "orchestrator" ? "orchestrator" : "solo",
+            );
+          }
+        }
+        if (cChanges && Array.isArray(cChanges.changes)) {
+          setPendingChanges(cChanges.changes);
         }
       if (Array.isArray(runs)) {
         setActiveRuns(runs);
@@ -1102,6 +1144,14 @@ export function App({ client: injectedClient }: AppProps) {
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
           void refreshGlobals();
+        } else if (event.type === "coding_pending_changes_updated") {
+          void refreshPendingChanges();
+        } else if (event.type === "orchestrator_settings_updated") {
+          if (activeSessionIdRef.current === null) {
+            setDraftSessionMode(
+              event.default_execution_mode === "orchestrator" ? "orchestrator" : "solo",
+            );
+          }
         } else if (event.type === "error") {
           clearSessionInFlight(activeSessionId);
           rollbackOptimisticUserMessages(activeSessionId);
@@ -1142,6 +1192,7 @@ export function App({ client: injectedClient }: AppProps) {
     reattachSessionRun,
     reasoningEffort,
     refreshGlobals,
+    refreshPendingChanges,
     refreshWebLlmStatus,
     rollbackOptimisticUserMessages,
     selectedProfile,
@@ -1219,6 +1270,86 @@ export function App({ client: injectedClient }: AppProps) {
     [activeSessionId, sessions],
   );
   const activeSessionMode: SessionMode = activeSession?.mode ?? draftSessionMode;
+  const activeCodingMode: CodingMode = activeSession?.coding_mode ?? draftCodingMode;
+
+  const handleCodingPolicyChanged = useCallback((next: CodingPolicyResponse) => {
+    const prevDefault = lastDefaultCodingModeRef.current;
+    lastDefaultCodingModeRef.current = next.default_coding_mode;
+    setCodingPolicy(next);
+    if (
+      activeSessionIdRef.current === null &&
+      (!codingModeInitializedRef.current ||
+        (prevDefault !== null && prevDefault !== next.default_coding_mode))
+    ) {
+      codingModeInitializedRef.current = true;
+      setDraftCodingMode(next.default_coding_mode);
+    }
+  }, []);
+
+  const handleOrchestratorSettingsChanged = useCallback(
+    (next: { default_execution_mode: "individual" | "orchestrator" }) => {
+      if (activeSessionIdRef.current === null) {
+        setDraftSessionMode(
+          next.default_execution_mode === "orchestrator" ? "orchestrator" : "solo",
+        );
+      }
+    },
+    [],
+  );
+
+  const handleChangeCodingMode = async (nextMode: CodingMode) => {
+    if (isCurrentSessionRunning || updatingCodingMode || nextMode === activeCodingMode) {
+      return;
+    }
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftCodingMode(nextMode);
+      return;
+    }
+    setUpdatingCodingMode(true);
+    try {
+      const updated = await client.updateSession(activeSessionId, { coding_mode: nextMode });
+      setSessions((prev) => prev.map((s) => (s.id === activeSessionId ? updated : s)));
+      setDraftCodingMode(updated.coding_mode ?? nextMode);
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingCodingMode(false);
+    }
+  };
+
+  const handleAcceptChange = async (changeId: string) => {
+    const res = await client.acceptCodingChange(changeId);
+    await refreshPendingChanges();
+    return res;
+  };
+
+  const handleRevertChange = async (changeId: string, opts?: { force?: boolean }) => {
+    const res = await client.revertCodingChange(changeId, opts);
+    if (!res.conflict) {
+      await refreshPendingChanges();
+    }
+    return res;
+  };
+
+  const handleAcceptAllChanges = async () => {
+    const res = await client.acceptAllCodingChanges();
+    await refreshPendingChanges();
+    return res;
+  };
+
+  const handleRevertAllChanges = async (opts?: { force?: boolean }) => {
+    const res = await client.revertAllCodingChanges(opts);
+    await refreshPendingChanges();
+    return res;
+  };
+
+  const handleOpenInZed = async (opts: { path?: string; diff_change_ids?: string[] }) => {
+    return client.openInZed({
+      ...opts,
+      window_mode: codingPolicy?.zed_window_mode ?? "sidebar",
+    });
+  };
 
   const handleCreateSession = async () => {
     setCreatingSession(true);
@@ -1228,6 +1359,7 @@ export function App({ client: injectedClient }: AppProps) {
         title: `Session ${sessions.length + 1}`,
         model_profile: selectedProfile,
         mode: activeSessionMode,
+        coding_mode: activeCodingMode,
       });
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
@@ -1409,6 +1541,11 @@ export function App({ client: injectedClient }: AppProps) {
         setDraftSessionMode(sess.mode);
       } else {
         setDraftSessionMode("solo");
+      }
+      if (sess?.coding_mode) {
+        setDraftCodingMode(sess.coding_mode);
+      } else {
+        setDraftCodingMode(codingPolicy?.default_coding_mode ?? "ask");
       }
       if (!sess?.model_profile) {
         return;
@@ -1620,6 +1757,7 @@ export function App({ client: injectedClient }: AppProps) {
           title: content.slice(0, 48),
           model_profile: selectedProfile,
           mode: activeSessionMode,
+          coding_mode: activeCodingMode,
         });
         sid = created.id;
         createdNewSession = true;
@@ -2051,6 +2189,19 @@ export function App({ client: injectedClient }: AppProps) {
             sessionMode={activeSessionMode}
             updatingMode={updatingMode}
             onChangeSessionMode={handleChangeSessionMode}
+            codingMode={activeCodingMode}
+            updatingCodingMode={updatingCodingMode}
+            onChangeCodingMode={handleChangeCodingMode}
+            activeWorkspace={codingPolicy?.active_workspace ?? null}
+            onOpenWorkspace={() => setActiveView("workspace")}
+            webLlmMainActive={webLlmMainActive}
+            onSelectWebLlmMain={setWebLlmMainActive}
+            pendingChanges={pendingChanges}
+            onAcceptChange={handleAcceptChange}
+            onRevertChange={handleRevertChange}
+            onAcceptAllChanges={handleAcceptAllChanges}
+            onRevertAllChanges={handleRevertAllChanges}
+            onOpenInZed={handleOpenInZed}
             messages={messages}
             toolEvents={toolEvents}
             pendingApprovals={sessionPendingApprovals}
@@ -2156,6 +2307,14 @@ export function App({ client: injectedClient }: AppProps) {
             client={client}
             webLlmStatus={webLlmStatus}
             onWebLlmChanged={applyWebLlmStatus}
+          />
+        )}
+        {activeView === "workspace" && (
+          <WorkspaceView
+            client={client}
+            models={models}
+            onCodingPolicyChanged={handleCodingPolicyChanged}
+            onOrchestratorSettingsChanged={handleOrchestratorSettingsChanged}
           />
         )}
         {activeView === "system" && (

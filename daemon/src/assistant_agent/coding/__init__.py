@@ -15,6 +15,7 @@ from .policy_store import (
 )
 from .staging import CodingStagingManager, StagedChangeRecord
 from .zed_config import ZedConfigSync
+from .zed_launcher import ZedLauncher
 
 __all__ = [
     "CodingCommandHistoryRecord",
@@ -30,4 +31,5 @@ __all__ = [
     "OrchestratorPolicyStore",
     "StagedChangeRecord",
     "ZedConfigSync",
+    "ZedLauncher",
 ]

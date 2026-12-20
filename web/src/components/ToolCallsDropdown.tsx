@@ -266,6 +266,19 @@ function SingleToolCallRow({ item }: SingleToolCallRowProps) {
   );
 }
 
+function isToolCallFailed(item: ToolTraceItem): boolean {
+  const outObj = parseObjectSafe(item.output);
+  if (outObj) {
+    if (outObj.ok === false) {
+      return true;
+    }
+    if (typeof outObj.exit_code === "number" && outObj.exit_code !== 0) {
+      return true;
+    }
+  }
+  return item.status === "failed" || item.status === "error";
+}
+
 export function ToolCallsDropdown({ toolTrace }: ToolCallsDropdownProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -274,6 +287,7 @@ export function ToolCallsDropdown({ toolTrace }: ToolCallsDropdownProps) {
   }
 
   const hasRunning = toolTrace.some((t) => t.status === "running");
+  const failedCount = toolTrace.filter(isToolCallFailed).length;
 
   return (
     <div className="tool-calls-dropdown">
@@ -285,10 +299,25 @@ export function ToolCallsDropdown({ toolTrace }: ToolCallsDropdownProps) {
       >
         <span className="tool-calls-title">
           <span
-            className={hasRunning ? "thinking-dot thinking-dot-pulse" : "tool-dot-idle"}
+            className={
+              hasRunning
+                ? "thinking-dot thinking-dot-pulse"
+                : failedCount > 0
+                  ? "tool-dot-failed"
+                  : "tool-dot-idle"
+            }
             aria-hidden="true"
           />
-          <span>Tool Calls ({toolTrace.length})</span>
+          <span>
+            {failedCount > 0
+              ? `Tool Calls (${toolTrace.length} · ${failedCount} failed)`
+              : `Tool Calls (${toolTrace.length})`}
+          </span>
+          {failedCount > 0 && (
+            <span className="pill pill-err tool-calls-failed-badge" aria-label={`${failedCount} failed tool call${failedCount === 1 ? "" : "s"}`}>
+              {failedCount} failed
+            </span>
+          )}
         </span>
         <span className="thinking-chevron" aria-hidden="true">
           {expanded ? "▾" : "▸"}

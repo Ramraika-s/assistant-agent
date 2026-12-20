@@ -69,21 +69,27 @@ export interface ModelProfileSummary {
 }
 
 export type SessionMode = "solo" | "orchestrator";
+export type CodingMode = "plan" | "ask" | "code";
+export type ExecutionMode = "individual" | "orchestrator";
+export type ZedWindowMode = "sidebar" | "replace" | "new";
 
 export interface CreateSessionRequest {
   title: string;
   model_profile?: string | null;
   mode?: SessionMode;
+  coding_mode?: CodingMode | null;
 }
 
 export interface RenameSessionRequest {
   title?: string | null;
   mode?: SessionMode | null;
+  coding_mode?: CodingMode | null;
 }
 
 export interface UpdateSessionRequest {
   title?: string | null;
   mode?: SessionMode | null;
+  coding_mode?: CodingMode | null;
 }
 
 export interface DeleteSessionResponse {
@@ -96,6 +102,7 @@ export interface SessionResponse {
   title: string;
   model_profile: string;
   mode?: SessionMode;
+  coding_mode?: CodingMode | null;
   pinned_skills?: string[];
   created_at: string;
   updated_at: string;
@@ -373,6 +380,7 @@ export type ApprovalDecision =
   | "request_changes"
   | "allow_once"
   | "always_allow"
+  | "deny_once"
   | "block";
 
 export interface ResolveApprovalRequest {
@@ -668,6 +676,19 @@ export type SessionWsEvent =
       context_usage: ContextUsage;
     }
   | BrowserSubagentStepEvent
+  | {
+      type: "coding_pending_changes_updated";
+      action?: string;
+      change_id?: string;
+      session_id?: string | null;
+      pending_count?: number;
+    }
+  | {
+      type: "orchestrator_settings_updated";
+      default_execution_mode: ExecutionMode;
+      custom_subagent_models_enabled: boolean;
+      subagent_model_pool: string[];
+    }
   | {
       type: "error";
       detail: string;
@@ -2112,4 +2133,201 @@ export interface ResetBrowserProfileResponse {
   ok: boolean;
   profile_id: BrowserProfileId;
   cleared_bytes: number;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14C: Coding Workspace, Orchestrator Settings, Pending Changes & Zed
+// ---------------------------------------------------------------------------
+
+export interface CodingPolicyResponse {
+  allowed_directories: string[];
+  protected_directories: string[];
+  block_git_hooks_write: boolean;
+  allowed_commands: string[];
+  blocked_commands: string[];
+  sandbox_enabled: boolean;
+  sandbox_network_enabled: boolean;
+  zed_window_mode: ZedWindowMode;
+  default_coding_mode: CodingMode;
+  active_workspace: string | null;
+}
+
+export interface UpdateCodingPolicyRequest {
+  allowed_directories?: string[];
+  allowed_commands?: string[];
+  blocked_commands?: string[];
+  sandbox_enabled?: boolean;
+  sandbox_network_enabled?: boolean;
+  zed_window_mode?: ZedWindowMode;
+  default_coding_mode?: CodingMode;
+  active_workspace?: string | null;
+}
+
+export interface UpdateProtectedCodingPolicyRequest {
+  confirm_protected_override: boolean;
+  confirmation_text: string;
+  protected_directories?: string[];
+  block_git_hooks_write?: boolean;
+}
+
+export interface CodingCommandHistoryItem {
+  id: number;
+  command: string;
+  cwd: string;
+  exit_code: number;
+  duration_ms: number;
+  decision: string;
+  sandboxed: boolean;
+  created_at: string;
+}
+
+export interface CodingHistoryListResponse {
+  entries: CodingCommandHistoryItem[];
+}
+
+export interface CodingHistoryDeleteResponse {
+  ok: boolean;
+  deleted: number;
+}
+
+export interface CodingStagedChange {
+  change_id: string;
+  run_id: string;
+  session_id: string | null;
+  path: string;
+  operation: "create" | "edit" | "write";
+  existed_before: boolean;
+  sha256_before: string | null;
+  sha256_after: string;
+  unified_diff: string;
+  created_at: string;
+}
+
+export interface CodingChangesListResponse {
+  changes: CodingStagedChange[];
+}
+
+export interface CodingChangeActionResponse {
+  ok: boolean;
+  conflict?: boolean;
+  change_id?: string;
+  path?: string;
+  operation?: string;
+  decision?: string;
+  reason?: string;
+  error?: string;
+  accepted?: number;
+  reverted?: number;
+  change_ids?: string[];
+  reverted_ids?: string[];
+  conflicts?: Array<{
+    change_id?: string;
+    path?: string;
+    reason?: string;
+  }>;
+  errors?: Array<{
+    change_id?: string;
+    path?: string;
+    reason?: string;
+  }>;
+}
+
+export interface CodingDoctorToolCheck {
+  ok: boolean;
+  path?: string;
+  version?: string | null;
+  error?: string | null;
+}
+
+export interface CodingDoctorBinaryCheck {
+  ok: boolean;
+  path: string;
+  status: string;
+  executable: boolean;
+}
+
+export interface CodingDoctorDirCheck {
+  ok: boolean;
+  path: string;
+  exists: boolean;
+  mode: string | null;
+  expected_mode: string | null;
+}
+
+export interface CodingDoctorZedSyncCheck {
+  ok: boolean;
+  synced: boolean;
+  template_path: string;
+  target_path: string;
+  reason: string | null;
+}
+
+export interface CodingDoctorResponse {
+  ok: boolean;
+  bwrap: CodingDoctorToolCheck;
+  rustc: CodingDoctorToolCheck;
+  cargo: CodingDoctorToolCheck;
+  assistant_code: CodingDoctorBinaryCheck;
+  assistant_acp: CodingDoctorBinaryCheck;
+  zed_launcher: CodingDoctorBinaryCheck;
+  zed_bin: CodingDoctorBinaryCheck;
+  zed_editor: CodingDoctorBinaryCheck;
+  inotify_max_user_watches: {
+    ok: boolean;
+    value: number | null;
+    error: string | null;
+  };
+  runtime_acp_dir: CodingDoctorDirCheck;
+  runtime_sandbox_cache_dir: CodingDoctorDirCheck;
+  zed_settings_sync: CodingDoctorZedSyncCheck;
+  coding_mcp: {
+    connected: boolean;
+    tool_count: number;
+    tools?: string[];
+    last_error?: string | null;
+  } | null;
+}
+
+export interface CodingCacheClearResponse {
+  ok: boolean;
+  removed_entries: number;
+}
+
+export interface CodingZedSyncResponse {
+  ok: boolean;
+  settings: Record<string, unknown>;
+}
+
+export interface CodingZedOpenRequest {
+  path?: string | null;
+  line?: number | null;
+  col?: number | null;
+  diff_change_ids?: string[] | null;
+  window_mode?: ZedWindowMode | null;
+}
+
+export interface CodingZedOpenResponse {
+  ok: boolean;
+  launched: boolean;
+  zed_available: boolean;
+  argv: string[];
+  message: string | null;
+  fallback_diffs: Array<{
+    change_id: string;
+    path: string;
+    operation: string;
+    unified_diff: string;
+  }>;
+}
+
+export interface OrchestratorSettingsResponse {
+  default_execution_mode: ExecutionMode;
+  custom_subagent_models_enabled: boolean;
+  subagent_model_pool: string[];
+}
+
+export interface UpdateOrchestratorSettingsRequest {
+  default_execution_mode?: ExecutionMode;
+  custom_subagent_models_enabled?: boolean;
+  subagent_model_pool?: string[];
 }

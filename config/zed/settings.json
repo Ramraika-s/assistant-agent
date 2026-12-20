@@ -1,22 +1,41 @@
 {
   "telemetry": {
     "diagnostics": false,
-    "metrics": false
+    "metrics": false,
+    "anthropic_retention": false
   },
-  "features": {
-    "edit_prediction_provider": "none"
+  "edit_predictions": {
+    "provider": "none",
+    "button": false
   },
   "session": {
     "trust_all_worktrees": false
   },
+  "auto_update": false,
   "auto_install_extensions": {},
   "auto_update_extensions": {},
+  "suggest_extensions": false,
+  "title_bar": {
+    "show_sign_in": false,
+    "show_onboarding_banner": false,
+    "show_user_menu": false
+  },
+  "node": {
+    "ignore_system_version": false
+  },
+  "experimental": {
+    "permissions": {
+      "management": "never"
+    }
+  },
   "agent_servers": {
     "Assistant Agent": {
       "type": "custom",
       "command": "/home/shivam/Desktop/assistant-agent/bin/assistant-acp",
       "args": [],
-      "env": {}
+      "env": {
+        "ASSISTANT_ACP_SOCK": "/home/shivam/Desktop/assistant-agent/runtime/acp/assistant-acp.sock"
+      }
     }
   }
 }

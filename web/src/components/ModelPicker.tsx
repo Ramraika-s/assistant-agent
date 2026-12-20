@@ -13,6 +13,9 @@ interface ModelPickerProps {
   selectedProfile: string;
   onSelectProfile: (profile: string) => void;
   disabled?: boolean;
+  includeWebLlm?: boolean;
+  webLlmActive?: boolean;
+  onSelectWebLlm?: (active: boolean) => void;
 }
 
 function getModelDisplayName(model: ModelProfileSummary): string {
@@ -90,6 +93,9 @@ export function ModelPicker({
   selectedProfile,
   onSelectProfile,
   disabled = false,
+  includeWebLlm = false,
+  webLlmActive = false,
+  onSelectWebLlm,
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -174,6 +180,7 @@ export function ModelPicker({
   }, [open]);
 
   const handleSelect = (profileName: string) => {
+    onSelectWebLlm?.(false);
     onSelectProfile(profileName);
     closePicker(true);
   };
@@ -206,21 +213,29 @@ export function ModelPicker({
     }
   };
 
-  const triggerLabel = activeModel
-    ? getModelDisplayName(activeModel)
-    : selectedProfile || "Select Model";
+  const triggerLabel = webLlmActive
+    ? "@web_llm"
+    : activeModel
+      ? getModelDisplayName(activeModel)
+      : selectedProfile || "Select Model";
 
-  const isCloudSelected = Boolean(activeModel?.is_cloud || selectedProfile.startsWith("cloud:"));
-  const selectedPoolLabel = isCloudSelected
-    ? activeModel?.pool === "paid"
-      ? "Cloud · Paid"
-      : "Cloud · Free"
-    : "Local";
-  const selectedPoolPillClass = isCloudSelected
-    ? activeModel?.pool === "paid"
-      ? "pill pill-mcp"
-      : "pill pill-ok"
-    : "pill pill-neutral";
+  const isCloudSelected = Boolean(
+    !webLlmActive && (activeModel?.is_cloud || selectedProfile.startsWith("cloud:")),
+  );
+  const selectedPoolLabel = webLlmActive
+    ? "Web-LLM"
+    : isCloudSelected
+      ? activeModel?.pool === "paid"
+        ? "Cloud · Paid"
+        : "Cloud · Free"
+      : "Local";
+  const selectedPoolPillClass = webLlmActive
+    ? "pill pill-mcp"
+    : isCloudSelected
+      ? activeModel?.pool === "paid"
+        ? "pill pill-mcp"
+        : "pill pill-ok"
+      : "pill pill-neutral";
 
   const renderGroup = (title: string, groupModels: ModelProfileSummary[]) => {
     if (groupModels.length === 0) {
@@ -339,7 +354,36 @@ export function ModelPicker({
           </div>
 
           <div className="model-picker-list" role="listbox" aria-label="Available models">
-            {flatOptions.length === 0 ? (
+            {includeWebLlm && (!query.trim() || "@web_llm web llm browser".includes(query.trim().toLowerCase())) && (
+              <div className="model-picker-group" role="group" aria-label="Web-LLM Browser">
+                <div className="model-picker-group-label">Web-LLM Browser</div>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={webLlmActive}
+                  data-model-name="@web_llm"
+                  className={`model-picker-option ${webLlmActive ? "is-selected" : ""}`}
+                  onClick={() => {
+                    onSelectWebLlm?.(true);
+                    closePicker(true);
+                  }}
+                >
+                  <div className="model-picker-option-main">
+                    <span className="model-health-dot is-healthy" aria-hidden="true" />
+                    <div className="model-picker-option-text">
+                      <span className="model-picker-option-name">@web_llm</span>
+                      <span className="model-picker-option-sub">
+                        Browser LLM fallback (Gemini / ChatGPT)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="model-picker-option-badges">
+                    <span className="pill pill-mcp">Web-LLM</span>
+                  </div>
+                </button>
+              </div>
+            )}
+            {flatOptions.length === 0 && !includeWebLlm ? (
               <div className="model-picker-empty">No matching models found.</div>
             ) : (
               <>

@@ -15,8 +15,9 @@
 +-----------------------------------------------------------------------------+
 | Thin Clients (Loopback HTTP/WS & D-Bus)                                     |
 |   - Local Web UI (web/, http://127.0.0.1:8787/)                             |
-|       Console | Profile | Skills | MCPs | APIs | Browser | Activity |       |
-|       System | Operations | Settings                                        |
+|       Console | Profile | Skills | MCPs | APIs | Browser | Workspace |      |
+|       Activity | System | Operations | Settings                             |
+|   - Isolated Local Zed IDE (./bin/zed, infra/zed/zed-launcher.sh -> bwrap)  |
 |   - KDE KRunner D-Bus (clients/kde_krunner/, org.assistantagent.KRunner)    |
 |   - KDE StatusNotifier Tray & Notifications (clients/kde_tray/)             |
 +--------------------------------------+--------------------------------------+
@@ -33,20 +34,22 @@
                     | 127.0.0.1:8080                    | stdio MCP / local CLI
                     v                                   v
 +-----------------------------------+   +-------------------------------------+
-| Local Inference Router            |   | 7 Managed MCP Servers + Custom MCPs |
-|   - llama-swap (on-demand load    |   | Core (5):                           |
+| Local Inference Router            |   | 8 Managed MCP Servers + Custom MCPs |
+|   - llama-swap (on-demand load    |   | Core (6):                           |
 |     & TTL idle unload)            |   |   - fedora_sys   (9 tools)          |
 |   - llama-server (source-built    |   |   - dev_ops      (8 tools)          |
 |     Vulkan RADV + Zen 4 LTO,      |   |   - web_search   (2 tools ->        |
 |     ./bin/)                       |   |       SearXNG 127.0.0.1:8888)       |
 +-----------------------------------+   |   - files_rag    (8 tools)          |
-                                        |   - kde_wayland  (8 tools)          |
-+-----------------------------------+   | Opt-In Multi-Account (2):           |
-| Unified Browser & Web-LLM Engine  |   |   - google       (12 tools)         |
-|   - runtime/tools/agent-browser   |   |   - github       (12 tools)         |
-|   - System Google Chrome          |   | Custom Declarative:                 |
-|     (/usr/bin/google-chrome-stable|   |   - runtime/custom_mcps.json        |
-+-----------------------------------+   +-------------------------------------+
+                                        |   - coding       (10 tools, Rust    |
++-----------------------------------+   |       ./bin/assistant-code + bwrap) |
+| Unified Browser & Web-LLM Engine  |   |   - kde_wayland  (8 tools)          |
+|   - runtime/tools/agent-browser   |   | Opt-In Multi-Account (2):           |
+|   - System Google Chrome          |   |   - google       (12 tools)         |
+|     (/usr/bin/google-chrome-stable|   |   - github       (12 tools)         |
++-----------------------------------+   | Custom Declarative:                 |
+                                        |   - runtime/custom_mcps.json        |
+                                        +-------------------------------------+
 ```
 
 ### Core Layers & Services
@@ -66,12 +69,13 @@
    - Built-in daemon namespaces (`_RESERVED_BUILTIN_SERVERS` in `policy/engine.py`): `browser` (8 tools), `vision` (`vision.inspect_image`), `memory` (`memory.search`, `memory.save`, `memory.forget`), `skills` (`skills.load`, `skills.read_resource`), `data` (`data.list`, `data.search`, `data.read`), `tools` (`tools.activate`), `subagent` (`subagent.delegate`), and `cloud` (`cloud.consult`, `cloud.status`).
    - Persists sessions, messages, approvals, audit/activity ledger, subagent batches, memories, `data/` vault index, cloud usage logs, and `browser_domain_history` in SQLite WAL (`runtime/assistant_agent.db`).
 
-3. **Stdio MCP Tool Servers (`daemon/src/assistant_agent/mcp/hub.py`, `mcp_servers/`):**
-   - **Core always-on (5):**
+3. **Stdio MCP Tool Servers (`daemon/src/assistant_agent/mcp/hub.py`, `mcp_servers/`, `crates/`):**
+   - **Core always-on (6):**
      - `fedora_sys` (`9` tools): `systemd`, `journalctl`, `dnf5`, disk, system health, time.
      - `dev_ops` (`8` tools): `git` read/commit and rootless Podman inspection/containers/sandbox.
      - `web_search` (`2` tools): `web_search`, `fetch_page` backed by rootless Podman SearXNG (`127.0.0.1:8888`, `assistant-agent-searxng.service`) with outbound DLP and SSRF guards.
      - `files_rag` (`8` tools): allowlisted directory listing/reading/search, SQLite FTS5 + `sqlite-vec` RAG, and Copy-on-Write workspace staging under `runtime/workspace/`.
+     - `coding` (`10` tools, Rust `./bin/assistant-code`): symlink-safe file/search ops, sandboxed command execution, and background process controls under rootless `bubblewrap`.
      - `kde_wayland` (`8` tools): PipeWire audio, Wayland display/session info, `notify-send`, `wl-clipboard`, `spectacle` screenshots (`runtime/screenshots/`), and `powerprofilesctl`.
    - **Opt-in multi-account external connectors (2):**
      - `google` (`12` tools, `mcp_servers/google_workspace/`): Gmail, Calendar, Drive with loopback PKCE OAuth (`runtime/credentials/google_accounts.json`).
@@ -79,7 +83,8 @@
    - **Custom stdio MCPs:** Declaratively configured in `runtime/custom_mcps.json` (`CustomMcpRegistry`), fault-isolated on startup/reload, defaulting to `tier_1_local_write` and `untrusted_output=True`.
 
 4. **Thin Clients:**
-   - **Local Web UI (`web/`, `http://127.0.0.1:8787/`):** React + TypeScript SPA featuring **Console** (with `ModelPicker`, `@` / `/` autocomplete, folded `Tool Calls`, `SubagentBatchPanel`, `ApprovalDeck`, GFM Markdown + local KaTeX, live speech dictation, and browser step/checkpoint controls) plus 9 workspace pages: **Profile**, **Skills**, **MCPs**, **APIs**, **Browser**, **Activity**, **System**, **Operations**, and **Settings**.
+   - **Local Web UI (`web/`, `http://127.0.0.1:8787/`):** React + TypeScript SPA featuring **Console** (with `ModelPicker` including `@web_llm`, `Plan`/`Ask`/`Code` & `Individual`/`Orchestrator` & Active Workspace pills, `@` / `/` autocomplete, folded `Tool Calls` with failure count badge, `SubagentBatchPanel`, `ApprovalDeck` incl. 4-choice coding cards, inline `PendingChangesCard`, GFM Markdown + local KaTeX, live speech dictation, and browser step/checkpoint controls) plus 10 workspace pages: **Profile**, **Skills**, **MCPs**, **APIs**, **Browser**, **Workspace**, **Activity**, **System**, **Operations**, and **Settings**.
+   - **Isolated Local Zed IDE (`./bin/zed`, `infra/zed/zed-launcher.sh`):** Hardened rootless `bwrap --unshare-net` Wayland/Vulkan launcher for the offline/local-ACP Zed binaries staged in gitignored `./zed/`.
    - **KDE Plasma 6 Clients (`clients/`):** `assistant-agent-krunner.service` (`org.assistantagent.KRunner`, `Alt+Space` -> `ai <prompt>`) and `assistant-agent-tray.service` (`org.assistantagent.Tray`, StatusNotifierItem + interactive Polkit/Tier 1 desktop notifications).
 
 ---
@@ -127,11 +132,56 @@ Browser automation and Web-LLM access share a single local browser stack (`daemo
 
 - `/browser/*`: `GET /status`, `PATCH /settings`, `GET /policy`, `POST|DELETE /policy/allowlist`, `POST|DELETE /policy/blocklist`, `DELETE /history`, `DELETE /history/{domain}`, `POST /close`, `POST /doctor`, `POST /runs/{run_id}/continue`, `POST /runs/{run_id}/takeover`.
 - `/web-llm/*`: `GET /status`, `PATCH /settings`, `POST /open-signin`, `POST /focus`, `POST /close-browser`, `POST /test`, `POST /providers/{site}/resume`.
-- Other core route groups: `/health`, `/models`, `/sessions/*` (+ `WS /ws/sessions/{session_id}`), `/runs/active`, `/approvals/*`, `/activity*`, `/mcps/*` (`/custom`, `/google/*`, `/github/*`), `/cloud/*`, `/profile/*` (including `/browser-profiles*`), `/skills/*`, `/data/*`, `/workspace/*`, `/ops/*`, `/security/*`, `/settings/*`, `/system/tools`, `/connectors`, `/memories*`, `/vision/inspect`.
+- `/coding/*`: `GET|PATCH /policy`, `PATCH /policy/protected`, `GET|DELETE /history`, `GET /changes`, `POST /changes/accept-all`, `POST /changes/revert-all`, `POST /changes/{change_id}/accept`, `POST /changes/{change_id}/revert`, `GET /doctor`, `POST /cache/clear`, `POST /zed/sync`, `POST /zed/reset`, `POST /zed/open`.
+- `/orchestrator/*`: `GET|PATCH /settings`.
+- WebSocket events (`WS /ws/sessions/{session_id}`): includes `coding_pending_changes_updated`, `orchestrator_settings_updated`, and `approval_resolved` alongside run/streaming/subagent/browser events.
+- Other core route groups: `/health`, `/models`, `/sessions/*`, `/runs/active`, `/approvals/*`, `/activity*`, `/mcps/*` (`/custom`, `/google/*`, `/github/*`), `/cloud/*`, `/profile/*` (including `/browser-profiles*`), `/skills/*`, `/data/*`, `/workspace/*`, `/ops/*`, `/security/*`, `/settings/*`, `/system/tools`, `/connectors`, `/memories*`, `/vision/inspect`.
 
 ---
 
-## 4. Deterministic Policy Gatekeeper (Tiers 0–4)
+## 4. Rust + Python Hybrid Coding Engine, Orchestrator & Isolated Zed
+
+### Rust Workspace (`crates/Cargo.toml`)
+
+- **`crates/assistant-policy`:** Deterministic shared policy library covering schema (`types.rs`), symlink-resolved allowlist/protected-path enforcement (`path_policy.rs`), and shell AST command validation (`command_policy.rs`).
+- **`crates/assistant-code` (`./bin/assistant-code` -> `crates/target/release/assistant-code`):**
+  - Runs coding commands inside rootless Fedora `bubblewrap 0.13.1` (`sandbox.rs`): `--die-with-parent`, `--new-session`, `--unshare-user` before `--disable-userns`, conditional `--unshare-net` (network ON by default via `sandbox_network_enabled`), package-manager cache redirection into `runtime/sandbox-cache/` (`0700`), read-only `.git/hooks` overlay when `block_git_hooks_write` is enabled, and host secret env var stripping (`KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`).
+  - Exposes 10 stdio MCP tools (`mcp.rs`): `code_mkdir`, `code_read`, `code_edit`, `code_write`, `code_glob`, `code_grep`, `code_run`, `code_bg_start`, `code_bg_logs`, `code_bg_stop`.
+
+### Daemon Coding Control Plane (`daemon/src/assistant_agent/coding/`)
+
+- **`CodingPolicyStore` (`policy_store.py`):** Atomic `0600` policy at `runtime/coding_policy.json` (`allowed_directories`, `protected_directories`, `block_git_hooks_write`, `allowed_commands`, `blocked_commands`, `sandbox_enabled`, `sandbox_network_enabled`, `zed_window_mode: "sidebar" | "replace" | "new"`, `default_coding_mode: "plan" | "ask" | "code"`, `active_workspace`). `PATCH /coding/policy` uses `model_dump(exclude_unset=True)` so `{"active_workspace": null}` clears cleanly to `None`; modifying `protected_directories` or disabling `block_git_hooks_write` requires `PATCH /coding/policy/protected` with explicit override confirmation.
+- **Coding Modes & 4-Choice Approvals:** Three unified modes (**Plan** read-only, **Ask** approve writes/commands, **Code** auto-write inside `active_workspace`). Approval cards offer 4 choices (`allow_once`, `always_allow`, `deny_once`, `block`), displaying command/path details, `Sandboxed (bwrap)` badge, and suggested pattern.
+- **Conflict-Safe Ephemeral Pending Diffs (`staging.py`):** Pre-edit backups and manifests live strictly on disk under `runtime/staging/<run_id>/` (`0700`) and are deleted on accept/revert. Reverts verify `sha256_after` and return HTTP `409` (`conflict: true`) on external edits, surfacing **Force Revert** and **Keep Manual Edit** in `PendingChangesCard`. SQLite stores only a compact 1-row audit event per decision.
+- **SQLite History & Diagnostics (`history.py`, `doctor.py`):** Records coding commands in SQLite `coding_command_history` (`command`, `cwd`, `exit_code`, `duration_ms`, `decision`, `sandboxed`, `created_at`). `CodingDoctor` checks `bwrap`, `rustc`, `cargo`, `assistant_code`, `assistant_acp` (Phase 14D), `zed_launcher`, `zed_bin`, `zed_editor`, `inotify_max_user_watches`, `runtime/acp` (`0700`), `runtime/sandbox-cache` (`0700`), `zed_settings_sync`, and `coding_mcp`.
+
+### Orchestrator Modes & Custom Sub-Agent Model Pool
+
+- **`OrchestratorPolicyStore` (`orchestrator_policy.py`):** Atomic `0600` config at `runtime/orchestrator_policy.json` (`default_execution_mode: "individual" | "orchestrator"`, `custom_subagent_models_enabled`, `subagent_model_pool`).
+- **Execution Modes:** Both **Individual** and **Orchestrator** modes expose the Main Model selector (local `llama-swap`, configured Cloud API models, and `@web_llm`). When `custom_subagent_models_enabled` is `false`, sub-agent selection uses **Smart Auto**; when `true`, the orchestrator selects dynamically strictly from `subagent_model_pool` (configured in the **`Workspace`** view).
+
+### Two-Folder Zed Workflow & Isolated `./bin/zed` Launcher
+
+- **Two-Folder Separation:** Zed is built and audited in `/home/shivam/Desktop/zed` (see [docs/zed/README.md](zed/README.md) and [docs/zed/fork-ledger.md](zed/fork-ledger.md)); stripped binaries are copied manually into gitignored `./zed/bin/zed` and `./zed/libexec/zed-editor`.
+- **Enforced-Key Merge (`config/zed/settings.json` -> `runtime/zed-data/config/settings.json`):** `ZedConfigSync` recursively enforces `telemetry` (`diagnostics`, `metrics`, `anthropic_retention` = `false`), `edit_predictions` (`provider: "none"`, `button: false`), `session.trust_all_worktrees: false`, `auto_update: false`, `auto_install_extensions: {}`, `auto_update_extensions: {}`, `suggest_extensions: false`, `title_bar` sign-in/banner/menu flags, `node.ignore_system_version: false`, `experimental.permissions.management: "never"`, and `agent_servers["Assistant Agent"]` (pointing at `./bin/assistant-acp` with `ASSISTANT_ACP_SOCK` = `runtime/acp/assistant-acp.sock`) while preserving personal user prefs (theme, font, keymaps).
+- **Hardened `./bin/zed` (`infra/zed/zed-launcher.sh`):** Executes under rootless `bwrap --unshare-net --unshare-user --disable-userns --new-session --die-with-parent`, `--unsetenv DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`, clean `--tmpfs "$XDG_RUNTIME_DIR"` (Wayland display socket only, never `bus`), Radeon 780M Vulkan mounts (`/dev/dri`, `/sys/dev/char`, `/sys/devices`, `/sys/bus/pci`), isolated `--tmpfs "$HOME"` + `--user-data-dir` + all four `XDG_*` env vars + `ZED_UPDATE_EXPLANATION`, `runtime/acp/` directory bind-mount (for Phase 14D socket), `runtime/staging/` mount (for `--diff`), optional `assistant-acp` RO mount, `--tmpfs` (dirs) / `--ro-bind /dev/null` (regular files) secret masking over `runtime/credentials/` and `protected_directories`, RO `.git/hooks`, secret env stripping, and `--print-bwrap-cmd`.
+- **`POST /coding/zed/open` (`zed_launcher.py`):** Validates paths against `CodingPolicyStore`, runs `ZedConfigSync.sync()`, launches detached `./bin/zed` (`sidebar` -> `zed <dir>`, `replace` -> `zed --reuse <dir>`, `new` -> `zed --new <dir>`, file -> `zed -e <file>:<line>:<col>`, multi-file diff -> `zed --diff <before> <after>` with `_empty_baseline` in `runtime/staging/`), and returns a clean non-500 fallback with `fallback_diffs` when binaries are missing.
+
+### Runtime Directory Map (`0700` Isolated Dirs)
+
+| Path | Mode | Purpose |
+| --- | --- | --- |
+| `runtime/credentials/` | `0700` / files `0600` | Sacred vaults & OAuth tokens (cloud providers, Google, GitHub, Web-LLM) |
+| `runtime/acp/` | `0700` | Directory bind-mounted into Zed sandbox for Phase 14D `assistant-acp.sock` |
+| `runtime/sandbox-cache/` | `0700` | Package-manager caches redirected from sandboxed coding commands |
+| `runtime/staging/` | `0700` | Ephemeral pre-edit backups, manifests, and `_empty_baseline` for pending diffs |
+| `runtime/zed-data/` | `0700` | Isolated Zed `--user-data-dir` + `config/settings.json` + all 4 `XDG_*` dirs |
+| `runtime/coding_policy.json` | `0600` | Atomic coding workspace, sandbox, path, command, and Zed window policy |
+| `runtime/orchestrator_policy.json` | `0600` | Atomic default execution mode and custom sub-agent model pool |
+
+---
+
+## 5. Deterministic Policy Gatekeeper (Tiers 0–4)
 
 Every tool call passes through deterministic rules in `daemon/src/assistant_agent/policy/engine.py` before execution; the LLM never self-polices. Every request, tier, approval decision, and outcome is logged in SQLite.
 
@@ -145,7 +195,7 @@ Every tool call passes through deterministic rules in `daemon/src/assistant_agen
 
 ---
 
-## 5. Cloud Gateway & `@` Connectors
+## 6. Cloud Gateway & `@` Connectors
 
 - **Explicit Cloud Gateway (`daemon/src/assistant_agent/cloud/`):** User-configured providers and multi-key pools stored in `0600` `runtime/credentials/cloud_providers.json` (8 presets including `nvidia_nim`, `openrouter`, `gemini`, `openai`, `groq`, `deepseek`, `anthropic`, `custom`). Uses `OpenAICompatibleAdapter` and `AnthropicMessagesAdapter` (`anthropic-version: 2026-10-21`), headroom-first load spreading, 3-layer catalog enrichment (`models.dev` + NGC + provider APIs), 24h Bayesian penalty-only reliability scoring, Paid Pool USD/token caps, and mandatory exact-secret DLP + optional `redact_pii`.
 - **Connectors & Slash Commands (`daemon/src/assistant_agent/connectors/registry.py`):**
@@ -154,7 +204,7 @@ Every tool call passes through deterministic rules in `daemon/src/assistant_agen
 
 ---
 
-## 6. Security & Operational Invariants
+## 7. Security & Operational Invariants
 
 - **Local-First, Zero Silent Cloud Fallbacks:** Default inference runs locally on `127.0.0.1:8080`; if unreachable, the daemon fails loudly. Cloud APIs and `@web_llm` run only when explicitly configured or selected by the user.
 - **Loopback Binding & Auth:** Inference (`127.0.0.1:8080`), daemon (`127.0.0.1:8787`), and SearXNG (`127.0.0.1:8888`) bind strictly to loopback. Protected routes enforce `Authorization: Bearer <token>` from `0600` `runtime/daemon.token`, `Host`/`Origin` DNS-rebinding checks (`403`), and `nosniff` / `DENY` / `no-referrer` headers.

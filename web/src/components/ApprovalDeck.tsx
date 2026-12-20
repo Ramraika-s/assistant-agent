@@ -180,6 +180,54 @@ function getBrowserDomainPreview(approval: ApprovalResponse): {
   };
 }
 
+function getCodingApprovalInfo(approval: ApprovalResponse): {
+  isCodingApproval: boolean;
+  kind: string;
+  command: string;
+  cwd: string;
+  path: string;
+  suggestedPattern: string;
+  sandboxed: boolean | null;
+  codingMode: string;
+  insideWorkspace: boolean | null;
+} {
+  const preview = approval.payload_preview;
+  if (!preview || typeof preview !== "object" || Array.isArray(preview)) {
+    return {
+      isCodingApproval: false,
+      kind: "",
+      command: "",
+      cwd: "",
+      path: "",
+      suggestedPattern: "",
+      sandboxed: null,
+      codingMode: "",
+      insideWorkspace: null,
+    };
+  }
+  const rec = preview as Record<string, unknown>;
+  const choices = Array.isArray(rec.choices)
+    ? rec.choices.filter((c): c is string => typeof c === "string")
+    : [];
+  const hasFourChoices =
+    choices.includes("allow_once") &&
+    choices.includes("always_allow") &&
+    choices.includes("deny_once") &&
+    choices.includes("block");
+  const isCodingKind = rec.kind === "coding_command" || rec.kind === "coding_write";
+  return {
+    isCodingApproval: hasFourChoices || isCodingKind,
+    kind: typeof rec.kind === "string" ? rec.kind : "",
+    command: typeof rec.command === "string" ? rec.command : "",
+    cwd: typeof rec.cwd === "string" ? rec.cwd : "",
+    path: typeof rec.path === "string" ? rec.path : "",
+    suggestedPattern: typeof rec.suggested_pattern === "string" ? rec.suggested_pattern : "",
+    sandboxed: typeof rec.sandboxed === "boolean" ? rec.sandboxed : null,
+    codingMode: typeof rec.coding_mode === "string" ? rec.coding_mode : "",
+    insideWorkspace: typeof rec.inside_workspace === "boolean" ? rec.inside_workspace : null,
+  };
+}
+
 function SingleApprovalCard({
   approval,
   cardState,
@@ -197,16 +245,164 @@ function SingleApprovalCard({
   ) => Promise<void>;
 }) {
   const browserDomainInfo = getBrowserDomainPreview(approval);
+  const codingInfo = getCodingApprovalInfo(approval);
   const isTier3 = Boolean(
     !browserDomainInfo.isBrowserDomain &&
+      !codingInfo.isCodingApproval &&
       (approval.requires_send_pin || approval.policy_tier === "tier_3_external_send"),
   );
-  const isTier2 = !browserDomainInfo.isBrowserDomain && approval.policy_tier === "tier_2_privileged";
-  const isDraftCard = !browserDomainInfo.isBrowserDomain && isDraftPreviewTool(approval.tool_name);
+  const isTier2 =
+    !browserDomainInfo.isBrowserDomain &&
+    !codingInfo.isCodingApproval &&
+    approval.policy_tier === "tier_2_privileged";
+  const isDraftCard =
+    !browserDomainInfo.isBrowserDomain &&
+    !codingInfo.isCodingApproval &&
+    isDraftPreviewTool(approval.tool_name);
   const { summaryFields, fullSha256, shortFingerprint } = extractPayloadSummary(approval);
   const summaryEntries = Object.entries(summaryFields);
   const pinValid = cardState.sendPin.length >= 6 && Boolean(cardState.sendPin.trim());
   const shortModel = approval.subagent_model ? formatShortModel(approval.subagent_model) : "";
+
+  if (codingInfo.isCodingApproval) {
+    const isCommand = codingInfo.kind === "coding_command" || Boolean(codingInfo.command);
+    return (
+      <section
+        className="approval-card approval-tier1 approval-coding"
+        aria-label={`Coding approval for ${codingInfo.command || codingInfo.path || approval.tool_name}`}
+      >
+        <div className="approval-header">
+          <div className="approval-title-group">
+            <span className="approval-kicker">
+              {isCommand ? "Coding Command Approval" : "Coding File Write Approval"}
+            </span>
+            <code className="tool-name">{approval.tool_name}</code>
+            {codingInfo.sandboxed !== null && (
+              <span
+                className={codingInfo.sandboxed ? "pill pill-ok" : "pill pill-amber"}
+                title={
+                  codingInfo.sandboxed
+                    ? "Runs inside rootless bwrap sandbox"
+                    : "Sandbox disabled for this command"
+                }
+              >
+                {codingInfo.sandboxed ? "Sandboxed (bwrap)" : "Unsandboxed"}
+              </span>
+            )}
+            {codingInfo.codingMode && (
+              <span className="pill pill-neutral">Mode: {codingInfo.codingMode}</span>
+            )}
+          </div>
+          <PolicyBadge tier={approval.policy_tier} />
+        </div>
+
+        <div className="coding-approval-body">
+          <dl className="payload-preview-grid">
+            {codingInfo.command && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Command</dt>
+                <dd className="payload-preview-val">
+                  <code className="tool-name">{codingInfo.command}</code>
+                </dd>
+              </div>
+            )}
+            {codingInfo.cwd && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Directory</dt>
+                <dd className="payload-preview-val">
+                  <code className="tool-name">{codingInfo.cwd}</code>
+                </dd>
+              </div>
+            )}
+            {codingInfo.path && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Path</dt>
+                <dd className="payload-preview-val">
+                  <code className="tool-name">{codingInfo.path}</code>
+                </dd>
+              </div>
+            )}
+            {codingInfo.insideWorkspace !== null && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Workspace</dt>
+                <dd className="payload-preview-val">
+                  {codingInfo.insideWorkspace
+                    ? "Inside active workspace"
+                    : "Outside active workspace"}
+                </dd>
+              </div>
+            )}
+            {codingInfo.suggestedPattern && (
+              <div className="payload-preview-row">
+                <dt className="payload-preview-key">Always Allow Pattern</dt>
+                <dd className="payload-preview-val">
+                  <code className="tool-name">{codingInfo.suggestedPattern}</code>
+                </dd>
+              </div>
+            )}
+          </dl>
+        </div>
+
+        {cardState.errorMsg && (
+          <div className="status-banner status-err tier3-security-alert" role="alert">
+            {cardState.errorMsg}
+          </div>
+        )}
+
+        <div className="approval-actions coding-approval-actions">
+          <button
+            type="button"
+            className="btn-approve"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("allow_once");
+            }}
+          >
+            {submitting ? "Resolving..." : "Allow Once"}
+          </button>
+          <button
+            type="button"
+            className="btn-primary btn-xs"
+            disabled={submitting}
+            title={
+              codingInfo.suggestedPattern
+                ? `Persist pattern "${codingInfo.suggestedPattern}" to allowlist`
+                : "Persist to allowlist"
+            }
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("always_allow");
+            }}
+          >
+            Always Allow
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("deny_once");
+            }}
+          >
+            Deny Once
+          </button>
+          <button
+            type="button"
+            className="btn-deny"
+            disabled={submitting}
+            onClick={() => {
+              onPatchState({ errorMsg: null });
+              void onSubmitAction("block");
+            }}
+          >
+            Block
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   if (browserDomainInfo.isBrowserDomain) {
     return (

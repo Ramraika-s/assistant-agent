@@ -180,8 +180,9 @@ describe("Operator Console App", () => {
     await user.click(screen.getByRole("button", { name: "Active model selector" }));
     const listbox = await screen.findByRole("listbox", { name: "Available models" });
     const options = Array.from(listbox.querySelectorAll('[role="option"]'));
-    expect(options).toHaveLength(3);
+    expect(options).toHaveLength(4);
     expect(options.map((o) => o.getAttribute("data-model-name"))).toEqual([
+      "@web_llm",
       "primary",
       "fast",
       "vision",
@@ -1445,7 +1446,7 @@ describe("Operator Console App", () => {
     await user.click(await screen.findByText("Mode Check"));
     await waitFor(() => expect(subagentFetches).toHaveLength(1));
 
-    const soloBtn = screen.getByRole("button", { name: "Solo" });
+    const soloBtn = screen.getByRole("button", { name: "Individual" });
     expect(soloBtn).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Pending Approvals · 1 of 2")).toBeInTheDocument();
   });

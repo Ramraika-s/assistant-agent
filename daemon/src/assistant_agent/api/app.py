@@ -79,6 +79,7 @@ from assistant_agent.coding import (
     CodingStagingManager,
     OrchestratorPolicyStore,
     ZedConfigSync,
+    ZedLauncher,
 )
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
@@ -240,6 +241,8 @@ from .schemas import (
     CodingPolicyResponse,
     CodingRevertRequest,
     CodingStagedChangeResponse,
+    CodingZedOpenRequest,
+    CodingZedOpenResponse,
     CodingZedSyncResponse,
     CompactionRecordResponse,
     CompactSessionRequest,
@@ -1933,11 +1936,14 @@ def create_app(
         mode: Literal["solo", "orchestrator"] = (
             "orchestrator" if raw_mode == "orchestrator" else "solo"
         )
+        raw_coding_mode = getattr(rec, "coding_mode", None)
+        coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
             model_profile=rec.model_profile,
             mode=mode,
+            coding_mode=coding_mode,  # type: ignore[arg-type]
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,
@@ -5849,7 +5855,7 @@ def create_app(
         dependencies=[Depends(require_bearer_auth)],
     )
     async def patch_coding_policy(req: UpdateCodingPolicyRequest) -> CodingPolicyResponse:
-        changes = req.model_dump(exclude_none=True)
+        changes = req.model_dump(exclude_unset=True)
         try:
             updated = _state().coding_policy_store.update(**changes)
         except ValueError as exc:
@@ -6112,6 +6118,36 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return CodingZedSyncResponse(ok=True, settings=reset_cfg)
 
+    @app.post(
+        "/coding/zed/open",
+        response_model=CodingZedOpenResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def open_zed_ide(req: CodingZedOpenRequest | None = None) -> CodingZedOpenResponse:
+        st = _state()
+        payload = req if req is not None else CodingZedOpenRequest()
+        launcher = ZedLauncher(
+            repo_root=resolved_root,
+            policy_store=st.coding_policy_store,
+            staging=st.coding_staging,
+            template_path=resolved_root / "config" / "zed" / "settings.json",
+        )
+        try:
+            res = launcher.open(
+                path=payload.path,
+                line=payload.line,
+                col=payload.col,
+                diff_change_ids=payload.diff_change_ids,
+                window_mode=payload.window_mode,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CodingZedOpenResponse(**res)
+
     @app.get(
         "/orchestrator/settings",
         response_model=OrchestratorSettingsResponse,
@@ -6334,6 +6370,7 @@ def create_app(
                         "request_changes",
                         "allow_once",
                         "always_allow",
+                        "deny_once",
                         "block",
                     }:
                         await _send_event(

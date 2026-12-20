@@ -7,6 +7,7 @@ export type ActiveView =
   | "mcps"
   | "apis"
   | "browser"
+  | "workspace"
   | "activity"
   | "system"
   | "operations"
@@ -18,6 +19,7 @@ const PAGE_LABELS: Partial<Record<ActiveView, string>> = {
   mcps: "MCPs",
   apis: "APIs",
   browser: "Browser",
+  workspace: "Workspace",
   activity: "Activity",
   system: "System",
   operations: "Operations",
