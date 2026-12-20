@@ -131,10 +131,14 @@ Browser automation and Web-LLM access share a single local browser stack (`daemo
 
 ### Key Daemon Route Groups (`daemon/src/assistant_agent/api/`)
 
-- **Modular Router Layout:** `api/app.py` keeps app wiring, lifespan, auth/security middleware, `/health`, `/sessions`, `/activity`, `/ws/sessions/{session_id}`, and SPA fallback routing. Shared dependencies live in `api/context.py` (`ApiContext`), and 3 domain routers register via `app.include_router(...)` before the SPA fallback route:
-  - `api/routers/coding.py`: `/coding/*`
+- **Modular Router Layout:** `api/app.py` (`774` lines) is a pure composition root owning `AppState`, `create_app()`, lifespan, auth/security and colliding-route content-negotiation middleware, `GET /health`, `ApiContext` wiring, `GET /favicon.ico`, `/assets`, `GET /`, and the `GET /{full_path:path}` SPA fallback route. Shared dependencies live in `api/context.py` (`ApiContext`), and all 7 domain routers register via `app.include_router(...)` before the SPA fallback route:
   - `api/routers/models.py`: `/models`, `/cloud/*`, `/web-llm/*`, `/orchestrator/*`
   - `api/routers/connectors.py`: `/connectors`, `/mcps/*`, `/browser/*`
+  - `api/routers/coding.py`: `/coding/*`
+  - `api/routers/sessions.py`: `/sessions*`, `/runs/active`, `/uploads/image*`, `/workspace/*`
+  - `api/routers/approvals.py`: `/approvals*`, `/audit`, `/activity*`, `/security/*`
+  - `api/routers/settings.py`: `/settings/prompts*`, `/profile*`, `/system/tools`, `/memories*`, `/skills*`, `/data/*`, `/vision/inspect`, `/ops/*`
+  - `api/routers/ws.py`: `WS /ws/sessions/{session_id}` (backed by `EventBus`)
 
 - `/browser/*`: `GET /status`, `PATCH /settings`, `GET /policy`, `POST|DELETE /policy/allowlist`, `POST|DELETE /policy/blocklist`, `DELETE /history`, `DELETE /history/{domain}`, `POST /close`, `POST /doctor`, `POST /runs/{run_id}/continue`, `POST /runs/{run_id}/takeover`.
 - `/web-llm/*`: `GET /status`, `PATCH /settings`, `POST /open-signin`, `POST /focus`, `POST /close-browser`, `POST /test`, `POST /providers/{site}/resume`.

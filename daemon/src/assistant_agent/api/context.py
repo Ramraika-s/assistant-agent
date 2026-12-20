@@ -9,17 +9,22 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
+from .event_bus import EventBus
+
 if TYPE_CHECKING:
     from .app import AppState
 
 
 @dataclass(frozen=True, slots=True)
 class ApiContext:
-    """Thin shared context exposing runtime state, auth guard, and event dispatch."""
+    """Thin shared context exposing runtime state, auth guard, event bus, and config."""
 
     get_state: Callable[[], AppState]
     require_bearer_auth: Callable[[Request], None]
     broadcast_global_event: Callable[[str, dict[str, Any]], Awaitable[None]]
+    event_bus: EventBus
+    daemon_port: int
+    api_token: str
     resolved_root: Path
     resolved_db_path: Path
     gh_cli_available: Callable[[], bool]
