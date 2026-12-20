@@ -1,18 +1,22 @@
+import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Cpu,
   FolderGit2,
   Globe,
   Plug,
+  Send,
   SlidersHorizontal,
   type LucideIcon,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import type { DaemonApiClient } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
+import type { TelegramStatusResponse } from "../types";
 
 interface SettingsCardDef {
-  id: "models" | "workspace" | "connectors" | "browser" | "general";
+  id: "models" | "workspace" | "connectors" | "browser" | "telegram" | "general";
   to: string;
   title: string;
   description: string;
@@ -27,17 +31,67 @@ function getWorkspaceBasename(path: string | null | undefined): string | null {
   return parts[parts.length - 1] || path.trim();
 }
 
-export function SettingsHubPage() {
+function getTelegramSummary(status: TelegramStatusResponse | null): {
+  text: string;
+  tone: "ok" | "warn" | "neutral";
+} {
+  if (!status) {
+    return { text: "Unconfigured", tone: "neutral" };
+  }
+  if (status.running) {
+    return {
+      text: status.bot_username ? `Running · @${status.bot_username}` : "Running",
+      tone: "ok",
+    };
+  }
+  if (status.state === "error") {
+    return { text: "Error", tone: "warn" };
+  }
+  if (status.configured || status.enabled) {
+    return { text: "Disabled", tone: "neutral" };
+  }
+  return { text: "Unconfigured", tone: "neutral" };
+}
+
+export interface SettingsHubPageProps {
+  client?: DaemonApiClient;
+}
+
+export function SettingsHubPage({ client }: SettingsHubPageProps) {
   const health = useAppStore((s) => s.health);
   const models = useAppStore((s) => s.models);
   const codingPolicy = useAppStore((s) => s.codingPolicy);
   const webLlmStatus = useAppStore((s) => s.webLlmStatus);
   const pendingChanges = useAppStore((s) => s.pendingChanges);
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStatusResponse | null>(null);
+
+  useEffect(() => {
+    if (!client) {
+      return;
+    }
+    let cancelled = false;
+    client
+      .getTelegramStatus()
+      .then((res) => {
+        if (!cancelled) {
+          setTelegramStatus(res);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTelegramStatus(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client]);
 
   const visibleModelsCount = models.filter((m) => !m.hidden_in_selector).length;
   const mcpServerCount = health?.mcp_servers ? Object.keys(health.mcp_servers).length : null;
   const workspaceName = getWorkspaceBasename(codingPolicy?.active_workspace);
   const webLlmEnabled = webLlmStatus?.enabled === true;
+  const telegramSummary = getTelegramSummary(telegramStatus);
 
   const cards: SettingsCardDef[] = [
     {
@@ -97,6 +151,16 @@ export function SettingsHubPage() {
           : "Web-LLM off"
         : "Domain policy",
       pillTone: webLlmEnabled ? "ok" : "neutral",
+    },
+    {
+      id: "telegram",
+      to: "/settings/telegram",
+      title: "Telegram Remote",
+      description:
+        "Outbound long-polling bot, numeric whitelist, two-way threads, and inline approvals.",
+      icon: Send,
+      pillText: telegramSummary.text,
+      pillTone: telegramSummary.tone,
     },
     {
       id: "general",

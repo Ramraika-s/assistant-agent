@@ -121,6 +121,10 @@ import type {
   SummarizeSessionResponse,
   SwapGitHubTokenPayload,
   SystemToolsResponse,
+  TelegramConfigUpdateRequest,
+  TelegramStatusResponse,
+  TelegramTestPingRequest,
+  TelegramTestPingResponse,
   TestCloudModelResponse,
   TestGitHubAccountResponse,
   TestGoogleAccountResponse,
@@ -1781,6 +1785,46 @@ export class DaemonApiClient {
     return this.requestJson<OrchestratorSettingsResponse>("/orchestrator/settings", {
       method: "PATCH",
       body: JSON.stringify(payload),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 15C: Telegram Outbound Long-Polling Control API
+  // -------------------------------------------------------------------------
+
+  getTelegramStatus(): Promise<TelegramStatusResponse> {
+    return this.requestJson<TelegramStatusResponse>("/telegram/status");
+  }
+
+  updateTelegramConfig(payload: TelegramConfigUpdateRequest): Promise<TelegramStatusResponse> {
+    return this.requestJson<TelegramStatusResponse>("/telegram/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteTelegramToken(): Promise<TelegramStatusResponse> {
+    return this.requestJson<TelegramStatusResponse>("/telegram/token", {
+      method: "DELETE",
+    });
+  }
+
+  startTelegramBot(): Promise<TelegramStatusResponse> {
+    return this.requestJson<TelegramStatusResponse>("/telegram/start", {
+      method: "POST",
+    });
+  }
+
+  stopTelegramBot(): Promise<TelegramStatusResponse> {
+    return this.requestJson<TelegramStatusResponse>("/telegram/stop", {
+      method: "POST",
+    });
+  }
+
+  sendTelegramTestPing(payload?: TelegramTestPingRequest): Promise<TelegramTestPingResponse> {
+    return this.requestJson<TelegramTestPingResponse>("/telegram/test-ping", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     });
   }
 

@@ -2315,3 +2315,48 @@ export interface UpdateOrchestratorSettingsRequest {
   custom_subagent_models_enabled?: boolean;
   subagent_model_pool?: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Phase 15C: Telegram Outbound Long-Polling Remote Settings
+// ---------------------------------------------------------------------------
+
+export type TelegramServiceState =
+  | "unconfigured"
+  | "disabled"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "error";
+
+export interface TelegramStatusResponse {
+  configured: boolean;
+  has_token: boolean;
+  token_hint: string | null;
+  enabled: boolean;
+  running: boolean;
+  state: TelegramServiceState;
+  bot_username: string | null;
+  allowed_user_ids: number[];
+  default_model_id: string | null;
+  default_coding_mode: CodingMode;
+  last_error: string | null;
+  active_chat_count: number;
+}
+
+export interface TelegramConfigUpdateRequest {
+  bot_token?: string | null;
+  enabled?: boolean | null;
+  allowed_user_ids?: number[] | null;
+  default_model_id?: string | null;
+  default_coding_mode?: CodingMode | null;
+}
+
+export interface TelegramTestPingRequest {
+  user_id?: number | null;
+}
+
+export interface TelegramTestPingResponse {
+  ok: boolean;
+  sent_to: number[];
+  error: string | null;
+}

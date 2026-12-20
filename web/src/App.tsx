@@ -12,6 +12,7 @@ import { BrowserSettingsPage } from "./pages/settings/BrowserSettingsPage";
 import { ConnectorsSettingsPage } from "./pages/settings/ConnectorsSettingsPage";
 import { GeneralSettingsPage } from "./pages/settings/GeneralSettingsPage";
 import { ModelsSettingsPage } from "./pages/settings/ModelsSettingsPage";
+import { TelegramSettingsPage } from "./pages/settings/TelegramSettingsPage";
 import { WorkspaceSettingsPage } from "./pages/settings/WorkspaceSettingsPage";
 import { SettingsHubPage } from "./pages/SettingsHubPage";
 import { useAppStore } from "./store/useAppStore";
@@ -2362,7 +2363,7 @@ export function App({ client: injectedClient }: AppProps) {
             />
           }
         />
-        <Route path="/settings" element={<SettingsHubPage />} />
+        <Route path="/settings" element={<SettingsHubPage client={client} />} />
         <Route
           path="/settings/models"
           element={
@@ -2420,6 +2421,16 @@ export function App({ client: injectedClient }: AppProps) {
               webLlmStatus={webLlmStatus}
               onWebLlmChanged={applyWebLlmStatus}
               onOpenModels={() => navigate("/settings/models")}
+            />
+          }
+        />
+        <Route
+          path="/settings/telegram"
+          element={
+            <TelegramSettingsPage
+              client={client}
+              models={models}
+              webLlmStatus={webLlmStatus}
             />
           }
         />

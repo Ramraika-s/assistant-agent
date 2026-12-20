@@ -213,6 +213,22 @@ function createMockFetch(options?: { approvals?: ApprovalResponse[] }) {
     if (url.includes("/cloud/presets")) return jsonResponse({ presets: [] });
     if (url.includes("/cloud/usage")) return jsonResponse({ days: 7, total_requests: 0, total_tokens: 0, total_cost_usd: 0, by_provider: [], by_model: [] });
     if (url.includes("/web-llm/status")) return jsonResponse({ enabled: false, providers: {} });
+    if (parsed.pathname === "/telegram/status") {
+      return jsonResponse({
+        configured: false,
+        has_token: false,
+        token_hint: null,
+        enabled: false,
+        running: false,
+        state: "unconfigured",
+        bot_username: null,
+        allowed_user_ids: [],
+        default_model_id: null,
+        default_coding_mode: "ask",
+        last_error: null,
+        active_chat_count: 0,
+      });
+    }
     if (url.includes("/connectors")) return jsonResponse({ connectors: [], commands: [] });
     if (url.includes("/skills")) return jsonResponse({ skills: [] });
     if (url.includes("/profile")) {
@@ -311,7 +327,7 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
     expect(window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY)).toBe("0");
   });
 
-  it("renders all 5 category cards on /settings and navigates to /settings/models", async () => {
+  it("renders all 6 category cards on /settings and navigates to /settings/models and /settings/telegram", async () => {
     const user = userEvent.setup();
     const fetchMock = createMockFetch();
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
@@ -328,7 +344,20 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
     expect(screen.getByTestId("settings-card-workspace")).toBeInTheDocument();
     expect(screen.getByTestId("settings-card-connectors")).toBeInTheDocument();
     expect(screen.getByTestId("settings-card-browser")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-card-telegram")).toBeInTheDocument();
     expect(screen.getByTestId("settings-card-general")).toBeInTheDocument();
+    expect(within(screen.getByTestId("settings-card-telegram")).getByText("Unconfigured")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("settings-card-telegram"));
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/telegram");
+    });
+    const tgHeading = await screen.findByRole("heading", { name: "Telegram Remote" });
+    const tgContainer = tgHeading.closest(".settings-page-container") as HTMLElement;
+    await user.click(within(tgContainer).getByRole("link", { name: "Settings" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings");
+    });
 
     await user.click(screen.getByTestId("settings-card-models"));
     await waitFor(() => {
