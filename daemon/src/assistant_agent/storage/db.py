@@ -49,6 +49,7 @@ class SessionRecord:
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
     last_context_window: int = 32768
+    last_model_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +344,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
     last_completion_tokens INTEGER NOT NULL DEFAULT 0,
     last_context_window INTEGER NOT NULL DEFAULT 32768,
+    last_model_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -693,6 +695,8 @@ class Database:
                 "ALTER TABLE sessions ADD COLUMN last_context_window "
                 "INTEGER NOT NULL DEFAULT 32768;"
             )
+        if "last_model_id" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN last_model_id TEXT;")
         cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(messages);").fetchall()
         }
@@ -835,6 +839,11 @@ class Database:
             last_context_window=(
                 int(row["last_context_window"] or 32768) if "last_context_window" in keys else 32768
             ),
+            last_model_id=(
+                str(row["last_model_id"])
+                if "last_model_id" in keys and row["last_model_id"] is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -936,6 +945,7 @@ class Database:
         mode: str = "solo",
         coding_mode: str | None = None,
         client_source: str = "web",
+        last_model_id: str | None = None,
     ) -> SessionRecord:
         """Create and persist a new conversation session."""
         if mode not in ALLOWED_SESSION_MODES:
@@ -951,11 +961,21 @@ class Database:
                 """
                 INSERT INTO sessions (
                     id, title, model_profile, mode, coding_mode, client_source,
-                    created_at, updated_at
+                    last_model_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, title, model_profile, mode, coding_mode, client_source, now, now),
+                (
+                    sid,
+                    title,
+                    model_profile,
+                    mode,
+                    coding_mode,
+                    client_source,
+                    last_model_id,
+                    now,
+                    now,
+                ),
             )
         return SessionRecord(
             id=sid,
@@ -966,6 +986,7 @@ class Database:
             mode=mode,
             coding_mode=coding_mode,
             client_source=client_source,
+            last_model_id=last_model_id,
         )
 
     def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
@@ -974,7 +995,7 @@ class Database:
             """
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                   last_context_window, created_at, updated_at
+                   last_context_window, last_model_id, created_at, updated_at
             FROM sessions
             ORDER BY updated_at DESC, rowid DESC
             LIMIT ?
@@ -989,7 +1010,7 @@ class Database:
             """
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                   last_context_window, created_at, updated_at
+                   last_context_window, last_model_id, created_at, updated_at
             FROM sessions
             WHERE id = ?
             """,
@@ -1170,7 +1191,7 @@ class Database:
                 """
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                       last_context_window, created_at, updated_at
+                       last_context_window, last_model_id, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -1190,8 +1211,9 @@ class Database:
         mode: str | None = None,
         coding_mode: str | None = None,
         model_profile: str | None = None,
+        last_model_id: str | None = None,
     ) -> SessionRecord | None:
-        """Update a session's title, execution mode, coding mode, and/or model profile."""
+        """Update a session's title, modes, model profile, and/or exact last_model_id."""
         updates: list[str] = []
         params: list[Any] = []
         if title is not None:
@@ -1210,6 +1232,9 @@ class Database:
         if model_profile is not None:
             updates.append("model_profile = ?")
             params.append(model_profile)
+        if last_model_id is not None:
+            updates.append("last_model_id = ?")
+            params.append(last_model_id)
         if not updates:
             return self.get_session(session_id)
         now = _utc_now_iso()
@@ -1227,7 +1252,7 @@ class Database:
                 """
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                       last_context_window, created_at, updated_at
+                       last_context_window, last_model_id, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -1517,9 +1542,9 @@ class Database:
                 INSERT INTO sessions (
                     id, title, model_profile, mode, pinned_skills_json,
                     last_prompt_tokens, last_completion_tokens, last_context_window,
-                    created_at, updated_at
+                    last_model_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
                 """,
                 (
                     new_sid,
@@ -1528,6 +1553,7 @@ class Database:
                     session.mode,
                     session.pinned_skills_json,
                     session.last_context_window,
+                    session.last_model_id,
                     now,
                     now,
                 ),
@@ -1576,6 +1602,7 @@ class Database:
             last_prompt_tokens=0,
             last_completion_tokens=0,
             last_context_window=session.last_context_window,
+            last_model_id=session.last_model_id,
         )
 
     def _backfill_legacy_activity_rows(self) -> None:

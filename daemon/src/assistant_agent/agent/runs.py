@@ -7,10 +7,13 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.storage import Database, MessageRecord
+
+if TYPE_CHECKING:
+    from assistant_agent.api.event_bus import EventBus
 
 RunStatus = Literal["running", "completed", "awaiting_approval", "stopped", "error"]
 
@@ -91,9 +94,18 @@ class ManagedRun:
             data["events"] = list(self.events)
         return data
 
-    def handle_event(self, event_type: str, payload: dict[str, Any]) -> None:
+    def handle_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        event_id: int | None = None,
+    ) -> None:
         """Buffer an orchestrator lifecycle event and fan out to live subscribers."""
-        event = {"type": event_type, **payload}
+        event: dict[str, Any] = {"type": event_type}
+        if event_id is not None:
+            event["event_id"] = event_id
+        event.update(payload)
         self.events.append(event)
 
         if event_type == "reasoning_done":
@@ -219,8 +231,9 @@ class ManagedRun:
 class RunManager:
     """Manages decoupled background chat runs with resource-pool locking and live reattach."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, *, event_bus: EventBus | None = None) -> None:
         self._db = db
+        self._event_bus = event_bus
         self._active_by_session: dict[str, ManagedRun] = {}
         self._active_by_pool: dict[str, ManagedRun] = {}
         self._latest_by_session: dict[str, ManagedRun] = {}
@@ -292,7 +305,18 @@ class RunManager:
             self._active_by_pool[resource_pool] = run
 
         async def _on_event(event_type: str, payload: dict[str, Any]) -> None:
-            run.handle_event(event_type, payload)
+            event_id: int | None = None
+            if self._event_bus is not None:
+                bus_ev = self._event_bus.publish(
+                    event_type,
+                    payload,
+                    session_id=session_id,
+                )
+                event_id = bus_ev.seq
+            run.handle_event(event_type, payload, event_id=event_id)
+
+        if self._event_bus is not None:
+            _on_event._publishes_to_event_bus = True  # type: ignore[attr-defined]
 
         async def _execute() -> Any:
             try:
@@ -321,7 +345,7 @@ class RunManager:
                         stopped=True,
                     )
                     run.stopped_message = msg
-                    run.handle_event(
+                    await _on_event(
                         "run_stopped",
                         {
                             "session_id": session_id,
@@ -334,7 +358,7 @@ class RunManager:
                         },
                     )
                 else:
-                    run.handle_event(
+                    await _on_event(
                         "run_stopped",
                         {
                             "session_id": session_id,
@@ -350,7 +374,7 @@ class RunManager:
                 run.error_status_code = 503
                 run._error_exc = exc
                 run.finished_at = _utc_now_iso()
-                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                await _on_event("error", {"session_id": session_id, "detail": str(exc)})
                 raise
             except KeyError as exc:
                 run.status = "error"
@@ -358,7 +382,7 @@ class RunManager:
                 run.error_status_code = 404
                 run._error_exc = exc
                 run.finished_at = _utc_now_iso()
-                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                await _on_event("error", {"session_id": session_id, "detail": str(exc)})
                 raise
             except ValueError as exc:
                 run.status = "error"
@@ -366,7 +390,7 @@ class RunManager:
                 run.error_status_code = 400
                 run._error_exc = exc
                 run.finished_at = _utc_now_iso()
-                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                await _on_event("error", {"session_id": session_id, "detail": str(exc)})
                 raise
             except Exception as exc:
                 run.status = "error"
@@ -374,7 +398,7 @@ class RunManager:
                 run.error_status_code = 500
                 run._error_exc = exc
                 run.finished_at = _utc_now_iso()
-                run.handle_event("error", {"session_id": session_id, "detail": str(exc)})
+                await _on_event("error", {"session_id": session_id, "detail": str(exc)})
                 raise
             finally:
                 if self._active_by_session.get(session_id) is run:

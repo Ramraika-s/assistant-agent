@@ -189,6 +189,7 @@ from .auth import (
     load_or_create_token,
     verify_token,
 )
+from .event_bus import GLOBAL_EVENT_TYPES, EventBus
 from .schemas import (
     ActiveRunResponse,
     ActivityItemResponse,
@@ -415,6 +416,7 @@ class AppState:
     orchestrator_policy_store: OrchestratorPolicyStore
     orchestrator: AgentOrchestrator
     run_manager: RunManager
+    event_bus: EventBus
     ops_service: OpsService
     api_token: str
     sync_google_mcp: Callable[[], Awaitable[None]] | None = None
@@ -609,16 +611,125 @@ def _normalize_client_source(raw: Any) -> Literal["web", "ide", "telegram"]:
     return "web"
 
 
-def _to_session_response(rec: SessionRecord) -> SessionResponse:
+_SPA_ASSET_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".css",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".svg",
+        ".ico",
+        ".map",
+        ".json",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".wasm",
+        ".xml",
+        ".txt",
+    }
+)
+_SPA_COLLIDING_API_PATHS: frozenset[str] = frozenset({"/activity", "/settings/prompts"})
+_NON_SPA_PREFIXES: tuple[str, ...] = ("assets", "api", "ws")
+
+
+def _is_web_llm_model_id(model_id: str) -> bool:
+    return model_id == "web_llm" or model_id.startswith("web_llm:")
+
+
+def _is_model_id_available(st: AppState, model_id: str | None) -> bool:
+    """Return True if a canonical local, cloud:*, or web_llm(:site) model ID is usable now."""
+    if not isinstance(model_id, str):
+        return False
+    cleaned = model_id.strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("cloud:"):
+        try:
+            cloud_model = st.cloud_registry.get_model(cleaned)
+            provider = st.cloud_registry.get_provider(cloud_model.provider_id)
+        except KeyError:
+            return False
+        return bool(provider.enabled and cloud_model.enabled and cloud_model.allow_in_chat)
+    if _is_web_llm_model_id(cleaned):
+        cfg = st.web_llm_registry.get_config()
+        if not cfg.enabled:
+            return False
+        if cleaned == "web_llm":
+            return any(prov.enabled for prov in cfg.providers.values())
+        site = cleaned.split(":", 1)[1].strip().lower()
+        prov = cfg.providers.get(site)  # type: ignore[arg-type]
+        return bool(prov is not None and prov.enabled)
+    return cleaned in st.config.model_profiles
+
+
+def _validate_last_model_id(st: AppState, model_id: str) -> bool:
+    """Validate an explicit last_model_id. Returns True if it is a web_llm target."""
+    cleaned = model_id.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="last_model_id must not be empty")
+    if _is_web_llm_model_id(cleaned):
+        if not _is_model_id_available(st, cleaned):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Web-LLM target {cleaned!r} is disabled or unavailable.",
+            )
+        return True
+    try:
+        st.orchestrator.resolve_model_profile(cleaned)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return False
+
+
+def _is_spa_navigation_request(request: Request) -> bool:
+    """True for browser HTML navigations targeting paths that also serve JSON APIs."""
+    if request.method != "GET":
+        return False
+    if request.headers.get("authorization"):
+        return False
+    if request.query_params:
+        return False
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/html" in accept
+
+
+def _is_non_spa_path(full_path: str) -> bool:
+    """Return True when a GET path targets assets, explicit API/WS prefixes, or asset files."""
+    normalized = full_path.lstrip("/")
+    if not normalized:
+        return False
+    first_segment = normalized.split("/", 1)[0].lower()
+    if first_segment in _NON_SPA_PREFIXES:
+        return True
+    last_segment = normalized.rsplit("/", 1)[-1]
+    dot_idx = last_segment.rfind(".")
+    if dot_idx > 0:
+        ext = last_segment[dot_idx:].lower()
+        if ext in _SPA_ASSET_EXTENSIONS:
+            return True
+    return False
+
+
+def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> SessionResponse:
     raw_mode = getattr(rec, "mode", "solo")
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
     raw_coding_mode = getattr(rec, "coding_mode", None)
     coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
     client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
+    last_model_id = getattr(rec, "last_model_id", None)
+    last_model_available = _is_model_id_available(st, last_model_id) if st is not None else False
     return SessionResponse(
         id=rec.id,
         title=rec.title,
         model_profile=rec.model_profile,
+        last_model_id=last_model_id,
+        last_model_available=last_model_available,
         mode=mode,
         coding_mode=coding_mode,  # type: ignore[arg-type]
         client_source=client_source,
@@ -1394,8 +1505,7 @@ def create_app(
             api_token=resolved_token,
         )
     )
-    ws_emitters: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
-    active_ws_run_emitters: dict[Callable[[str, dict[str, Any]], Awaitable[None]], str] = {}
+    event_bus = EventBus()
 
     async def _broadcast_global_event(
         event_type: str,
@@ -1403,15 +1513,31 @@ def create_app(
         *,
         exclude: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
-        target_sid = payload.get("session_id")
-        for emitter in list(ws_emitters):
-            if exclude is not None:
-                if emitter is exclude:
-                    continue
-                if target_sid and active_ws_run_emitters.get(emitter) == target_sid:
-                    continue
-            with suppress(Exception):
-                await emitter(event_type, payload)
+        if getattr(exclude, "_publishes_to_event_bus", False):
+            return
+        raw_sid = payload.get("session_id")
+        target_sid = raw_sid if isinstance(raw_sid, str) and raw_sid else None
+        event_bus.publish(
+            event_type,
+            payload,
+            session_id=target_sid,
+            scope="both" if target_sid and event_type in GLOBAL_EVENT_TYPES else "global",
+        )
+
+    async def _emit_session_updated(session_id: str) -> None:
+        st = getattr(app.state, "daemon", None)
+        if st is None:
+            return
+        rec = st.db.get_session(session_id)
+        if rec is None:
+            return
+        resp = _to_session_response(rec, st)
+        event_bus.publish(
+            "session_updated",
+            {"session": resp.model_dump(mode="json")},
+            session_id=session_id,
+            scope="global",
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1656,8 +1782,9 @@ def create_app(
             coding_history_store=coding_history_store,
             orchestrator_policy_store=orchestrator_policy_store,
             global_event_callback=_broadcast_global_event,
+            session_updated_callback=_emit_session_updated,
         )
-        run_manager = RunManager(db)
+        run_manager = RunManager(db, event_bus=event_bus)
         app.state.sync_google_mcp = sync_google_mcp
         app.state.sync_github_mcp = sync_github_mcp
         app.state.daemon = AppState(
@@ -1688,6 +1815,7 @@ def create_app(
             orchestrator_policy_store=orchestrator_policy_store,
             orchestrator=orchestrator,
             run_manager=run_manager,
+            event_bus=event_bus,
             ops_service=resolved_ops,
             api_token=resolved_token,
             sync_google_mcp=sync_google_mcp,
@@ -1724,6 +1852,30 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    resolved_static_dir = static_dir if static_dir is not None else resolved_root / "web" / "dist"
+    index_file = resolved_static_dir / "index.html"
+
+    def _render_spa_index(cache_control: str) -> HTMLResponse:
+        raw_html = index_file.read_text(encoding="utf-8")
+        injected_html = inject_token_meta(raw_html, resolved_token)
+        return HTMLResponse(
+            content=injected_html,
+            headers={"Cache-Control": cache_control},
+        )
+
+    @app.middleware("http")
+    async def spa_navigation_collision_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if (
+            index_file.is_file()
+            and request.url.path in _SPA_COLLIDING_API_PATHS
+            and _is_spa_navigation_request(request)
+        ):
+            return _render_spa_index("no-store, no-cache")
+        return await call_next(request)
 
     @app.middleware("http")
     async def loopback_security_middleware(
@@ -1885,11 +2037,27 @@ def create_app(
     )
     async def create_session(req: CreateSessionRequest) -> SessionResponse:
         st = _state()
-        profile_name = req.model_profile or req.model or st.config.default_profile
-        try:
-            st.orchestrator.resolve_model_profile(profile_name)
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        explicit_last_model_id = (
+            req.last_model_id.strip() if isinstance(req.last_model_id, str) else None
+        )
+        explicit_profile = req.model_profile or req.model
+        if explicit_last_model_id is not None:
+            is_web_llm = _validate_last_model_id(st, explicit_last_model_id)
+            profile_name = explicit_profile or (
+                st.config.default_profile if is_web_llm else explicit_last_model_id
+            )
+            try:
+                st.orchestrator.resolve_model_profile(profile_name)
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            last_model_id = explicit_last_model_id
+        else:
+            profile_name = explicit_profile or st.config.default_profile
+            try:
+                st.orchestrator.resolve_model_profile(profile_name)
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            last_model_id = profile_name
         resolved_mode = _normalize_session_mode(req.mode, req.execution_mode, default="solo")
         assert resolved_mode is not None
         if req.cwd is not None:
@@ -1897,11 +2065,12 @@ def create_app(
         rec = st.db.create_session(
             title=req.title,
             model_profile=profile_name,
+            last_model_id=last_model_id,
             mode=resolved_mode,
             coding_mode=req.coding_mode,
             client_source=req.client_source,
         )
-        resp = _to_session_response(rec)
+        resp = _to_session_response(rec, st)
         await _broadcast_global_event("session_created", {"session": resp.model_dump(mode="json")})
         return resp
 
@@ -1912,7 +2081,7 @@ def create_app(
     )
     async def list_sessions(limit: int = Query(default=100, ge=1, le=500)) -> list[SessionResponse]:
         st = _state()
-        return [_to_session_response(s) for s in st.db.list_sessions(limit=limit)]
+        return [_to_session_response(s, st) for s in st.db.list_sessions(limit=limit)]
 
     @app.patch(
         "/sessions/{session_id}",
@@ -1922,22 +2091,34 @@ def create_app(
     async def rename_session(session_id: str, req: RenameSessionRequest) -> SessionResponse:
         st = _state()
         next_mode = _normalize_session_mode(req.mode, req.execution_mode, default=None)
-        next_profile = req.model_profile or req.model
+        explicit_profile = req.model_profile or req.model
+        explicit_last_model_id = (
+            req.last_model_id.strip() if isinstance(req.last_model_id, str) else None
+        )
+        next_profile = explicit_profile
+        next_last_model_id = explicit_last_model_id
+        if explicit_last_model_id is not None:
+            is_web_llm = _validate_last_model_id(st, explicit_last_model_id)
+            if not is_web_llm and next_profile is None:
+                next_profile = explicit_last_model_id
         if next_profile is not None:
             try:
                 st.orchestrator.resolve_model_profile(next_profile)
             except (KeyError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if next_last_model_id is None:
+                next_last_model_id = next_profile
         updated = st.db.update_session(
             session_id,
             title=req.title,
             mode=next_mode,
             coding_mode=req.coding_mode,
             model_profile=next_profile,
+            last_model_id=next_last_model_id,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
-        resp = _to_session_response(updated)
+        resp = _to_session_response(updated, st)
         await _broadcast_global_event("session_updated", {"session": resp.model_dump(mode="json")})
         return resp
 
@@ -2013,10 +2194,13 @@ def create_app(
         raw_coding_mode = getattr(rec, "coding_mode", None)
         coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
         client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
+        last_model_id = getattr(rec, "last_model_id", None)
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
             model_profile=rec.model_profile,
+            last_model_id=last_model_id,
+            last_model_available=_is_model_id_available(st, last_model_id),
             mode=mode,
             coding_mode=coding_mode,  # type: ignore[arg-type]
             client_source=client_source,
@@ -2389,7 +2573,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _to_session_response(branched)
+        return _to_session_response(branched, st)
 
     @app.get(
         "/approvals",
@@ -6215,49 +6399,47 @@ def create_app(
 
         await websocket.accept()
         send_lock = asyncio.Lock()
-        active_subscription: tuple[ManagedRun, asyncio.Queue[dict[str, Any] | None]] | None = None
-        forward_task: asyncio.Task[None] | None = None
+        replayed_event_ids: set[int] = set()
 
         async def _send_event(event_type: str, payload: dict[str, Any]) -> None:
             async with send_lock:
                 await websocket.send_json({"type": event_type, **payload})
 
-        ws_emitters.add(_send_event)
+        async def _bus_emit(event_type: str, payload: dict[str, Any]) -> None:
+            raw_sid = payload.get("session_id")
+            target_sid = raw_sid if isinstance(raw_sid, str) and raw_sid else session_id
+            event_bus.publish(event_type, payload, session_id=target_sid)
 
-        async def _forward_queue(queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+        _bus_emit._publishes_to_event_bus = True  # type: ignore[attr-defined]
+
+        # Reattach atomically before subscribing to live events so no event is missed or doubled.
+        existing_run = st.run_manager.get_active_run(session_id)
+        initial_snapshot: dict[str, Any] | None = None
+        if existing_run is not None:
+            initial_snapshot = existing_run.snapshot(include_events=True)
+            for ev in initial_snapshot.get("events", ()):
+                ev_id = ev.get("event_id")
+                if isinstance(ev_id, int):
+                    replayed_event_ids.add(ev_id)
+
+        sub = event_bus.subscribe(global_events=True, session_ids={session_id})
+
+        async def _forward_bus() -> None:
             try:
                 while True:
-                    event = await queue.get()
-                    if event is None:
-                        break
+                    event = await sub.queue.get()
+                    if replayed_event_ids and event.seq in replayed_event_ids:
+                        replayed_event_ids.discard(event.seq)
+                        continue
                     async with send_lock:
-                        await websocket.send_json(event)
+                        await websocket.send_json(event.to_wire_dict())
             except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 return
-            finally:
-                active_ws_run_emitters.pop(_send_event, None)
 
-        async def _stop_forwarder() -> None:
-            nonlocal active_subscription, forward_task
-            active_ws_run_emitters.pop(_send_event, None)
-            if forward_task is not None:
-                forward_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await forward_task
-                forward_task = None
-            if active_subscription is not None:
-                sub_run, sub_queue = active_subscription
-                st.run_manager.unsubscribe(sub_run, sub_queue)
-                active_subscription = None
+        if initial_snapshot is not None:
+            await _send_event("run_snapshot", initial_snapshot)
 
-        # Reattach immediately if this session already has an in-flight background run
-        existing_sub = st.run_manager.subscribe(session_id)
-        if existing_sub is not None:
-            ex_run, _replay, ex_queue = existing_sub
-            active_subscription = (ex_run, ex_queue)
-            active_ws_run_emitters[_send_event] = session_id
-            await _send_event("run_snapshot", ex_run.snapshot(include_events=True))
-            forward_task = asyncio.create_task(_forward_queue(ex_queue))
+        forward_task = asyncio.create_task(_forward_bus(), name=f"ws-event-bus-{session_id[:8]}")
 
         try:
             while True:
@@ -6362,19 +6544,12 @@ def create_app(
 
                     try:
                         st.run_manager.check_available(session_id, resource_pool)
-                        await _stop_forwarder()
-                        run = st.run_manager.start_run(
+                        replayed_event_ids.clear()
+                        st.run_manager.start_run(
                             session_id=session_id,
                             resource_pool=resource_pool,
                             runner=_ws_runner,
                         )
-                        replay, sub_queue = st.run_manager.subscribe_run(run)
-                        active_subscription = (run, sub_queue)
-                        active_ws_run_emitters[_send_event] = session_id
-                        for ev in replay:
-                            async with send_lock:
-                                await websocket.send_json(ev)
-                        forward_task = asyncio.create_task(_forward_queue(sub_queue))
                     except ResourcePoolBusyError as exc:
                         await _send_event("error", exc.to_detail() | {"detail": exc.message})
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
@@ -6419,7 +6594,7 @@ def create_app(
                             send_pin=raw_send_pin,
                             expected_payload_sha256=raw_payload_sha256,
                             feedback=raw_feedback,
-                            on_event=_send_event,
+                            on_event=_bus_emit,
                         )
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
                         await _send_event("error", {"detail": str(exc)})
@@ -6430,16 +6605,15 @@ def create_app(
         except WebSocketDisconnect:
             return
         finally:
-            active_ws_run_emitters.pop(_send_event, None)
-            ws_emitters.discard(_send_event)
-            await _stop_forwarder()
+            sub.close()
+            forward_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await forward_task
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    resolved_static_dir = static_dir if static_dir is not None else resolved_root / "web" / "dist"
-    index_file = resolved_static_dir / "index.html"
     if index_file.is_file():
         assets_dir = resolved_static_dir / "assets"
         if assets_dir.is_dir():
@@ -6447,11 +6621,12 @@ def create_app(
 
         @app.get("/", include_in_schema=False)
         async def serve_spa_root() -> HTMLResponse:
-            raw_html = index_file.read_text(encoding="utf-8")
-            injected_html = inject_token_meta(raw_html, resolved_token)
-            return HTMLResponse(
-                content=injected_html,
-                headers={"Cache-Control": "no-store"},
-            )
+            return _render_spa_index("no-store")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa_fallback(full_path: str) -> HTMLResponse:
+            if _is_non_spa_path(full_path):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+            return _render_spa_index("no-store, no-cache")
 
     return app

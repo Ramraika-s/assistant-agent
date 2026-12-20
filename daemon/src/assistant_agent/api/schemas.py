@@ -87,6 +87,7 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     model_profile: str | None = None
     model: str | None = None
+    last_model_id: str | None = Field(default=None, min_length=1, max_length=256)
     mode: SessionMode | None = None
     execution_mode: ExecutionMode | None = None
     coding_mode: CodingMode | None = None
@@ -103,6 +104,7 @@ class RenameSessionRequest(BaseModel):
     coding_mode: CodingMode | None = None
     model_profile: str | None = None
     model: str | None = None
+    last_model_id: str | None = Field(default=None, min_length=1, max_length=256)
 
     @field_validator("title")
     @classmethod
@@ -123,10 +125,11 @@ class RenameSessionRequest(BaseModel):
             and self.coding_mode is None
             and self.model_profile is None
             and self.model is None
+            and self.last_model_id is None
         ):
             raise ValueError(
                 "At least one of 'title', 'mode', 'execution_mode', 'coding_mode', "
-                "'model_profile', or 'model' must be provided"
+                "'model_profile', 'model', or 'last_model_id' must be provided"
             )
         return self
 
@@ -140,6 +143,8 @@ class SessionResponse(BaseModel):
     id: str
     title: str
     model_profile: str
+    last_model_id: str | None = None
+    last_model_available: bool = False
     mode: SessionMode = "solo"
     coding_mode: CodingMode | None = None
     client_source: SessionClientSource = "web"

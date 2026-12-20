@@ -1460,6 +1460,7 @@ class AgentOrchestrator:
         coding_history_store: CodingCommandHistoryStore | None = None,
         orchestrator_policy_store: OrchestratorPolicyStore | None = None,
         global_event_callback: EventCallback | None = None,
+        session_updated_callback: Callable[[str], Awaitable[None]] | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -1499,6 +1500,7 @@ class AgentOrchestrator:
             else _OrchPolicyStore(runtime_dir=runtime_dir)
         )
         self.global_event_callback = global_event_callback
+        self.session_updated_callback = session_updated_callback
         self.vision_inspector = (
             vision_inspector
             if vision_inspector is not None
@@ -2009,11 +2011,24 @@ class AgentOrchestrator:
         session = self._get_session(session_id)
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
-        profile, resolved_effort = self.resolve_model_profile(
-            profile_name,
-            reasoning_effort,  # type: ignore[arg-type]
-            user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
-        )
+        try:
+            profile, resolved_effort = self.resolve_model_profile(
+                profile_name,
+                reasoning_effort,  # type: ignore[arg-type]
+                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+            )
+        except (KeyError, ValueError):
+            # Read-only session inspection must still load when a saved model was disabled/removed.
+            # This never changes execution routing (run_turn still calls resolve_model_profile).
+            profile = ModelProfile(
+                model=profile_name,
+                display_name=profile_name,
+                short_label=profile_name,
+                context_window=max(
+                    1024, int(getattr(session, "last_context_window", 32768) or 32768)
+                ),
+            )
+            resolved_effort = None
         all_msgs = self.db.get_messages(session_id)
         compactions = self.db.list_compactions(session_id)
         sys_chars = len(self._compose_system_prompt())
@@ -2427,6 +2442,27 @@ class AgentOrchestrator:
             }
         return json.dumps(payload)
 
+    async def _persist_last_model_id(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        emit_if_unchanged: bool = False,
+    ) -> None:
+        """Persist exact resolved last_model_id on the session and emit session_updated."""
+        cleaned = model_id.strip()
+        if not cleaned:
+            return
+        existing = self.db.get_session(session_id)
+        changed = existing is None or existing.last_model_id != cleaned
+        if not changed and not emit_if_unchanged:
+            return
+        self.db.update_session(session_id, last_model_id=cleaned)
+        if self.session_updated_callback is not None:
+            res = self.session_updated_callback(session_id)
+            if inspect.isawaitable(res):
+                await res
+
     async def _emit_with_global(
         self,
         on_event: EventCallback | None,
@@ -2434,12 +2470,16 @@ class AgentOrchestrator:
         payload: dict[str, Any],
     ) -> None:
         await _emit(on_event, event_type, payload)
+        if getattr(on_event, "_publishes_to_event_bus", False):
+            return
         if self.global_event_callback is not None and self.global_event_callback is not on_event:
             try:
                 sig = inspect.signature(self.global_event_callback)
                 if "exclude" in sig.parameters:
                     res = self.global_event_callback(
-                        event_type, payload, exclude=on_event  # type: ignore[call-arg]
+                        event_type,
+                        payload,
+                        exclude=on_event,  # type: ignore[call-arg]
                     )
                     if inspect.isawaitable(res):
                         await res
@@ -3608,6 +3648,7 @@ class AgentOrchestrator:
                 on_event=on_event,
             )
 
+        await self._persist_last_model_id(session_id, profile_name)
         active_namespaces: set[str] = set(BASE_TOOL_NAMESPACES)
         if effective_mode == "orchestrator" and profile.supports_tools:
             active_namespaces.add("subagent")
@@ -4145,6 +4186,11 @@ class AgentOrchestrator:
         on_event: EventCallback | None,
     ) -> TurnResult:
         """Deterministically execute cloud.consult for Solo-mode @web_llm turns."""
+        resolved_web_model_id = (
+            f"web_llm:{preferred_web_llm_site}" if preferred_web_llm_site else "web_llm"
+        )
+        await self._persist_last_model_id(session_id, resolved_web_model_id)
+
         cleaned_task = _clean_web_llm_prompt(user_content)
         conv_context = _format_web_llm_followup_context(
             self.db.get_messages(session_id),
@@ -4240,6 +4286,10 @@ class AgentOrchestrator:
             except ValueError:
                 parsed = {}
             if isinstance(parsed, dict) and parsed.get("ok") is True:
+                slug = parsed.get("model_slug")
+                if isinstance(slug, str) and slug.startswith("web_llm:"):
+                    resolved_web_model_id = slug
+                    await self._persist_last_model_id(session_id, slug)
                 content_str = str(parsed.get("content") or "").strip()
                 if content_str:
                     res_ok = True
