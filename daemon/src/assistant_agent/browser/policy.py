@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import os
-import tempfile
 import threading
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -14,6 +12,8 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from assistant_agent.utils import atomic_write_json
 
 DEFAULT_BROWSER_ALLOWLIST: tuple[str, ...] = (
     "localhost",
@@ -174,24 +174,13 @@ class BrowserPolicyStore:
         self._config = self._load_or_init()
 
     def _atomic_write(self, config: BrowserPolicyConfig) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(config.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self.path.parent,
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
+        atomic_write_json(
+            self.path,
+            config.model_dump(mode="json"),
+            file_mode=0o600,
+            indent=2,
+            sort_keys=True,
         )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
 
     def _load_or_init(self) -> BrowserPolicyConfig:
         with self._lock:

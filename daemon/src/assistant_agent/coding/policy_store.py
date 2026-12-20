@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from assistant_agent.utils import atomic_write_json
 
 DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
     "ls",
@@ -72,27 +73,6 @@ def _ensure_dir_0700(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any], *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(encoded)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 class CodingPolicyStore:
     """Thread-safe atomic JSON store for coding policy and 0700 runtime directories."""
 
@@ -138,7 +118,13 @@ class CodingPolicyStore:
         )
 
     def _atomic_write(self, config: CodingPolicyConfig) -> None:
-        _atomic_write_json(self.path, config.model_dump(mode="json"), mode=0o600)
+        atomic_write_json(
+            self.path,
+            config.model_dump(mode="json"),
+            file_mode=0o600,
+            indent=2,
+            sort_keys=True,
+        )
 
     def _load_or_init(self) -> CodingPolicyConfig:
         with self._lock:

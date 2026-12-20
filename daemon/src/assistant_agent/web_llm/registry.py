@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+from assistant_agent.utils import atomic_write_json
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 WebLlmSiteId = Literal["gemini", "chatgpt"]
 WebLlmSiteStatus = Literal["healthy", "needs_human_login", "cooling_down", "disabled"]
@@ -32,29 +33,16 @@ DEFAULT_WEB_LLM_PROVIDERS: dict[str, dict[str, Any]] = {
 }
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
-
-
 def _atomic_write_0600(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically write JSON to path with strict 0600 file and 0700 parent permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    raw = json.dumps(payload, indent=2, sort_keys=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        os.chmod(path, 0o600)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_json(
+        path,
+        payload,
+        dir_mode=0o700,
+        file_mode=0o600,
+        indent=2,
+        sort_keys=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)

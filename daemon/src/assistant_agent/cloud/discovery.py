@@ -31,6 +31,7 @@ from assistant_agent.cloud.registry import (
     CloudProviderRegistry,
 )
 from assistant_agent.memory.dlp import redact_secrets
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +104,6 @@ _NANO_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])(?:nano|tiny)(?:$|[-_/.:\s])")
 _FLASH_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])flash(?:$|[-_/.:\s])")
 _PRO_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])pro(?:$|[-_/.:\s])")
 _SMALL_TOKEN_RE = re.compile(r"(?:^|[-_/.:\s])small(?:$|[-_/.:\s])")
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _is_zero_price(val: Any) -> bool:

@@ -9,16 +9,16 @@ import math
 import os
 import re
 import sqlite3
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from assistant_agent.documents import chunk_text, parse_document
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.storage.db import Database
+from assistant_agent.utils import atomic_write_bytes
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +78,6 @@ class DataSyncSummary:
     removed: int
     errors: int
     total_files: int
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -155,18 +151,7 @@ def _row_to_file_record(row: sqlite3.Row) -> DataFileRecord:
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    atomic_write_bytes(target, data)
 
 
 class DataVault:

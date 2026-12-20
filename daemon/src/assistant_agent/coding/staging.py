@@ -6,24 +6,23 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from assistant_agent.coding.policy_store import _atomic_write_json, _ensure_dir_0700
+from assistant_agent.coding.policy_store import _ensure_dir_0700
+from assistant_agent.utils import (
+    atomic_write_bytes,
+    atomic_write_json,
+)
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 if TYPE_CHECKING:
     from assistant_agent.storage.db import Database
 
 StagingOperation = Literal["create", "edit", "write"]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -39,24 +38,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if target.exists():
-            os.chmod(tmp_path, target.stat().st_mode & 0o777)
-        os.replace(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(target, data, preserve_mode=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,7 +189,13 @@ class CodingStagingManager:
                 unified_diff=unified_diff,
                 created_at=_utc_now_iso(),
             )
-            _atomic_write_json(self._manifest_path(rdir.name, change_id), record.to_dict())
+            atomic_write_json(
+                self._manifest_path(rdir.name, change_id),
+                record.to_dict(),
+                file_mode=0o600,
+                indent=2,
+                sort_keys=True,
+            )
             return record
 
     def _iter_records_unlocked(self, *, session_id: str | None = None) -> list[StagedChangeRecord]:

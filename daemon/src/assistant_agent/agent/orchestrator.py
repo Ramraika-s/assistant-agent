@@ -33,6 +33,7 @@ from assistant_agent.cloud import (
     CloudUnavailableError,
 )
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
+from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id, parse_web_llm_site
 
 if TYPE_CHECKING:
     from assistant_agent.coding import (
@@ -910,8 +911,8 @@ def _parse_web_llm_mentions(
         if tok == "web_llm":
             _record_tag(None)
             continue
-        if tok.startswith("web_llm:"):
-            sub = tok.split(":", 1)[1].strip()
+        if parse_web_llm_site(tok) is not None:
+            sub = parse_web_llm_site(tok) or ""
             if sub in {"gemini", "chatgpt"}:
                 _record_tag(sub)
                 continue
@@ -1717,7 +1718,7 @@ class AgentOrchestrator:
     ) -> tuple[ModelProfile, str | None]:
         """Resolve a local or cloud:* model profile and effective thinking level."""
         key = self.config.default_profile if profile_name is None else profile_name
-        if key.startswith("cloud:"):
+        if is_cloud_model_id(key):
             cloud_model = self.cloud_router.registry.get_model(key)
             provider = self.cloud_router.registry.get_provider(cloud_model.provider_id)
             if not provider.enabled or not cloud_model.enabled or not cloud_model.allow_in_chat:
@@ -2066,7 +2067,7 @@ class AgentOrchestrator:
         sys_chars = len(self._compose_system_prompt())
         t0 = time.monotonic()
         compaction_llm: Any = self.llm_client
-        if profile.model.startswith("cloud:"):
+        if is_cloud_model_id(profile.model):
 
             class _CloudCompactionClient:
                 def __init__(self, router: CloudRouter, sid: str) -> None:
@@ -3258,7 +3259,7 @@ class AgentOrchestrator:
         reasoning_effort: str | None,
         session_id: str | None = None,
     ) -> LLMResponse:
-        if profile.model.startswith("cloud:"):
+        if is_cloud_model_id(profile.model):
             return await self.cloud_router.chat_completion(
                 profile.model,
                 messages,
@@ -4287,7 +4288,7 @@ class AgentOrchestrator:
                 parsed = {}
             if isinstance(parsed, dict) and parsed.get("ok") is True:
                 slug = parsed.get("model_slug")
-                if isinstance(slug, str) and slug.startswith("web_llm:"):
+                if isinstance(slug, str) and is_web_llm_model_id(slug) and slug != "web_llm":
                     resolved_web_model_id = slug
                     await self._persist_last_model_id(session_id, slug)
                 content_str = str(parsed.get("content") or "").strip()

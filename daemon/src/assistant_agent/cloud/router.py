@@ -32,6 +32,7 @@ from assistant_agent.cloud.registry import (
 from assistant_agent.llm.client import LLMResponse, LocalLLMUnavailableError
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.storage.db import Database
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 from assistant_agent.web_llm.driver import WebLlmDriver, WebLlmDriverError
 from assistant_agent.web_llm.registry import WebLlmSiteId
 
@@ -40,10 +41,6 @@ KeyHealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable"]
 
 RECOVERY_BACKOFF_SECONDS: tuple[float, ...] = (120.0, 600.0, 1800.0)
 STICKY_MIN_RPM_HEADROOM = 0.30
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _utc_today_str() -> str:

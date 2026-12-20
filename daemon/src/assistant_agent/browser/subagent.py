@@ -24,6 +24,7 @@ from assistant_agent.browser.policy import (
 )
 from assistant_agent.config import ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall, LocalLLMClient
+from assistant_agent.utils import is_cloud_model_id
 from assistant_agent.vision import VisionInspector
 
 logger = logging.getLogger(__name__)
@@ -783,7 +784,7 @@ class BrowserSubagent:
 
     def _resolve_local_profile(self, profile: ModelProfile | None) -> ModelProfile:
         candidate = profile or self.default_profile
-        if candidate is None or candidate.model.startswith("cloud:"):
+        if candidate is None or is_cloud_model_id(candidate.model):
             from assistant_agent.config import default_model_profiles
 
             return default_model_profiles()["primary"]

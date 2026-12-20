@@ -8,11 +8,12 @@ import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 MODELS_DEV_API_URL = "https://models.dev/api.json"
 NGC_NIM_CATALOG_URL = (
@@ -46,10 +47,6 @@ _ORG_ALIASES: dict[str, str] = {
 }
 
 _TAG_SUFFIX_RE = re.compile(r":(?:free|thinking|extended|exacto|nitro|beta)$")
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def canonical_model_id(raw_id: str) -> str:

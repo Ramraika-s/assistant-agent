@@ -28,6 +28,7 @@ from assistant_agent.policy import PolicyDecision, PolicyTier
 from assistant_agent.security import build_payload_preview, compute_payload_sha256
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus
 from assistant_agent.storage.db import SubagentBatchRecord, SubagentRunRecord
+from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id
 from assistant_agent.web_llm.registry import WebLlmSiteId
 
 if TYPE_CHECKING:
@@ -219,7 +220,7 @@ class SubagentExecutor:
         cfg = self._orch.config
         candidate_name = (
             cfg.default_profile
-            if coordinator_profile_name.startswith("cloud:")
+            if is_cloud_model_id(coordinator_profile_name)
             else coordinator_profile_name
         )
         if candidate_name not in cfg.model_profiles:
@@ -309,7 +310,7 @@ class SubagentExecutor:
             token = entry.strip()
             if not token:
                 continue
-            if token == "@web_llm" or token == "web_llm" or token.startswith("web_llm:"):
+            if token == "@web_llm" or is_web_llm_model_id(token):
                 if not web_llm_ready or web_driver is None or require_vision:
                     continue
                 web_cfg = web_driver.registry.get_config()
@@ -718,7 +719,7 @@ class SubagentExecutor:
         *,
         coordinator_profile_name: str,
     ) -> WorkerAssignment:
-        if run.model_profile.startswith("cloud:") and run.provider_id and run.key_id:
+        if is_cloud_model_id(run.model_profile) and run.provider_id and run.key_id:
             try:
                 model = self._orch.cloud_router.registry.get_model(run.model_profile)
                 provider = self._orch.cloud_router.registry.get_provider(run.provider_id)
@@ -738,7 +739,7 @@ class SubagentExecutor:
                 pass
         if (
             run.model_profile
-            and not run.model_profile.startswith("cloud:")
+            and not is_cloud_model_id(run.model_profile)
             and run.model_profile in self._orch.config.model_profiles
         ):
             return WorkerAssignment(is_cloud=False, model_profile=run.model_profile)

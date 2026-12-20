@@ -6,20 +6,16 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.storage import Database, MessageRecord
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 if TYPE_CHECKING:
     from assistant_agent.api.event_bus import EventBus
 
 RunStatus = Literal["running", "completed", "awaiting_approval", "stopped", "error"]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 class ResourcePoolBusyError(RuntimeError):

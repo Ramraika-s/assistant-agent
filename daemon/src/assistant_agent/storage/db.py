@@ -13,6 +13,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
+
 
 class ApprovalStatus(StrEnum):
     """Lifecycle states for a Tier 1 or Tier 2 tool approval request."""
@@ -320,10 +322,6 @@ class CodingCommandHistoryRecord:
     decision: str
     sandboxed: bool
     created_at: str
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _serialize_json_arg(value: Mapping[str, Any] | str) -> str:

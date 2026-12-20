@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+
+from assistant_agent.utils import atomic_write_json
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 CloudAdapterKind = Literal["openai_compatible", "anthropic"]
 CloudPoolKind = Literal["free", "paid"]
@@ -68,10 +69,6 @@ _PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MODEL_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _slugify_token(raw: str, *, allow_dots: bool = False) -> str:
@@ -1022,30 +1019,20 @@ class CloudProviderRegistry:
                 self._sync_dlp_locked()
 
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=self.path.parent,
-            prefix=".cloud_providers_",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            payload = {
-                "version": 2,
-                "budgets": self._budgets.to_dict(),
-                "sync_settings": self._sync_settings.to_dict(),
-                "providers": [p.to_storage_dict() for p in self._providers.values()],
-                "models": [m.to_dict() for m in self._models.values()],
-            }
-            json.dump(payload, tmp, indent=2, sort_keys=True)
-            tmp.write("\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, self.path)
-        os.chmod(self.path, 0o600)
+        payload = {
+            "version": 2,
+            "budgets": self._budgets.to_dict(),
+            "sync_settings": self._sync_settings.to_dict(),
+            "providers": [p.to_storage_dict() for p in self._providers.values()],
+            "models": [m.to_dict() for m in self._models.values()],
+        }
+        atomic_write_json(
+            self.path,
+            payload,
+            file_mode=0o600,
+            indent=2,
+            sort_keys=True,
+        )
         self._sync_dlp_locked()
 
     def list_presets(self) -> list[CloudProviderPreset]:

@@ -10,13 +10,13 @@ import sqlite3
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.storage.db import Database
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 from .dlp import contains_secret, redact_secrets
 
@@ -59,10 +59,6 @@ class MemoryRecord:
     last_accessed_at: str | None = None
     score: float | None = None
     retrieval_mode: str | None = None
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _normalize_tags(tags: Iterable[str] | None) -> tuple[str, ...]:

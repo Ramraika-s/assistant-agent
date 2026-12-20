@@ -29,6 +29,7 @@ from assistant_agent.storage.db import (
     SubagentRunRecord,
     WorkspaceRepoRecord,
 )
+from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id, parse_web_llm_site
 from assistant_agent.vision import (
     MAX_IMAGE_BYTES,
     SUPPORTED_IMAGE_MIME_TYPES,
@@ -95,10 +96,6 @@ def _normalize_client_source(raw: Any) -> Literal["web", "ide", "telegram"]:
     return "web"
 
 
-def _is_web_llm_model_id(model_id: str) -> bool:
-    return model_id == "web_llm" or model_id.startswith("web_llm:")
-
-
 def _is_model_id_available(st: AppState, model_id: str | None) -> bool:
     """Return True if a canonical local, cloud:*, or web_llm(:site) model ID is usable now."""
     if not isinstance(model_id, str):
@@ -106,20 +103,22 @@ def _is_model_id_available(st: AppState, model_id: str | None) -> bool:
     cleaned = model_id.strip()
     if not cleaned:
         return False
-    if cleaned.startswith("cloud:"):
+    if is_cloud_model_id(cleaned):
         try:
             cloud_model = st.cloud_registry.get_model(cleaned)
             provider = st.cloud_registry.get_provider(cloud_model.provider_id)
         except KeyError:
             return False
         return bool(provider.enabled and cloud_model.enabled and cloud_model.allow_in_chat)
-    if _is_web_llm_model_id(cleaned):
+    if is_web_llm_model_id(cleaned):
         cfg = st.web_llm_registry.get_config()
         if not cfg.enabled:
             return False
         if cleaned == "web_llm":
             return any(prov.enabled for prov in cfg.providers.values())
-        site = cleaned.split(":", 1)[1].strip().lower()
+        site = parse_web_llm_site(cleaned)
+        if site is None:
+            return False
         prov = cfg.providers.get(site)  # type: ignore[arg-type]
         return bool(prov is not None and prov.enabled)
     return cleaned in st.config.model_profiles
@@ -130,7 +129,7 @@ def _validate_last_model_id(st: AppState, model_id: str) -> bool:
     cleaned = model_id.strip()
     if not cleaned:
         raise HTTPException(status_code=400, detail="last_model_id must not be empty")
-    if _is_web_llm_model_id(cleaned):
+    if is_web_llm_model_id(cleaned):
         if not _is_model_id_available(st, cleaned):
             raise HTTPException(
                 status_code=400,

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from assistant_agent.coding.policy_store import _atomic_write_json
+from assistant_agent.utils import atomic_write_json
 
 ExecutionMode = Literal["individual", "orchestrator"]
 
@@ -58,7 +58,13 @@ class OrchestratorPolicyStore:
         with self._lock:
             if not self.path.exists():
                 cfg = OrchestratorPolicyConfig()
-                _atomic_write_json(self.path, cfg.model_dump(mode="json"), mode=0o600)
+                atomic_write_json(
+                    self.path,
+                    cfg.model_dump(mode="json"),
+                    file_mode=0o600,
+                    indent=2,
+                    sort_keys=True,
+                )
                 return cfg
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             return OrchestratorPolicyConfig.model_validate(raw)
@@ -73,6 +79,12 @@ class OrchestratorPolicyStore:
         with self._lock:
             merged = {**self._config.model_dump(mode="python"), **changes}
             updated = OrchestratorPolicyConfig.model_validate(merged)
-            _atomic_write_json(self.path, updated.model_dump(mode="json"), mode=0o600)
+            atomic_write_json(
+                self.path,
+                updated.model_dump(mode="json"),
+                file_mode=0o600,
+                indent=2,
+                sort_keys=True,
+            )
             self._config = updated
             return updated.model_copy(deep=True)

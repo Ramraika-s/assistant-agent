@@ -13,11 +13,11 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from assistant_agent.memory.dlp import redact_secrets
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 SERVICE_UNIT_ALLOWLIST: dict[str, str] = {
     "llm": "assistant-agent-llm.service",
@@ -34,10 +34,6 @@ _SCRIPT_MODULE_CACHE: dict[Path, Any] = {}
 
 class AuditAlreadyRunningError(RuntimeError):
     """Raised when attempting to start a full-stack audit while one is already running."""
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _resolve_script_path(script_name: str, repo_root: Path) -> Path:

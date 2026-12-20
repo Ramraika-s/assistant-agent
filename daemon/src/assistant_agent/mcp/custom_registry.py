@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
+
+from assistant_agent.utils import atomic_write_json
+from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
 CustomMcpDefaultTier = Literal[
     "tier_1_workspace_write",
@@ -122,10 +122,6 @@ class CustomMcpServerRecord:
             "enabled": self.enabled,
             "updated_at": self.updated_at,
         }
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def validate_custom_mcp_id(raw_id: str) -> str:
@@ -365,31 +361,17 @@ class CustomMcpRegistry:
         return None
 
     def _write_all(self, records: list[CustomMcpServerRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
             "servers": [rec.to_storage_dict() for rec in records],
         }
-        serialized = json.dumps(payload, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".custom_mcps.",
-            suffix=".tmp",
-            dir=str(self.path.parent),
-            text=True,
+        atomic_write_json(
+            self.path,
+            payload,
+            file_mode=0o600,
+            indent=2,
+            sort_keys=False,
         )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.path)
-            os.chmod(self.path, 0o600)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
 
     def create_server(
         self,
