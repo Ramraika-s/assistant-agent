@@ -162,6 +162,7 @@ export function CloudProviderCard({
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<string | null>(null);
 
   const [capabilityTab, setCapabilityTab] = useState<ModelCapabilityTab>("all");
+  const [modelSearch, setModelSearch] = useState("");
 
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModelId, setNewModelId] = useState("");
@@ -1665,24 +1666,66 @@ export function CloudProviderCard({
           </p>
         ) : (
           <div className="cloud-models-list">
+            <div className="cloud-model-search-row">
+              <label
+                className="sr-only"
+                htmlFor={`cloud-model-search-${provider.id}`}
+              >
+                Search models for {provider.name}
+              </label>
+              <input
+                id={`cloud-model-search-${provider.id}`}
+                name={`cloud_model_search_${provider.id}`}
+                type="search"
+                className="text-input cloud-model-search-input"
+                placeholder={`Filter ${provider.name} models by name or ID...`}
+                value={modelSearch}
+                onChange={(e) => setModelSearch(e.target.value)}
+              />
+              {modelSearch.trim() && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => setModelSearch("")}
+                >
+                  Clear Filter
+                </button>
+              )}
+            </div>
             {(() => {
+              const query = modelSearch.trim().toLowerCase();
               const filteredModels = models.filter((model) => {
-                if (capabilityTab === "deprecated") {
-                  return Boolean(model.deprecated);
+                if (capabilityTab === "deprecated" && !model.deprecated) {
+                  return false;
                 }
-                if (capabilityTab === "text") {
-                  return !model.deprecated && getModelCapability(model) === "text";
+                if (
+                  capabilityTab === "text" &&
+                  (model.deprecated || getModelCapability(model) !== "text")
+                ) {
+                  return false;
                 }
-                if (capabilityTab === "text+vision") {
-                  return !model.deprecated && getModelCapability(model) === "text+vision";
+                if (
+                  capabilityTab === "text+vision" &&
+                  (model.deprecated || getModelCapability(model) !== "text+vision")
+                ) {
+                  return false;
                 }
-                return true;
+                if (!query) {
+                  return true;
+                }
+                return (
+                  model.display_name.toLowerCase().includes(query) ||
+                  model.id.toLowerCase().includes(query) ||
+                  model.model_id.toLowerCase().includes(query)
+                );
               });
 
               if (filteredModels.length === 0) {
                 return (
                   <p className="muted-note">
-                    No models match this capability filter.
+                    {query
+                      ? "No models match your search and capability filter."
+                      : "No models match this capability filter."}
                   </p>
                 );
               }

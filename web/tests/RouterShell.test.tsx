@@ -335,7 +335,10 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
       expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/models");
     });
     expect(screen.getByRole("heading", { name: "Models & Providers" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Cloud APIs & Keys" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Cloud APIs/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Local Models/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "@web_llm" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Orchestrator" })).toBeInTheDocument();
   });
 
   it("renders /activity and /settings/workspace cleanly with back-to-Settings navigation", async () => {
@@ -351,7 +354,7 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
     );
 
     const heading = await screen.findByRole("heading", { name: "Workspace & Sandbox" });
-    const pageContainer = heading.closest(".page-container") as HTMLElement;
+    const pageContainer = heading.closest(".settings-page-container") as HTMLElement;
     const backLink = within(pageContainer).getByRole("link", { name: "Settings" });
     expect(backLink).toHaveAttribute("href", "/settings");
 

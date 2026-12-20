@@ -2,15 +2,12 @@ import { useEffect, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Link, Navigate, useNavigate, useParams } from "react-router-dom";
 
-import { ApisView } from "../components/ApisView";
 import { BrowserView } from "../components/BrowserView";
-import { McpsView } from "../components/McpsView";
 import { OperationsView } from "../components/OperationsView";
 import { ProfileView } from "../components/ProfileView";
 import { SettingsView } from "../components/SettingsView";
 import { SkillsView } from "../components/SkillsView";
 import { SystemView } from "../components/SystemView";
-import { WorkspaceView } from "../components/WorkspaceView";
 import type { DaemonApiClient } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import type {
@@ -18,23 +15,13 @@ import type {
   UserProfileResponse,
   WebLlmStatusResponse,
 } from "../types";
+import { ConnectorsSettingsPage } from "./settings/ConnectorsSettingsPage";
+import { ModelsSettingsPage } from "./settings/ModelsSettingsPage";
+import { WorkspaceSettingsPage } from "./settings/WorkspaceSettingsPage";
 
 export type SettingsSectionKey = "models" | "workspace" | "connectors" | "browser" | "general";
 
-const SECTION_META: Record<SettingsSectionKey, { title: string; subtitle: string }> = {
-  models: {
-    title: "Models & Providers",
-    subtitle: "Manage local llama-swap profiles, cloud API keys, and discovered model catalogs.",
-  },
-  workspace: {
-    title: "Workspace & Sandbox",
-    subtitle:
-      "Configure active workspace boundaries, bwrap isolation rules, protected paths, and Coding Doctor.",
-  },
-  connectors: {
-    title: "Connectors & MCPs",
-    subtitle: "Manage built-in MCP servers, Google & GitHub accounts, and custom stdio MCPs.",
-  },
+const SECTION_META: Record<Extract<SettingsSectionKey, "browser" | "general">, { title: string; subtitle: string }> = {
   browser: {
     title: "Browser Governance",
     subtitle:
@@ -46,7 +33,6 @@ const SECTION_META: Record<SettingsSectionKey, { title: string; subtitle: string
   },
 };
 
-type ModelsTab = "providers" | "catalog";
 type GeneralTab = "prompts" | "profile" | "skills" | "operations" | "system";
 
 export interface SettingsSectionShellProps {
@@ -85,11 +71,9 @@ export function SettingsSectionShell({
   const webLlmStatus = useAppStore((s) => s.webLlmStatus);
   const setUserProfile = useAppStore((s) => s.setUserProfile);
 
-  const [modelsTab, setModelsTab] = useState<ModelsTab>("providers");
   const [generalTab, setGeneralTab] = useState<GeneralTab>("prompts");
 
   useEffect(() => {
-    setModelsTab("providers");
     setGeneralTab("prompts");
   }, [section]);
 
@@ -101,6 +85,48 @@ export function SettingsSectionShell({
     section !== "general"
   ) {
     return <Navigate to="/settings" replace />;
+  }
+
+  if (section === "models") {
+    return (
+      <ModelsSettingsPage
+        client={client}
+        models={models}
+        health={health}
+        userProfile={userProfile}
+        webLlmStatus={webLlmStatus}
+        onCloudChanged={onRefreshModels}
+        onOpenBrowser={() => navigate("/settings/browser")}
+        onRefreshHealth={onRefreshGlobals}
+        onWebLlmChanged={onApplyWebLlmStatus}
+        onProfileUpdated={onSettingsProfileUpdated}
+        onOrchestratorSettingsChanged={onOrchestratorSettingsChanged}
+      />
+    );
+  }
+
+  if (section === "workspace") {
+    return (
+      <WorkspaceSettingsPage
+        client={client}
+        models={models}
+        onCodingPolicyChanged={onCodingPolicyChanged}
+        onOpenModels={() => navigate("/settings/models")}
+      />
+    );
+  }
+
+  if (section === "connectors") {
+    return (
+      <ConnectorsSettingsPage
+        client={client}
+        health={health}
+        onMcpsChanged={() => {
+          onRefreshComposerCatalog();
+          onRefreshGlobals();
+        }}
+      />
+    );
   }
 
   const meta = SECTION_META[section];
@@ -117,74 +143,6 @@ export function SettingsSectionShell({
           <h1 className="page-title">{meta.title}</h1>
           <p className="page-subtitle">{meta.subtitle}</p>
         </header>
-
-        {section === "models" && (
-          <>
-            <div className="settings-section-tabs" role="tablist" aria-label="Models sections">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={modelsTab === "providers"}
-                className={
-                  modelsTab === "providers" ? "settings-tab-btn active" : "settings-tab-btn"
-                }
-                onClick={() => setModelsTab("providers")}
-              >
-                Cloud APIs &amp; Keys
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={modelsTab === "catalog"}
-                className={modelsTab === "catalog" ? "settings-tab-btn active" : "settings-tab-btn"}
-                onClick={() => setModelsTab("catalog")}
-              >
-                Local &amp; Catalog
-              </button>
-            </div>
-            <div className="adapted-view-surface">
-              {modelsTab === "providers" ? (
-                <ApisView
-                  client={client}
-                  onCloudChanged={onRefreshModels}
-                  onOpenBrowser={() => navigate("/settings/browser")}
-                />
-              ) : (
-                <SystemView
-                  client={client}
-                  models={models}
-                  health={health}
-                  onOpenMcps={() => navigate("/settings/connectors")}
-                  onRefreshHealth={onRefreshGlobals}
-                />
-              )}
-            </div>
-          </>
-        )}
-
-        {section === "workspace" && (
-          <div className="adapted-view-surface">
-            <WorkspaceView
-              client={client}
-              models={models}
-              onCodingPolicyChanged={onCodingPolicyChanged}
-              onOrchestratorSettingsChanged={onOrchestratorSettingsChanged}
-            />
-          </div>
-        )}
-
-        {section === "connectors" && (
-          <div className="adapted-view-surface">
-            <McpsView
-              client={client}
-              health={health}
-              onMcpsChanged={() => {
-                onRefreshComposerCatalog();
-                onRefreshGlobals();
-              }}
-            />
-          </div>
-        )}
 
         {section === "browser" && (
           <div className="adapted-view-surface">

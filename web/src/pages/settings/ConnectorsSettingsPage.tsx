@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { DaemonApiClient } from "../lib/api";
+import { CustomMcpManagerCard } from "../../components/CustomMcpManagerCard";
+import { GitHubAccountsCard } from "../../components/GitHubAccountsCard";
+import { GoogleAccountsCard } from "../../components/GoogleAccountsCard";
+import { McpRunbooksCard } from "../../components/McpRunbooksCard";
+import { PolicyBadge } from "../../components/PolicyBadge";
+import { SettingsBanner } from "../../components/settings/SettingsBanner";
+import { SettingsGroup } from "../../components/settings/SettingsGroup";
+import { SettingsLayout } from "../../components/settings/SettingsLayout";
+import { DaemonApiClient } from "../../lib/api";
 import type {
   CustomMcpServerItem,
   GitHubMcpStatusResponse,
   GoogleMcpStatusResponse,
   HealthResponse,
   SystemToolsResponse,
-} from "../types";
-import { CustomMcpManagerCard } from "./CustomMcpManagerCard";
-import { GitHubAccountsCard } from "./GitHubAccountsCard";
-import { GoogleAccountsCard } from "./GoogleAccountsCard";
-import { McpRunbooksCard } from "./McpRunbooksCard";
-import { PolicyBadge } from "./PolicyBadge";
+} from "../../types";
 
-interface McpsViewProps {
+export interface ConnectorsSettingsPageProps {
   client: DaemonApiClient;
   health?: HealthResponse | null;
   onMcpsChanged?: () => void;
@@ -25,11 +28,16 @@ const CORE_BUILTIN_MCPS: Array<{ id: string; label: string; description: string 
   { id: "dev_ops", label: "Dev Ops", description: "git & rootless Podman" },
   { id: "web_search", label: "Web Search", description: "Local SearXNG metasearch" },
   { id: "files_rag", label: "Files RAG", description: "Allowlisted files & FTS5/vec" },
-  { id: "browser", label: "Browser", description: "Isolated Playwright MCP" },
+  { id: "coding", label: "Coding Sandbox", description: "Rootless bwrap workspace edits & checks" },
   { id: "kde_wayland", label: "KDE Wayland", description: "D-Bus KWin, Klipper, notifications" },
+  { id: "browser", label: "Browser", description: "Isolated agent-browser Chrome automation" },
 ];
 
-export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps) {
+export function ConnectorsSettingsPage({
+  client,
+  health = null,
+  onMcpsChanged,
+}: ConnectorsSettingsPageProps) {
   const [catalog, setCatalog] = useState<SystemToolsResponse | null>(null);
   const [loadingTools, setLoadingTools] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
@@ -99,37 +107,27 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
   const connectedCustomCount = customServers.filter((srv) => srv.connected).length;
 
   return (
-    <main className="page-view">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">MCP Connectors, Accounts &amp; Tools</h1>
-          <p className="page-subtitle">
-            Manage core built-in MCPs, multi-account <code>@google</code> &amp; <code>@github</code>{" "}
-            connectors, custom stdio servers, registered tools, and setup runbooks.
-          </p>
-        </div>
-        <div className="page-header-actions">
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => void loadTools()}
-            disabled={loadingTools}
-          >
-            {loadingTools ? "Refreshing..." : "Refresh Tools"}
-          </button>
-        </div>
-      </div>
-
-      {/* 1. Core Built-In MCPs (6) Status Strip */}
-      <section className="panel-card" aria-label="Core Built-In MCPs">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Core Built-In MCPs (6)</h2>
-            <p className="page-subtitle">
-              Live connection status and tool counts from the daemon MCP hub.
-            </p>
-          </div>
-          <div className="overview-strip">
+    <SettingsLayout
+      title="Connectors & MCPs"
+      subtitle="Manage built-in MCP servers, Google & GitHub accounts, and custom stdio MCPs."
+      actions={
+        <button
+          type="button"
+          className="btn-ghost"
+          onClick={() => void loadTools()}
+          disabled={loadingTools}
+        >
+          {loadingTools ? "Refreshing..." : "Refresh Tools"}
+        </button>
+      }
+    >
+      {/* 1. Built-in MCP Servers */}
+      <SettingsGroup
+        title={`Built-in MCP Servers (${CORE_BUILTIN_MCPS.length})`}
+        description="Live connection status and tool counts from the daemon MCP hub."
+        ariaLabel="Built-in MCP Servers"
+        actions={
+          <div className="settings-chip-row">
             <span className={`pill ${googleStatus?.connected ? "pill-ok" : "pill-neutral"}`}>
               @google: {googleStatus?.accounts.length ?? 0} account(s)
             </span>
@@ -140,36 +138,36 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
               Custom MCPs: {connectedCustomCount}/{customServers.length}
             </span>
           </div>
-        </div>
-
-        <div className="core-mcp-strip">
+        }
+      >
+        <div className="settings-mcp-grid">
           {CORE_BUILTIN_MCPS.map((srv) => {
             const count = serverCounts[srv.id];
             const isConnected = typeof count === "number";
             return (
-              <article key={srv.id} className="core-mcp-tile">
-                <div className="core-mcp-tile-top">
+              <article key={srv.id} className="settings-mcp-card">
+                <div className="settings-mcp-card-top">
                   <code className="tool-name">@{srv.id}</code>
                   <span className={`pill ${isConnected ? "pill-ok" : "pill-neutral"}`}>
                     {isConnected ? `${count} tools` : "Offline"}
                   </span>
                 </div>
-                <div className="core-mcp-tile-label">{srv.label}</div>
-                <div className="muted-note">{srv.description}</div>
+                <div className="settings-mcp-card-title">{srv.label}</div>
+                <div className="settings-mcp-card-desc">{srv.description}</div>
               </article>
             );
           })}
         </div>
-      </section>
+      </SettingsGroup>
 
-      {/* 2. @google Workspace Multi-Account Card */}
+      {/* 2. Google Workspace Multi-Account Card */}
       <GoogleAccountsCard
         client={client}
         onMcpsChanged={handleChildMcpsChanged}
         onStatusLoaded={setGoogleStatus}
       />
 
-      {/* 3. @github Multi-Account Card */}
+      {/* 3. GitHub Multi-Account Card */}
       <GitHubAccountsCard
         client={client}
         onMcpsChanged={handleChildMcpsChanged}
@@ -184,31 +182,10 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
       />
 
       {/* 5. Registered Tools & Policy Tiers Explorer */}
-      <section className="panel-card" aria-label="Registered Tools Explorer">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Registered Tools &amp; Policy Tiers</h2>
-            {catalog && (
-              <div className="overview-strip mcps-tools-summary">
-                <span className="pill pill-mcp">Total Tools: {catalog.total_tools}</span>
-                <span className="pill pill-neutral">Groups: {catalog.servers.length}</span>
-                <span className="pill pill-ok">
-                  Tier 0 Read-Only: {catalog.tier_counts.tier_0_read_only ?? 0}
-                </span>
-                <span className="pill pill-amber">
-                  Tier 1 Local Write: {catalog.tier_counts.tier_1_local_write ?? 0}
-                </span>
-                <span className="pill pill-err">
-                  Tier 2 Privileged: {catalog.tier_counts.tier_2_privileged ?? 0}
-                </span>
-                {(catalog.tier_counts.tier_3_external_send ?? 0) > 0 && (
-                  <span className="pill badge-tier3">
-                    Tier 3 External Send: {catalog.tier_counts.tier_3_external_send}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
+      <SettingsGroup
+        title="Registered Tools & Policy Tiers"
+        ariaLabel="Registered Tools Explorer"
+        actions={
           <button
             type="button"
             className="btn-ghost btn-xs"
@@ -217,7 +194,28 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
           >
             Refresh Catalog
           </button>
-        </div>
+        }
+      >
+        {catalog && (
+          <div className="settings-chip-row">
+            <span className="pill pill-mcp">Total Tools: {catalog.total_tools}</span>
+            <span className="pill pill-neutral">Groups: {catalog.servers.length}</span>
+            <span className="pill pill-ok">
+              Tier 0 Read-Only: {catalog.tier_counts.tier_0_read_only ?? 0}
+            </span>
+            <span className="pill pill-amber">
+              Tier 1 Local Write: {catalog.tier_counts.tier_1_local_write ?? 0}
+            </span>
+            <span className="pill pill-err">
+              Tier 2 Privileged: {catalog.tier_counts.tier_2_privileged ?? 0}
+            </span>
+            {(catalog.tier_counts.tier_3_external_send ?? 0) > 0 && (
+              <span className="pill badge-tier3">
+                Tier 3 External Send: {catalog.tier_counts.tier_3_external_send}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="system-filters">
           <div className="form-field grow">
@@ -274,16 +272,12 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
           </div>
         </div>
 
-        {toolsError && (
-          <div className="status-banner status-err" role="alert">
-            {toolsError}
-          </div>
-        )}
+        {toolsError && <SettingsBanner tone="err">{toolsError}</SettingsBanner>}
 
         {loadingTools && !catalog ? (
-          <p className="muted-note">Loading tools catalog...</p>
+          <p className="settings-empty-note">Loading tools catalog...</p>
         ) : filteredServers.length === 0 ? (
-          <p className="muted-note">No tools match the current filters.</p>
+          <p className="settings-empty-note">No tools match the current filters.</p>
         ) : (
           <div className="server-groups-list">
             {filteredServers.map((group) => (
@@ -316,10 +310,10 @@ export function McpsView({ client, health = null, onMcpsChanged }: McpsViewProps
             ))}
           </div>
         )}
-      </section>
+      </SettingsGroup>
 
-      {/* 6. 3 Collapsible Setup & Troubleshooting Runbooks */}
+      {/* 6. Collapsible Setup & Troubleshooting Runbooks */}
       <McpRunbooksCard />
-    </main>
+    </SettingsLayout>
   );
 }

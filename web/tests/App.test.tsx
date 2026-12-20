@@ -1194,7 +1194,7 @@ describe("Operator Console App", () => {
     await user.click(await screen.findByTestId("settings-card-connectors"));
 
     expect(
-      await screen.findByRole("heading", { name: /MCP Connectors, Accounts & Tools/i }),
+      await screen.findByRole("heading", { name: "Connectors & MCPs" }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "+ Add GitHub Account" }));
@@ -2268,7 +2268,7 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    // 1. Verify ApisView no longer renders WebLlmSection and links to Browser view
+    // 1. Verify ModelsSettingsPage Cloud APIs tab no longer renders WebLlmSection and links to Browser view
     const sidebarNav = await screen.findByRole("navigation", { name: "Workspace navigation" });
     await user.click(within(sidebarNav).getByRole("link", { name: /Settings/i }));
     await user.click(await screen.findByTestId("settings-card-models"));

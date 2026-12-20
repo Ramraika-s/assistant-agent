@@ -1,23 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
-import { DaemonApiClient } from "../lib/api";
+import { SettingsBanner } from "../../components/settings/SettingsBanner";
+import { SettingsGroup } from "../../components/settings/SettingsGroup";
+import { SettingsLayout } from "../../components/settings/SettingsLayout";
+import { SettingsRow } from "../../components/settings/SettingsRow";
+import { DaemonApiClient } from "../../lib/api";
 import type {
   CodingCommandHistoryItem,
   CodingDoctorResponse,
   CodingMode,
   CodingPolicyResponse,
-  ExecutionMode,
   ModelProfileSummary,
-  OrchestratorSettingsResponse,
-} from "../types";
+} from "../../types";
 
 const PROTECTED_CONFIRM_PHRASE = "CONFIRM PROTECTED";
 
-interface WorkspaceViewProps {
+export interface WorkspaceSettingsPageProps {
   client: DaemonApiClient;
-  models: ModelProfileSummary[];
+  models?: ModelProfileSummary[];
   onCodingPolicyChanged?: (next: CodingPolicyResponse) => void;
-  onOrchestratorSettingsChanged?: (next: OrchestratorSettingsResponse) => void;
+  onOpenModels?: () => void;
 }
 
 type ProtectedModalAction =
@@ -34,19 +36,12 @@ function shortenDir(fullPath: string): string {
   return parts[parts.length - 1] || fullPath;
 }
 
-function formatModelLabel(model: ModelProfileSummary): string {
-  return model.short_label || model.display_name || model.name;
-}
-
-export function WorkspaceView({
+export function WorkspaceSettingsPage({
   client,
-  models,
   onCodingPolicyChanged,
-  onOrchestratorSettingsChanged,
-}: WorkspaceViewProps) {
+  onOpenModels,
+}: WorkspaceSettingsPageProps) {
   const [policy, setPolicy] = useState<CodingPolicyResponse | null>(null);
-  const [orchestratorSettings, setOrchestratorSettings] =
-    useState<OrchestratorSettingsResponse | null>(null);
   const [history, setHistory] = useState<CodingCommandHistoryItem[]>([]);
   const [doctor, setDoctor] = useState<CodingDoctorResponse | null>(null);
 
@@ -61,6 +56,9 @@ export function WorkspaceView({
   const [allowedCmdDraft, setAllowedCmdDraft] = useState("");
   const [blockedCmdDraft, setBlockedCmdDraft] = useState("");
 
+  // Inspect Protected Paths modal toggle
+  const [blocklistModalOpen, setBlocklistModalOpen] = useState(false);
+
   // Protected path / git-hooks confirm modal state
   const [protectedModal, setProtectedModal] = useState<ProtectedModalAction | null>(null);
   const [protectedModalPathDraft, setProtectedModalPathDraft] = useState("");
@@ -69,8 +67,6 @@ export function WorkspaceView({
 
   const onCodingPolicyChangedRef = useRef(onCodingPolicyChanged);
   onCodingPolicyChangedRef.current = onCodingPolicyChanged;
-  const onOrchestratorSettingsChangedRef = useRef(onOrchestratorSettingsChanged);
-  onOrchestratorSettingsChangedRef.current = onOrchestratorSettingsChanged;
 
   const syncPolicy = useCallback((next: CodingPolicyResponse) => {
     setPolicy(next);
@@ -78,23 +74,16 @@ export function WorkspaceView({
     onCodingPolicyChangedRef.current?.(next);
   }, []);
 
-  const syncOrchestrator = useCallback((next: OrchestratorSettingsResponse) => {
-    setOrchestratorSettings(next);
-    onOrchestratorSettingsChangedRef.current?.(next);
-  }, []);
-
   const loadAll = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [polRes, orchRes, histRes, docRes] = await Promise.all([
+      const [polRes, histRes, docRes] = await Promise.all([
         client.getCodingPolicy(),
-        client.getOrchestratorSettings(),
         client.getCodingHistory(100),
         client.getCodingDoctor().catch(() => null),
       ]);
       syncPolicy(polRes);
-      syncOrchestrator(orchRes);
       setHistory(histRes.entries);
       if (docRes) {
         setDoctor(docRes);
@@ -104,7 +93,7 @@ export function WorkspaceView({
     } finally {
       setLoading(false);
     }
-  }, [client, syncOrchestrator, syncPolicy]);
+  }, [client, syncPolicy]);
 
   useEffect(() => {
     void loadAll();
@@ -409,42 +398,6 @@ export function WorkspaceView({
       setNotice(`Cleared ${res.deleted} command history entry(s).`);
     });
 
-  const handleExecutionModeChange = (mode: ExecutionMode) =>
-    runAction("execution_mode", async () => {
-      const next = await client.updateOrchestratorSettings({ default_execution_mode: mode });
-      syncOrchestrator(next);
-      setNotice(`Default execution mode set to ${mode}.`);
-    });
-
-  const handleToggleCustomSubagentModels = (enabled: boolean) =>
-    runAction("custom_subagent_toggle", async () => {
-      const next = await client.updateOrchestratorSettings({
-        custom_subagent_models_enabled: enabled,
-      });
-      syncOrchestrator(next);
-      setNotice(
-        enabled
-          ? "Custom sub-agent model pool enabled."
-          : "Switched sub-agent selection to Smart Auto.",
-      );
-    });
-
-  const handleToggleSubagentPoolModel = (modelId: string) => {
-    if (!orchestratorSettings) {
-      return;
-    }
-    const exists = orchestratorSettings.subagent_model_pool.includes(modelId);
-    const nextPool = exists
-      ? orchestratorSettings.subagent_model_pool.filter((m) => m !== modelId)
-      : [...orchestratorSettings.subagent_model_pool, modelId];
-    void runAction(`pool:${modelId}`, async () => {
-      const next = await client.updateOrchestratorSettings({
-        subagent_model_pool: nextPool,
-      });
-      syncOrchestrator(next);
-    });
-  };
-
   const handleRunDoctor = () =>
     runAction("coding_doctor", async () => {
       const res = await client.getCodingDoctor();
@@ -455,22 +408,6 @@ export function WorkspaceView({
           : "CodingDoctor reported one or more missing or unready checks.",
       );
     });
-
-  const subagentModelOptions = useMemo(() => {
-    const options: Array<{ id: string; label: string; group: string }> = [];
-    for (const m of models) {
-      if (m.hidden_in_selector || m.deprecated) {
-        continue;
-      }
-      options.push({
-        id: m.name,
-        label: formatModelLabel(m),
-        group: m.is_cloud ? (m.pool === "paid" ? "Cloud Paid" : "Cloud Free") : "Local",
-      });
-    }
-    options.push({ id: "@web_llm", label: "@web_llm (Browser Fallback)", group: "Web-LLM" });
-    return options;
-  }, [models]);
 
   const isBusy = Boolean(busyAction);
   const canConfirmProtected =
@@ -550,78 +487,51 @@ export function WorkspaceView({
   }, [doctor]);
 
   return (
-    <main className="page-view">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Workspace &amp; Coding</h1>
-          <p className="page-subtitle">
-            Manage the active coding workspace, rootless <code>bwrap</code> sandbox isolation,
-            protected path masks, command policies, and orchestrator sub-agent model pool.
-          </p>
-        </div>
-        <div className="page-header-actions">
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => void loadAll()}
-            disabled={loading || isBusy}
-          >
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-      </div>
+    <SettingsLayout
+      title="Workspace & Sandbox"
+      subtitle="Configure active workspace boundaries, bwrap isolation rules, command governance, and Coding Doctor."
+      actions={
+        <button
+          type="button"
+          className="btn-ghost"
+          onClick={() => void loadAll()}
+          disabled={loading || isBusy}
+        >
+          {loading ? "Refreshing..." : "Refresh"}
+        </button>
+      }
+    >
+      {notice && <SettingsBanner tone="ok">{notice}</SettingsBanner>}
+      {errorMsg && <SettingsBanner tone="err">{errorMsg}</SettingsBanner>}
 
-      {notice && (
-        <div className="status-banner status-ok" role="status">
-          {notice}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="status-banner status-err" role="alert">
-          {errorMsg}
-        </div>
-      )}
-
-      {/* 1. Active Workspace & Mode Header */}
-      <section className="panel-card browser-card" aria-label="Active Workspace and Mode">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Active Workspace &amp; Default Mode</h2>
-            <p className="page-subtitle">
-              Controls the default repository root and coding mode (<code>Plan</code>,{" "}
-              <code>Ask</code>, or <code>Code</code>).
-            </p>
-          </div>
-        </div>
-
+      {/* 1. Active Workspace & Allowed Directories */}
+      <SettingsGroup
+        title="Active Workspace & Allowed Directories"
+        description="Set the default repository root, coding mode, and directories the assistant can access."
+        ariaLabel="Active Workspace and Allowed Directories"
+      >
         <form
-          className="workspace-inline-form"
+          className="settings-inline-form"
           onSubmit={(e) => {
             e.preventDefault();
             const trimmed = activeWorkspaceDraft.trim();
             void handleSaveActiveWorkspace(trimmed ? trimmed : null);
           }}
         >
-          <div className="workspace-field-grow">
-            <label className="field-label" htmlFor="ws-active-workspace-input">
-              Active Workspace Path
-            </label>
-            <input
-              id="ws-active-workspace-input"
-              name="ws_active_workspace"
-              type="text"
-              className="text-input"
-              placeholder="/home/user/Projects/my-app"
-              value={activeWorkspaceDraft}
-              onChange={(e) => setActiveWorkspaceDraft(e.target.value)}
-              disabled={isBusy || !policy}
-            />
-          </div>
-          <button
-            type="submit"
-            className="btn-primary btn-xs"
+          <label className="sr-only" htmlFor="ws-active-workspace-input">
+            Active Workspace Path
+          </label>
+          <input
+            id="ws-active-workspace-input"
+            name="ws_active_workspace"
+            type="text"
+            className="text-input settings-grow"
+            placeholder="/home/user/Projects/my-app"
+            value={activeWorkspaceDraft}
+            onChange={(e) => setActiveWorkspaceDraft(e.target.value)}
             disabled={isBusy || !policy}
-          >
+          />
+          <button type="submit" className="btn-primary btn-xs" disabled={isBusy || !policy}>
             Set Workspace
           </button>
           <button
@@ -635,7 +545,7 @@ export function WorkspaceView({
         </form>
 
         {policy && policy.allowed_directories.length > 0 && (
-          <div className="workspace-quick-picks" aria-label="Quick pick workspace roots">
+          <div className="settings-chip-row" aria-label="Quick pick workspace roots">
             <span className="muted-note">Quick pick:</span>
             {policy.allowed_directories.map((dir) => (
               <button
@@ -654,15 +564,16 @@ export function WorkspaceView({
           </div>
         )}
 
-        <div className="cloud-provider-settings-bar">
-          <div className="cloud-limit-group">
-            <label className="field-label" htmlFor="ws-default-coding-mode">
-              Default Coding Mode
-            </label>
+        <div className="settings-rows-list">
+          <SettingsRow
+            label="Default Coding Mode"
+            htmlFor="ws-default-coding-mode"
+            description="Plan is read-only, Ask confirms writes & commands, Code auto-writes inside workspace."
+          >
             <select
               id="ws-default-coding-mode"
               name="ws_default_coding_mode"
-              className="select-input select-compact"
+              className="select-input"
               value={policy?.default_coding_mode ?? "ask"}
               disabled={isBusy || !policy}
               onChange={(e) => void handleDefaultCodingModeChange(e.target.value as CodingMode)}
@@ -671,20 +582,67 @@ export function WorkspaceView({
               <option value="ask">Ask (Approve Writes &amp; Commands)</option>
               <option value="code">Code (Auto-Write Inside Workspace)</option>
             </select>
-          </div>
+          </SettingsRow>
         </div>
-      </section>
 
-      {/* 2. Sandbox & Isolation Controls */}
-      <section className="panel-card browser-card" aria-label="Sandbox and Isolation Controls">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Sandbox &amp; Isolation Controls</h2>
-            <p className="page-subtitle">
-              Rootless <code>bubblewrap</code> containment for coding commands and git hook
-              protection.
-            </p>
-          </div>
+        <div className="settings-sub-divider" />
+
+        <div className="settings-group-heading">
+          <h3 className="workspace-subhead">Allowed Workspace Roots</h3>
+        </div>
+        <form className="settings-inline-form" onSubmit={(e) => void handleAddAllowedDir(e)}>
+          <label className="sr-only" htmlFor="ws-add-allowed-dir">
+            Add allowed directory
+          </label>
+          <input
+            id="ws-add-allowed-dir"
+            name="ws_add_allowed_dir"
+            type="text"
+            className="text-input settings-grow"
+            placeholder="/home/user/Projects"
+            value={allowedDirDraft}
+            onChange={(e) => setAllowedDirDraft(e.target.value)}
+            disabled={isBusy || !policy}
+          />
+          <button
+            type="submit"
+            className="btn-primary btn-xs"
+            disabled={isBusy || !allowedDirDraft.trim()}
+          >
+            Add
+          </button>
+        </form>
+        <ul className="settings-rule-list">
+          {(policy?.allowed_directories ?? []).map((dir) => (
+            <li key={dir} className="settings-rule-row">
+              <div className="settings-rule-label">
+                <code className="tool-name">{dir}</code>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={isBusy}
+                aria-label={`Remove allowed directory ${dir}`}
+                onClick={() => handleRemoveAllowedDir(dir)}
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      </SettingsGroup>
+
+      {/* 2. Sandbox & Isolation (bwrap) */}
+      <SettingsGroup
+        title="Sandbox & Isolation (bwrap)"
+        description={
+          <>
+            Rootless <code>bubblewrap</code> containment for coding commands and git hook
+            protection.
+          </>
+        }
+        ariaLabel="Sandbox and Isolation Controls"
+        actions={
           <button
             type="button"
             className="btn-ghost btn-xs"
@@ -693,192 +651,79 @@ export function WorkspaceView({
           >
             {busyAction === "clear_cache" ? "Clearing..." : "Clear Sandbox Cache"}
           </button>
-        </div>
-
-        <div className="workspace-toggles-grid">
-          <label className="cloud-inline-toggle" htmlFor="ws-sandbox-enabled">
+        }
+      >
+        <div className="settings-rows-list">
+          <SettingsRow
+            label="bwrap Sandbox"
+            htmlFor="ws-sandbox-enabled"
+            description="Run coding commands inside an isolated rootless bubblewrap namespace."
+          >
             <input
               id="ws-sandbox-enabled"
               name="ws_sandbox_enabled"
               type="checkbox"
+              className="settings-switch-input"
               checked={policy?.sandbox_enabled ?? true}
               disabled={isBusy || !policy}
               onChange={(e) => void handleToggleSandbox(e.target.checked)}
             />
-            <span>
-              <strong>bwrap Sandbox</strong>{" "}
-              <span className="muted-note">Run coding commands in rootless sandbox</span>
-            </span>
-          </label>
+          </SettingsRow>
 
-          <label className="cloud-inline-toggle" htmlFor="ws-sandbox-network-enabled">
+          <SettingsRow
+            label="Sandbox Network Access"
+            htmlFor="ws-sandbox-network-enabled"
+            description="Allow package installs and git fetch inside sandboxed commands."
+          >
             <input
               id="ws-sandbox-network-enabled"
               name="ws_sandbox_network_enabled"
               type="checkbox"
+              className="settings-switch-input"
               checked={policy?.sandbox_network_enabled ?? true}
               disabled={isBusy || !policy}
               onChange={(e) => void handleToggleSandboxNetwork(e.target.checked)}
             />
-            <span>
-              <strong>Sandbox Network Access</strong>{" "}
-              <span className="muted-note">Allow package installs &amp; git fetch in sandbox</span>
-            </span>
-          </label>
+          </SettingsRow>
 
-          <label className="cloud-inline-toggle" htmlFor="ws-block-git-hooks">
+          <SettingsRow
+            label=".git/hooks Write Protection"
+            htmlFor="ws-block-git-hooks"
+            description="Mount repository hooks read-only inside the sandbox to prevent persistent tampering."
+          >
             <input
               id="ws-block-git-hooks"
               name="ws_block_git_hooks"
               type="checkbox"
+              className="settings-switch-input"
               checked={policy?.block_git_hooks_write ?? true}
               disabled={isBusy || !policy}
               onChange={(e) => void handleToggleGitHooks(e.target.checked)}
             />
-            <span>
-              <strong>.git/hooks Write Protection</strong>{" "}
-              <span className="muted-note">Mount hooks read-only inside sandbox</span>
-            </span>
-          </label>
+          </SettingsRow>
         </div>
-      </section>
+      </SettingsGroup>
 
-      {/* 3. Directory Allowlist & Editable Protected Blocklist */}
-      <section
-        className="panel-card browser-card"
-        aria-label="Directory Allowlist and Protected Blocklist"
+      {/* 3. Command Governance */}
+      <SettingsGroup
+        title="Command Governance"
+        description="Manage Always Allowed and Blocked command rules, inspect protected paths, and review recent runs."
+        ariaLabel="Command Governance"
+        actions={
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
+            onClick={() => setBlocklistModalOpen(true)}
+            disabled={!policy}
+          >
+            Protected Paths Blocklist ({policy?.protected_directories.length ?? 0})
+          </button>
+        }
       >
-        <h2 className="panel-title">Directory Allowlist &amp; Protected Blocklist</h2>
         <div className="workspace-two-col">
           <div className="workspace-col-box">
-            <h3 className="workspace-subhead">Allowed Workspace Roots</h3>
-            <form className="workspace-inline-form" onSubmit={(e) => void handleAddAllowedDir(e)}>
-              <label className="sr-only" htmlFor="ws-add-allowed-dir">
-                Add allowed directory
-              </label>
-              <input
-                id="ws-add-allowed-dir"
-                name="ws_add_allowed_dir"
-                type="text"
-                className="text-input text-input-compact workspace-field-grow"
-                placeholder="/home/user/Projects"
-                value={allowedDirDraft}
-                onChange={(e) => setAllowedDirDraft(e.target.value)}
-                disabled={isBusy || !policy}
-              />
-              <button
-                type="submit"
-                className="btn-primary btn-xs"
-                disabled={isBusy || !allowedDirDraft.trim()}
-              >
-                Add
-              </button>
-            </form>
-            <ul className="workspace-item-list">
-              {(policy?.allowed_directories ?? []).map((dir) => (
-                <li key={dir} className="workspace-list-row">
-                  <code className="tool-name">{dir}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={isBusy}
-                    aria-label={`Remove allowed directory ${dir}`}
-                    onClick={() => handleRemoveAllowedDir(dir)}
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="workspace-col-box">
-            <h3 className="workspace-subhead">
-              Protected / Blocked Directories{" "}
-              <span className="pill pill-err">Protected</span>
-            </h3>
-            <form
-              className="workspace-inline-form"
-              onSubmit={(e) => void handleRequestAddProtectedDir(e)}
-            >
-              <label className="sr-only" htmlFor="ws-add-protected-dir">
-                Add protected path
-              </label>
-              <input
-                id="ws-add-protected-dir"
-                name="ws_add_protected_dir"
-                type="text"
-                className="text-input text-input-compact workspace-field-grow"
-                placeholder="~/.secrets"
-                value={protectedDirDraft}
-                onChange={(e) => setProtectedDirDraft(e.target.value)}
-                disabled={isBusy || !policy}
-              />
-              <button
-                type="submit"
-                className="btn-ghost btn-xs"
-                disabled={isBusy || !protectedDirDraft.trim()}
-              >
-                Add Protected
-              </button>
-            </form>
-            <ul className="workspace-item-list">
-              {(policy?.protected_directories ?? []).map((dir, index) => (
-                <li key={`${dir}-${index}`} className="workspace-list-row">
-                  <span className="workspace-protected-label">
-                    <span className="pill pill-err">Blocked</span>
-                    <code className="tool-name">{dir}</code>
-                  </span>
-                  <div className="workspace-row-actions">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      disabled={isBusy}
-                      aria-label={`Edit protected path ${dir}`}
-                      onClick={() =>
-                        openProtectedModal({
-                          kind: "edit_path",
-                          index,
-                          oldPath: dir,
-                          initialPath: dir,
-                        })
-                      }
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-deny btn-xs"
-                      disabled={isBusy}
-                      aria-label={`Remove protected path ${dir}`}
-                      onClick={() =>
-                        openProtectedModal({
-                          kind: "remove_path",
-                          index,
-                          oldPath: dir,
-                        })
-                      }
-                    >
-                      Remove
-                    </button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      {/* 4. Command Allowlist, Blocklist & SQLite History */}
-      <section
-        className="panel-card browser-card"
-        aria-label="Command Allowlist Blocklist and History"
-      >
-        <h2 className="panel-title">Command Allowlist, Blocklist &amp; History</h2>
-        <div className="workspace-two-col">
-          <div className="workspace-col-box">
-            <h3 className="workspace-subhead">Allowed Command Patterns</h3>
-            <form className="workspace-inline-form" onSubmit={(e) => void handleAddAllowedCmd(e)}>
+            <h3 className="workspace-subhead">Always Allowed Commands</h3>
+            <form className="settings-inline-form" onSubmit={(e) => void handleAddAllowedCmd(e)}>
               <label className="sr-only" htmlFor="ws-add-allowed-cmd">
                 Add allowed command pattern
               </label>
@@ -886,7 +731,7 @@ export function WorkspaceView({
                 id="ws-add-allowed-cmd"
                 name="ws_add_allowed_cmd"
                 type="text"
-                className="text-input text-input-compact workspace-field-grow"
+                className="text-input settings-grow"
                 placeholder="cargo test"
                 value={allowedCmdDraft}
                 onChange={(e) => setAllowedCmdDraft(e.target.value)}
@@ -901,26 +746,30 @@ export function WorkspaceView({
               </button>
             </form>
             <div className="workspace-chip-wrap">
-              {(policy?.allowed_commands ?? []).map((cmd) => (
-                <span key={cmd} className="attachment-chip">
-                  <code className="tool-name">{cmd}</code>
-                  <button
-                    type="button"
-                    className="attachment-chip-remove"
-                    aria-label={`Remove allowed command ${cmd}`}
-                    disabled={isBusy}
-                    onClick={() => handleRemoveAllowedCmd(cmd)}
-                  >
-                    ×
-                  </button>
-                </span>
-              ))}
+              {(policy?.allowed_commands ?? []).length === 0 ? (
+                <span className="muted-note">No allowed command patterns.</span>
+              ) : (
+                (policy?.allowed_commands ?? []).map((cmd) => (
+                  <span key={cmd} className="attachment-chip">
+                    <code className="tool-name">{cmd}</code>
+                    <button
+                      type="button"
+                      className="attachment-chip-remove"
+                      aria-label={`Remove allowed command ${cmd}`}
+                      disabled={isBusy}
+                      onClick={() => handleRemoveAllowedCmd(cmd)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))
+              )}
             </div>
           </div>
 
           <div className="workspace-col-box">
-            <h3 className="workspace-subhead">Blocked Command Patterns</h3>
-            <form className="workspace-inline-form" onSubmit={(e) => void handleAddBlockedCmd(e)}>
+            <h3 className="workspace-subhead">Blocked Commands</h3>
+            <form className="settings-inline-form" onSubmit={(e) => void handleAddBlockedCmd(e)}>
               <label className="sr-only" htmlFor="ws-add-blocked-cmd">
                 Add blocked command pattern
               </label>
@@ -928,7 +777,7 @@ export function WorkspaceView({
                 id="ws-add-blocked-cmd"
                 name="ws_add_blocked_cmd"
                 type="text"
-                className="text-input text-input-compact workspace-field-grow"
+                className="text-input settings-grow"
                 placeholder="rm -rf /"
                 value={blockedCmdDraft}
                 onChange={(e) => setBlockedCmdDraft(e.target.value)}
@@ -965,6 +814,8 @@ export function WorkspaceView({
           </div>
         </div>
 
+        <div className="settings-sub-divider" />
+
         <div className="workspace-history-head">
           <h3 className="workspace-subhead">Recent Command History ({history.length})</h3>
           <button
@@ -978,7 +829,7 @@ export function WorkspaceView({
         </div>
 
         {history.length === 0 ? (
-          <p className="muted-note">No coding commands recorded yet.</p>
+          <p className="settings-empty-note">No coding commands recorded yet.</p>
         ) : (
           <div className="table-scroll">
             <table className="audit-table">
@@ -1036,120 +887,166 @@ export function WorkspaceView({
             </table>
           </div>
         )}
-      </section>
+      </SettingsGroup>
 
-      {/* 5. Orchestrator & Sub-Agent Models */}
-      <section className="panel-card browser-card" aria-label="Orchestrator and Sub-Agent Models">
-        <h2 className="panel-title">Orchestrator &amp; Sub-Agent Models</h2>
-        <p className="page-subtitle">
-          Shared defaults for the Web UI and connected local clients (backed by{" "}
-          <code>/orchestrator/settings</code>).
-        </p>
-
-        <div className="cloud-provider-settings-bar">
-          <div className="cloud-limit-group">
-            <label className="field-label" htmlFor="ws-default-execution-mode">
-              Default Execution Mode
-            </label>
-            <select
-              id="ws-default-execution-mode"
-              name="ws_default_execution_mode"
-              className="select-input select-compact"
-              value={orchestratorSettings?.default_execution_mode ?? "individual"}
-              disabled={isBusy || !orchestratorSettings}
-              onChange={(e) => void handleExecutionModeChange(e.target.value as ExecutionMode)}
-            >
-              <option value="individual">Individual</option>
-              <option value="orchestrator">Orchestrator</option>
-            </select>
-          </div>
-
-          <label className="cloud-inline-toggle" htmlFor="ws-custom-subagent-models">
-            <input
-              id="ws-custom-subagent-models"
-              name="ws_custom_subagent_models"
-              type="checkbox"
-              checked={orchestratorSettings?.custom_subagent_models_enabled ?? false}
-              disabled={isBusy || !orchestratorSettings}
-              onChange={(e) => void handleToggleCustomSubagentModels(e.target.checked)}
-            />
-            <span>Custom Sub-Agent Models</span>
-          </label>
-        </div>
-
-        {!orchestratorSettings?.custom_subagent_models_enabled ? (
-          <div className="status-banner status-ok" role="status">
-            <strong>Smart Auto</strong> — the orchestrator automatically selects the best available
-            model per sub-task.
-          </div>
-        ) : (
-          <div className="workspace-model-pool" role="group" aria-label="Sub-agent model pool">
-            {subagentModelOptions.map((opt) => {
-              const checked = orchestratorSettings.subagent_model_pool.includes(opt.id);
-              const safeId = opt.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-              return (
-                <label
-                  key={opt.id}
-                  htmlFor={`ws-subagent-model-${safeId}`}
-                  className={`workspace-model-chip ${checked ? "is-selected" : ""}`}
-                >
-                  <input
-                    id={`ws-subagent-model-${safeId}`}
-                    name={`ws_subagent_model_${safeId}`}
-                    type="checkbox"
-                    checked={checked}
-                    disabled={isBusy}
-                    onChange={() => handleToggleSubagentPoolModel(opt.id)}
-                  />
-                  <span>{opt.label}</span>
-                  <span className="pill pill-neutral">{opt.group}</span>
-                </label>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 6. CodingDoctor Panel */}
-      <section className="panel-card browser-card" aria-label="CodingDoctor">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">CodingDoctor</h2>
-            <p className="page-subtitle">
-              Readiness checks for rootless <code>bwrap</code>, Rust toolchain,{" "}
-              <code>assistant-code</code>, and local IPC socket permissions.
-            </p>
-          </div>
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={isBusy}
-              onClick={() => void handleRunDoctor()}
-            >
-              {busyAction === "coding_doctor" ? "Running..." : "Run Doctor"}
-            </button>
-          </div>
-        </div>
-
+      {/* 4. Environment Diagnostics (Coding Doctor) */}
+      <SettingsGroup
+        title="Environment Diagnostics (Coding Doctor)"
+        description={
+          <>
+            Readiness checks for rootless <code>bwrap</code>, Rust toolchain,{" "}
+            <code>assistant-code</code>, and local IPC socket permissions.
+          </>
+        }
+        ariaLabel="CodingDoctor"
+        actions={
+          <button
+            type="button"
+            className="btn-primary btn-xs"
+            disabled={isBusy}
+            onClick={() => void handleRunDoctor()}
+          >
+            {busyAction === "coding_doctor" ? "Running..." : "Run Doctor"}
+          </button>
+        }
+      >
         {doctorChecks.length === 0 ? (
-          <p className="muted-note">Click Run Doctor to inspect coding and IPC readiness.</p>
+          <p className="settings-empty-note">
+            Click <strong>Run Doctor</strong> to inspect coding sandbox and IPC readiness.
+          </p>
         ) : (
-          <div className="workspace-doctor-grid" role="list" aria-label="CodingDoctor checks">
+          <div className="settings-doctor-grid" role="list" aria-label="CodingDoctor checks">
             {doctorChecks.map((check) => (
-              <div key={check.key} className="workspace-doctor-item" role="listitem">
-                <div className="workspace-doctor-top">
-                  <strong>{check.label}</strong>
-                  <span className={check.ok ? "pill pill-ok" : "pill pill-amber"}>
+              <div key={check.key} className="settings-doctor-item" role="listitem">
+                <div className="settings-doctor-top">
+                  <span className="settings-doctor-label">{check.label}</span>
+                  <span className={check.ok ? "pill pill-ok" : "pill pill-err"}>
                     {check.ok ? "OK" : "Attention"}
                   </span>
                 </div>
-                {check.detail && <code className="tool-name">{check.detail}</code>}
+                {check.detail && <code className="settings-doctor-detail">{check.detail}</code>}
               </div>
             ))}
           </div>
         )}
-      </section>
+
+        {onOpenModels && (
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-desc">
+                Orchestrator execution mode and custom sub-agent model pool are managed in{" "}
+                <strong>Models &amp; Providers</strong>.
+              </span>
+            </div>
+            <div className="settings-row-control">
+              <button type="button" className="btn-ghost btn-xs" onClick={onOpenModels}>
+                Open Models &amp; Orchestrator
+              </button>
+            </div>
+          </div>
+        )}
+      </SettingsGroup>
+
+      {/* Protected Paths Blocklist Modal */}
+      {blocklistModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Protected Paths Blocklist"
+        >
+          <div className="modal-card">
+            <div className="settings-group-header">
+              <div className="settings-group-heading">
+                <h2 className="settings-group-title">
+                  Protected Paths Blocklist <span className="pill pill-err">Protected</span>
+                </h2>
+                <p className="settings-group-desc">
+                  Sensitive paths masked read-only or blocked inside the <code>bwrap</code> sandbox.
+                  Changes require explicit confirmation.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setBlocklistModalOpen(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <form
+              className="settings-inline-form"
+              onSubmit={(e) => void handleRequestAddProtectedDir(e)}
+            >
+              <label className="sr-only" htmlFor="ws-add-protected-dir">
+                Add protected path
+              </label>
+              <input
+                id="ws-add-protected-dir"
+                name="ws_add_protected_dir"
+                type="text"
+                className="text-input settings-grow"
+                placeholder="~/.secrets"
+                value={protectedDirDraft}
+                onChange={(e) => setProtectedDirDraft(e.target.value)}
+                disabled={isBusy || !policy}
+              />
+              <button
+                type="submit"
+                className="btn-ghost btn-xs"
+                disabled={isBusy || !protectedDirDraft.trim()}
+              >
+                Add Protected
+              </button>
+            </form>
+
+            <ul className="settings-rule-list">
+              {(policy?.protected_directories ?? []).map((dir, index) => (
+                <li key={`${dir}-${index}`} className="settings-rule-row">
+                  <div className="settings-rule-label">
+                    <span className="pill pill-err">Blocked</span>
+                    <code className="tool-name">{dir}</code>
+                  </div>
+                  <div className="workspace-row-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={isBusy}
+                      aria-label={`Edit protected path ${dir}`}
+                      onClick={() =>
+                        openProtectedModal({
+                          kind: "edit_path",
+                          index,
+                          oldPath: dir,
+                          initialPath: dir,
+                        })
+                      }
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-deny btn-xs"
+                      disabled={isBusy}
+                      aria-label={`Remove protected path ${dir}`}
+                      onClick={() =>
+                        openProtectedModal({
+                          kind: "remove_path",
+                          index,
+                          oldPath: dir,
+                        })
+                      }
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
 
       {/* Protected Path Confirm Modal */}
       {protectedModal && (
@@ -1159,12 +1056,9 @@ export function WorkspaceView({
           aria-modal="true"
           aria-label="Confirm Protected Path Change"
         >
-          <form
-            className="modal-card"
-            onSubmit={(e) => void handleConfirmProtectedModal(e)}
-          >
-            <h2 className="panel-title">Confirm Sensitive Isolation Change</h2>
-            <p className="muted-note">
+          <form className="modal-card" onSubmit={(e) => void handleConfirmProtectedModal(e)}>
+            <h2 className="settings-group-title">Confirm Sensitive Isolation Change</h2>
+            <p className="settings-group-desc">
               {protectedModal.kind === "add_path" &&
                 "Adding a protected directory/file updates bwrap sandbox masking."}
               {protectedModal.kind === "edit_path" &&
@@ -1176,7 +1070,7 @@ export function WorkspaceView({
             </p>
 
             {(protectedModal.kind === "add_path" || protectedModal.kind === "edit_path") && (
-              <div>
+              <div className="form-field">
                 <label className="field-label" htmlFor="ws-protected-modal-path">
                   Protected Path
                 </label>
@@ -1204,7 +1098,7 @@ export function WorkspaceView({
               <span>I understand this changes sensitive path isolation</span>
             </label>
 
-            <div>
+            <div className="form-field">
               <label className="field-label" htmlFor="ws-protected-modal-phrase">
                 Type <code>{PROTECTED_CONFIRM_PHRASE}</code> to confirm
               </label>
@@ -1243,6 +1137,6 @@ export function WorkspaceView({
           </form>
         </div>
       )}
-    </main>
+    </SettingsLayout>
   );
 }

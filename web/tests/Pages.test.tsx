@@ -699,11 +699,11 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(await screen.findByRole("heading", { name: /Activity Ledger/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
-    // 6. Navigate to Models & Providers (APIs) page
+    // 6. Navigate to Models & Providers page
     await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
     await user.click(await screen.findByTestId("settings-card-models"));
     expect(
-      await screen.findByRole("heading", { name: /Cloud APIs & Model Control Plane/i }),
+      await screen.findByRole("heading", { name: "Models & Providers" }),
     ).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 

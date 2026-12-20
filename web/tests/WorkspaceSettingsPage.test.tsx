@@ -1,15 +1,11 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
-import { WorkspaceView } from "../src/components/WorkspaceView";
 import { DaemonApiClient } from "../src/lib/api";
-import type {
-  CodingDoctorResponse,
-  CodingPolicyResponse,
-  ModelProfileSummary,
-  OrchestratorSettingsResponse,
-} from "../src/types";
+import { WorkspaceSettingsPage } from "../src/pages/settings/WorkspaceSettingsPage";
+import type { CodingDoctorResponse, CodingPolicyResponse } from "../src/types";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -28,41 +24,6 @@ function assertUniqueFormIdsAndNames(container: HTMLElement) {
   }
   expect(new Set(ids).size).toBe(ids.length);
 }
-
-const MODELS: ModelProfileSummary[] = [
-  {
-    name: "primary",
-    model: "gpt-oss-20b",
-    temperature: 1.0,
-    top_p: 1.0,
-    top_k: 0,
-    min_p: 0.0,
-    repeat_penalty: 1.0,
-    presence_penalty: 0.0,
-    reasoning_effort: "medium",
-    enable_thinking: null,
-    display_name: "GPT-OSS",
-    short_label: "GPT-OSS (20B)",
-    is_cloud: false,
-  },
-  {
-    name: "cloud:openrouter:gpt-4o",
-    model: "openai/gpt-4o",
-    temperature: 1.0,
-    top_p: 1.0,
-    top_k: 0,
-    min_p: 0.0,
-    repeat_penalty: 1.0,
-    presence_penalty: 0.0,
-    reasoning_effort: null,
-    enable_thinking: null,
-    display_name: "GPT-4o",
-    short_label: "GPT-4o",
-    is_cloud: true,
-    pool: "paid",
-    provider_id: "openrouter",
-  },
-];
 
 function makePolicy(overrides?: Partial<CodingPolicyResponse>): CodingPolicyResponse {
   return {
@@ -103,15 +64,10 @@ function makeDoctor(): CodingDoctorResponse {
   };
 }
 
-describe("WorkspaceView", () => {
-  it("supports clearing active workspace to null, sandbox toggles, protected modal double-guard, history allow/block, orchestrator sub-agent pool, and CodingDoctor", async () => {
+describe("WorkspaceSettingsPage (Task 15B.3)", () => {
+  it("supports clearing active workspace, sandbox toggles, cache clear, protected paths blocklist modal + double-guard, history allow/block, CodingDoctor, and single h1 / no nested main", async () => {
     const user = userEvent.setup();
     let currentPolicy = makePolicy();
-    let currentOrch: OrchestratorSettingsResponse = {
-      default_execution_mode: "individual",
-      custom_subagent_models_enabled: false,
-      subagent_model_pool: [],
-    };
     const recordedPatches: Array<{ url: string; body: unknown }> = [];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -165,40 +121,53 @@ describe("WorkspaceView", () => {
       if (url.endsWith("/coding/cache/clear") && method === "POST") {
         return jsonResponse({ ok: true, removed_entries: 4 });
       }
-      if (url.endsWith("/orchestrator/settings") && method === "GET") {
-        return jsonResponse(currentOrch);
-      }
-      if (url.endsWith("/orchestrator/settings") && method === "PATCH") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Partial<OrchestratorSettingsResponse>;
-        recordedPatches.push({ url, body });
-        currentOrch = { ...currentOrch, ...body };
-        return jsonResponse(currentOrch);
-      }
       return jsonResponse({ detail: `unhandled ${method} ${url}` }, 404);
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    const { container } = render(<WorkspaceView client={client} models={MODELS} />);
+    const { container } = render(
+      <MemoryRouter>
+        <WorkspaceSettingsPage client={client} />
+      </MemoryRouter>,
+    );
 
-    expect(await screen.findByRole("heading", { name: /Workspace & Coding/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Workspace & Sandbox" })).toBeInTheDocument();
+    expect(container.querySelectorAll("h1")).toHaveLength(1);
+    expect(container.querySelectorAll("main")).toHaveLength(0);
     assertUniqueFormIdsAndNames(container);
 
     // 1. Clear active workspace -> sends { active_workspace: null }
     await user.click(screen.getByRole("button", { name: "Clear" }));
     expect(await screen.findByText("Active workspace cleared.")).toBeInTheDocument();
-    expect(recordedPatches.some((p) => p.url.endsWith("/coding/policy") && (p.body as Record<string, unknown>).active_workspace === null)).toBe(true);
+    expect(
+      recordedPatches.some(
+        (p) =>
+          p.url.endsWith("/coding/policy") &&
+          (p.body as Record<string, unknown>).active_workspace === null,
+      ),
+    ).toBe(true);
 
     // 2. Sandbox network toggle & clear cache
-    const netToggle = screen.getByLabelText(/Sandbox Network Access/i);
+    const netToggle = screen.getByLabelText("Sandbox Network Access");
     expect(netToggle).toBeChecked();
     await user.click(netToggle);
-    expect(recordedPatches.some((p) => p.url.endsWith("/coding/policy") && (p.body as Record<string, unknown>).sandbox_network_enabled === false)).toBe(true);
+    expect(
+      recordedPatches.some(
+        (p) =>
+          p.url.endsWith("/coding/policy") &&
+          (p.body as Record<string, unknown>).sandbox_network_enabled === false,
+      ),
+    ).toBe(true);
 
     await user.click(screen.getByRole("button", { name: "Clear Sandbox Cache" }));
     expect(await screen.findByText(/Cleared 4 sandbox cache entry/)).toBeInTheDocument();
 
-    // 3. Protected Path Confirm Modal requires BOTH checkbox AND typed CONFIRM PROTECTED
-    await user.click(screen.getByRole("button", { name: "Remove protected path /home/shivam/.ssh" }));
+    // 3. Open Protected Paths Blocklist modal -> Remove -> Double-guard confirm modal
+    await user.click(screen.getByRole("button", { name: /Protected Paths Blocklist/i }));
+    const blocklistModal = await screen.findByRole("dialog", { name: "Protected Paths Blocklist" });
+    await user.click(
+      within(blocklistModal).getByRole("button", { name: "Remove protected path /home/shivam/.ssh" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "Confirm Protected Path Change" });
     const confirmBtn = within(dialog).getByRole("button", { name: "Confirm Protected Change" });
     expect(confirmBtn).toBeDisabled();
@@ -209,33 +178,29 @@ describe("WorkspaceView", () => {
     await user.type(within(dialog).getByPlaceholderText("CONFIRM PROTECTED"), "CONFIRM PROTECTED");
     expect(confirmBtn).toBeEnabled();
     await user.click(confirmBtn);
-    expect(await screen.findByText(/Removed \/home\/shivam\/.ssh from protected directories/)).toBeInTheDocument();
-    expect(recordedPatches.some((p) => p.url.endsWith("/coding/policy/protected") && (p.body as Record<string, unknown>).confirm_protected_override === true)).toBe(true);
+    expect(
+      await screen.findByText(/Removed \/home\/shivam\/.ssh from protected directories/),
+    ).toBeInTheDocument();
+    expect(
+      recordedPatches.some(
+        (p) =>
+          p.url.endsWith("/coding/policy/protected") &&
+          (p.body as Record<string, unknown>).confirm_protected_override === true,
+      ),
+    ).toBe(true);
+
+    await user.click(within(blocklistModal).getByRole("button", { name: "Close" }));
 
     // 4. Command History Allow action
     const historyRow = screen.getByText("cargo test").closest("tr")!;
     await user.click(within(historyRow).getByRole("button", { name: "Allow" }));
     expect(await screen.findByText('Allowed "cargo test".')).toBeInTheDocument();
 
-    // 5. Orchestrator Custom Sub-Agent Models OFF -> Smart Auto, ON -> multi-select including @web_llm
-    expect(screen.getByText(/Smart Auto/)).toBeInTheDocument();
-    await user.click(screen.getByLabelText("Custom Sub-Agent Models"));
-    const poolGroup = await screen.findByRole("group", { name: "Sub-agent model pool" });
-    await user.click(within(poolGroup).getByLabelText(/GPT-4o/i));
-    await user.click(within(poolGroup).getByLabelText(/@web_llm/i));
-    expect(
-      recordedPatches.some(
-        (p) =>
-          p.url.endsWith("/orchestrator/settings") &&
-          Array.isArray((p.body as Record<string, unknown>).subagent_model_pool) &&
-          ((p.body as Record<string, unknown>).subagent_model_pool as string[]).includes("@web_llm"),
-      ),
-    ).toBe(true);
-
-    // 6. CodingDoctor
+    // 5. CodingDoctor
     await user.click(screen.getByRole("button", { name: "Run Doctor" }));
     expect(await screen.findByText("IPC socket (0600)")).toBeInTheDocument();
     expect(screen.getByText("runtime/ipc (0700)")).toBeInTheDocument();
+    expect(screen.getByText("coding MCP Runtime")).toBeInTheDocument();
   });
 
   it("fetches initial data only once even when parent passes inline callbacks and re-renders", async () => {
@@ -247,13 +212,6 @@ describe("WorkspaceView", () => {
       if (url.endsWith("/coding/policy") && method === "GET") {
         policyCalls.push(1);
         return jsonResponse(makePolicy());
-      }
-      if (url.endsWith("/orchestrator/settings") && method === "GET") {
-        return jsonResponse({
-          default_execution_mode: "individual",
-          custom_subagent_models_enabled: false,
-          subagent_model_pool: [],
-        });
       }
       if (url.includes("/coding/history") && method === "GET") {
         return jsonResponse({ entries: [] });
@@ -267,30 +225,29 @@ describe("WorkspaceView", () => {
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { rerender } = render(
-      <WorkspaceView
-        client={client}
-        models={MODELS}
-        onCodingPolicyChanged={() => {}}
-        onOrchestratorSettingsChanged={() => {}}
-      />,
+      <MemoryRouter>
+        <WorkspaceSettingsPage
+          client={client}
+          onCodingPolicyChanged={() => {}}
+        />
+      </MemoryRouter>,
     );
-    expect(await screen.findByRole("heading", { name: /Workspace & Coding/i })).toBeInTheDocument();
-    // Force multiple re-renders with brand-new inline callback references
+    expect(await screen.findByRole("heading", { name: "Workspace & Sandbox" })).toBeInTheDocument();
     rerender(
-      <WorkspaceView
-        client={client}
-        models={MODELS}
-        onCodingPolicyChanged={() => {}}
-        onOrchestratorSettingsChanged={() => {}}
-      />,
+      <MemoryRouter>
+        <WorkspaceSettingsPage
+          client={client}
+          onCodingPolicyChanged={() => {}}
+        />
+      </MemoryRouter>,
     );
     rerender(
-      <WorkspaceView
-        client={client}
-        models={MODELS}
-        onCodingPolicyChanged={() => {}}
-        onOrchestratorSettingsChanged={() => {}}
-      />,
+      <MemoryRouter>
+        <WorkspaceSettingsPage
+          client={client}
+          onCodingPolicyChanged={() => {}}
+        />
+      </MemoryRouter>,
     );
     await new Promise((r) => setTimeout(r, 50));
     expect(policyCalls).toHaveLength(1);
