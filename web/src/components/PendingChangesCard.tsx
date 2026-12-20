@@ -3,7 +3,6 @@ import { useState } from "react";
 import type {
   CodingChangeActionResponse,
   CodingStagedChange,
-  CodingZedOpenResponse,
 } from "../types";
 
 interface PendingChangesCardProps {
@@ -15,10 +14,6 @@ interface PendingChangesCardProps {
   ) => Promise<CodingChangeActionResponse>;
   onAcceptAll: () => Promise<CodingChangeActionResponse>;
   onRevertAll: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
-  onOpenInZed: (opts: {
-    path?: string;
-    diff_change_ids?: string[];
-  }) => Promise<CodingZedOpenResponse>;
 }
 
 function shortenPath(fullPath: string): string {
@@ -35,14 +30,12 @@ export function PendingChangesCard({
   onRevert,
   onAcceptAll,
   onRevertAll,
-  onOpenInZed,
 }: PendingChangesCardProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [conflictsById, setConflictsById] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [zedFallbackMsg, setZedFallbackMsg] = useState<string | null>(null);
 
   if (changes.length === 0) {
     return null;
@@ -171,50 +164,6 @@ export function PendingChangesCard({
     }
   };
 
-  const handleOpenFileInZed = async (change: CodingStagedChange) => {
-    setBusyKey(`zed:${change.change_id}`);
-    setErrorMsg(null);
-    setZedFallbackMsg(null);
-    try {
-      const res = await onOpenInZed({ path: change.path });
-      if (!res.zed_available) {
-        setZedFallbackMsg(
-          res.message || "Local Zed binaries are unavailable; use the inline diff viewer below.",
-        );
-        setExpandedIds((prev) => new Set(prev).add(change.change_id));
-      } else if (res.launched) {
-        setNotice(`Opened ${shortenPath(change.path)} in Zed.`);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleReviewAllInZed = async () => {
-    setBusyKey("zed_all");
-    setErrorMsg(null);
-    setZedFallbackMsg(null);
-    try {
-      const res = await onOpenInZed({
-        diff_change_ids: changes.map((c) => c.change_id),
-      });
-      if (!res.zed_available) {
-        setZedFallbackMsg(
-          res.message || "Local Zed binaries are unavailable; showing inline diffs below.",
-        );
-        setExpandedIds(new Set(changes.map((c) => c.change_id)));
-      } else if (res.launched) {
-        setNotice(`Opened ${changes.length} diff(s) in Zed.`);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
   const isBusy = Boolean(busyKey);
 
   return (
@@ -229,14 +178,6 @@ export function PendingChangesCard({
           <span className="pill pill-amber">{changes.length}</span>
         </div>
         <div className="pending-changes-bulk-actions">
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            disabled={isBusy}
-            onClick={() => void handleReviewAllInZed()}
-          >
-            {busyKey === "zed_all" ? "Opening..." : "Review All Diffs in Zed"}
-          </button>
           <button
             type="button"
             className="btn-approve btn-xs"
@@ -259,11 +200,6 @@ export function PendingChangesCard({
       {notice && (
         <div className="status-banner status-ok" role="status">
           {notice}
-        </div>
-      )}
-      {zedFallbackMsg && (
-        <div className="status-banner status-warn" role="status">
-          {zedFallbackMsg}
         </div>
       )}
       {errorMsg && (
@@ -298,14 +234,6 @@ export function PendingChangesCard({
                   </code>
                 </button>
                 <div className="pending-change-actions">
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={isBusy}
-                    onClick={() => void handleOpenFileInZed(change)}
-                  >
-                    Open in Zed
-                  </button>
                   <button
                     type="button"
                     className="btn-approve btn-xs"

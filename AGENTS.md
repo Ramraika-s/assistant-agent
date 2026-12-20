@@ -1,7 +1,7 @@
 # AGENTS.md — `assistant-agent`
 
 ## 1. Mission & Target Host
-`assistant-agent` is a self-contained, local-first AI agent daemon for Fedora Linux and KDE Plasma (Wayland): local `llama.cpp` / `llama-swap` inference -> Core Daemon + deterministic Policy Gatekeeper -> isolated MCP tool servers, coding sandbox & native browser subagent -> local Web UI, isolated Zed IDE, and desktop clients.
+`assistant-agent` is a self-contained, local-first AI agent daemon for Fedora Linux and KDE Plasma (Wayland): local `llama.cpp` / `llama-swap` inference -> Core Daemon + deterministic Policy Gatekeeper -> isolated MCP tool servers, coding sandbox & native browser subagent -> local Web UI and desktop clients.
 
 - **Hardware:** HP EliteBook 845 14" G11 · AMD Ryzen 7 8840HS (Zen 4) + Radeon 780M (RDNA3) · 32 GiB unified RAM (~30.6 GiB usable)
 - **OS & Desktop:** Fedora Linux 45 (`x86_64`), SELinux enforcing, `dnf5`, `systemd --user`, rootless Podman, KDE Plasma 6.8+ on **Wayland** (PipeWire, D-Bus, Polkit)
@@ -36,7 +36,7 @@
    - **`runtime/credentials/` is sacred:** NEVER modify, overwrite, delete, or log secrets inside `runtime/credentials/`. All credential files must retain `0600` permissions (`0700` directory) and unchanged timestamps; tests and probes must always use isolated temporary copies.
    - Write persistent JSON/config state atomically (temp file + atomic replace) so interrupted runs never leave corrupted files.
    - Enforce explicit directory allowlists and resolve symlinks before file access.
-   - Keep ignored local runtime/model/build directories (`llama.cpp/`, `models/`, `bin/`, `zed/`, `crates/target/`, `runtime/`) strictly untracked—NEVER force-add anything inside them.
+   - Keep ignored local runtime/model/build directories (`llama.cpp/`, `models/`, `bin/`, `vscode/`, `crates/target/`, `runtime/`) strictly untracked—NEVER force-add anything inside them.
 
 6. **Memory Discipline & Zero-Stale-Code Hygiene:**
    - Keep active local AI memory lean (~10–12 GiB); reuse the already-loaded local model for subagents rather than loading extra models, and rely on idle unload / idle browser close.
@@ -64,7 +64,7 @@
 
 ### Step 4 — Stage 2: Live Verification, Docs Sync & Cleanup (When Applicable)
 - After receiving approval for any service restart, verify daemon health, freshly served frontend assets (when web code changed), and the live end-to-end user path—exercising the real Web UI and connectors rather than only direct Python scripts—with zero console errors, uncaught page errors, or unexpected HTTP `4xx`/`5xx` failures.
-- Update `docs/phases.md` and any affected documentation to reflect shipped changes (leaving imported `docs/zed/fork-ledger.md` and `docs/zed/patches/*` untouched).
+- Update `docs/phases.md` and any affected documentation to reflect shipped changes.
 - Clean up every temporary chat session, test policy/history entry, scratch script/file, temporary loopback server, and background browser process so default state is restored and zero stray browser processes remain.
 
 ### Step 5 — Mandatory Verification & Hygiene Report

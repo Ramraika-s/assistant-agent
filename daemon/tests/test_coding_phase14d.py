@@ -1,4 +1,4 @@
-"""Hermetic Phase 14D tests: dual-listener UDS, SO_PEERCRED auth, Zed sync, and CodingDoctor."""
+"""Hermetic Phase 14D tests: dual-listener UDS, SO_PEERCRED auth, and CodingDoctor."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ from assistant_agent.api.uds_auth import (
     verify_uds_peer_cred,
 )
 from assistant_agent.coding.doctor import CodingDoctor
-from assistant_agent.coding.zed_config import ZedConfigSync
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient
 from assistant_agent.mcp import MCPHub
@@ -58,7 +57,7 @@ def test_dual_listener_lifespan_runs_once_and_socket_permissions(tmp_path: Path)
     async def ping() -> dict[str, Any]:
         return {"ok": True}
 
-    uds_path = tmp_path / "acp" / "assistant-acp.sock"
+    uds_path = tmp_path / "ipc" / "assistant-agent.sock"
     tcp_sock, port = _find_free_tcp_socket()
 
     async def _exercise() -> None:
@@ -165,7 +164,7 @@ def test_so_peercred_same_uid_allows_and_wrong_uid_rejects(tmp_path: Path) -> No
         enable_cloud_auto_sync=False,
         api_token="test-secret-token",
     )
-    uds_path = runtime_dir / "acp" / "assistant-acp.sock"
+    uds_path = runtime_dir / "ipc" / "assistant-agent.sock"
 
     def _wrong_uid_reader(_sock: Any) -> PeerCredentials:
         return PeerCredentials(pid=99999, uid=os.getuid() + 42, gid=os.getgid())
@@ -255,7 +254,7 @@ def test_uds_same_uid_session_source_and_ws_broadcast(tmp_path: Path) -> None:
         enable_cloud_auto_sync=False,
         api_token="tcp-token-xyz",
     )
-    uds_path = runtime_dir / "acp" / "assistant-acp.sock"
+    uds_path = runtime_dir / "ipc" / "assistant-agent.sock"
 
     async def _exercise() -> None:
         import websockets
@@ -279,26 +278,26 @@ def test_uds_same_uid_session_source_and_ws_broadcast(tmp_path: Path) -> None:
                     # Connect WebSocket as Web UI on TCP with bearer token to listen for broadcasts.
                     ws_url = f"ws://127.0.0.1:{port}/ws/sessions/{web_id}?token=tcp-token-xyz"
                     async with websockets.connect(ws_url) as ws:
-                        r_zed = await uds_client.post(
+                        r_ide = await uds_client.post(
                             "/sessions",
                             json={
-                                "title": "Zed: my-proj",
-                                "client_source": "zed",
+                                "title": "IDE: my-proj",
+                                "client_source": "ide",
                                 "coding_mode": "code",
                                 "execution_mode": "orchestrator",
                             },
                         )
-                        assert r_zed.status_code == 201
-                        zed_data = r_zed.json()
-                        assert zed_data["client_source"] == "zed"
-                        assert zed_data["coding_mode"] == "code"
-                        assert zed_data["mode"] == "orchestrator"
+                        assert r_ide.status_code == 201
+                        ide_data = r_ide.json()
+                        assert ide_data["client_source"] == "ide"
+                        assert ide_data["coding_mode"] == "code"
+                        assert ide_data["mode"] == "orchestrator"
 
                         ev_created = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
                         captured["ev_created"] = ev_created
 
                         r_patch = await uds_client.patch(
-                            f"/sessions/{zed_data['id']}",
+                            f"/sessions/{ide_data['id']}",
                             json={"coding_mode": "plan", "execution_mode": "individual"},
                         )
                         assert r_patch.status_code == 200
@@ -327,12 +326,12 @@ def test_uds_same_uid_session_source_and_ws_broadcast(tmp_path: Path) -> None:
             on_ready=_on_ready,
         )
         assert captured["ev_created"]["type"] == "session_created"
-        assert captured["ev_created"]["session"]["client_source"] == "zed"
+        assert captured["ev_created"]["session"]["client_source"] == "ide"
         assert captured["ev_updated"]["type"] == "session_updated"
         assert captured["ev_updated"]["session"]["coding_mode"] == "plan"
         sources = {s["title"]: s["client_source"] for s in captured["listed"]}
         assert sources["Web Seed"] == "web"
-        assert sources["Zed: my-proj"] == "zed"
+        assert sources["IDE: my-proj"] == "ide"
 
     try:
         asyncio.run(_exercise())
@@ -340,33 +339,46 @@ def test_uds_same_uid_session_source_and_ws_broadcast(tmp_path: Path) -> None:
         tcp_sock.close()
 
 
-def test_coding_doctor_checks_assistant_acp_and_socket(tmp_path: Path) -> None:
+def test_db_normalizes_legacy_zed_client_source_to_ide(tmp_path: Path) -> None:
+    from assistant_agent.storage import Database
+
+    db = Database(tmp_path / "legacy.db")
+    try:
+        with db._conn:
+            db._conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, title, model_profile, mode, coding_mode, client_source,
+                    created_at, updated_at
+                )
+                VALUES ('legacy-s1', 'Legacy Session', 'primary', 'solo', 'code', 'zed',
+                        '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')
+                """
+            )
+        rec = db.get_session("legacy-s1")
+        assert rec is not None
+        assert rec.client_source == "ide"
+    finally:
+        db.close()
+
+
+def test_coding_doctor_checks_ipc_socket(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / "bin").mkdir(parents=True)
     runtime = repo / "runtime"
-    acp_dir = runtime / "acp"
-    acp_dir.mkdir(parents=True)
-    os.chmod(acp_dir, 0o700)
+    ipc_dir = runtime / "ipc"
+    ipc_dir.mkdir(parents=True)
+    os.chmod(ipc_dir, 0o700)
     (runtime / "sandbox-cache").mkdir(parents=True)
-    (runtime / "zed-data" / "config").mkdir(parents=True)
 
-    template = repo / "config" / "zed" / "settings.json"
-    template.parent.mkdir(parents=True)
-    template.write_text('{"auto_update": false}\n', encoding="utf-8")
-    ZedConfigSync(
-        template_path=template,
-        target_path=runtime / "zed-data" / "config" / "settings.json",
-    ).sync()
-
-    for name in ("assistant-code", "assistant-acp", "zed"):
-        p = repo / "bin" / name
-        p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        os.chmod(p, 0o755)
+    p = repo / "bin" / "assistant-code"
+    p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(p, 0o755)
 
     inotify = tmp_path / "max_user_watches"
     inotify.write_text("524288\n", encoding="utf-8")
 
-    sock_path = acp_dir / "assistant-acp.sock"
+    sock_path = ipc_dir / "assistant-agent.sock"
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sock_path))
     os.chmod(sock_path, 0o600)
@@ -375,79 +387,30 @@ def test_coding_doctor_checks_assistant_acp_and_socket(tmp_path: Path) -> None:
         doc = CodingDoctor(
             repo_root=repo,
             runtime_dir=runtime,
-            template_path=template,
-            acp_socket_path=sock_path,
+            ipc_socket_path=sock_path,
             inotify_path=inotify,
             version_runner=lambda _argv: (True, "mock 1.0", None),
         ).check()
-        assert doc["assistant_acp"]["ok"] is True
-        assert doc["acp_socket"]["ok"] is True
-        assert doc["acp_socket"]["mode"] == "0o600"
-        assert doc["acp_socket"]["connectable"] is True
+        assert doc["runtime_ipc_dir"]["ok"] is True
+        assert doc["ipc_socket"]["ok"] is True
+        assert doc["ipc_socket"]["mode"] == "0o600"
+        assert doc["ipc_socket"]["connectable"] is True
         assert doc["ok"] is True
 
-        # Wrong mode (0644) must fail acp_socket and overall ok.
+        # Wrong mode (0644) must fail ipc_socket and overall ok.
         os.chmod(sock_path, 0o644)
         doc_bad = CodingDoctor(
             repo_root=repo,
             runtime_dir=runtime,
-            template_path=template,
-            acp_socket_path=sock_path,
+            ipc_socket_path=sock_path,
             inotify_path=inotify,
             version_runner=lambda _argv: (True, "mock 1.0", None),
         ).check()
-        assert doc_bad["acp_socket"]["ok"] is False
+        assert doc_bad["ipc_socket"]["ok"] is False
         assert doc_bad["ok"] is False
     finally:
         srv.close()
         sock_path.unlink(missing_ok=True)
-
-
-def test_zed_config_sync_fills_missing_ui_defaults_and_preserves_user_edits(
-    tmp_path: Path,
-) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    template = repo_root / "config" / "zed" / "settings.json"
-    target = tmp_path / "runtime" / "zed-data" / "config" / "settings.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    # Start from a legacy target that has no UI/theme/dock keys at all.
-    target.write_text(
-        json.dumps(
-            {
-                "auto_update": True,
-                "telemetry": {"diagnostics": True, "metrics": True, "anthropic_retention": True},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    syncer = ZedConfigSync(template_path=template, target_path=target)
-    merged = syncer.sync()
-    assert merged["auto_update"] is False
-    assert merged["telemetry"]["diagnostics"] is False
-    assert merged["theme"] == {"mode": "dark", "light": "One Light", "dark": "One Dark"}
-    assert merged["project_panel"]["dock"] == "left"
-    assert merged["project_panel"]["file_icons"] is True
-    assert merged["agent"]["dock"] == "right"
-    assert merged["tabs"]["file_icons"] is True
-    assert merged["icon_theme"] == "Zed (Default)"
-    assert syncer.status()["synced"] is True
-
-    # User customizes theme & docks, and sync() MUST preserve those choices (and stay synced).
-    merged["theme"] = {"mode": "light", "light": "Ayu Light", "dark": "Ayu Dark"}
-    merged["project_panel"]["dock"] = "right"
-    merged["agent"]["dock"] = "bottom"
-    merged["buffer_font_size"] = 16
-    target.write_text(json.dumps(merged), encoding="utf-8")
-
-    assert syncer.status()["synced"] is True
-    re_merged = syncer.sync()
-    assert re_merged["theme"] == {"mode": "light", "light": "Ayu Light", "dark": "Ayu Dark"}
-    assert re_merged["project_panel"]["dock"] == "right"
-    assert re_merged["agent"]["dock"] == "bottom"
-    assert re_merged["buffer_font_size"] == 16
-    assert re_merged["project_panel"]["file_icons"] is True
 
 
 def test_coding_approval_resolution_updates_original_tool_message_in_place(
@@ -591,7 +554,7 @@ def test_coding_approval_resolution_updates_original_tool_message_in_place(
             assert ap1_ev["arguments"]["command"] == "npx demo-fail-pkg --check"
 
             events.clear()
-            await orch.resolve_approval(ap1.id, "allow_once", approved_by="zed", on_event=_record)
+            await orch.resolve_approval(ap1.id, "allow_once", approved_by="ide", on_event=_record)
             tcf1 = next(e[1] for e in events if e[0] == "tool_call_finished")
             assert tcf1["call_id"] == "call_cmd_1"
             assert tcf1["arguments"]["command"] == "npx demo-fail-pkg --check"
@@ -612,7 +575,7 @@ def test_coding_approval_resolution_updates_original_tool_message_in_place(
             assert turn2.status == "awaiting_approval"
             ap2 = turn2.pending_approvals[0]
             events.clear()
-            await orch.resolve_approval(ap2.id, "deny_once", approved_by="zed", on_event=_record)
+            await orch.resolve_approval(ap2.id, "deny_once", approved_by="ide", on_event=_record)
             tcf2 = next(e[1] for e in events if e[0] == "tool_call_finished")
             assert tcf2["call_id"] == "call_cmd_2"
             assert tcf2["arguments"]["command"] == "npx demo-deny-pkg --check"

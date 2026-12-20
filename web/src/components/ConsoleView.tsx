@@ -17,7 +17,6 @@ import type {
   CodingChangeActionResponse,
   CodingMode,
   CodingStagedChange,
-  CodingZedOpenResponse,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
@@ -86,10 +85,6 @@ interface ConsoleViewProps {
   ) => Promise<CodingChangeActionResponse>;
   onAcceptAllChanges?: () => Promise<CodingChangeActionResponse>;
   onRevertAllChanges?: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
-  onOpenInZed?: (opts: {
-    path?: string;
-    diff_change_ids?: string[];
-  }) => Promise<CodingZedOpenResponse>;
   messages: MessageResponse[];
   toolEvents: ToolEventResponse[];
   pendingApprovals: ApprovalResponse[];
@@ -967,7 +962,6 @@ export function ConsoleView({
   onRevertChange,
   onAcceptAllChanges,
   onRevertAllChanges,
-  onOpenInZed,
   messages,
   toolEvents,
   pendingApprovals,
@@ -2001,15 +1995,13 @@ export function ConsoleView({
           onAcceptChange &&
           onRevertChange &&
           onAcceptAllChanges &&
-          onRevertAllChanges &&
-          onOpenInZed && (
+          onRevertAllChanges && (
             <PendingChangesCard
               changes={pendingChanges}
               onAccept={onAcceptChange}
               onRevert={onRevertChange}
               onAcceptAll={onAcceptAllChanges}
               onRevertAll={onRevertAllChanges}
-              onOpenInZed={onOpenInZed}
             />
           )}
 

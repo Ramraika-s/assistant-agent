@@ -78,7 +78,7 @@ class ModelProfileSummary(BaseModel):
 SessionMode = Literal["solo", "orchestrator"]
 CodingMode = Literal["plan", "ask", "code"]
 ExecutionMode = Literal["individual", "orchestrator"]
-SessionClientSource = Literal["web", "zed"]
+SessionClientSource = Literal["web", "ide", "telegram"]
 
 
 class CreateSessionRequest(BaseModel):
@@ -1954,7 +1954,6 @@ class CodingPolicyResponse(BaseModel):
     blocked_commands: list[str] = Field(default_factory=list)
     sandbox_enabled: bool = True
     sandbox_network_enabled: bool = True
-    zed_window_mode: Literal["sidebar", "replace", "new"] = "sidebar"
     default_coding_mode: CodingMode = "ask"
     active_workspace: str | None = None
 
@@ -1967,7 +1966,6 @@ class UpdateCodingPolicyRequest(BaseModel):
     blocked_commands: list[str] | None = None
     sandbox_enabled: bool | None = None
     sandbox_network_enabled: bool | None = None
-    zed_window_mode: Literal["sidebar", "replace", "new"] | None = None
     default_coding_mode: CodingMode | None = None
     active_workspace: str | None = None
 
@@ -2027,30 +2025,6 @@ class CodingRevertRequest(BaseModel):
 class CodingCacheClearResponse(BaseModel):
     ok: bool = True
     removed_entries: int
-
-
-class CodingZedSyncResponse(BaseModel):
-    ok: bool = True
-    settings: dict[str, Any]
-
-
-class CodingZedOpenRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    path: str | None = None
-    line: int | None = Field(default=None, ge=1)
-    col: int | None = Field(default=None, ge=1)
-    diff_change_ids: list[str] | None = None
-    window_mode: Literal["sidebar", "replace", "new"] | None = None
-
-
-class CodingZedOpenResponse(BaseModel):
-    ok: bool
-    launched: bool
-    zed_available: bool
-    argv: list[str] = Field(default_factory=list)
-    message: str | None = None
-    fallback_diffs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class OrchestratorSettingsResponse(BaseModel):

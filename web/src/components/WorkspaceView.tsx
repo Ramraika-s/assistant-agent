@@ -9,7 +9,6 @@ import type {
   ExecutionMode,
   ModelProfileSummary,
   OrchestratorSettingsResponse,
-  ZedWindowMode,
 } from "../types";
 
 const PROTECTED_CONFIRM_PHRASE = "CONFIRM PROTECTED";
@@ -61,7 +60,6 @@ export function WorkspaceView({
   const [protectedDirDraft, setProtectedDirDraft] = useState("");
   const [allowedCmdDraft, setAllowedCmdDraft] = useState("");
   const [blockedCmdDraft, setBlockedCmdDraft] = useState("");
-  const [confirmResetZed, setConfirmResetZed] = useState(false);
 
   // Protected path / git-hooks confirm modal state
   const [protectedModal, setProtectedModal] = useState<ProtectedModalAction | null>(null);
@@ -447,57 +445,8 @@ export function WorkspaceView({
     });
   };
 
-  const handleZedWindowModeChange = (mode: ZedWindowMode) =>
-    runAction("zed_window_mode", async () => {
-      const next = await client.updateCodingPolicy({ zed_window_mode: mode });
-      syncPolicy(next);
-      setNotice(`Zed window behavior set to ${mode}.`);
-    });
-
-  const handleOpenInZed = () =>
-    runAction("zed_open", async () => {
-      const targetPath = policy?.active_workspace || policy?.allowed_directories[0];
-      if (!targetPath) {
-        setErrorMsg("Set an active workspace or add an allowed directory first.");
-        return;
-      }
-      const res = await client.openInZed({
-        path: targetPath,
-        window_mode: policy?.zed_window_mode ?? "sidebar",
-      });
-      if (!res.zed_available) {
-        setErrorMsg(
-          res.message ||
-            "Local Zed binaries not found. Use the inline Pending Changes diff viewer.",
-        );
-      } else if (res.launched) {
-        setNotice(`Opened ${targetPath} in Zed (${policy?.zed_window_mode ?? "sidebar"}).`);
-      }
-    });
-
-  const handleSyncZed = () =>
-    runAction("zed_sync", async () => {
-      await client.syncZedConfig();
-      const docRes = await client.getCodingDoctor().catch(() => null);
-      if (docRes) {
-        setDoctor(docRes);
-      }
-      setNotice("Synced enforced Zed security settings into runtime/zed-data/config/settings.json.");
-    });
-
-  const handleResetZed = () =>
-    runAction("zed_reset", async () => {
-      await client.resetZedConfig();
-      setConfirmResetZed(false);
-      const docRes = await client.getCodingDoctor().catch(() => null);
-      if (docRes) {
-        setDoctor(docRes);
-      }
-      setNotice("Reset Zed settings.json to template defaults.");
-    });
-
   const handleRunDoctor = () =>
-    runAction("zed_doctor", async () => {
+    runAction("coding_doctor", async () => {
       const res = await client.getCodingDoctor();
       setDoctor(res);
       setNotice(
@@ -557,30 +506,6 @@ export function WorkspaceView({
         detail: doctor.assistant_code.status,
       },
       {
-        key: "assistant_acp",
-        label: "assistant-acp (Phase 14D)",
-        ok: doctor.assistant_acp.ok,
-        detail: doctor.assistant_acp.status,
-      },
-      {
-        key: "zed_launcher",
-        label: "Zed Launcher (./bin/zed)",
-        ok: doctor.zed_launcher.ok,
-        detail: doctor.zed_launcher.status,
-      },
-      {
-        key: "zed_bin",
-        label: "Zed CLI (./zed/bin/zed)",
-        ok: doctor.zed_bin.ok,
-        detail: doctor.zed_bin.status,
-      },
-      {
-        key: "zed_editor",
-        label: "Zed Editor (zed-editor)",
-        ok: doctor.zed_editor.ok,
-        detail: doctor.zed_editor.status,
-      },
-      {
         key: "inotify",
         label: "inotify max_user_watches",
         ok: doctor.inotify_max_user_watches.ok,
@@ -590,10 +515,18 @@ export function WorkspaceView({
             : doctor.inotify_max_user_watches.error || "unknown",
       },
       {
-        key: "acp_dir",
-        label: "runtime/acp (0700)",
-        ok: doctor.runtime_acp_dir.ok,
-        detail: doctor.runtime_acp_dir.mode || "missing",
+        key: "ipc_dir",
+        label: "runtime/ipc (0700)",
+        ok: doctor.runtime_ipc_dir.ok,
+        detail: doctor.runtime_ipc_dir.mode || "missing",
+      },
+      {
+        key: "ipc_socket",
+        label: "IPC socket (0600)",
+        ok: doctor.ipc_socket.ok,
+        detail: doctor.ipc_socket.ok
+          ? doctor.ipc_socket.mode || "connected"
+          : doctor.ipc_socket.error || doctor.ipc_socket.mode || "missing",
       },
       {
         key: "sandbox_cache",
@@ -602,14 +535,6 @@ export function WorkspaceView({
         detail: doctor.runtime_sandbox_cache_dir.exists
           ? doctor.runtime_sandbox_cache_dir.mode || "present"
           : "missing",
-      },
-      {
-        key: "zed_settings_sync",
-        label: "Zed settings.json Sync",
-        ok: doctor.zed_settings_sync.ok,
-        detail: doctor.zed_settings_sync.synced
-          ? "synced"
-          : doctor.zed_settings_sync.reason || "out of sync",
       },
       {
         key: "coding_mcp",
@@ -628,11 +553,10 @@ export function WorkspaceView({
     <main className="page-view">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Workspace, Coding &amp; Zed</h1>
+          <h1 className="page-title">Workspace &amp; Coding</h1>
           <p className="page-subtitle">
             Manage the active coding workspace, rootless <code>bwrap</code> sandbox isolation,
-            protected path masks, command policies, orchestrator sub-agent model pool, and local
-            Zed IDE integration.
+            protected path masks, command policies, and orchestrator sub-agent model pool.
           </p>
         </div>
         <div className="page-header-actions">
@@ -667,16 +591,6 @@ export function WorkspaceView({
               Controls the default repository root and coding mode (<code>Plan</code>,{" "}
               <code>Ask</code>, or <code>Code</code>).
             </p>
-          </div>
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn-primary btn-xs"
-              disabled={isBusy || !policy}
-              onClick={() => void handleOpenInZed()}
-            >
-              Open in Zed
-            </button>
           </div>
         </div>
 
@@ -1128,7 +1042,7 @@ export function WorkspaceView({
       <section className="panel-card browser-card" aria-label="Orchestrator and Sub-Agent Models">
         <h2 className="panel-title">Orchestrator &amp; Sub-Agent Models</h2>
         <p className="page-subtitle">
-          Shared defaults for both the Web UI and Zed Agent Panel (backed by{" "}
+          Shared defaults for the Web UI and connected local clients (backed by{" "}
           <code>/orchestrator/settings</code>).
         </p>
 
@@ -1196,95 +1110,30 @@ export function WorkspaceView({
         )}
       </section>
 
-      {/* 6. Zed IDE & CodingDoctor Panel */}
-      <section className="panel-card browser-card" aria-label="Zed IDE and CodingDoctor">
+      {/* 6. CodingDoctor Panel */}
+      <section className="panel-card browser-card" aria-label="CodingDoctor">
         <div className="panel-header-row">
           <div>
-            <h2 className="panel-title">Zed IDE &amp; CodingDoctor</h2>
+            <h2 className="panel-title">CodingDoctor</h2>
             <p className="page-subtitle">
-              Hardened rootless <code>bwrap --unshare-net</code> launcher with enforced privacy and
-              ACP settings sync.
+              Readiness checks for rootless <code>bwrap</code>, Rust toolchain,{" "}
+              <code>assistant-code</code>, and local IPC socket permissions.
             </p>
           </div>
           <div className="page-header-actions">
-            <button
-              type="button"
-              className="btn-primary btn-xs"
-              disabled={isBusy || !policy}
-              onClick={() => void handleOpenInZed()}
-            >
-              Open Workspace in Zed
-            </button>
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={isBusy}
-              onClick={() => void handleSyncZed()}
-            >
-              Sync Zed Config
-            </button>
-            {confirmResetZed ? (
-              <>
-                <button
-                  type="button"
-                  className="btn-deny btn-xs"
-                  disabled={isBusy}
-                  onClick={() => void handleResetZed()}
-                >
-                  Confirm Reset
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  disabled={isBusy}
-                  onClick={() => setConfirmResetZed(false)}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                disabled={isBusy}
-                onClick={() => setConfirmResetZed(true)}
-              >
-                Reset to Template
-              </button>
-            )}
             <button
               type="button"
               className="btn-ghost btn-xs"
               disabled={isBusy}
               onClick={() => void handleRunDoctor()}
             >
-              {busyAction === "zed_doctor" ? "Running..." : "Run Doctor"}
+              {busyAction === "coding_doctor" ? "Running..." : "Run Doctor"}
             </button>
           </div>
         </div>
 
-        <div className="cloud-provider-settings-bar">
-          <div className="cloud-limit-group">
-            <label className="field-label" htmlFor="ws-zed-window-mode">
-              Window Behavior
-            </label>
-            <select
-              id="ws-zed-window-mode"
-              name="ws_zed_window_mode"
-              className="select-input select-compact"
-              value={policy?.zed_window_mode ?? "sidebar"}
-              disabled={isBusy || !policy}
-              onChange={(e) => void handleZedWindowModeChange(e.target.value as ZedWindowMode)}
-            >
-              <option value="sidebar">Same Window Sidebar</option>
-              <option value="replace">Replace Window</option>
-              <option value="new">New Window</option>
-            </select>
-          </div>
-        </div>
-
         {doctorChecks.length === 0 ? (
-          <p className="muted-note">Click Run Doctor to inspect coding and Zed readiness.</p>
+          <p className="muted-note">Click Run Doctor to inspect coding and IPC readiness.</p>
         ) : (
           <div className="workspace-doctor-grid" role="list" aria-label="CodingDoctor checks">
             {doctorChecks.map((check) => (

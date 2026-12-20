@@ -1,4 +1,4 @@
-"""Kernel SO_PEERCRED authentication and dual-listener UDS runner for ACP IPC."""
+"""Kernel SO_PEERCRED authentication and dual-listener UDS runner for local IPC."""
 
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ def prepare_and_bind_uds(sock_path: Path) -> socket.socket:
     if resolved.exists() or resolved.is_symlink():
         st = resolved.lstat()
         if not stat.S_ISSOCK(st.st_mode):
-            raise RuntimeError(f"Refusing to unlink non-socket path at ACP socket: {resolved}")
+            raise RuntimeError(f"Refusing to unlink non-socket path at IPC socket: {resolved}")
         resolved.unlink()
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -202,9 +202,9 @@ def prepare_and_bind_uds(sock_path: Path) -> socket.socket:
     return sock
 
 
-def resolve_acp_socket_path(sock_path: Path | str, *, repo_root: Path) -> Path:
-    """Resolve ACP socket path relative to repo_root when relative."""
-    env_override = os.environ.get("ASSISTANT_ACP_SOCK", "").strip()
+def resolve_ipc_socket_path(sock_path: Path | str, *, repo_root: Path) -> Path:
+    """Resolve IPC socket path relative to repo_root when relative."""
+    env_override = os.environ.get("ASSISTANT_IPC_SOCK", "").strip()
     candidate = Path(env_override) if env_override else Path(sock_path)
     if candidate.is_absolute():
         return candidate.resolve(strict=False)

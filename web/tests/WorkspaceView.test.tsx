@@ -73,7 +73,6 @@ function makePolicy(overrides?: Partial<CodingPolicyResponse>): CodingPolicyResp
     blocked_commands: ["rm -rf /"],
     sandbox_enabled: true,
     sandbox_network_enabled: true,
-    zed_window_mode: "sidebar",
     default_coding_mode: "ask",
     active_workspace: "/home/shivam/Projects/demo",
     ...overrides,
@@ -87,20 +86,25 @@ function makeDoctor(): CodingDoctorResponse {
     rustc: { ok: true, version: "rustc 1.96.0" },
     cargo: { ok: true, version: "cargo 1.96.0" },
     assistant_code: { ok: true, path: "bin/assistant-code", status: "ready", executable: true },
-    assistant_acp: { ok: false, path: "bin/assistant-acp", status: "not built yet", executable: false },
-    zed_launcher: { ok: true, path: "bin/zed", status: "ready", executable: true },
-    zed_bin: { ok: true, path: "zed/bin/zed", status: "ready", executable: true },
-    zed_editor: { ok: true, path: "zed/libexec/zed-editor", status: "ready", executable: true },
+    ipc_socket: {
+      ok: true,
+      path: "runtime/ipc/assistant-agent.sock",
+      exists: true,
+      is_socket: true,
+      mode: "0o600",
+      expected_mode: "0o600",
+      connectable: true,
+      error: null,
+    },
     inotify_max_user_watches: { ok: true, value: 524288, error: null },
-    runtime_acp_dir: { ok: true, path: "runtime/acp", exists: true, mode: "0o700", expected_mode: "0o700" },
+    runtime_ipc_dir: { ok: true, path: "runtime/ipc", exists: true, mode: "0o700", expected_mode: "0o700" },
     runtime_sandbox_cache_dir: { ok: true, path: "runtime/sandbox-cache", exists: true, mode: "0o700", expected_mode: null },
-    zed_settings_sync: { ok: true, synced: true, template_path: "config/zed/settings.json", target_path: "runtime/zed-data/config/settings.json", reason: null },
     coding_mcp: { connected: true, tool_count: 10 },
   };
 }
 
 describe("WorkspaceView", () => {
-  it("supports clearing active workspace to null, sandbox toggles, protected modal double-guard, history allow/block, orchestrator sub-agent pool, and Zed controls", async () => {
+  it("supports clearing active workspace to null, sandbox toggles, protected modal double-guard, history allow/block, orchestrator sub-agent pool, and CodingDoctor", async () => {
     const user = userEvent.setup();
     let currentPolicy = makePolicy();
     let currentOrch: OrchestratorSettingsResponse = {
@@ -161,15 +165,6 @@ describe("WorkspaceView", () => {
       if (url.endsWith("/coding/cache/clear") && method === "POST") {
         return jsonResponse({ ok: true, removed_entries: 4 });
       }
-      if (url.endsWith("/coding/zed/sync") && method === "POST") {
-        return jsonResponse({ ok: true, settings: {} });
-      }
-      if (url.endsWith("/coding/zed/reset") && method === "POST") {
-        return jsonResponse({ ok: true, settings: {} });
-      }
-      if (url.endsWith("/coding/zed/open") && method === "POST") {
-        return jsonResponse({ ok: true, launched: true, zed_available: true, argv: ["bin/zed"], message: null, fallback_diffs: [] });
-      }
       if (url.endsWith("/orchestrator/settings") && method === "GET") {
         return jsonResponse(currentOrch);
       }
@@ -185,7 +180,7 @@ describe("WorkspaceView", () => {
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     const { container } = render(<WorkspaceView client={client} models={MODELS} />);
 
-    expect(await screen.findByRole("heading", { name: /Workspace, Coding & Zed/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Workspace & Coding/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
     // 1. Clear active workspace -> sends { active_workspace: null }
@@ -237,19 +232,10 @@ describe("WorkspaceView", () => {
       ),
     ).toBe(true);
 
-    // 6. Zed Window Behavior dropdown, Sync, Reset (2-step), and Doctor
-    await user.selectOptions(screen.getByLabelText("Window Behavior"), "replace");
-    expect(recordedPatches.some((p) => p.url.endsWith("/coding/policy") && (p.body as Record<string, unknown>).zed_window_mode === "replace")).toBe(true);
-
-    await user.click(screen.getByRole("button", { name: "Sync Zed Config" }));
-    expect(await screen.findByText(/Synced enforced Zed security settings/)).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Reset to Template" }));
-    await user.click(screen.getByRole("button", { name: "Confirm Reset" }));
-    expect(await screen.findByText("Reset Zed settings.json to template defaults.")).toBeInTheDocument();
-
+    // 6. CodingDoctor
     await user.click(screen.getByRole("button", { name: "Run Doctor" }));
-    expect(await screen.findByText("Zed Launcher (./bin/zed)")).toBeInTheDocument();
+    expect(await screen.findByText("IPC socket (0600)")).toBeInTheDocument();
+    expect(screen.getByText("runtime/ipc (0700)")).toBeInTheDocument();
   });
 
   it("fetches initial data only once even when parent passes inline callbacks and re-renders", async () => {
@@ -288,7 +274,7 @@ describe("WorkspaceView", () => {
         onOrchestratorSettingsChanged={() => {}}
       />,
     );
-    expect(await screen.findByRole("heading", { name: /Workspace, Coding & Zed/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Workspace & Coding/i })).toBeInTheDocument();
     // Force multiple re-renders with brand-new inline callback references
     rerender(
       <WorkspaceView

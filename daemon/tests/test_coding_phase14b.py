@@ -598,11 +598,11 @@ def test_staging_accept_revert_conflict_and_force(tmp_path: Path) -> None:
         assert rec.backup_path and Path(rec.backup_path).is_file()
 
         # External manual edit triggers conflict=True without overwriting.
-        target.write_text("manual zed edit\n", encoding="utf-8")
+        target.write_text("manual external edit\n", encoding="utf-8")
         conflict_res = staging.revert(rec.change_id, force=False)
         assert conflict_res["ok"] is False
         assert conflict_res["conflict"] is True
-        assert target.read_text(encoding="utf-8") == "manual zed edit\n"
+        assert target.read_text(encoding="utf-8") == "manual external edit\n"
 
         # force=True restores original and removes backup.
         ok_revert = staging.revert(rec.change_id, force=True)
@@ -695,23 +695,6 @@ def test_coding_and_orchestrator_rest_endpoints(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     runtime = repo / "runtime"
     runtime.mkdir(parents=True)
-    tmpl = repo / "config" / "zed" / "settings.json"
-    tmpl.parent.mkdir(parents=True)
-    tmpl.write_text(
-        json.dumps(
-            {
-                "telemetry": {"diagnostics": False, "metrics": False},
-                "features": {"edit_prediction_provider": "none"},
-                "session": {"trust_all_worktrees": False},
-                "auto_install_extensions": {},
-                "auto_update_extensions": {},
-                "agent_servers": {
-                    "Assistant Agent": {"type": "custom", "command": "x", "args": [], "env": {}}
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
     cfg = DaemonConfig(
         db_path=runtime / "daemon.db",
         token_path=runtime / "daemon.token",
@@ -829,18 +812,13 @@ def test_coding_and_orchestrator_rest_endpoints(tmp_path: Path) -> None:
             == 200
         )
 
-        # Doctor, cache clear, Zed sync/reset
+        # Doctor and cache clear
         doc = client.get("/coding/doctor", headers=headers)
         assert doc.status_code == 200
         assert doc.json()["coding_mcp"]["connected"] is True
 
         cc = client.post("/coding/cache/clear", headers=headers)
         assert cc.status_code == 200
-
-        zs = client.post("/coding/zed/sync", headers=headers)
-        assert zs.status_code == 200
-        zr = client.post("/coding/zed/reset", headers=headers)
-        assert zr.status_code == 200
 
         # Orchestrator settings GET / PATCH
         os0 = client.get("/orchestrator/settings", headers=headers)

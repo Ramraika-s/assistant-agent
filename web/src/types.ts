@@ -71,8 +71,7 @@ export interface ModelProfileSummary {
 export type SessionMode = "solo" | "orchestrator";
 export type CodingMode = "plan" | "ask" | "code";
 export type ExecutionMode = "individual" | "orchestrator";
-export type SessionClientSource = "web" | "zed";
-export type ZedWindowMode = "sidebar" | "replace" | "new";
+export type SessionClientSource = "web" | "ide" | "telegram";
 
 export interface CreateSessionRequest {
   title: string;
@@ -2146,7 +2145,7 @@ export interface ResetBrowserProfileResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 14C: Coding Workspace, Orchestrator Settings, Pending Changes & Zed
+// Phase 14C: Coding Workspace, Orchestrator Settings & Pending Changes
 // ---------------------------------------------------------------------------
 
 export interface CodingPolicyResponse {
@@ -2157,7 +2156,6 @@ export interface CodingPolicyResponse {
   blocked_commands: string[];
   sandbox_enabled: boolean;
   sandbox_network_enabled: boolean;
-  zed_window_mode: ZedWindowMode;
   default_coding_mode: CodingMode;
   active_workspace: string | null;
 }
@@ -2168,7 +2166,6 @@ export interface UpdateCodingPolicyRequest {
   blocked_commands?: string[];
   sandbox_enabled?: boolean;
   sandbox_network_enabled?: boolean;
-  zed_window_mode?: ZedWindowMode;
   default_coding_mode?: CodingMode;
   active_workspace?: string | null;
 }
@@ -2264,12 +2261,15 @@ export interface CodingDoctorDirCheck {
   expected_mode: string | null;
 }
 
-export interface CodingDoctorZedSyncCheck {
+export interface CodingDoctorSocketCheck {
   ok: boolean;
-  synced: boolean;
-  template_path: string;
-  target_path: string;
-  reason: string | null;
+  path: string;
+  exists: boolean;
+  is_socket: boolean;
+  mode: string | null;
+  expected_mode: string | null;
+  connectable: boolean;
+  error: string | null;
 }
 
 export interface CodingDoctorResponse {
@@ -2278,18 +2278,14 @@ export interface CodingDoctorResponse {
   rustc: CodingDoctorToolCheck;
   cargo: CodingDoctorToolCheck;
   assistant_code: CodingDoctorBinaryCheck;
-  assistant_acp: CodingDoctorBinaryCheck;
-  zed_launcher: CodingDoctorBinaryCheck;
-  zed_bin: CodingDoctorBinaryCheck;
-  zed_editor: CodingDoctorBinaryCheck;
+  ipc_socket: CodingDoctorSocketCheck;
   inotify_max_user_watches: {
     ok: boolean;
     value: number | null;
     error: string | null;
   };
-  runtime_acp_dir: CodingDoctorDirCheck;
+  runtime_ipc_dir: CodingDoctorDirCheck;
   runtime_sandbox_cache_dir: CodingDoctorDirCheck;
-  zed_settings_sync: CodingDoctorZedSyncCheck;
   coding_mcp: {
     connected: boolean;
     tool_count: number;
@@ -2301,33 +2297,6 @@ export interface CodingDoctorResponse {
 export interface CodingCacheClearResponse {
   ok: boolean;
   removed_entries: number;
-}
-
-export interface CodingZedSyncResponse {
-  ok: boolean;
-  settings: Record<string, unknown>;
-}
-
-export interface CodingZedOpenRequest {
-  path?: string | null;
-  line?: number | null;
-  col?: number | null;
-  diff_change_ids?: string[] | null;
-  window_mode?: ZedWindowMode | null;
-}
-
-export interface CodingZedOpenResponse {
-  ok: boolean;
-  launched: boolean;
-  zed_available: boolean;
-  argv: string[];
-  message: string | null;
-  fallback_diffs: Array<{
-    change_id: string;
-    path: string;
-    operation: string;
-    unified_diff: string;
-  }>;
 }
 
 export interface OrchestratorSettingsResponse {

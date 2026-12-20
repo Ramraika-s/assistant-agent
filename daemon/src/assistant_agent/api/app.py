@@ -78,8 +78,6 @@ from assistant_agent.coding import (
     CodingPolicyStore,
     CodingStagingManager,
     OrchestratorPolicyStore,
-    ZedConfigSync,
-    ZedLauncher,
 )
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
@@ -241,9 +239,6 @@ from .schemas import (
     CodingPolicyResponse,
     CodingRevertRequest,
     CodingStagedChangeResponse,
-    CodingZedOpenRequest,
-    CodingZedOpenResponse,
-    CodingZedSyncResponse,
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
@@ -382,7 +377,7 @@ from .schemas import (
     WorkspaceRepoResponse,
     WorkspaceReposListResponse,
 )
-from .uds_auth import is_trusted_uds_scope, resolve_acp_socket_path
+from .uds_auth import is_trusted_uds_scope, resolve_ipc_socket_path
 
 
 class WebLlmCloseBrowserResponse(BaseModel):
@@ -606,13 +601,20 @@ def _record_custom_mcp_audit(
     )
 
 
+def _normalize_client_source(raw: Any) -> Literal["web", "ide", "telegram"]:
+    if raw in {"ide", "zed"}:
+        return "ide"
+    if raw == "telegram":
+        return "telegram"
+    return "web"
+
+
 def _to_session_response(rec: SessionRecord) -> SessionResponse:
     raw_mode = getattr(rec, "mode", "solo")
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
     raw_coding_mode = getattr(rec, "coding_mode", None)
     coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
-    raw_source = getattr(rec, "client_source", "web")
-    client_source: Literal["web", "zed"] = "zed" if raw_source == "zed" else "web"
+    client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
     return SessionResponse(
         id=rec.id,
         title=rec.title,
@@ -2010,8 +2012,7 @@ def create_app(
         )
         raw_coding_mode = getattr(rec, "coding_mode", None)
         coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
-        raw_source = getattr(rec, "client_source", "web")
-        client_source: Literal["web", "zed"] = "zed" if raw_source == "zed" else "web"
+        client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
@@ -6148,8 +6149,8 @@ def create_app(
         report = CodingDoctor(
             repo_root=resolved_root,
             runtime_dir=resolved_db_path.parent,
-            acp_socket_path=resolve_acp_socket_path(
-                st.config.acp_socket_path, repo_root=resolved_root
+            ipc_socket_path=resolve_ipc_socket_path(
+                st.config.ipc_socket_path, repo_root=resolved_root
             ),
             coding_mcp_status=mcp_info,
         ).check()
@@ -6163,68 +6164,6 @@ def create_app(
     async def clear_coding_sandbox_cache() -> CodingCacheClearResponse:
         removed = _state().coding_policy_store.clear_sandbox_cache()
         return CodingCacheClearResponse(ok=True, removed_entries=removed)
-
-    @app.post(
-        "/coding/zed/sync",
-        response_model=CodingZedSyncResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def sync_zed_settings() -> CodingZedSyncResponse:
-        st = _state()
-        try:
-            merged = ZedConfigSync(
-                template_path=resolved_root / "config" / "zed" / "settings.json",
-                target_path=st.coding_policy_store.zed_data_dir / "config" / "settings.json",
-            ).sync()
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return CodingZedSyncResponse(ok=True, settings=merged)
-
-    @app.post(
-        "/coding/zed/reset",
-        response_model=CodingZedSyncResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def reset_zed_settings() -> CodingZedSyncResponse:
-        st = _state()
-        try:
-            reset_cfg = ZedConfigSync(
-                template_path=resolved_root / "config" / "zed" / "settings.json",
-                target_path=st.coding_policy_store.zed_data_dir / "config" / "settings.json",
-            ).reset_to_template()
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return CodingZedSyncResponse(ok=True, settings=reset_cfg)
-
-    @app.post(
-        "/coding/zed/open",
-        response_model=CodingZedOpenResponse,
-        dependencies=[Depends(require_bearer_auth)],
-    )
-    async def open_zed_ide(req: CodingZedOpenRequest | None = None) -> CodingZedOpenResponse:
-        st = _state()
-        payload = req if req is not None else CodingZedOpenRequest()
-        launcher = ZedLauncher(
-            repo_root=resolved_root,
-            policy_store=st.coding_policy_store,
-            staging=st.coding_staging,
-            template_path=resolved_root / "config" / "zed" / "settings.json",
-        )
-        try:
-            res = launcher.open(
-                path=payload.path,
-                line=payload.line,
-                col=payload.col,
-                diff_change_ids=payload.diff_change_ids,
-                window_mode=payload.window_mode,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, OSError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return CodingZedOpenResponse(**res)
 
     @app.get(
         "/orchestrator/settings",

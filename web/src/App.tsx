@@ -1355,13 +1355,6 @@ export function App({ client: injectedClient }: AppProps) {
     return res;
   };
 
-  const handleOpenInZed = async (opts: { path?: string; diff_change_ids?: string[] }) => {
-    return client.openInZed({
-      ...opts,
-      window_mode: codingPolicy?.zed_window_mode ?? "sidebar",
-    });
-  };
-
   const handleCreateSession = async () => {
     setCreatingSession(true);
     setDiagnosticError(null);
@@ -2212,7 +2205,6 @@ export function App({ client: injectedClient }: AppProps) {
             onRevertChange={handleRevertChange}
             onAcceptAllChanges={handleAcceptAllChanges}
             onRevertAllChanges={handleRevertAllChanges}
-            onOpenInZed={handleOpenInZed}
             messages={messages}
             toolEvents={toolEvents}
             pendingApprovals={sessionPendingApprovals}

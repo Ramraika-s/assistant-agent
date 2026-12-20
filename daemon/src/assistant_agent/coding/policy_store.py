@@ -27,8 +27,8 @@ DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
     "git log",
 )
 
-ZedWindowMode = Literal["sidebar", "replace", "new"]
 CodingMode = Literal["plan", "ask", "code"]
+_LEGACY_IGNORED_POLICY_KEYS: frozenset[str] = frozenset({"zed_window_mode"})
 
 
 def _default_allowed_directories(home_dir: Path | None = None) -> list[str]:
@@ -63,7 +63,6 @@ class CodingPolicyConfig(BaseModel):
     blocked_commands: list[str] = Field(default_factory=list)
     sandbox_enabled: bool = True
     sandbox_network_enabled: bool = True
-    zed_window_mode: ZedWindowMode = "sidebar"
     default_coding_mode: CodingMode = "ask"
     active_workspace: str | None = None
 
@@ -117,20 +116,18 @@ class CodingPolicyStore:
             else (self.runtime_dir / "coding_policy.json")
         )
         self.home_dir = Path(home_dir) if home_dir is not None else Path.home()
-        self.acp_dir = self.runtime_dir / "acp"
+        self.ipc_dir = self.runtime_dir / "ipc"
         self.sandbox_cache_dir = self.runtime_dir / "sandbox-cache"
         self.staging_dir = self.runtime_dir / "staging"
-        self.zed_data_dir = self.runtime_dir / "zed-data"
         self._lock = threading.RLock()
         self._provision_runtime_dirs()
         self._config = self._load_or_init()
 
     def _provision_runtime_dirs(self) -> None:
         for directory in (
-            self.acp_dir,
+            self.ipc_dir,
             self.sandbox_cache_dir,
             self.staging_dir,
-            self.zed_data_dir,
         ):
             _ensure_dir_0700(directory)
 
@@ -150,6 +147,8 @@ class CodingPolicyStore:
                 self._atomic_write(cfg)
                 return cfg
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw = {k: v for k, v in raw.items() if k not in _LEGACY_IGNORED_POLICY_KEYS}
             cfg = CodingPolicyConfig.model_validate(raw)
             return cfg
 

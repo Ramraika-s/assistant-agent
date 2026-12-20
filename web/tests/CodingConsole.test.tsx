@@ -113,7 +113,7 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
     expect(onResolve).toHaveBeenCalledWith("ap-code-1", "block", undefined);
   });
 
-  it("handles PendingChangesCard accept, revert conflict -> Force Revert / Keep Manual Edit, and Zed missing fallback", async () => {
+  it("handles PendingChangesCard accept and revert conflict -> Force Revert / Keep Manual Edit", async () => {
     const user = userEvent.setup();
     const change: CodingStagedChange = {
       change_id: "chg-1",
@@ -138,14 +138,6 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
         reason: "External edit detected",
       })
       .mockResolvedValueOnce({ ok: true });
-    const onOpenInZed = vi.fn().mockResolvedValue({
-      ok: false,
-      launched: false,
-      zed_available: false,
-      argv: [],
-      message: "Local Zed binaries not found.",
-      fallback_diffs: [],
-    });
 
     render(
       <PendingChangesCard
@@ -154,13 +146,11 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
         onRevert={onRevert}
         onAcceptAll={vi.fn().mockResolvedValue({ ok: true, accepted: 1 })}
         onRevertAll={vi.fn().mockResolvedValue({ ok: true, reverted: 1, conflicts: [] })}
-        onOpenInZed={onOpenInZed}
       />,
     );
 
-    // Zed fallback expands diff inline and displays notice
-    await user.click(screen.getByRole("button", { name: "Open in Zed" }));
-    expect(await screen.findByText("Local Zed binaries not found.")).toBeInTheDocument();
+    // Inline diff expands cleanly
+    await user.click(screen.getByRole("button", { name: /edit/i }));
     expect(screen.getByText(/-old/)).toBeInTheDocument();
 
     // Revert triggers conflict -> shows Force Revert & Keep Manual Edit
@@ -268,7 +258,6 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
             blocked_commands: [],
             sandbox_enabled: true,
             sandbox_network_enabled: true,
-            zed_window_mode: "sidebar",
             default_coding_mode: "ask",
             active_workspace: null,
           }),

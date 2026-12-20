@@ -17,7 +17,7 @@
 |   - Local Web UI (web/, http://127.0.0.1:8787/)                             |
 |       Console | Profile | Skills | MCPs | APIs | Browser | Workspace |      |
 |       Activity | System | Operations | Settings                             |
-|   - Isolated Local Zed IDE (./bin/zed, infra/zed/zed-launcher.sh -> bwrap)  |
+|   - Local IPC Socket (runtime/ipc/assistant-agent.sock, SO_PEERCRED)        |
 |   - KDE KRunner D-Bus (clients/kde_krunner/, org.assistantagent.KRunner)    |
 |   - KDE StatusNotifier Tray & Notifications (clients/kde_tray/)             |
 +--------------------------------------+--------------------------------------+
@@ -84,7 +84,7 @@
 
 4. **Thin Clients:**
    - **Local Web UI (`web/`, `http://127.0.0.1:8787/`):** React + TypeScript SPA featuring **Console** (with `ModelPicker` including `@web_llm`, `Plan`/`Ask`/`Code` & `Individual`/`Orchestrator` & Active Workspace pills, `@` / `/` autocomplete, folded `Tool Calls` with failure count badge, `SubagentBatchPanel`, `ApprovalDeck` incl. 4-choice coding cards, inline `PendingChangesCard`, GFM Markdown + local KaTeX, live speech dictation, and browser step/checkpoint controls) plus 10 workspace pages: **Profile**, **Skills**, **MCPs**, **APIs**, **Browser**, **Workspace**, **Activity**, **System**, **Operations**, and **Settings**.
-   - **Isolated Local Zed IDE (`./bin/zed`, `infra/zed/zed-launcher.sh`):** Hardened rootless `bwrap --unshare-net` Wayland/Vulkan launcher for the offline/local-ACP Zed binaries staged in gitignored `./zed/`.
+   - **Local IPC Clients (`runtime/ipc/assistant-agent.sock`):** Same-UID Unix domain socket (`0700` dir, `0600` socket, `SO_PEERCRED` auth, `lifespan="off"`) ready for upcoming IDE and external client integrations.
    - **KDE Plasma 6 Clients (`clients/`):** `assistant-agent-krunner.service` (`org.assistantagent.KRunner`, `Alt+Space` -> `ai <prompt>`) and `assistant-agent-tray.service` (`org.assistantagent.Tray`, StatusNotifierItem + interactive Polkit/Tier 1 desktop notifications).
 
 ---
@@ -132,14 +132,14 @@ Browser automation and Web-LLM access share a single local browser stack (`daemo
 
 - `/browser/*`: `GET /status`, `PATCH /settings`, `GET /policy`, `POST|DELETE /policy/allowlist`, `POST|DELETE /policy/blocklist`, `DELETE /history`, `DELETE /history/{domain}`, `POST /close`, `POST /doctor`, `POST /runs/{run_id}/continue`, `POST /runs/{run_id}/takeover`.
 - `/web-llm/*`: `GET /status`, `PATCH /settings`, `POST /open-signin`, `POST /focus`, `POST /close-browser`, `POST /test`, `POST /providers/{site}/resume`.
-- `/coding/*`: `GET|PATCH /policy`, `PATCH /policy/protected`, `GET|DELETE /history`, `GET /changes`, `POST /changes/accept-all`, `POST /changes/revert-all`, `POST /changes/{change_id}/accept`, `POST /changes/{change_id}/revert`, `GET /doctor`, `POST /cache/clear`, `POST /zed/sync`, `POST /zed/reset`, `POST /zed/open`.
+- `/coding/*`: `GET|PATCH /policy`, `PATCH /policy/protected`, `GET|DELETE /history`, `GET /changes`, `POST /changes/accept-all`, `POST /changes/revert-all`, `POST /changes/{change_id}/accept`, `POST /changes/{change_id}/revert`, `GET /doctor`, `POST /cache/clear`.
 - `/orchestrator/*`: `GET|PATCH /settings`.
 - WebSocket events (`WS /ws/sessions/{session_id}`): includes `coding_pending_changes_updated`, `orchestrator_settings_updated`, and `approval_resolved` alongside run/streaming/subagent/browser events.
 - Other core route groups: `/health`, `/models`, `/sessions/*`, `/runs/active`, `/approvals/*`, `/activity*`, `/mcps/*` (`/custom`, `/google/*`, `/github/*`), `/cloud/*`, `/profile/*` (including `/browser-profiles*`), `/skills/*`, `/data/*`, `/workspace/*`, `/ops/*`, `/security/*`, `/settings/*`, `/system/tools`, `/connectors`, `/memories*`, `/vision/inspect`.
 
 ---
 
-## 4. Rust + Python Hybrid Coding Engine, Orchestrator & Isolated Zed
+## 4. Rust + Python Hybrid Coding Engine, Orchestrator & Local IPC
 
 ### Rust Workspace (`crates/Cargo.toml`)
 
@@ -150,36 +150,31 @@ Browser automation and Web-LLM access share a single local browser stack (`daemo
 
 ### Daemon Coding Control Plane (`daemon/src/assistant_agent/coding/`)
 
-- **`CodingPolicyStore` (`policy_store.py`):** Atomic `0600` policy at `runtime/coding_policy.json` (`allowed_directories`, `protected_directories`, `block_git_hooks_write`, `allowed_commands`, `blocked_commands`, `sandbox_enabled`, `sandbox_network_enabled`, `zed_window_mode: "sidebar" | "replace" | "new"`, `default_coding_mode: "plan" | "ask" | "code"`, `active_workspace`). `PATCH /coding/policy` uses `model_dump(exclude_unset=True)` so `{"active_workspace": null}` clears cleanly to `None`; modifying `protected_directories` or disabling `block_git_hooks_write` requires `PATCH /coding/policy/protected` with explicit override confirmation.
+- **`CodingPolicyStore` (`policy_store.py`):** Atomic `0600` policy at `runtime/coding_policy.json` (`allowed_directories`, `protected_directories`, `block_git_hooks_write`, `allowed_commands`, `blocked_commands`, `sandbox_enabled`, `sandbox_network_enabled`, `default_coding_mode: "plan" | "ask" | "code"`, `active_workspace`). Legacy unknown keys such as `zed_window_mode` are safely ignored on load and dropped on next save. `PATCH /coding/policy` uses `model_dump(exclude_unset=True)` so `{"active_workspace": null}` clears cleanly to `None`; modifying `protected_directories` or disabling `block_git_hooks_write` requires `PATCH /coding/policy/protected` with explicit override confirmation.
 - **Coding Modes & 4-Choice Approvals:** Three unified modes (**Plan** read-only, **Ask** approve writes/commands, **Code** auto-write inside `active_workspace`). Approval cards offer 4 choices (`allow_once`, `always_allow`, `deny_once`, `block`), displaying command/path details, `Sandboxed (bwrap)` badge, and suggested pattern.
 - **Conflict-Safe Ephemeral Pending Diffs (`staging.py`):** Pre-edit backups and manifests live strictly on disk under `runtime/staging/<run_id>/` (`0700`) and are deleted on accept/revert. Reverts verify `sha256_after` and return HTTP `409` (`conflict: true`) on external edits, surfacing **Force Revert** and **Keep Manual Edit** in `PendingChangesCard`. SQLite stores only a compact 1-row audit event per decision.
-- **SQLite History & Diagnostics (`history.py`, `doctor.py`):** Records coding commands in SQLite `coding_command_history` (`command`, `cwd`, `exit_code`, `duration_ms`, `decision`, `sandboxed`, `created_at`). `CodingDoctor` checks `bwrap`, `rustc`, `cargo`, `assistant_code`, `assistant_acp` (`./bin/assistant-acp`), `acp_socket` (`runtime/acp/assistant-acp.sock` `0600` + connectable), `zed_launcher`, `zed_bin`, `zed_editor`, `inotify_max_user_watches`, `runtime/acp` (`0700`), `runtime/sandbox-cache` (`0700`), `zed_settings_sync`, and `coding_mcp`.
+- **SQLite History & Diagnostics (`history.py`, `doctor.py`):** Records coding commands in SQLite `coding_command_history` (`command`, `cwd`, `exit_code`, `duration_ms`, `decision`, `sandboxed`, `created_at`). `CodingDoctor` checks `bwrap`, `rustc`, `cargo`, `assistant_code`, `ipc_socket` (`runtime/ipc/assistant-agent.sock` `0600` + connectable), `inotify_max_user_watches`, `runtime/ipc` (`0700`), `runtime/sandbox-cache` (`0700`), and `coding_mcp`.
 
 ### Orchestrator Modes & Custom Sub-Agent Model Pool
 
 - **`OrchestratorPolicyStore` (`orchestrator_policy.py`):** Atomic `0600` config at `runtime/orchestrator_policy.json` (`default_execution_mode: "individual" | "orchestrator"`, `custom_subagent_models_enabled`, `subagent_model_pool`).
 - **Execution Modes:** Both **Individual** and **Orchestrator** modes expose the Main Model selector (local `llama-swap`, configured Cloud API models, and `@web_llm`). When `custom_subagent_models_enabled` is `false`, sub-agent selection uses **Smart Auto**; when `true`, the orchestrator selects dynamically strictly from `subagent_model_pool` (configured in the **`Workspace`** view).
 
-### Two-Folder Zed Workflow & Isolated `./bin/zed` Launcher
+### Generic Dual-Listener Unix Socket & Kernel `SO_PEERCRED` Auth
 
-- **Two-Folder Separation:** Zed is built and audited in `/home/shivam/Desktop/zed` (see [docs/zed/README.md](zed/README.md) and [docs/zed/fork-ledger.md](zed/fork-ledger.md)); stripped binaries are copied manually into gitignored `./zed/bin/zed` and `./zed/libexec/zed-editor`.
-- **Enforced-Key Merge (`config/zed/settings.json` -> `runtime/zed-data/config/settings.json`):** `ZedConfigSync` recursively enforces `telemetry` (`diagnostics`, `metrics`, `anthropic_retention` = `false`), `edit_predictions` (`provider: "none"`, `button: false`), `session.trust_all_worktrees: false`, `auto_update: false`, `auto_install_extensions: {}`, `auto_update_extensions: {}`, `suggest_extensions: false`, `title_bar` sign-in/banner/menu flags, `node.ignore_system_version: false`, `experimental.permissions.management: "never"`, and `agent_servers["Assistant Agent"]` (pointing at `./bin/assistant-acp` with `ASSISTANT_ACP_SOCK` = `runtime/acp/assistant-acp.sock`) while preserving personal user prefs (theme, font, keymaps).
-- **Hardened `./bin/zed` (`infra/zed/zed-launcher.sh`):** Executes under rootless `bwrap --unshare-net --unshare-user --disable-userns --new-session --die-with-parent`, `--unsetenv DISPLAY`/`DBUS_SESSION_BUS_ADDRESS`, clean `--tmpfs "$XDG_RUNTIME_DIR"` (Wayland display socket only, never `bus`), Radeon 780M Vulkan mounts (`/dev/dri`, `/sys/dev/char`, `/sys/devices`, `/sys/bus/pci`), isolated `--tmpfs "$HOME"` + `--user-data-dir` + all four `XDG_*` env vars + `ZED_UPDATE_EXPLANATION`, `runtime/acp/` directory bind-mount, `runtime/staging/` mount (for `--diff`), RO mounts for `bin/assistant-acp` and `crates/target/release/assistant-acp`, `--tmpfs` (dirs) / `--ro-bind /dev/null` (regular files) secret masking over `runtime/credentials/` and `protected_directories`, RO `.git/hooks`, secret env stripping, and `--print-bwrap-cmd`.
-- **Daemon Dual-Listener Unix Socket & Kernel `SO_PEERCRED` Auth (`daemon/src/assistant_agent/api/uds_auth.py`, `main.py`):** Runs the same FastAPI app on primary TCP `127.0.0.1:8787` (normal lifespan + bearer-token auth) and secondary Unix domain socket `runtime/acp/assistant-acp.sock` (`0700` dir, `0600` socket, `lifespan="off"` so startup/MCP spawning never execute twice). Both HTTP (`H11Protocol`) and WebSocket (`WebSocketsSansIOProtocol`) UDS protocols verify Linux `SO_PEERCRED` `(pid, uid, gid)` in `connection_made`, immediately dropping mismatched-UID peers before parsing bytes and tagging verified ASGI `scope["uds_peer_uid"]` strictly server-side.
-- **Native Rust ACP v1 Bridge (`crates/assistant-acp` -> `./bin/assistant-acp`):** Pure-std HTTP/1.1 + RFC 6455 WebSocket client over `UnixStream` (zero TCP/UDP, zero new external crates, zero stdout pollution). Supports `initialize` (`protocolVersion: 1`), `authenticate`, `session/new` (creates `client_source: "zed"` sessions with grouped `model` picker for Local + Cloud + `@web_llm`, `mode`, and `execution_mode`), `session/list`, `session/load` (history replay), `session/set_config_option` / `session/set_mode`, `session/prompt` (streaming chunks/reasoning/tools/`locations`/`diff`/`plan`), `session/cancel`, and 4-choice `session/request_permission` (synchronized with Web UI pre-resolution safety).
-- **Two-Way Zed ↔ Web UI Sync:** SQLite `sessions.client_source` (`"web"` default, `"zed"` for ACP sessions) plus `session_created` / `session_updated` WebSocket broadcasts update the Web UI sidebar live with the `Zed` badge (`Sidebar.tsx`, `.pill-zed`).
-- **`POST /coding/zed/open` (`zed_launcher.py`):** Validates paths against `CodingPolicyStore`, runs `ZedConfigSync.sync()`, launches detached `./bin/zed` (`sidebar` -> `zed <dir>`, `replace` -> `zed --reuse <dir>`, `new` -> `zed --new <dir>`, file -> `zed -e <file>:<line>:<col>`, multi-file diff -> `zed --diff <before> <after>` with `_empty_baseline` in `runtime/staging/`), and returns a clean non-500 fallback with `fallback_diffs` when binaries are missing.
+- **Daemon Dual-Listener (`daemon/src/assistant_agent/api/uds_auth.py`, `main.py`):** Runs the same FastAPI app on primary TCP `127.0.0.1:8787` (normal lifespan + bearer-token auth) and secondary Unix domain socket `runtime/ipc/assistant-agent.sock` (`0700` dir, `0600` socket, `ASSISTANT_IPC_SOCK` env override, `lifespan="off"` so startup/MCP spawning never execute twice). Both HTTP (`H11Protocol`) and WebSocket (`WebSocketsSansIOProtocol`) UDS protocols verify Linux `SO_PEERCRED` `(pid, uid, gid)` in `connection_made`, immediately dropping mismatched-UID peers before parsing bytes and tagging verified ASGI `scope["uds_peer_uid"]` strictly server-side.
+- **Generic `client_source` Sync:** SQLite `sessions.client_source` supports `"web"` (default), `"ide"`, and `"telegram"`, normalizing any legacy `"zed"` rows to `"ide"` on read. `session_created` / `session_updated` WebSocket broadcasts update the Web UI sidebar live with generic **`IDE`** / **`Telegram`** badges (`Sidebar.tsx`, `.pill-client-source`).
+- **Retired Zed/ACP Integration:** Isolated Zed (`./bin/zed`, `config/zed/`, `infra/zed/`, `docs/zed/`, `runtime/zed-data/`) and the Rust ACP bridge (`crates/assistant-acp/`, `./bin/assistant-acp`, `runtime/acp/`) were retired in Task 15A.1.
 
 ### Runtime Directory Map (`0700` Isolated Dirs)
 
 | Path | Mode | Purpose |
 | --- | --- | --- |
 | `runtime/credentials/` | `0700` / files `0600` | Sacred vaults & OAuth tokens (cloud providers, Google, GitHub, Web-LLM) |
-| `runtime/acp/` | `0700` | Directory bind-mounted into Zed sandbox containing `assistant-acp.sock` (`0600`) |
+| `runtime/ipc/` | `0700` | Generic local IPC directory containing `assistant-agent.sock` (`0600`) |
 | `runtime/sandbox-cache/` | `0700` | Package-manager caches redirected from sandboxed coding commands |
-| `runtime/staging/` | `0700` | Ephemeral pre-edit backups, manifests, and `_empty_baseline` for pending diffs |
-| `runtime/zed-data/` | `0700` | Isolated Zed `--user-data-dir` + `config/settings.json` + all 4 `XDG_*` dirs |
-| `runtime/coding_policy.json` | `0600` | Atomic coding workspace, sandbox, path, command, and Zed window policy |
+| `runtime/staging/` | `0700` | Ephemeral pre-edit backups and manifests for pending diffs |
+| `runtime/coding_policy.json` | `0600` | Atomic coding workspace, sandbox, path, and command policy |
 | `runtime/orchestrator_policy.json` | `0600` | Atomic default execution mode and custom sub-agent model pool |
 
 ---

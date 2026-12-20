@@ -1,4 +1,4 @@
-"""Phase 14 coding policy, history, staging, orchestrator policy, Zed sync, and diagnostics."""
+"""Phase 14 coding policy, history, staging, orchestrator policy, and diagnostics."""
 
 from .doctor import CodingDoctor
 from .history import CodingCommandHistoryRecord, CodingCommandHistoryStore
@@ -14,8 +14,6 @@ from .policy_store import (
     CodingPolicyStore,
 )
 from .staging import CodingStagingManager, StagedChangeRecord
-from .zed_config import ZedConfigSync
-from .zed_launcher import ZedLauncher
 
 __all__ = [
     "CodingCommandHistoryRecord",
@@ -30,6 +28,4 @@ __all__ = [
     "OrchestratorPolicyConfig",
     "OrchestratorPolicyStore",
     "StagedChangeRecord",
-    "ZedConfigSync",
-    "ZedLauncher",
 ]

@@ -2353,7 +2353,7 @@ describe("Operator Console App", () => {
     expect(runActionCalls).toEqual(["continue:brun-live", "takeover:brun-live"]);
   });
 
-  it("renders Zed badge and live-syncs session_created events from WebSocket", async () => {
+  it("renders IDE badge and live-syncs session_created events from WebSocket", async () => {
     const sockets: Array<{
       onopen: (() => void) | null;
       onmessage: ((ev: MessageEvent) => void) | null;
@@ -2450,7 +2450,6 @@ describe("Operator Console App", () => {
             blocked_commands: [],
             sandbox_enabled: true,
             sandbox_network_enabled: true,
-            zed_window_mode: "sidebar",
             default_coding_mode: "ask",
             active_workspace: null,
           });
@@ -2480,12 +2479,12 @@ describe("Operator Console App", () => {
             data: JSON.stringify({
               type: "session_created",
               session: {
-                id: "zed-live-1",
-                title: "Zed: assistant-agent",
+                id: "ide-live-1",
+                title: "IDE: assistant-agent",
                 model_profile: "primary",
                 mode: "solo",
                 coding_mode: "code",
-                client_source: "zed",
+                client_source: "ide",
                 pinned_skills: [],
                 created_at: "2026-12-20T05:00:00Z",
                 updated_at: "2026-12-20T05:00:00Z",
@@ -2496,9 +2495,9 @@ describe("Operator Console App", () => {
       }
     });
 
-    const titleEl = await screen.findByText("Zed: assistant-agent");
+    const titleEl = await screen.findByText("IDE: assistant-agent");
     const row = titleEl.closest(".session-row");
     expect(row).not.toBeNull();
-    expect(within(row as HTMLElement).getByText("Zed")).toBeInTheDocument();
+    expect(within(row as HTMLElement).getByText("IDE")).toBeInTheDocument();
   });
 });

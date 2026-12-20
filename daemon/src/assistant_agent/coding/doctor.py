@@ -1,4 +1,4 @@
-"""Structured diagnostics for Phase 14 coding sandbox, Rust binaries, and Zed config."""
+"""Structured diagnostics for Phase 14 coding sandbox, Rust binaries, and IPC socket."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-
-from assistant_agent.coding.zed_config import ZedConfigSync
 
 VersionRunner = Callable[[list[str]], tuple[bool, str | None, str | None]]
 
@@ -124,8 +122,7 @@ class CodingDoctor:
         repo_root: Path | str = Path("."),
         *,
         runtime_dir: Path | str | None = None,
-        template_path: Path | str | None = None,
-        acp_socket_path: Path | str | None = None,
+        ipc_socket_path: Path | str | None = None,
         version_runner: VersionRunner | None = None,
         inotify_path: Path | str = Path("/proc/sys/fs/inotify/max_user_watches"),
         coding_mcp_status: dict[str, Any] | None = None,
@@ -134,15 +131,10 @@ class CodingDoctor:
         self.runtime_dir = (
             Path(runtime_dir) if runtime_dir is not None else (self.repo_root / "runtime")
         )
-        self.template_path = (
-            Path(template_path)
-            if template_path is not None
-            else (self.repo_root / "config" / "zed" / "settings.json")
-        )
-        self.acp_socket_path = (
-            Path(acp_socket_path)
-            if acp_socket_path is not None
-            else (self.runtime_dir / "acp" / "assistant-acp.sock")
+        self.ipc_socket_path = (
+            Path(ipc_socket_path)
+            if ipc_socket_path is not None
+            else (self.runtime_dir / "ipc" / "assistant-agent.sock")
         )
         self._version_runner = version_runner or _default_version_runner
         self._inotify_path = Path(inotify_path)
@@ -176,50 +168,27 @@ class CodingDoctor:
         return {"ok": value >= 65536, "value": value, "error": None}
 
     def check(self) -> dict[str, Any]:
-        """Collect structured diagnostics across toolchain, sandbox, binaries, and Zed config."""
+        """Collect structured diagnostics across toolchain, sandbox, binaries, and IPC socket."""
         bwrap = self._probe_tool("bwrap", "/usr/bin/bwrap")
         rustc = self._probe_tool("rustc")
         cargo = self._probe_tool("cargo")
 
         assistant_code = _check_binary(self.repo_root / "bin" / "assistant-code")
-        assistant_acp = _check_binary(
-            self.repo_root / "bin" / "assistant-acp",
-            not_built_message="not built yet",
-        )
-        zed_launcher = _check_binary(
-            self.repo_root / "bin" / "zed",
-            not_built_message="missing launcher",
-        )
-        zed_bin = _check_binary(
-            self.repo_root / "zed" / "bin" / "zed",
-            not_built_message="not built yet",
-        )
-        zed_editor = _check_binary(
-            self.repo_root / "zed" / "libexec" / "zed-editor",
-            not_built_message="not built yet",
-        )
 
         inotify = self._read_inotify_watches()
-        acp_dir = _check_dir_mode(self.runtime_dir / "acp", expected_mode=0o700)
-        acp_socket = _check_unix_socket(self.acp_socket_path, expected_mode=0o600)
+        ipc_dir = _check_dir_mode(self.runtime_dir / "ipc", expected_mode=0o700)
+        ipc_socket = _check_unix_socket(self.ipc_socket_path, expected_mode=0o600)
         sandbox_cache = _check_dir_mode(self.runtime_dir / "sandbox-cache")
-
-        zed_sync = ZedConfigSync(
-            template_path=self.template_path,
-            target_path=self.runtime_dir / "zed-data" / "config" / "settings.json",
-        ).status()
 
         core_ok = bool(
             bwrap["ok"]
             and rustc["ok"]
             and cargo["ok"]
             and assistant_code["ok"]
-            and assistant_acp["ok"]
             and inotify["ok"]
-            and acp_dir["ok"]
-            and acp_socket["ok"]
+            and ipc_dir["ok"]
+            and ipc_socket["ok"]
             and sandbox_cache["ok"]
-            and zed_sync["ok"]
         )
 
         return {
@@ -228,14 +197,9 @@ class CodingDoctor:
             "rustc": rustc,
             "cargo": cargo,
             "assistant_code": assistant_code,
-            "assistant_acp": assistant_acp,
-            "acp_socket": acp_socket,
-            "zed_launcher": zed_launcher,
-            "zed_bin": zed_bin,
-            "zed_editor": zed_editor,
+            "ipc_socket": ipc_socket,
             "inotify_max_user_watches": inotify,
-            "runtime_acp_dir": acp_dir,
+            "runtime_ipc_dir": ipc_dir,
             "runtime_sandbox_cache_dir": sandbox_cache,
-            "zed_settings_sync": zed_sync,
             "coding_mcp": self._coding_mcp_status,
         }

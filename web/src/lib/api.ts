@@ -25,9 +25,6 @@ import type {
   CodingHistoryDeleteResponse,
   CodingHistoryListResponse,
   CodingPolicyResponse,
-  CodingZedOpenRequest,
-  CodingZedOpenResponse,
-  CodingZedSyncResponse,
   OrchestratorSettingsResponse,
   UpdateCodingPolicyRequest,
   UpdateOrchestratorSettingsRequest,
@@ -1663,7 +1660,7 @@ export class DaemonApiClient {
   }
 
   // -------------------------------------------------------------------------
-  // Phase 14C: Coding Workspace, History, Changes, Zed & Orchestrator API
+  // Phase 14C: Coding Workspace, History, Changes & Orchestrator API
   // -------------------------------------------------------------------------
 
   getCodingPolicy(): Promise<CodingPolicyResponse> {
@@ -1771,25 +1768,6 @@ export class DaemonApiClient {
   clearCodingSandboxCache(): Promise<CodingCacheClearResponse> {
     return this.requestJson<CodingCacheClearResponse>("/coding/cache/clear", {
       method: "POST",
-    });
-  }
-
-  syncZedConfig(): Promise<CodingZedSyncResponse> {
-    return this.requestJson<CodingZedSyncResponse>("/coding/zed/sync", {
-      method: "POST",
-    });
-  }
-
-  resetZedConfig(): Promise<CodingZedSyncResponse> {
-    return this.requestJson<CodingZedSyncResponse>("/coding/zed/reset", {
-      method: "POST",
-    });
-  }
-
-  openInZed(payload?: CodingZedOpenRequest): Promise<CodingZedOpenResponse> {
-    return this.requestJson<CodingZedOpenResponse>("/coding/zed/open", {
-      method: "POST",
-      body: JSON.stringify(payload ?? {}),
     });
   }
 

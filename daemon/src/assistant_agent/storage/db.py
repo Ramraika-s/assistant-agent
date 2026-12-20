@@ -30,7 +30,7 @@ _TERMINAL_APPROVAL_STATUSES = frozenset(
 
 ALLOWED_SESSION_MODES: frozenset[str] = frozenset({"solo", "orchestrator"})
 ALLOWED_CODING_MODES: frozenset[str] = frozenset({"plan", "ask", "code"})
-ALLOWED_CLIENT_SOURCES: frozenset[str] = frozenset({"web", "zed"})
+ALLOWED_CLIENT_SOURCES: frozenset[str] = frozenset({"web", "ide", "telegram"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -810,11 +810,12 @@ class Database:
             else None
         )
         raw_client_source = row["client_source"] if "client_source" in keys else "web"
-        client_source = (
-            raw_client_source
-            if isinstance(raw_client_source, str) and raw_client_source in ALLOWED_CLIENT_SOURCES
-            else "web"
-        )
+        if raw_client_source == "zed":
+            client_source = "ide"
+        elif isinstance(raw_client_source, str) and raw_client_source in ALLOWED_CLIENT_SOURCES:
+            client_source = raw_client_source
+        else:
+            client_source = "web"
         return SessionRecord(
             id=row["id"],
             title=row["title"],

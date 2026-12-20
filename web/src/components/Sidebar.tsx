@@ -173,12 +173,20 @@ export function Sidebar({
                       >
                         <span className="session-title-row">
                           <span className="session-title">{session.title}</span>
-                          {session.client_source === "zed" && (
+                          {session.client_source === "ide" && (
                             <span
-                              className="pill pill-zed"
-                              title="Created in Zed IDE"
+                              className="pill pill-client-source"
+                              title="Created in IDE"
                             >
-                              Zed
+                              IDE
+                            </span>
+                          )}
+                          {session.client_source === "telegram" && (
+                            <span
+                              className="pill pill-client-source"
+                              title="Created in Telegram"
+                            >
+                              Telegram
                             </span>
                           )}
                           {session.mode === "orchestrator" && (
@@ -311,7 +319,7 @@ export function Sidebar({
           onClick={() => onChangeView("workspace")}
         >
           <span>Workspace</span>
-          <span className="nav-sublabel">Coding &amp; Zed</span>
+          <span className="nav-sublabel">Coding &amp; Sandbox</span>
         </button>
         <button
           type="button"
