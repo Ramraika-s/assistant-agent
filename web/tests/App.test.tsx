@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -166,7 +167,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     expect(await screen.findByText(/Daemon 127\.0\.0\.1:8787/i)).toBeInTheDocument();
     expect(screen.getByText(/LLM Router 127\.0\.0\.1:8080/i)).toBeInTheDocument();
@@ -258,7 +263,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
     await user.click(screen.getByRole("button", { name: "+ New Session" }));
@@ -308,7 +317,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     expect(await screen.findByText("pkexec dnf5 install -y ripgrep")).toBeInTheDocument();
     expect(screen.getByText(/Polkit \//i)).toBeInTheDocument();
@@ -370,7 +383,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Offline test"));
     const input = screen.getByPlaceholderText(/Ask about systemd/i);
@@ -463,7 +480,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
@@ -572,7 +593,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    const { container } = render(<App client={client} />);
+    const { container } = render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("First Session"));
 
@@ -724,7 +749,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    const { container } = render(<App client={client} />);
+    const { container } = render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("UX Test"));
 
@@ -930,7 +959,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Compaction Session"));
 
@@ -1016,7 +1049,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     expect(await screen.findByText("Tier 3 · External Send / Write")).toBeInTheDocument();
     expect(screen.getByText("abcdef123456")).toBeInTheDocument();
@@ -1143,7 +1180,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
     await user.click(screen.getByRole("button", { name: /MCPs/i }));
@@ -1355,7 +1396,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
     await user.click(screen.getByRole("button", { name: /APIs/i }));
@@ -1441,7 +1486,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Mode Check"));
     await waitFor(() => expect(subagentFetches).toHaveLength(1));
@@ -1510,7 +1559,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Global CAPTCHA banner above Console composer
     expect(
@@ -1591,7 +1644,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Banner appears with Dismiss button next to Browser
     const banner = await screen.findByRole("alert");
@@ -1834,7 +1891,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Failover Session"));
     await waitFor(() => expect(sockets).toHaveLength(1));
@@ -2195,7 +2256,11 @@ describe("Operator Console App", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // 1. Verify ApisView no longer renders WebLlmSection and links to Browser view
     const sidebarNav = await screen.findByRole("navigation", { name: "Workspace pages" });
@@ -2467,7 +2532,11 @@ describe("Operator Console App", () => {
     );
 
     const user = userEvent.setup();
-    render(<App />);
+    render(
+      <MemoryRouter>
+        <App />
+      </MemoryRouter>,
+    );
     await user.click(await screen.findByText("Web Session"));
     await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
 

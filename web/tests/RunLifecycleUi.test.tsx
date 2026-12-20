@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -236,7 +237,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Reattached automatically to s-run on mount/refresh
     expect(await screen.findByText("Buffered partial answer so far.")).toBeInTheDocument();
@@ -365,7 +370,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Second Chat"));
     const input = screen.getByPlaceholderText(/Ask about systemd/i);
@@ -476,7 +485,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("WS Live Run"));
     await waitFor(() => expect(sockets).toHaveLength(1));
@@ -666,7 +679,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Initially attached to Local GPU Run
     expect(await screen.findByText("Local GPU still streaming...")).toBeInTheDocument();
@@ -755,7 +772,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Snapshot Subagents"));
     await waitFor(() => expect(sockets).toHaveLength(1));
@@ -956,7 +977,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Wait for initial session list to load, then start a new session turn
     expect(await screen.findByText("Existing Chat")).toBeInTheDocument();

@@ -1,5 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -222,7 +223,11 @@ describe("Unified Chat + Menu, GitHub Clone Modal & Session Workspace Chips (Tas
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ws-ui-tok");
-    const { container } = render(<App client={client} />);
+    const { container } = render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText("Workspace Chat");
     await user.click(screen.getByText("Workspace Chat"));

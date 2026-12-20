@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -369,10 +370,10 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
           sections: promptState.sections.map((s) =>
             s.key in body.sections
               ? {
-                  ...s,
-                  content: body.sections[s.key],
-                  is_customized: body.sections[s.key] !== s.default_content,
-                }
+                ...s,
+                content: body.sections[s.key],
+                is_customized: body.sections[s.key] !== s.default_content,
+              }
               : s,
           ),
           composed_preview: Object.values({
@@ -597,7 +598,11 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    const { container } = render(<App client={client} />);
+    const { container } = render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Verify sidebar navigation includes Profile, Skills, MCPs, APIs, Browser, Workspace, Activity, System, Operations, Settings in order
     const nav = await screen.findByRole("navigation", { name: "Workspace pages" });

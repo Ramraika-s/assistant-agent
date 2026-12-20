@@ -76,18 +76,21 @@ export type SessionClientSource = "web" | "ide" | "telegram";
 export interface CreateSessionRequest {
   title: string;
   model_profile?: string | null;
+  last_model_id?: string | null;
   mode?: SessionMode;
   coding_mode?: CodingMode | null;
 }
 
 export interface RenameSessionRequest {
   title?: string | null;
+  last_model_id?: string | null;
   mode?: SessionMode | null;
   coding_mode?: CodingMode | null;
 }
 
 export interface UpdateSessionRequest {
   title?: string | null;
+  last_model_id?: string | null;
   mode?: SessionMode | null;
   coding_mode?: CodingMode | null;
 }
@@ -101,6 +104,8 @@ export interface SessionResponse {
   id: string;
   title: string;
   model_profile: string;
+  last_model_id?: string | null;
+  last_model_available?: boolean | null;
   mode?: SessionMode;
   coding_mode?: CodingMode | null;
   client_source?: SessionClientSource;

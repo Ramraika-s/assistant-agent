@@ -1,0 +1,189 @@
+/* Obsidian / Gemini design tokens — loaded after legacy styles.css so both
+   the new multi-page shell and adapted legacy views share a cohesive dark surface. */
+
+:root {
+  color-scheme: dark;
+
+  /* Core Obsidian surfaces */
+  --obs-canvas: #131314;
+  --obs-surface: #1b1c1f;
+  --obs-surface-raised: #23252a;
+  --obs-surface-hover: #2a2d34;
+  --obs-border: #2d3038;
+  --obs-border-strong: #3b3f49;
+
+  /* Typography & contrast */
+  --obs-text: #e8eaed;
+  --obs-text-secondary: #c4c7ce;
+  --obs-text-muted: #9aa0a6;
+
+  /* Refined Gemini blue accents */
+  --obs-accent: #8ab4f8;
+  --obs-accent-strong: #4f8cff;
+  --obs-accent-soft: rgba(138, 180, 248, 0.14);
+  --obs-accent-border: rgba(138, 180, 248, 0.34);
+
+  /* Status tokens */
+  --obs-ok: #81c995;
+  --obs-ok-bg: rgba(129, 201, 149, 0.14);
+  --obs-ok-border: rgba(129, 201, 149, 0.32);
+
+  --obs-warn: #fdd663;
+  --obs-warn-bg: rgba(253, 214, 99, 0.14);
+  --obs-warn-border: rgba(253, 214, 99, 0.32);
+
+  --obs-err: #f28b82;
+  --obs-err-bg: rgba(242, 139, 130, 0.14);
+  --obs-err-border: rgba(242, 139, 130, 0.32);
+
+  --obs-purple: #c58af9;
+  --obs-purple-bg: rgba(197, 138, 249, 0.14);
+  --obs-purple-border: rgba(197, 138, 249, 0.32);
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Radii */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  /* Layout metrics */
+  --rail-width-expanded: 268px;
+  --rail-width-collapsed: 64px;
+  --settings-max-width: 960px;
+  --motion-smooth: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Bridge legacy variables to Obsidian palette so adapted views stay legible */
+  --bg-canvas: var(--obs-canvas);
+  --bg-surface: var(--obs-surface);
+  --bg-stone: var(--obs-surface-raised);
+  --bg-earth: var(--obs-surface-hover);
+  --ink-primary: var(--obs-text);
+  --ink-secondary: var(--obs-text-secondary);
+  --ink-muted: var(--obs-text-muted);
+  --border-warm: var(--obs-border);
+  --accent-brass: var(--obs-accent);
+  --accent-brass-soft: var(--obs-accent-soft);
+  --tier0-bg: var(--obs-ok-bg);
+  --tier0-ink: var(--obs-ok);
+  --tier1-bg: var(--obs-warn-bg);
+  --tier1-ink: var(--obs-warn);
+  --tier2-bg: var(--obs-err-bg);
+  --tier2-ink: var(--obs-err);
+  --denied-bg: rgba(242, 139, 130, 0.12);
+  --denied-ink: #f6aea9;
+
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: "Inter", "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  background: var(--obs-canvas);
+  color: var(--obs-text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Keep native inputs, selects, and textareas crisp in dark mode */
+input,
+select,
+textarea {
+  color: var(--obs-text);
+  background-color: var(--obs-surface-raised);
+  border-color: var(--obs-border);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--obs-text-muted);
+}
+
+select option {
+  background: var(--obs-surface);
+  color: var(--obs-text);
+}
+
+/* Subtle dark scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--obs-border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--obs-border-strong);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #4b505d;
+}
+
+/* Dark-surface contrast overrides for legacy pills & badges */
+.pill {
+  background: var(--obs-surface-raised);
+  color: var(--obs-text-secondary);
+  border-color: var(--obs-border);
+}
+
+.pill-ok {
+  background: var(--obs-ok-bg);
+  color: var(--obs-ok);
+  border-color: var(--obs-ok-border);
+}
+
+.pill-warn,
+.pill-amber {
+  background: var(--obs-warn-bg);
+  color: var(--obs-warn);
+  border-color: var(--obs-warn-border);
+}
+
+.pill-err {
+  background: var(--obs-err-bg);
+  color: var(--obs-err);
+  border-color: var(--obs-err-border);
+}
+
+.pill-mcp,
+.pill-client-source {
+  background: var(--obs-accent-soft);
+  color: var(--obs-accent);
+  border-color: var(--obs-accent-border);
+}
+
+.pill-orch {
+  background: var(--obs-purple-bg);
+  color: var(--obs-purple);
+  border-color: var(--obs-purple-border);
+}
+
+/* Smooth focus ring for accessibility */
+:focus-visible {
+  outline: 2px solid var(--obs-accent);
+  outline-offset: 2px;
+}

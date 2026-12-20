@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -305,7 +306,11 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     const codingGroup = await screen.findByRole("group", { name: "Coding mode" });
     const planBtn = within(codingGroup).getByRole("button", { name: "Plan" });

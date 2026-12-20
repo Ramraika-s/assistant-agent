@@ -1,5 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -273,7 +274,11 @@ describe("Composer / & @ Autocomplete, Skill Pinning & Connector Warnings (Task 
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock, "ac-tok");
-    const { container } = render(<App client={client} />);
+    const { container } = render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await screen.findByText("Autocomplete Session");
     await user.click(screen.getByText("Autocomplete Session"));

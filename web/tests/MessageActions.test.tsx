@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -206,7 +207,11 @@ describe("MessageActions — Copy, Edit (2-step impact), Regenerate, Branch & St
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Edit Flow"));
     await screen.findByText("Initial prompt text");
@@ -428,7 +433,11 @@ describe("MessageActions — Copy, Edit (2-step impact), Regenerate, Branch & St
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Main Thread"));
     await screen.findByText("Latest reply");

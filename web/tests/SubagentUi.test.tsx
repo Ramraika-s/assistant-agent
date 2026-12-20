@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
@@ -122,7 +123,11 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     // Sidebar shows Orch pill on Orch Chat initially
     const orchRow = (await screen.findByText("Orch Chat")).closest("li")!;
@@ -361,7 +366,11 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Parallel Triage"));
     await waitFor(() => expect(sockets).toHaveLength(1));
@@ -601,7 +610,11 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Historical Batch"));
 
@@ -713,7 +726,11 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     });
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
-    render(<App client={client} />);
+    render(
+      <MemoryRouter>
+        <App client={client} />
+      </MemoryRouter>,
+    );
 
     await user.click(await screen.findByText("Markdown Summary"));
     await user.click(await screen.findByRole("button", { name: /Subagents \(1\) · 1 Completed/i }));

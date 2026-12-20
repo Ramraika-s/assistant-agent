@@ -1,40 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
-import { ActivityView } from "./components/ActivityView";
-import { ApisView } from "./components/ApisView";
-import { BrowserView } from "./components/BrowserView";
-import { ConsoleView, getWebLlmAlertFingerprint } from "./components/ConsoleView";
-import { McpsView } from "./components/McpsView";
-import { OperationsView } from "./components/OperationsView";
-import { ProfileView } from "./components/ProfileView";
-import { SettingsView } from "./components/SettingsView";
-import { Sidebar } from "./components/Sidebar";
-import { SkillsView } from "./components/SkillsView";
-import { StatusBar, type ActiveView } from "./components/StatusBar";
+import { getWebLlmAlertFingerprint } from "./components/ConsoleView";
+import { AppShell } from "./components/layout/AppShell";
 import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
-import { SystemView } from "./components/SystemView";
 import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
-import { WorkspaceView } from "./components/WorkspaceView";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
+import { ActivityPage } from "./pages/ActivityPage";
+import { ChatPage } from "./pages/ChatPage";
+import { SettingsHubPage } from "./pages/SettingsHubPage";
+import { SettingsSectionShell } from "./pages/SettingsSectionShell";
+import { useAppStore } from "./store/useAppStore";
 import type {
   ActiveRunResponse,
   ApprovalDecision,
-  ApprovalResponse,
   BrowserSubagentStepEvent,
   ChatResponse,
   CloneWorkspaceRepoRequest,
   CodingMode,
   CodingPolicyResponse,
-  CodingStagedChange,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
-  HealthResponse,
   LiveBrowserRunState,
   MessageResponse,
   ModelProfileSummary,
   SessionMode,
-  SessionResponse,
   SessionWsEvent,
   SkillSummaryResponse,
   SlashCommandItem,
@@ -43,7 +34,6 @@ import type {
   ToolEventResponse,
   ToolTraceItem,
   UploadImageRequest,
-  UserProfileResponse,
   WebLlmSiteId,
   WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
@@ -121,9 +111,9 @@ function isSuccessfulConsultOutput(output: unknown): boolean {
       const parsed = JSON.parse(trimmed) as unknown;
       return Boolean(
         parsed &&
-          typeof parsed === "object" &&
-          !Array.isArray(parsed) &&
-          (parsed as Record<string, unknown>).ok === true,
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).ok === true,
       );
     } catch {
       return /"ok"\s*:\s*true\b/.test(trimmed);
@@ -255,16 +245,39 @@ interface AppProps {
 
 export function App({ client: injectedClient }: AppProps) {
   const client = useMemo(() => injectedClient ?? new DaemonApiClient(), [injectedClient]);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const locationPathRef = useRef(location.pathname);
+  locationPathRef.current = location.pathname;
 
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [daemonError, setDaemonError] = useState<string | null>(null);
+  // Bind/reset the centralized Zustand store cleanly whenever a new client is provided.
+  const storeInitClientRef = useRef<DaemonApiClient | null>(null);
+  if (storeInitClientRef.current !== client) {
+    storeInitClientRef.current = client;
+    useAppStore.getState().resetForClient(client);
+  }
+
+  // Subscribe to global shell slices from the centralized store.
+  const sessions = useAppStore((s) => s.sessions);
+  const models = useAppStore((s) => s.models);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const activeRuns = useAppStore((s) => s.activeRuns);
+  const codingPolicy = useAppStore((s) => s.codingPolicy);
+  const webLlmStatus = useAppStore((s) => s.webLlmStatus);
+  const pendingChanges = useAppStore((s) => s.pendingChanges);
+
+  const setSessions = useAppStore((s) => s.setSessions);
+  const setPendingApprovals = useAppStore((s) => s.setPendingApprovals);
+  const setActiveRuns = useAppStore((s) => s.setActiveRuns);
+  const setCodingPolicy = useAppStore((s) => s.setCodingPolicy);
+  const setWebLlmStatus = useAppStore((s) => s.setWebLlmStatus);
+  const setPendingChanges = useAppStore((s) => s.setPendingChanges);
+  const handleGlobalWsEvent = useAppStore((s) => s.handleGlobalWsEvent);
+
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
-  const [models, setModels] = useState<ModelProfileSummary[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
   const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
-  const [userProfile, setUserProfile] = useState<UserProfileResponse | null>(null);
   const profileInitializedRef = useRef(false);
-  const [sessions, setSessions] = useState<SessionResponse[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>("solo");
   const [updatingMode, setUpdatingMode] = useState(false);
@@ -273,8 +286,6 @@ export function App({ client: injectedClient }: AppProps) {
   const codingModeInitializedRef = useRef(false);
   const lastDefaultCodingModeRef = useRef<CodingMode | null>(null);
   const [webLlmMainActive, setWebLlmMainActive] = useState(false);
-  const [codingPolicy, setCodingPolicy] = useState<CodingPolicyResponse | null>(null);
-  const [pendingChanges, setPendingChanges] = useState<CodingStagedChange[]>([]);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
   const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
   const [liveContent, setLiveContent] = useState<string>("");
@@ -286,7 +297,6 @@ export function App({ client: injectedClient }: AppProps) {
   const [persistedSubagentBatches, setPersistedSubagentBatches] = useState<SubagentBatchResponse[]>(
     [],
   );
-  const [activeRuns, setActiveRuns] = useState<ActiveRunResponse[]>([]);
   const [inFlightSessions, setInFlightSessions] = useState<Record<string, string>>({});
   const [stoppingRun, setStoppingRun] = useState(false);
   const [busyConflict, setBusyConflict] = useState<{
@@ -294,9 +304,6 @@ export function App({ client: injectedClient }: AppProps) {
     activeRunId: string;
     resourcePool: string;
   } | null>(null);
-  const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
-  const [activeView, setActiveView] = useState<ActiveView>("console");
-  const [creatingSession, setCreatingSession] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [compactions, setCompactions] = useState<CompactionRecord[]>([]);
@@ -309,7 +316,6 @@ export function App({ client: injectedClient }: AppProps) {
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
-  const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
   const [dismissedWebLlmAlerts, setDismissedWebLlmAlerts] = useState<Set<string>>(() => new Set());
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -330,6 +336,9 @@ export function App({ client: injectedClient }: AppProps) {
     Record<string, Array<{ message: MessageResponse; baselineUserIds: Set<string> }>>
   >({});
   const localHttpSendCountRef = useRef<Record<string, number>>({});
+  const profileSyncedSessionRef = useRef<string | null>(null);
+
+  const isOnChatRoute = location.pathname === "/" || location.pathname.startsWith("/chat");
 
   const reconcileMessagesWithOptimistic = useCallback(
     (sessionId: string, serverMsgs: MessageResponse[]): MessageResponse[] => {
@@ -396,35 +405,32 @@ export function App({ client: injectedClient }: AppProps) {
     [],
   );
 
-  const rollbackOptimisticUserMessages = useCallback(
-    (sessionId: string, messageId?: string) => {
-      if (!sessionId) {
-        return;
-      }
-      const existing = optimisticMessagesBySessionRef.current[sessionId];
-      if (!existing || existing.length === 0) {
-        return;
-      }
-      const removedIds = new Set<string>();
-      const kept: Array<{ message: MessageResponse; baselineUserIds: Set<string> }> = [];
-      for (const entry of existing) {
-        if (!messageId || entry.message.id === messageId) {
-          removedIds.add(entry.message.id);
-        } else {
-          kept.push(entry);
-        }
-      }
-      if (kept.length > 0) {
-        optimisticMessagesBySessionRef.current[sessionId] = kept;
+  const rollbackOptimisticUserMessages = useCallback((sessionId: string, messageId?: string) => {
+    if (!sessionId) {
+      return;
+    }
+    const existing = optimisticMessagesBySessionRef.current[sessionId];
+    if (!existing || existing.length === 0) {
+      return;
+    }
+    const removedIds = new Set<string>();
+    const kept: Array<{ message: MessageResponse; baselineUserIds: Set<string> }> = [];
+    for (const entry of existing) {
+      if (!messageId || entry.message.id === messageId) {
+        removedIds.add(entry.message.id);
       } else {
-        delete optimisticMessagesBySessionRef.current[sessionId];
+        kept.push(entry);
       }
-      if (removedIds.size > 0 && activeSessionIdRef.current === sessionId) {
-        setMessages((prev) => prev.filter((m) => !removedIds.has(m.id)));
-      }
-    },
-    [],
-  );
+    }
+    if (kept.length > 0) {
+      optimisticMessagesBySessionRef.current[sessionId] = kept;
+    } else {
+      delete optimisticMessagesBySessionRef.current[sessionId];
+    }
+    if (removedIds.size > 0 && activeSessionIdRef.current === sessionId) {
+      setMessages((prev) => prev.filter((m) => !removedIds.has(m.id)));
+    }
+  }, []);
 
   const markSessionInFlight = useCallback((sid: string, pool: string) => {
     setInFlightSessions((prev) => (prev[sid] === pool ? prev : { ...prev, [sid]: pool }));
@@ -472,7 +478,7 @@ export function App({ client: injectedClient }: AppProps) {
         return changed ? updated : prev;
       });
     },
-    [],
+    [setWebLlmStatus],
   );
 
   const dismissWebLlmAlertsForStatus = useCallback((status: WebLlmStatusResponse | null) => {
@@ -548,13 +554,8 @@ export function App({ client: injectedClient }: AppProps) {
   );
 
   const refreshModels = useCallback(async () => {
-    try {
-      const m = await client.getModels();
-      setModels(m);
-    } catch {
-      /* ignore transient model refresh error */
-    }
-  }, [client]);
+    await useAppStore.getState().refreshModels();
+  }, []);
 
   const refreshPendingChanges = useCallback(async () => {
     try {
@@ -563,7 +564,7 @@ export function App({ client: injectedClient }: AppProps) {
     } catch {
       /* ignore when /coding/changes is unavailable in minimal mocks */
     }
-  }, [client]);
+  }, [client, setPendingChanges]);
 
   const syncActiveRuns = useCallback(
     async (clearStaleConflict = true): Promise<ActiveRunResponse[] | null> => {
@@ -586,92 +587,64 @@ export function App({ client: injectedClient }: AppProps) {
         return null;
       }
     },
-    [client],
+    [client, setActiveRuns],
   );
 
   const refreshGlobals = useCallback(
     async (options?: { autoDismissWebLlm?: boolean }) => {
-      try {
-        const [h, m, s, approvals, prof, runs, webLlm, cPol, orchCfg, cChanges] =
-          await Promise.all([
-            client.getHealth(),
-            client.getModels(),
-            client.listSessions(),
-            client.listApprovals("pending"),
-            client.getProfile().catch(() => null),
-            client.getActiveRuns().catch(() => null),
-            client.getWebLlmStatus().catch(() => null),
-            client.getCodingPolicy().catch(() => null),
-            client.getOrchestratorSettings().catch(() => null),
-            client.getCodingChanges().catch(() => null),
-          ]);
-        setHealth(h);
-        setDaemonError(null);
-        setModels(m);
-        setSessions(s);
-        setPendingApprovals(approvals);
-        if (webLlm) {
-          applyWebLlmStatus(webLlm, { autoDismiss: Boolean(options?.autoDismissWebLlm) });
+      const result = await useAppStore.getState().bootstrap(client);
+      if (result.webLlm) {
+        applyWebLlmStatus(result.webLlm, { autoDismiss: Boolean(options?.autoDismissWebLlm) });
+      }
+      if (result.codingPolicy) {
+        lastDefaultCodingModeRef.current = result.codingPolicy.default_coding_mode;
+        if (!codingModeInitializedRef.current && activeSessionIdRef.current === null) {
+          codingModeInitializedRef.current = true;
+          setDraftCodingMode(result.codingPolicy.default_coding_mode);
         }
-        if (cPol) {
-          setCodingPolicy(cPol);
-          lastDefaultCodingModeRef.current = cPol.default_coding_mode;
-          if (!codingModeInitializedRef.current && activeSessionIdRef.current === null) {
-            codingModeInitializedRef.current = true;
-            setDraftCodingMode(cPol.default_coding_mode);
-          }
-        }
-        if (orchCfg) {
-          if (activeSessionIdRef.current === null) {
-            setDraftSessionMode(
-              orchCfg.default_execution_mode === "orchestrator" ? "orchestrator" : "solo",
-            );
-          }
-        }
-        if (cChanges && Array.isArray(cChanges.changes)) {
-          setPendingChanges(cChanges.changes);
-        }
-      if (Array.isArray(runs)) {
-        setActiveRuns(runs);
+      }
+      if (result.orchestratorConfig && activeSessionIdRef.current === null) {
+        setDraftSessionMode(
+          result.orchestratorConfig.default_execution_mode === "orchestrator"
+            ? "orchestrator"
+            : "solo",
+        );
+      }
+      if (Array.isArray(result.runs)) {
         if (!initialActiveRunAttachedRef.current) {
           initialActiveRunAttachedRef.current = true;
-          const running = runs.find((r) => r.status === "running");
-          if (running && activeSessionIdRef.current === null) {
-            const matchedSess = s.find((item) => item.id === running.session_id);
+          const running = result.runs.find((r) => r.status === "running");
+          const onBareChat =
+            locationPathRef.current === "/" || locationPathRef.current === "/chat";
+          if (running && activeSessionIdRef.current === null && onBareChat) {
+            const matchedSess = result.sessions.find((item) => item.id === running.session_id);
             if (matchedSess?.mode) {
               setDraftSessionMode(matchedSess.mode);
             }
             setActiveSessionId(running.session_id);
-            setActiveView("console");
+            profileSyncedSessionRef.current = running.session_id;
             markSessionInFlight(running.session_id, running.resource_pool || "local_gpu");
             setLiveContent(running.partial_content ?? "");
             setLiveReasoning(running.partial_reasoning || null);
             setLiveToolTrace(running.tool_trace ?? []);
+            navigate(`/chat/${encodeURIComponent(running.session_id)}`, { replace: true });
           }
         }
       } else {
         initialActiveRunAttachedRef.current = true;
       }
-      if (prof) {
-        setUserProfile(prof);
-        if (!profileInitializedRef.current) {
-          profileInitializedRef.current = true;
-          const prefModel = m.find((item) => item.name === prof.preferred_model);
-          setSelectedProfile(prof.preferred_model);
-          setReasoningEffort(reconcileThinkingLevel(prefModel, prof.default_reasoning_effort));
-        }
+      if (result.profile && !profileInitializedRef.current) {
+        profileInitializedRef.current = true;
+        const prefModel = result.models.find((item) => item.name === result.profile?.preferred_model);
+        setSelectedProfile(result.profile.preferred_model);
+        setReasoningEffort(reconcileThinkingLevel(prefModel, result.profile.default_reasoning_effort));
       }
-      if (!h.llm_reachable) {
-        setDiagnosticError(
-          `Local LLM router at ${h.llm_base_url} is unreachable. Verify assistant-agent-llm.service.`,
-        );
+      if (result.error) {
+        setDiagnosticError(result.error);
       }
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      setDaemonError(detail);
-      setDiagnosticError(`Daemon unreachable at ${client.baseUrl}: ${detail}`);
-    }
-  }, [applyWebLlmStatus, client, markSessionInFlight]);
+    },
+    [applyWebLlmStatus, client, markSessionInFlight, navigate],
+  );
 
   const loadSessionContext = useCallback(
     async (sessionId: string, modelProfile?: string, effort?: ThinkingLevel) => {
@@ -788,10 +761,69 @@ export function App({ client: injectedClient }: AppProps) {
   }, [refreshGlobals]);
 
   useEffect(() => {
-    if (activeView === "console") {
+    if (isOnChatRoute) {
       void refreshComposerCatalog();
     }
-  }, [activeView, refreshComposerCatalog]);
+  }, [isOnChatRoute, refreshComposerCatalog]);
+
+  const syncProfileForSession = useCallback(
+    (sessionId: string) => {
+      const currentSessions = useAppStore.getState().sessions;
+      const currentModels = useAppStore.getState().models;
+      const currentPolicy = useAppStore.getState().codingPolicy;
+      const sess = currentSessions.find((s) => s.id === sessionId);
+      if (sess?.mode) {
+        setDraftSessionMode(sess.mode);
+      } else {
+        setDraftSessionMode("solo");
+      }
+      if (sess?.coding_mode) {
+        setDraftCodingMode(sess.coding_mode);
+      } else {
+        setDraftCodingMode(currentPolicy?.default_coding_mode ?? "ask");
+      }
+      const targetProfileId = sess?.last_model_id || sess?.model_profile;
+      if (!targetProfileId) {
+        return;
+      }
+      const targetModel = currentModels.find((m) => m.name === targetProfileId);
+      if (targetModel || targetProfileId.startsWith("cloud:")) {
+        setSelectedProfile(targetProfileId);
+        setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
+      }
+    },
+    [],
+  );
+
+  // Sync URL :sessionId param from ChatPage into local active session state.
+  const handleSyncRouteSessionId = useCallback(
+    (routeSessionId: string | null) => {
+      if (routeSessionId === activeSessionIdRef.current) {
+        return;
+      }
+      setActiveSessionId(routeSessionId);
+      setToolEvents([]);
+      if (routeSessionId) {
+        syncProfileForSession(routeSessionId);
+        profileSyncedSessionRef.current = routeSessionId;
+      } else {
+        profileSyncedSessionRef.current = null;
+      }
+    },
+    [syncProfileForSession],
+  );
+
+  // When sessions load after a hard-reload directly at /chat/:sessionId, sync profile once.
+  useEffect(() => {
+    if (!activeSessionId || sessions.length === 0) return;
+    if (profileSyncedSessionRef.current === activeSessionId) {
+      const sess = sessions.find((s) => s.id === activeSessionId);
+      if (sess) {
+        syncProfileForSession(activeSessionId);
+        profileSyncedSessionRef.current = `done:${activeSessionId}`;
+      }
+    }
+  }, [activeSessionId, sessions, syncProfileForSession]);
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -834,6 +866,17 @@ export function App({ client: injectedClient }: AppProps) {
       onError: () => setWsReady(false),
       onEvent: (event: SessionWsEvent) => {
         wsEventSeqRef.current += 1;
+
+        // Delegate global shell events to the centralized store handler (no duplicate logic).
+        if (
+          event.type === "session_created" ||
+          event.type === "session_updated" ||
+          event.type === "approval_required" ||
+          event.type === "approval_resolved"
+        ) {
+          handleGlobalWsEvent(event);
+        }
+
         if (event.type === "run_snapshot") {
           if (event.status === "running") {
             markSessionInFlight(event.session_id, event.resource_pool || "local_gpu");
@@ -1042,34 +1085,8 @@ export function App({ client: injectedClient }: AppProps) {
         } else if (event.type === "tool_event") {
           setToolEvents((prev) => [...prev, event]);
         } else if (event.type === "approval_required") {
-          setPendingApprovals((prev) => {
-            const nextApproval: ApprovalResponse = {
-              id: event.approval_id,
-              audit_id: event.audit_id,
-              session_id: event.session_id,
-              tool_name: event.tool_name,
-              arguments_json: "{}",
-              policy_tier: event.policy_tier,
-              dry_run_preview: event.dry_run_preview,
-              status: "pending",
-              created_at: new Date().toISOString(),
-              resolved_at: null,
-              payload_sha256: event.payload_sha256,
-              payload_preview: event.payload_preview ?? null,
-              requires_send_pin: event.requires_send_pin,
-              batch_id: event.batch_id ?? null,
-              subagent_id: event.subagent_id ?? null,
-              subagent_role: event.subagent_role ?? null,
-              subagent_model: event.subagent_model ?? null,
-            };
-            if (prev.some((a) => a.id === event.approval_id)) {
-              return prev.map((a) => (a.id === event.approval_id ? nextApproval : a));
-            }
-            return [...prev, nextApproval];
-          });
           clearSessionInFlight(event.session_id);
           setLiveContent("");
-          setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           void loadSessionSubagents(activeSessionId);
         } else if (event.type === "connectors_resolved") {
           setConnectorWarnings(event.warnings ?? []);
@@ -1140,7 +1157,6 @@ export function App({ client: injectedClient }: AppProps) {
           setCompactionNotice(formatCompactionNotice(event));
           void refreshGlobals();
         } else if (event.type === "approval_resolved") {
-          setPendingApprovals((prev) => prev.filter((a) => a.id !== event.approval_id));
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
           void refreshGlobals();
@@ -1148,14 +1164,12 @@ export function App({ client: injectedClient }: AppProps) {
           void refreshPendingChanges();
         } else if (event.type === "session_created" || event.type === "session_updated") {
           const incoming = event.session;
-          if (incoming && typeof incoming.id === "string") {
-            setSessions((prev) => {
-              const filtered = prev.filter((s) => s.id !== incoming.id);
-              return [incoming, ...filtered];
-            });
-            if (activeSessionIdRef.current === incoming.id && incoming.model_profile) {
-              setSelectedProfile(incoming.model_profile);
-            }
+          if (
+            incoming &&
+            activeSessionIdRef.current === incoming.id &&
+            incoming.model_profile
+          ) {
+            setSelectedProfile(incoming.model_profile);
           }
         } else if (event.type === "orchestrator_settings_updated") {
           if (activeSessionIdRef.current === null) {
@@ -1195,6 +1209,7 @@ export function App({ client: injectedClient }: AppProps) {
     clearSessionInFlight,
     client,
     dismissWebLlmAlertsForStatus,
+    handleGlobalWsEvent,
     loadSessionContext,
     loadSessionMessages,
     loadSessionSubagents,
@@ -1207,6 +1222,7 @@ export function App({ client: injectedClient }: AppProps) {
     refreshWebLlmStatus,
     rollbackOptimisticUserMessages,
     selectedProfile,
+    setActiveRuns,
     syncActiveRuns,
   ]);
 
@@ -1283,19 +1299,22 @@ export function App({ client: injectedClient }: AppProps) {
   const activeSessionMode: SessionMode = activeSession?.mode ?? draftSessionMode;
   const activeCodingMode: CodingMode = activeSession?.coding_mode ?? draftCodingMode;
 
-  const handleCodingPolicyChanged = useCallback((next: CodingPolicyResponse) => {
-    const prevDefault = lastDefaultCodingModeRef.current;
-    lastDefaultCodingModeRef.current = next.default_coding_mode;
-    setCodingPolicy(next);
-    if (
-      activeSessionIdRef.current === null &&
-      (!codingModeInitializedRef.current ||
-        (prevDefault !== null && prevDefault !== next.default_coding_mode))
-    ) {
-      codingModeInitializedRef.current = true;
-      setDraftCodingMode(next.default_coding_mode);
-    }
-  }, []);
+  const handleCodingPolicyChanged = useCallback(
+    (next: CodingPolicyResponse) => {
+      const prevDefault = lastDefaultCodingModeRef.current;
+      lastDefaultCodingModeRef.current = next.default_coding_mode;
+      setCodingPolicy(next);
+      if (
+        activeSessionIdRef.current === null &&
+        (!codingModeInitializedRef.current ||
+          (prevDefault !== null && prevDefault !== next.default_coding_mode))
+      ) {
+        codingModeInitializedRef.current = true;
+        setDraftCodingMode(next.default_coding_mode);
+      }
+    },
+    [setCodingPolicy],
+  );
 
   const handleOrchestratorSettingsChanged = useCallback(
     (next: { default_execution_mode: "individual" | "orchestrator" }) => {
@@ -1306,6 +1325,12 @@ export function App({ client: injectedClient }: AppProps) {
       }
     },
     [],
+  );
+
+  const isCurrentSessionRunning = Boolean(
+    activeSessionId &&
+    (activeSessionId in inFlightSessions ||
+      activeRuns.some((r) => r.status === "running" && r.session_id === activeSessionId)),
   );
 
   const handleChangeCodingMode = async (nextMode: CodingMode) => {
@@ -1319,8 +1344,9 @@ export function App({ client: injectedClient }: AppProps) {
     }
     setUpdatingCodingMode(true);
     try {
-      const updated = await client.updateSession(activeSessionId, { coding_mode: nextMode });
-      setSessions((prev) => prev.map((s) => (s.id === activeSessionId ? updated : s)));
+      const updated = await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { coding_mode: nextMode });
       setDraftCodingMode(updated.coding_mode ?? nextMode);
     } catch (err) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
@@ -1355,34 +1381,24 @@ export function App({ client: injectedClient }: AppProps) {
     return res;
   };
 
-  const handleCreateSession = async () => {
-    setCreatingSession(true);
+  const handleNewChat = useCallback(() => {
     setDiagnosticError(null);
-    try {
-      const created = await client.createSession({
-        title: `Session ${sessions.length + 1}`,
-        model_profile: selectedProfile,
-        mode: activeSessionMode,
-        coding_mode: activeCodingMode,
-      });
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setDraftSessionMode(created.mode ?? activeSessionMode);
-      setActiveView("console");
-      setMessages([]);
-      setToolEvents([]);
-    } catch (err) {
-      setDiagnosticError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCreatingSession(false);
-    }
-  };
+    setActiveSessionId(null);
+    profileSyncedSessionRef.current = null;
+    setMessages([]);
+    setToolEvents([]);
+    setLiveContent("");
+    setLiveReasoning(null);
+    setLiveToolTrace([]);
+    setLiveSubagentBatches([]);
+    setLiveBrowserRun(null);
+    navigate("/chat");
+  }, [navigate]);
 
   const handleRenameSession = async (sessionId: string, title: string) => {
     setDiagnosticError(null);
     try {
-      const updated = await client.renameSession(sessionId, title);
-      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+      await useAppStore.getState().renameSession(sessionId, title);
     } catch (err) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
       throw err;
@@ -1392,10 +1408,7 @@ export function App({ client: injectedClient }: AppProps) {
   const handleDeleteSession = async (sessionId: string) => {
     setDiagnosticError(null);
     try {
-      await client.deleteSession(sessionId);
-      const remaining = sessions.filter((s) => s.id !== sessionId);
-      setSessions(remaining);
-      setPendingApprovals((prev) => prev.filter((a) => a.session_id !== sessionId));
+      const remaining = await useAppStore.getState().deleteSession(sessionId);
       if (activeSessionId === sessionId) {
         const nextSession = remaining[0] ?? null;
         setActiveSessionId(nextSession?.id ?? null);
@@ -1409,6 +1422,9 @@ export function App({ client: injectedClient }: AppProps) {
         }
         setMessages([]);
         setToolEvents([]);
+        navigate(nextSession ? `/chat/${encodeURIComponent(nextSession.id)}` : "/chat", {
+          replace: true,
+        });
       }
       void refreshGlobals();
     } catch (err) {
@@ -1431,14 +1447,14 @@ export function App({ client: injectedClient }: AppProps) {
     if (activeSessionId) {
       return activeSessionId;
     }
-    const created = await client.createSession({
+    const created = await useAppStore.getState().createSession({
       title: defaultTitle,
       model_profile: selectedProfile,
       mode: activeSessionMode,
     });
-    setSessions((prev) => [created, ...prev]);
     setActiveSessionId(created.id);
     setDraftSessionMode(created.mode ?? activeSessionMode);
+    navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
     return created.id;
   };
 
@@ -1538,37 +1554,6 @@ export function App({ client: injectedClient }: AppProps) {
     [models],
   );
 
-  const syncProfileForSession = useCallback(
-    (sessionId: string) => {
-      const sess = sessions.find((s) => s.id === sessionId);
-      if (sess?.mode) {
-        setDraftSessionMode(sess.mode);
-      } else {
-        setDraftSessionMode("solo");
-      }
-      if (sess?.coding_mode) {
-        setDraftCodingMode(sess.coding_mode);
-      } else {
-        setDraftCodingMode(codingPolicy?.default_coding_mode ?? "ask");
-      }
-      if (!sess?.model_profile) {
-        return;
-      }
-      const targetModel = models.find((m) => m.name === sess.model_profile);
-      if (targetModel || sess.model_profile.startsWith("cloud:")) {
-        setSelectedProfile(sess.model_profile);
-        setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
-      }
-    },
-    [models, sessions],
-  );
-
-  const isCurrentSessionRunning = Boolean(
-    activeSessionId &&
-      (activeSessionId in inFlightSessions ||
-        activeRuns.some((r) => r.status === "running" && r.session_id === activeSessionId)),
-  );
-
   const handleChangeSessionMode = async (nextMode: SessionMode) => {
     if (isCurrentSessionRunning || updatingMode || nextMode === activeSessionMode) {
       return;
@@ -1580,8 +1565,9 @@ export function App({ client: injectedClient }: AppProps) {
     }
     setUpdatingMode(true);
     try {
-      const updated = await client.updateSession(activeSessionId, { mode: nextMode });
-      setSessions((prev) => prev.map((s) => (s.id === activeSessionId ? updated : s)));
+      const updated = await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { mode: nextMode });
       setDraftSessionMode(updated.mode ?? nextMode);
     } catch (err) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
@@ -1702,6 +1688,8 @@ export function App({ client: injectedClient }: AppProps) {
       reasoningEffort,
       refreshGlobals,
       selectedProfile,
+      setActiveRuns,
+      setPendingApprovals,
     ],
   );
 
@@ -1733,7 +1721,7 @@ export function App({ client: injectedClient }: AppProps) {
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
-    [clearSessionInFlight, rollbackOptimisticUserMessages, syncActiveRuns],
+    [clearSessionInFlight, rollbackOptimisticUserMessages, setActiveRuns, syncActiveRuns],
   );
 
   const handleSendMessage = async (
@@ -1757,7 +1745,7 @@ export function App({ client: injectedClient }: AppProps) {
     try {
       let createdNewSession = false;
       if (!sid) {
-        const created = await client.createSession({
+        const created = await useAppStore.getState().createSession({
           title: content.slice(0, 48),
           model_profile: selectedProfile,
           mode: activeSessionMode,
@@ -1765,7 +1753,6 @@ export function App({ client: injectedClient }: AppProps) {
         });
         sid = created.id;
         createdNewSession = true;
-        setSessions((prev) => [created, ...prev]);
         setDraftSessionMode(created.mode ?? activeSessionMode);
       }
 
@@ -1774,6 +1761,7 @@ export function App({ client: injectedClient }: AppProps) {
       if (createdNewSession) {
         setMessages([optMsg]);
         setActiveSessionId(sid);
+        navigate(`/chat/${encodeURIComponent(sid)}`, { replace: true });
       } else if (activeSessionIdRef.current === sid) {
         setMessages((prev) => [...prev, optMsg]);
       }
@@ -1938,7 +1926,7 @@ export function App({ client: injectedClient }: AppProps) {
         void client
           .listApprovals("pending")
           .then((approvals) => setPendingApprovals(approvals))
-          .catch(() => {});
+          .catch(() => { });
       }
     }, 150);
     try {
@@ -1979,7 +1967,7 @@ export function App({ client: injectedClient }: AppProps) {
         void client
           .listApprovals("pending")
           .then((approvals) => setPendingApprovals(approvals))
-          .catch(() => {});
+          .catch(() => { });
       }
     }, 150);
     try {
@@ -2005,21 +1993,24 @@ export function App({ client: injectedClient }: AppProps) {
     setDiagnosticError(null);
     try {
       const branched = await client.branchFromMessage(activeSessionId, messageId);
-      setSessions((prev) => [branched, ...prev.filter((s) => s.id !== branched.id)]);
+      useAppStore.getState().upsertSession(branched);
       setActiveSessionId(branched.id);
-      setActiveView("console");
       setToolEvents([]);
+      navigate(`/chat/${encodeURIComponent(branched.id)}`);
     } catch (err) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleJumpToSession = (sessionId: string) => {
-    setActiveSessionId(sessionId);
-    syncProfileForSession(sessionId);
-    setActiveView("console");
-    setToolEvents([]);
-  };
+  const handleJumpToSession = useCallback(
+    (sessionId: string) => {
+      setActiveSessionId(sessionId);
+      syncProfileForSession(sessionId);
+      setToolEvents([]);
+      navigate(`/chat/${encodeURIComponent(sessionId)}`);
+    },
+    [navigate, syncProfileForSession],
+  );
 
   const handleResolveApproval = async (
     approvalId: string,
@@ -2092,8 +2083,8 @@ export function App({ client: injectedClient }: AppProps) {
     () =>
       activeSessionId
         ? pendingApprovals.filter(
-            (a) => a.session_id === null || a.session_id === activeSessionId,
-          )
+          (a) => a.session_id === null || a.session_id === activeSessionId,
+        )
         : pendingApprovals,
     [activeSessionId, pendingApprovals],
   );
@@ -2140,8 +2131,8 @@ export function App({ client: injectedClient }: AppProps) {
       otherActive?.session_id ??
       otherInFlight?.[0] ??
       (busyConflict &&
-      busyConflict.resourcePool === "local_gpu" &&
-      busyConflict.activeSessionId !== activeSessionId
+        busyConflict.resourcePool === "local_gpu" &&
+        busyConflict.activeSessionId !== activeSessionId
         ? busyConflict.activeSessionId
         : null);
     if (!activeId) {
@@ -2156,196 +2147,150 @@ export function App({ client: injectedClient }: AppProps) {
     };
   }, [activeRuns, activeSessionId, busyConflict, currentModelPool, inFlightSessions, sessions]);
 
+  const chatPageElement = (
+    <ChatPage
+      onSyncRouteSessionId={handleSyncRouteSessionId}
+      activeSessionId={activeSessionId}
+      sessionMode={activeSessionMode}
+      updatingMode={updatingMode}
+      onChangeSessionMode={handleChangeSessionMode}
+      codingMode={activeCodingMode}
+      updatingCodingMode={updatingCodingMode}
+      onChangeCodingMode={handleChangeCodingMode}
+      activeWorkspace={codingPolicy?.active_workspace ?? null}
+      onOpenWorkspace={() => navigate("/settings/workspace")}
+      webLlmMainActive={webLlmMainActive}
+      onSelectWebLlmMain={setWebLlmMainActive}
+      pendingChanges={pendingChanges}
+      onAcceptChange={handleAcceptChange}
+      onRevertChange={handleRevertChange}
+      onAcceptAllChanges={handleAcceptAllChanges}
+      onRevertAllChanges={handleRevertAllChanges}
+      messages={messages}
+      toolEvents={toolEvents}
+      pendingApprovals={sessionPendingApprovals}
+      models={models}
+      selectedProfile={selectedProfile}
+      onSelectProfile={handleSelectProfile}
+      reasoningEffort={reasoningEffort}
+      onChangeReasoningEffort={setReasoningEffort}
+      sending={isCurrentSessionRunning}
+      stopping={stoppingRun}
+      onStopRun={handleStopRun}
+      localGpuBusyNotice={localGpuBusyNotice}
+      onJumpToSession={handleJumpToSession}
+      onFetchEditImpact={handleFetchEditImpact}
+      onEditMessage={handleEditMessage}
+      onRegenerateMessage={handleRegenerateMessage}
+      onBranchMessage={handleBranchMessage}
+      compacting={compacting}
+      contextUsage={contextUsage}
+      compactions={compactions}
+      compactionNotice={compactionNotice}
+      onDismissCompactionNotice={() => setCompactionNotice(null)}
+      onCompactSession={handleCompactSession}
+      liveContent={liveContent}
+      liveBrowserRun={liveBrowserRun}
+      browserRunBusy={browserRunBusy}
+      onContinueBrowserRun={handleContinueBrowserRun}
+      onTakeoverBrowserRun={handleTakeoverBrowserRun}
+      onDismissBrowserRun={() => setLiveBrowserRun(null)}
+      liveReasoning={liveReasoning}
+      liveToolTrace={liveToolTrace}
+      liveSubagentBatches={liveSubagentBatches}
+      persistedSubagentBatches={persistedSubagentBatches}
+      diagnosticError={diagnosticError}
+      onSendMessage={handleSendMessage}
+      onResolveApproval={handleResolveApproval}
+      onInspectVision={handleInspectVision}
+      onUploadImage={handleUploadImage}
+      onFetchAttachmentPreview={handleFetchAttachmentPreview}
+      workspaceAttachments={workspaceAttachments}
+      workspaceRepos={workspaceRepos}
+      onUploadWorkspaceFile={handleUploadWorkspaceFile}
+      onDeleteWorkspaceAttachment={handleDeleteWorkspaceAttachment}
+      onCloneWorkspaceRepo={handleCloneWorkspaceRepo}
+      onUnshallowWorkspaceRepo={handleUnshallowWorkspaceRepo}
+      onDetachWorkspaceRepo={handleDetachWorkspaceRepo}
+      onDeleteWorkspaceRepo={handleDeleteWorkspaceRepo}
+      availableSkills={availableSkills}
+      connectors={connectors}
+      slashCommands={slashCommands}
+      pinnedSkills={activeSessionPinnedSkills}
+      onUpdatePinnedSkills={handleUpdatePinnedSkills}
+      connectorWarnings={connectorWarnings}
+      onDismissConnectorWarnings={() => setConnectorWarnings([])}
+      webLlmStatus={webLlmStatus}
+      dismissedWebLlmAlerts={dismissedWebLlmAlerts}
+      onDismissWebLlmAlerts={handleDismissWebLlmAlerts}
+      onFocusWebLlm={handleFocusWebLlm}
+      onResumeWebLlm={handleResumeWebLlm}
+      onOpenBrowser={() => navigate("/settings/browser")}
+    />
+  );
+
   return (
-    <div className="app-shell">
-      <StatusBar
-        health={health}
-        daemonError={daemonError}
-        pendingCount={pendingApprovals.length}
-        activeView={activeView}
-        onChangeView={setActiveView}
-        onRefresh={() => void refreshGlobals()}
-      />
-
-      <div className="workspace-grid">
-        <Sidebar
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          activeView={activeView}
-          onChangeView={setActiveView}
-          userDisplayName={userProfile?.display_name}
-          onSelectSession={(sid) => {
-            setActiveSessionId(sid);
-            syncProfileForSession(sid);
-            setActiveView("console");
-            setToolEvents([]);
-          }}
-          onCreateSession={() => void handleCreateSession()}
-          onRenameSession={handleRenameSession}
-          onDeleteSession={handleDeleteSession}
-          creatingSession={creatingSession}
-          activeRunSessionIds={activeRunSessionIds}
-        />
-
-        {activeView === "console" && (
-          <ConsoleView
-            activeSessionId={activeSessionId}
-            sessionMode={activeSessionMode}
-            updatingMode={updatingMode}
-            onChangeSessionMode={handleChangeSessionMode}
-            codingMode={activeCodingMode}
-            updatingCodingMode={updatingCodingMode}
-            onChangeCodingMode={handleChangeCodingMode}
-            activeWorkspace={codingPolicy?.active_workspace ?? null}
-            onOpenWorkspace={() => setActiveView("workspace")}
-            webLlmMainActive={webLlmMainActive}
-            onSelectWebLlmMain={setWebLlmMainActive}
-            pendingChanges={pendingChanges}
-            onAcceptChange={handleAcceptChange}
-            onRevertChange={handleRevertChange}
-            onAcceptAllChanges={handleAcceptAllChanges}
-            onRevertAllChanges={handleRevertAllChanges}
-            messages={messages}
-            toolEvents={toolEvents}
-            pendingApprovals={sessionPendingApprovals}
-            models={models}
-            selectedProfile={selectedProfile}
-            onSelectProfile={handleSelectProfile}
-            reasoningEffort={reasoningEffort}
-            onChangeReasoningEffort={setReasoningEffort}
-            sending={isCurrentSessionRunning}
-            stopping={stoppingRun}
-            onStopRun={handleStopRun}
-            localGpuBusyNotice={localGpuBusyNotice}
-            onJumpToSession={handleJumpToSession}
-            onFetchEditImpact={handleFetchEditImpact}
-            onEditMessage={handleEditMessage}
-            onRegenerateMessage={handleRegenerateMessage}
-            onBranchMessage={handleBranchMessage}
-            compacting={compacting}
-            contextUsage={contextUsage}
-            compactions={compactions}
-            compactionNotice={compactionNotice}
-            onDismissCompactionNotice={() => setCompactionNotice(null)}
-            onCompactSession={handleCompactSession}
-            liveContent={liveContent}
-            liveBrowserRun={liveBrowserRun}
-            browserRunBusy={browserRunBusy}
-            onContinueBrowserRun={handleContinueBrowserRun}
-            onTakeoverBrowserRun={handleTakeoverBrowserRun}
-            onDismissBrowserRun={() => setLiveBrowserRun(null)}
-            liveReasoning={liveReasoning}
-            liveToolTrace={liveToolTrace}
-            liveSubagentBatches={liveSubagentBatches}
-            persistedSubagentBatches={persistedSubagentBatches}
-            diagnosticError={diagnosticError}
-            onSendMessage={handleSendMessage}
-            onResolveApproval={handleResolveApproval}
-            onInspectVision={handleInspectVision}
-            onUploadImage={handleUploadImage}
-            onFetchAttachmentPreview={handleFetchAttachmentPreview}
-            workspaceAttachments={workspaceAttachments}
-            workspaceRepos={workspaceRepos}
-            onUploadWorkspaceFile={handleUploadWorkspaceFile}
-            onDeleteWorkspaceAttachment={handleDeleteWorkspaceAttachment}
-            onCloneWorkspaceRepo={handleCloneWorkspaceRepo}
-            onUnshallowWorkspaceRepo={handleUnshallowWorkspaceRepo}
-            onDetachWorkspaceRepo={handleDetachWorkspaceRepo}
-            onDeleteWorkspaceRepo={handleDeleteWorkspaceRepo}
-            availableSkills={availableSkills}
-            connectors={connectors}
-            slashCommands={slashCommands}
-            pinnedSkills={activeSessionPinnedSkills}
-            onUpdatePinnedSkills={handleUpdatePinnedSkills}
-            connectorWarnings={connectorWarnings}
-            onDismissConnectorWarnings={() => setConnectorWarnings([])}
-            webLlmStatus={webLlmStatus}
-            dismissedWebLlmAlerts={dismissedWebLlmAlerts}
-            onDismissWebLlmAlerts={handleDismissWebLlmAlerts}
-            onFocusWebLlm={handleFocusWebLlm}
-            onResumeWebLlm={handleResumeWebLlm}
-            onOpenBrowser={() => setActiveView("browser")}
-          />
-        )}
-        {activeView === "activity" && (
-          <ActivityView
-            client={client}
-            onOpenSession={(sid) => {
+    <Routes>
+      <Route path="/" element={<Navigate to="/chat" replace />} />
+      <Route
+        element={
+          <AppShell
+            onNewChat={handleNewChat}
+            onSelectSession={(sid) => {
               setActiveSessionId(sid);
-              setActiveView("console");
+              syncProfileForSession(sid);
               setToolEvents([]);
             }}
+            onRenameSession={handleRenameSession}
+            onDeleteSession={handleDeleteSession}
+            onRefresh={() => void refreshGlobals()}
+            activeRunSessionIds={activeRunSessionIds}
           />
-        )}
-        {activeView === "profile" && (
-          <ProfileView
-            client={client}
-            userProfile={userProfile}
-            activeSessionId={activeSessionId}
-            onProfileUpdated={(updated) => setUserProfile(updated)}
-            onOpenSettings={() => setActiveView("settings")}
-            onWebLlmReset={() => void refreshWebLlmStatus()}
-          />
-        )}
-        {activeView === "skills" && <SkillsView client={client} />}
-        {activeView === "mcps" && (
-          <McpsView
-            client={client}
-            health={health}
-            onMcpsChanged={() => {
-              void refreshComposerCatalog();
-              void refreshGlobals();
-            }}
-          />
-        )}
-        {activeView === "apis" && (
-          <ApisView
-            client={client}
-            onCloudChanged={() => void refreshModels()}
-            onOpenBrowser={() => setActiveView("browser")}
-          />
-        )}
-        {activeView === "browser" && (
-          <BrowserView
-            client={client}
-            webLlmStatus={webLlmStatus}
-            onWebLlmChanged={applyWebLlmStatus}
-          />
-        )}
-        {activeView === "workspace" && (
-          <WorkspaceView
-            client={client}
-            models={models}
-            onCodingPolicyChanged={handleCodingPolicyChanged}
-            onOrchestratorSettingsChanged={handleOrchestratorSettingsChanged}
-          />
-        )}
-        {activeView === "system" && (
-          <SystemView
-            client={client}
-            models={models}
-            health={health}
-            onOpenMcps={() => setActiveView("mcps")}
-            onRefreshHealth={() => void refreshGlobals()}
-          />
-        )}
-        {activeView === "operations" && <OperationsView client={client} />}
-        {activeView === "settings" && (
-          <SettingsView
-            client={client}
-            models={models}
-            userProfile={userProfile}
-            onProfileUpdated={(updated) => {
-              setUserProfile(updated);
-              const prefModel = models.find((item) => item.name === updated.preferred_model);
-              setSelectedProfile(updated.preferred_model);
-              setReasoningEffort(
-                reconcileThinkingLevel(prefModel, updated.default_reasoning_effort),
-              );
-            }}
-          />
-        )}
-      </div>
-    </div>
+        }
+      >
+        <Route path="/chat" element={chatPageElement} />
+        <Route path="/chat/:sessionId" element={chatPageElement} />
+        <Route
+          path="/activity"
+          element={
+            <ActivityPage
+              client={client}
+              onOpenSession={(sid) => {
+                setActiveSessionId(sid);
+                syncProfileForSession(sid);
+                setToolEvents([]);
+                navigate(`/chat/${encodeURIComponent(sid)}`);
+              }}
+            />
+          }
+        />
+        <Route path="/settings" element={<SettingsHubPage />} />
+        <Route
+          path="/settings/:section"
+          element={
+            <SettingsSectionShell
+              client={client}
+              activeSessionId={activeSessionId}
+              onRefreshGlobals={() => void refreshGlobals()}
+              onRefreshModels={() => void refreshModels()}
+              onRefreshComposerCatalog={() => void refreshComposerCatalog()}
+              onRefreshWebLlmStatus={() => void refreshWebLlmStatus()}
+              onApplyWebLlmStatus={applyWebLlmStatus}
+              onCodingPolicyChanged={handleCodingPolicyChanged}
+              onOrchestratorSettingsChanged={handleOrchestratorSettingsChanged}
+              onSettingsProfileUpdated={(updated) => {
+                useAppStore.getState().setUserProfile(updated);
+                const prefModel = models.find((item) => item.name === updated.preferred_model);
+                setSelectedProfile(updated.preferred_model);
+                setReasoningEffort(
+                  reconcileThinkingLevel(prefModel, updated.default_reasoning_effort),
+                );
+              }}
+            />
+          }
+        />
+      </Route>
+      <Route path="*" element={<Navigate to="/chat" replace />} />
+    </Routes>
   );
 }
