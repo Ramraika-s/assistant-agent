@@ -279,7 +279,7 @@ describe("Operator Console App", () => {
     await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
     await user.click(screen.getByRole("button", { name: "New Chat" }));
 
-    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    const input = screen.getByLabelText("Message");
     await user.type(input, "Check disk usage{Enter}");
 
     expect(await screen.findByText("349 GiB free on /.")).toBeInTheDocument();
@@ -403,7 +403,7 @@ describe("Operator Console App", () => {
     );
 
     await user.click(await screen.findByText("Offline test"));
-    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    const input = screen.getByLabelText("Message");
     await user.type(input, "Hello{Enter}");
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/HTTP 503/i);
@@ -628,7 +628,7 @@ describe("Operator Console App", () => {
     expect(screen.queryByLabelText("Rename session First Session")).not.toBeInTheDocument();
 
     // Open Vision panel and check form id/name uniqueness while rename input is also open
-    await user.click(screen.getByRole("button", { name: "Add files, images, or GitHub repo" }));
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
     await user.click(screen.getByRole("menuitem", { name: "Inspect Image Path" }));
     await user.click(screen.getByRole("button", { name: "Rename First Session" }));
 
@@ -671,7 +671,7 @@ describe("Operator Console App", () => {
     expect(await screen.findByText(/Policy denied \(HTTP 403\)/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Capture & Inspect Screen/i }));
-    expect(screen.getByPlaceholderText(/Ask about systemd/i)).toHaveValue(
+    expect(screen.getByLabelText("Message")).toHaveValue(
       "Take an active window screenshot and inspect it with the local vision model.",
     );
 
@@ -802,7 +802,8 @@ describe("Operator Console App", () => {
     await user.click(screen.getByRole("button", { name: /Tool Output/i }));
     expect(screen.getByText(/"date": "2026-12-16"/)).toBeInTheDocument();
 
-    // Unified Thinking selector: Low/Medium/High for GPT-OSS (20B)
+    // Unified Thinking selector lives inside the + menu: Low/Medium/High for GPT-OSS (20B)
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
     const reasoningSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(reasoningSelect).toBeInTheDocument();
     expect(Array.from(reasoningSelect.options).map((o) => o.text)).toEqual([
@@ -811,8 +812,9 @@ describe("Operator Console App", () => {
       "Thinking: High",
     ]);
     await user.selectOptions(reasoningSelect, "high");
+    await user.keyboard("{Escape}");
 
-    await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Check again{Enter}");
+    await user.type(screen.getByLabelText("Message"), "Check again{Enter}");
     await waitFor(() => {
       expect(chatBodies).toHaveLength(1);
     });
@@ -820,6 +822,7 @@ describe("Operator Console App", () => {
 
     // Switch to Qwen 3.5 (4B): auto-reconciles to "off", shows Off/On, unlocks Image Attachment Bar
     await selectConsoleModel(user, "fast");
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
     const fastThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(Array.from(fastThinkingSelect.options).map((o) => o.text)).toEqual([
       "Thinking: Off",
@@ -829,15 +832,18 @@ describe("Operator Console App", () => {
     expect(screen.getByLabelText("Attach local image path")).toBeInTheDocument();
     await user.selectOptions(fastThinkingSelect, "on");
     expect(fastThinkingSelect.value).toBe("on");
+    await user.keyboard("{Escape}");
 
     // Switch to Qwen 3.5 (9B): keeps Off/On selector, Image Attachment Bar stays unlocked
     await selectConsoleModel(user, "vision");
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
     const visionThinkingSelect = screen.getByLabelText("Thinking level") as HTMLSelectElement;
     expect(Array.from(visionThinkingSelect.options).map((o) => o.text)).toEqual([
       "Thinking: Off",
       "Thinking: On",
     ]);
     await user.selectOptions(visionThinkingSelect, "off");
+    await user.keyboard("{Escape}");
 
     const attachInput = screen.getByLabelText("Attach local image path");
     await user.type(attachInput, "runtime/screenshots/shot.png");
@@ -866,6 +872,7 @@ describe("Operator Console App", () => {
 
     // Switching back to GPT-OSS (20B) auto-reconciles from "off" to "medium"
     await selectConsoleModel(user, "primary");
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
     expect((screen.getByLabelText("Thinking level") as HTMLSelectElement).value).toBe("medium");
   });
 
@@ -1463,7 +1470,9 @@ describe("Operator Console App", () => {
       '[data-model-name="cloud:nvidia_nim:llama-3.3-70b"]',
     ) as HTMLElement;
     await user.click(cloudOption);
-    expect(screen.getByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
+    expect(
+      screen.getByRole("button", { name: "Active model selector" }).querySelector(".model-picker-trigger-name"),
+    ).toHaveAttribute("title", expect.stringContaining("Cloud · Free"));
   });
 
   it("loads /subagents on session switch, defaults execution mode to Solo, and renders ApprovalDeck for 2+ approvals", async () => {
@@ -1536,8 +1545,10 @@ describe("Operator Console App", () => {
     await user.click(await screen.findByText("Mode Check"));
     await waitFor(() => expect(subagentFetches).toHaveLength(1));
 
-    const soloBtn = screen.getByRole("button", { name: "Individual" });
-    expect(soloBtn).toHaveAttribute("aria-pressed", "true");
+    // Solo mode has no "Orch ·" prefix on model selector trigger.
+    expect(screen.getByRole("button", { name: "Active model selector" })).not.toHaveTextContent(
+      "Orch ·",
+    );
     expect(screen.getByText("Pending Approvals · 1 of 2")).toBeInTheDocument();
   });
 

@@ -318,8 +318,8 @@ describe("Composer / & @ Autocomplete, Skill Pinning & Connector Warnings (Task 
     });
     expect(pinnedRequests).toEqual([["fedora-ops"], []]);
 
-    // Re-add /fedora-ops via "/" click + Escape dismissal check
-    await user.click(screen.getByRole("button", { name: "Insert slash command or skill" }));
+    // Re-add /fedora-ops via "/" typing + Escape dismissal check
+    await user.type(composer, "/");
     expect(await screen.findByRole("listbox", { name: "Commands and skills" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
@@ -348,7 +348,7 @@ describe("Composer / & @ Autocomplete, Skill Pinning & Connector Warnings (Task 
 
     // 4. Submit message -> forwards active_skills + connectors, clears per-turn chips, shows connector_warnings
     await user.type(composer, "Summarize repo");
-    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByRole("button", { name: "Send message" }));
 
     await waitFor(() => {
       expect(sentChatBodies).toHaveLength(1);

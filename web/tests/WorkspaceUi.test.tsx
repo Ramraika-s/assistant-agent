@@ -233,7 +233,7 @@ describe("Unified Chat + Menu, GitHub Clone Modal & Session Workspace Chips (Tas
     await user.click(screen.getByText("Workspace Chat"));
 
     // 1. + menu works on GPT-OSS (20B)
-    const plusBtn = screen.getByRole("button", { name: "Add files, images, or GitHub repo" });
+    const plusBtn = screen.getByRole("button", { name: /Add files, images/i });
     await user.click(plusBtn);
     expect(
       screen.getByRole("menuitem", { name: /Upload File \(PDF, DOCX, XLSX, MD, Code\)/i }),

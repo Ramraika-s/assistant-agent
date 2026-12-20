@@ -7,7 +7,7 @@ import type {
   CodingStagedChange,
   ModelProfileSummary,
   SessionResponse,
-} from "@web/types";
+} from "@assistant-agent/ui";
 
 import type {
   HostBootstrapPayload,
@@ -108,6 +108,8 @@ function createMockBridge(
         case "listApprovals":
           return [] as never;
         case "getPendingChanges":
+          return [] as never;
+        case "listCheckpoints":
           return [] as never;
         case "subscribeSession":
         case "openStagedDiff":

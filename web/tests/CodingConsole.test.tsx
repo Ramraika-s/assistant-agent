@@ -4,10 +4,10 @@ import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
-import { ApprovalDeck } from "../src/components/ApprovalDeck";
+import { ApprovalDeck } from "@assistant-agent/ui";
 import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
-import { PendingChangesCard } from "../src/components/PendingChangesCard";
-import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
+import { PendingChangesCard } from "@assistant-agent/ui";
+import { ToolCallsDropdown } from "@assistant-agent/ui";
 import { DaemonApiClient } from "../src/lib/api";
 import type {
   ApprovalResponse,
@@ -201,23 +201,18 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
       />,
     );
 
-    // Coding mode pill
-    const codingGroup = screen.getByRole("group", { name: "Coding mode" });
-    await user.click(within(codingGroup).getByRole("button", { name: "Code" }));
+    // Coding mode compact dropdown
+    await user.click(screen.getByRole("button", { name: "Coding mode: Ask" }));
+    const codingMenu = screen.getByRole("menu", { name: "Coding mode" });
+    await user.click(within(codingMenu).getByRole("menuitemradio", { name: /Code/i }));
     expect(onChangeCodingMode).toHaveBeenCalledWith("code");
 
-    // Execution mode pill
-    const execGroup = screen.getByRole("group", { name: "Execution mode" });
-    expect(within(execGroup).getByRole("button", { name: "Orchestrator" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    await user.click(within(execGroup).getByRole("button", { name: "Individual" }));
-    expect(onChangeSessionMode).toHaveBeenCalledWith("solo");
-
-    // Main Model selector works in Orchestrator mode and includes @web_llm
-    await user.click(screen.getByRole("button", { name: "Active model selector" }));
+    // Execution mode switched cleanly via ModelPickerPopover (regular model -> solo)
+    const modelTrigger = screen.getByRole("button", { name: "Active model selector" });
+    expect(modelTrigger).toHaveTextContent("Orch ·");
+    await user.click(modelTrigger);
     await user.click(await screen.findByRole("option", { name: /@web_llm/i }));
+    expect(onChangeSessionMode).toHaveBeenCalledWith("solo");
     expect(onSelectWebLlmMain).toHaveBeenCalledWith(true);
 
     // Active Workspace pill jumps to Workspace view
@@ -312,21 +307,24 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
       </MemoryRouter>,
     );
 
-    const codingGroup = await screen.findByRole("group", { name: "Coding mode" });
-    const planBtn = within(codingGroup).getByRole("button", { name: "Plan" });
-    const askBtn = within(codingGroup).getByRole("button", { name: "Ask" });
-    const codeBtn = within(codingGroup).getByRole("button", { name: "Code" });
+    const modeTrigger = await screen.findByRole("button", { name: "Coding mode: Ask" });
+    await user.click(modeTrigger);
+    let codingMenu = screen.getByRole("menu", { name: "Coding mode" });
+    expect(within(codingMenu).getByRole("menuitemradio", { name: /Ask/i })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await user.click(within(codingMenu).getByRole("menuitemradio", { name: /Plan/i }));
+    expect(screen.getByRole("button", { name: "Coding mode: Plan" })).toBeInTheDocument();
 
-    expect(askBtn).toHaveAttribute("aria-pressed", "true");
-    await user.click(planBtn);
-    expect(planBtn).toHaveAttribute("aria-pressed", "true");
-    expect(askBtn).toHaveAttribute("aria-pressed", "false");
+    await user.click(screen.getByRole("button", { name: "Coding mode: Plan" }));
+    codingMenu = screen.getByRole("menu", { name: "Coding mode" });
+    await user.click(within(codingMenu).getByRole("menuitemradio", { name: /Code/i }));
+    expect(screen.getByRole("button", { name: "Coding mode: Code" })).toBeInTheDocument();
 
-    await user.click(codeBtn);
-    expect(codeBtn).toHaveAttribute("aria-pressed", "true");
-    expect(planBtn).toHaveAttribute("aria-pressed", "false");
-
-    await user.click(askBtn);
-    expect(askBtn).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "Coding mode: Code" }));
+    codingMenu = screen.getByRole("menu", { name: "Coding mode" });
+    await user.click(within(codingMenu).getByRole("menuitemradio", { name: /Ask/i }));
+    expect(screen.getByRole("button", { name: "Coding mode: Ask" })).toBeInTheDocument();
   });
 });

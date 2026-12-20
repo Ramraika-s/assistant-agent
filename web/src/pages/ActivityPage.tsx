@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 
-import { PolicyBadge } from "../components/PolicyBadge";
+import { PolicyBadge } from "@assistant-agent/ui";
 import { SettingsBanner } from "../components/settings/SettingsBanner";
 import { SettingsGroup } from "../components/settings/SettingsGroup";
 import { SettingsLayout, type SettingsTabItem } from "../components/settings/SettingsLayout";

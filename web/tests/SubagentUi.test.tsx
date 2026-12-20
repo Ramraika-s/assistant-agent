@@ -102,7 +102,15 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         patchBodies.push({ url, body });
         sessions = sessions.map((s) =>
-          s.id === "s-solo" ? { ...s, mode: body.mode as "solo" | "orchestrator" } : s,
+          s.id === "s-solo"
+            ? {
+                ...s,
+                ...(body.mode !== undefined ? { mode: body.mode as "solo" | "orchestrator" } : {}),
+                ...(body.last_model_id !== undefined
+                  ? { last_model_id: body.last_model_id as string }
+                  : {}),
+              }
+            : s,
         );
         return jsonResponse(sessions[0]);
       }
@@ -133,23 +141,22 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
     const orchRow = (await screen.findByText("Orch Chat")).closest("li")!;
     expect(within(orchRow).getByText("Orch")).toBeInTheDocument();
 
-    // Select Solo Chat -> mode toggle shows Solo active
+    // Select Solo Chat -> model selector shows no "Orch ·" prefix
     await user.click(screen.getByText("Solo Chat"));
-    const modeGroup = screen.getByRole("group", { name: "Execution mode" });
-    const soloBtn = within(modeGroup).getByRole("button", { name: "Individual" });
-    const orchBtn = within(modeGroup).getByRole("button", { name: "Orchestrator" });
-    expect(soloBtn).toHaveAttribute("aria-pressed", "true");
-    expect(orchBtn).toHaveAttribute("aria-pressed", "false");
+    const modelTrigger = screen.getByRole("button", { name: "Active model selector" });
+    expect(modelTrigger).not.toHaveTextContent("Orch ·");
 
-    // Toggle Solo -> Orchestrator -> sends PATCH /sessions/s-solo
-    await user.click(orchBtn);
+    // Switch Solo -> Orchestrator via ModelPickerPopover Orchestrator flyout -> sends PATCH /sessions/s-solo
+    await user.click(modelTrigger);
+    await user.hover(screen.getByRole("button", { name: /Orchestrator/i }));
+    const flyout = await screen.findByRole("listbox", { name: "Orchestrator lead models" });
+    await user.click(within(flyout).getByRole("option", { name: /GPT-OSS|primary/i }));
     await waitFor(() => {
-      expect(patchBodies).toEqual([
-        { url: "http://127.0.0.1:8787/sessions/s-solo", body: { mode: "orchestrator" } },
-      ]);
+      expect(patchBodies.some((p) => p.url.endsWith("/sessions/s-solo") && p.body.mode === "orchestrator")).toBe(true);
     });
-    expect(orchBtn).toHaveAttribute("aria-pressed", "true");
-    expect(soloBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "Active model selector" })).toHaveTextContent(
+      "Orch ·",
+    );
 
     // Send message -> passes mode="orchestrator"
     await user.type(screen.getByLabelText("Message"), "Coordinate inbox & repo{Enter}");
@@ -158,14 +165,12 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
 
     // Switch to Orch Chat (orchestrator) and back -> remains orchestrator
     await user.click(screen.getByText("Orch Chat"));
-    expect(within(modeGroup).getByRole("button", { name: "Orchestrator" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
+    expect(screen.getByRole("button", { name: "Active model selector" })).toHaveTextContent(
+      "Orch ·",
     );
     await user.click(screen.getByText("Solo Chat"));
-    expect(within(modeGroup).getByRole("button", { name: "Orchestrator" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
+    expect(screen.getByRole("button", { name: "Active model selector" })).toHaveTextContent(
+      "Orch ·",
     );
   });
 

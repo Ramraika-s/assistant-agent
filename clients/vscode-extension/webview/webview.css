@@ -1,8 +1,22 @@
-/* Antigravity Obsidian Right-Panel theme overrides for Code-OSS Webview.
-   Reuses web/src/styles.css + tokens.css + chat.css with tight #181818 / #1f1f1f / #2b2b2b surfaces. */
+/* Neutral Dark Modern charcoal + subtle terracotta theme for VS Code Webview.
+   Consumes @assistant-agent/ui via --agent-* semantic tokens. */
 
 :root {
   color-scheme: dark;
+
+  /* Neutral Dark Modern palette + subtle terracotta */
+  --agent-bg: #181818;
+  --agent-surface: #1f1f1f;
+  --agent-surface-elevated: #2b2b2b;
+  --agent-border: #2b2b2b;
+  --agent-border-strong: #3a3a3a;
+  --agent-text: #e8e8e8;
+  --agent-text-secondary: #c4c4c4;
+  --agent-text-muted: #8c8c8c;
+  --agent-accent: #d97757;
+  --agent-accent-hover: #e28668;
+  --agent-accent-soft: rgba(217, 119, 87, 0.14);
+  --agent-accent-border: rgba(217, 119, 87, 0.36);
 
   --obs-canvas: #181818;
   --obs-surface: #1f1f1f;
@@ -10,9 +24,17 @@
   --obs-surface-hover: #2b2b2b;
   --obs-border: #2b2b2b;
   --obs-border-strong: #3a3a3a;
-  --obs-text: #e6e6e6;
-  --obs-text-secondary: #bdbdbd;
+  --obs-text: #e8e8e8;
+  --obs-text-secondary: #c4c4c4;
   --obs-text-muted: #8c8c8c;
+  --obs-accent: #d97757;
+  --obs-accent-soft: rgba(217, 119, 87, 0.14);
+  --obs-accent-border: rgba(217, 119, 87, 0.36);
+  --obs-ok: #81c995;
+  --obs-warn: #f0b865;
+  --obs-err: #e9837a;
+  --obs-err-bg: rgba(233, 131, 122, 0.14);
+  --obs-err-border: rgba(233, 131, 122, 0.34);
 }
 
 html,
@@ -23,9 +45,9 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--obs-canvas);
-  color: var(--obs-text);
-  font-family: var(--vscode-font-family, var(--sans));
+  background: var(--agent-bg);
+  color: var(--agent-text);
+  font-family: var(--vscode-font-family, var(--agent-sans));
   font-size: 13px;
 }
 
@@ -35,8 +57,8 @@ body,
   width: 100%;
   height: 100%;
   min-height: 0;
-  background: #181818;
-  color: var(--obs-text);
+  background: var(--agent-bg);
+  color: var(--agent-text);
   overflow: hidden;
 }
 
@@ -49,8 +71,8 @@ body,
   gap: 6px;
   height: 40px;
   padding: 0 10px;
-  border-bottom: 1px solid #2b2b2b;
-  background: #1f1f1f;
+  border-bottom: 1px solid var(--agent-border);
+  background: var(--agent-surface);
   flex-shrink: 0;
   position: relative;
   z-index: 30;
@@ -81,7 +103,7 @@ body,
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--obs-text);
+  color: var(--agent-text);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
@@ -89,8 +111,8 @@ body,
 
 .ide-session-trigger:hover,
 .ide-session-trigger[aria-expanded="true"] {
-  background: #2b2b2b;
-  border-color: #3a3a3a;
+  background: var(--agent-surface-elevated);
+  border-color: var(--agent-border-strong);
 }
 
 .ide-session-trigger-title {
@@ -105,7 +127,7 @@ body,
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--obs-text-secondary);
+  color: var(--agent-text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -114,9 +136,9 @@ body,
 }
 
 .ide-icon-btn:hover:not(:disabled) {
-  background: #2b2b2b;
-  border-color: #3a3a3a;
-  color: var(--obs-text);
+  background: var(--agent-surface-elevated);
+  border-color: var(--agent-border-strong);
+  color: var(--agent-text);
 }
 
 .ide-icon-btn:disabled {
@@ -128,7 +150,7 @@ body,
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--obs-text-muted);
+  background: var(--agent-text-muted);
   flex-shrink: 0;
 }
 
@@ -151,9 +173,9 @@ body,
   max-width: 132px;
   padding: 2px 7px;
   border-radius: 999px;
-  border: 1px solid #2b2b2b;
-  background: #181818;
-  color: var(--obs-text-muted);
+  border: 1px solid var(--agent-border);
+  background: var(--agent-bg);
+  color: var(--agent-text-muted);
   font-size: 11px;
   white-space: nowrap;
   overflow: hidden;
@@ -162,14 +184,14 @@ body,
 }
 
 .ide-ws-chip.is-synced {
-  border-color: var(--obs-accent-border);
-  background: var(--obs-accent-soft);
-  color: var(--obs-accent);
+  border-color: var(--agent-accent-border);
+  background: var(--agent-accent-soft);
+  color: var(--agent-accent);
 }
 
 .ide-ws-chip:hover:not(:disabled) {
-  border-color: #3a3a3a;
-  color: var(--obs-text);
+  border-color: var(--agent-border-strong);
+  color: var(--agent-text);
 }
 
 /* Session Switcher Popover */
@@ -182,8 +204,8 @@ body,
   display: flex;
   flex-direction: column;
   border-radius: 10px;
-  background: #1f1f1f;
-  border: 1px solid #2b2b2b;
+  background: var(--agent-surface);
+  border: 1px solid var(--agent-border-strong);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
   overflow: hidden;
   z-index: 80;
@@ -191,7 +213,7 @@ body,
 
 .ide-session-popover-search {
   padding: 8px;
-  border-bottom: 1px solid #2b2b2b;
+  border-bottom: 1px solid var(--agent-border);
 }
 
 .ide-session-popover-search input {
@@ -199,9 +221,9 @@ body,
   box-sizing: border-box;
   padding: 6px 9px;
   border-radius: 6px;
-  border: 1px solid #2b2b2b;
-  background: #181818;
-  color: var(--obs-text);
+  border: 1px solid var(--agent-border);
+  background: var(--agent-bg);
+  color: var(--agent-text);
   font-size: 12px;
 }
 
@@ -222,11 +244,11 @@ body,
 }
 
 .ide-session-row:hover {
-  background: #2b2b2b;
+  background: var(--agent-surface-elevated);
 }
 
 .ide-session-row.is-active {
-  background: var(--obs-accent-soft);
+  background: var(--agent-accent-soft);
 }
 
 .ide-session-row-main {
@@ -235,10 +257,10 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 6px;
+  padding: 6px;
   border: none;
   background: transparent;
-  color: var(--obs-text);
+  color: var(--agent-text);
   font-size: 12px;
   text-align: left;
   cursor: pointer;
@@ -255,15 +277,11 @@ body,
 .ide-session-empty {
   padding: 16px 12px;
   text-align: center;
-  color: var(--obs-text-muted);
+  color: var(--agent-text-muted);
   font-size: 12px;
 }
 
-/* ---------- Narrow Sidebar Adaptations for Shared Chat Components ---------- */
-
-.ide-agent-shell .chat-workspace {
-  background: #181818;
-}
+/* ---------- Narrow Sidebar Adaptations ---------- */
 
 .ide-agent-shell .chat-timeline-scroll {
   padding: 12px 10px 8px;
@@ -271,7 +289,7 @@ body,
 
 .ide-agent-shell .chat-timeline-column {
   max-width: 100%;
-  gap: 16px;
+  gap: 14px;
 }
 
 .ide-agent-shell .chat-welcome-hero.is-compact {
@@ -282,45 +300,11 @@ body,
 .ide-agent-shell .chat-welcome-hero.is-compact .chat-welcome-mark {
   width: 36px;
   height: 36px;
-  border-radius: 11px;
+  border-radius: 10px;
 }
 
 .ide-agent-shell .chat-welcome-hero.is-compact .chat-welcome-title {
-  font-size: 20px;
-  font-weight: 500;
-  letter-spacing: -0.02em;
-}
-
-.ide-agent-shell .chat-welcome-hero.is-compact .chat-welcome-subtitle {
-  font-size: 12.5px;
-  max-width: 280px;
-}
-
-.ide-agent-shell .chat-user-bubble {
-  max-width: 92%;
-  padding: 9px 12px;
-  font-size: 13px;
-  background: #242424;
-  border-color: #2b2b2b;
-  border-radius: 14px 14px 4px 14px;
-}
-
-.ide-agent-shell .chat-assistant-prose {
-  font-size: 13px;
-  line-height: 1.58;
-}
-
-.ide-agent-shell .chat-banners-stack {
-  padding: 8px 10px 0;
-}
-
-.ide-agent-shell .chat-banners-inner {
-  max-width: 100%;
-}
-
-.ide-agent-shell .chat-unavailable-banner {
-  padding: 8px 10px;
-  font-size: 12px;
+  font-size: 19px;
 }
 
 .ide-agent-shell .ide-error-banner {
@@ -338,67 +322,49 @@ body,
 
 .ide-agent-shell .chat-composer-dock {
   padding: 6px 10px 10px;
-  background: linear-gradient(180deg, rgba(24, 24, 24, 0), #181818 22%);
 }
 
 .ide-agent-shell .chat-composer-card {
   max-width: 100%;
-  padding: 9px 10px 8px;
-  border-radius: 14px;
-  background: #1f1f1f;
-  border: 1px solid #2b2b2b;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.34);
+  padding: 8px 9px 7px;
+  border-radius: 13px;
 }
 
 .ide-agent-shell .chat-composer-textarea {
-  min-height: 36px;
+  min-height: 34px;
   font-size: 13px;
 }
 
-.ide-agent-shell .chat-composer-controls {
-  gap: 4px;
-}
-
 .ide-agent-shell .model-picker-trigger {
-  max-width: 165px;
-  padding: 3px 7px;
+  max-width: 136px;
+  padding: 0 7px;
   font-size: 11px;
-  background: #181818;
-  border-color: #2b2b2b;
 }
 
 .ide-agent-shell .model-picker-trigger-name {
-  max-width: 82px;
+  max-width: 96px;
 }
 
 .ide-agent-shell .model-picker-popover {
-  width: min(320px, calc(100vw - 24px));
-  max-height: 320px;
-  background: #1f1f1f;
-  border-color: #2b2b2b;
+  width: min(320px, calc(100vw - 20px));
 }
 
-.ide-agent-shell .mode-seg-btn {
-  padding: 3px 6px;
-  font-size: 10.5px;
+.ide-agent-shell .orch-flyout-panel {
+  position: static;
+  width: 100%;
+  max-height: 200px;
+  margin-top: 4px;
+  box-shadow: none;
 }
 
-.ide-agent-shell .chat-reasoning-select {
-  padding: 3px 7px;
+.ide-agent-shell .agent-mode-trigger,
+.ide-agent-shell .agent-perms-trigger {
+  padding: 0 7px;
   font-size: 11px;
-  background: #181818;
-  border-color: #2b2b2b;
 }
 
-.ide-agent-shell .chat-send-btn,
-.ide-agent-shell .chat-stop-btn {
-  height: 28px;
-  padding: 0 11px;
-  font-size: 12px;
-}
-
-.ide-agent-shell .composer-chip-context {
-  background: var(--obs-accent-soft);
-  border-color: var(--obs-accent-border);
-  color: var(--obs-accent);
+.ide-agent-shell .agent-perms-trigger-label {
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

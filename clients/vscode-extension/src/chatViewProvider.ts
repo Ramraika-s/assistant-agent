@@ -3,7 +3,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import type { CodingStagedChange, UpdateCodingPolicyRequest, UpdateSessionRequest } from "@web/types";
+import type {
+  CodingStagedChange,
+  GenerateCommitMessageRequest,
+  UpdateCodingPolicyRequest,
+  UpdateSessionRequest,
+} from "@assistant-agent/ui/types";
 
 import {
   DaemonIpcClient,
@@ -226,6 +231,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
             message: err.detail,
             status: err.status,
             code: err.code,
+            ...(err.drifted_files.length > 0 ? { drifted_files: err.drifted_files } : {}),
           },
         });
         return;
@@ -372,6 +378,21 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         await openStagedDiffEditor(this.stagedDiffProvider, change);
         return { ok: true };
       }
+      case "listCheckpoints": {
+        const res = await client.listCheckpoints(
+          typeof params.sessionId === "string" ? params.sessionId : null,
+        );
+        return res.checkpoints ?? [];
+      }
+      case "restoreCheckpoint":
+        return client.restoreCheckpoint(String(params.turnId ?? ""), {
+          session_id: String(params.sessionId ?? ""),
+          force: Boolean(params.force),
+        });
+      case "generateCommitMessage":
+        return client.generateCommitMessage(
+          (params ?? {}) as unknown as GenerateCommitMessageRequest,
+        );
       case "listApprovals":
         return client.listApprovals(
           typeof params.status === "string"

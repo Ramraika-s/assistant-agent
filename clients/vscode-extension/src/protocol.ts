@@ -4,6 +4,8 @@ import type {
   ApprovalResponse,
   ChatRequest,
   ChatResponse,
+  CheckpointRecord,
+  CheckpointRestoreResponse,
   CodingChangeActionResponse,
   CodingMode,
   CodingPolicyResponse,
@@ -11,6 +13,8 @@ import type {
   CompactSessionResponse,
   CreateSessionRequest,
   DeleteSessionResponse,
+  GenerateCommitMessageRequest,
+  GenerateCommitMessageResponse,
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
@@ -26,7 +30,7 @@ import type {
   UpdateSessionRequest,
   UploadImageRequest,
   UploadImageResponse,
-} from "@web/types";
+} from "@assistant-agent/ui/types";
 
 export interface EditorSelectionContext {
   id: string;
@@ -135,6 +139,18 @@ export interface RpcMethodMap {
     params: { change: CodingStagedChange };
     result: { ok: boolean };
   };
+  listCheckpoints: {
+    params: { sessionId?: string | null };
+    result: CheckpointRecord[];
+  };
+  restoreCheckpoint: {
+    params: { turnId: string; sessionId: string; force?: boolean };
+    result: CheckpointRestoreResponse;
+  };
+  generateCommitMessage: {
+    params: GenerateCommitMessageRequest;
+    result: GenerateCommitMessageResponse;
+  };
   listApprovals: {
     params: { status?: "pending" | "approved" | "denied" | "expired"; sessionId?: string | null };
     result: ApprovalResponse[];
@@ -204,6 +220,7 @@ export type HostToWebviewMessage =
         message: string;
         status?: number;
         code?: string | null;
+        drifted_files?: string[];
       };
     }
   | {

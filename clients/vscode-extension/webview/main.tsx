@@ -1,9 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-import "@web/styles.css";
-import "@web/styles/tokens.css";
-import "@web/styles/chat.css";
+import "@assistant-agent/ui/styles/chat-base.css";
+import "@assistant-agent/ui/styles/agent-ui.css";
 import "./webview.css";
 
 import { AgentPanelApp } from "./AgentPanelApp";

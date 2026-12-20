@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import type { CodingStagedChange } from "@web/types";
+import type { CodingStagedChange } from "@assistant-agent/ui/types";
 
 import { reverseApplyUnifiedDiff } from "./diffUtils";
 

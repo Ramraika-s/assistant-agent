@@ -8,6 +8,7 @@ import "./styles/tokens.css";
 import "./styles/shell.css";
 import "./styles/settings.css";
 import "./styles/chat.css";
+import "@assistant-agent/ui/styles/agent-ui.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

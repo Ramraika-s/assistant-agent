@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+  - web
+  - clients/vscode-extension
+
+allowBuilds:
+  esbuild: true

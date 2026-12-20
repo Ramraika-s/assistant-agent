@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
-import { DraftApprovalPreview } from "../src/components/DraftApprovalPreview";
+import { DraftApprovalPreview } from "@assistant-agent/ui";
 import type { ApprovalResponse, ModelProfileSummary } from "../src/types";
 
 const SAMPLE_MODELS: ModelProfileSummary[] = [

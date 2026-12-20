@@ -40,6 +40,7 @@ function getVsCodeApi(): VsCodeApiLike {
 export interface RpcClientError extends Error {
   status?: number;
   code?: string | null;
+  drifted_files?: string[];
 }
 
 export interface AgentHostBridge {
@@ -84,6 +85,7 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
         const err = new Error(data.error.message) as RpcClientError;
         err.status = data.error.status;
         err.code = data.error.code;
+        err.drifted_files = data.error.drifted_files;
         entry.reject(err);
       }
       return;

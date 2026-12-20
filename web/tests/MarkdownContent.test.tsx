@@ -3,9 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
-import { MarkdownContent } from "../src/components/MarkdownContent";
-import { ThinkingDropdown } from "../src/components/ThinkingDropdown";
-import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
+import { MarkdownContent } from "@assistant-agent/ui";
+import { ThinkingDropdown } from "@assistant-agent/ui";
+import { ToolCallsDropdown } from "@assistant-agent/ui";
 import type { MessageResponse, ModelProfileSummary, ToolTraceItem } from "../src/types";
 
 const SAMPLE_MODELS: ModelProfileSummary[] = [

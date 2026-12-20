@@ -4,7 +4,7 @@ import { CustomMcpManagerCard } from "../../components/CustomMcpManagerCard";
 import { GitHubAccountsCard } from "../../components/GitHubAccountsCard";
 import { GoogleAccountsCard } from "../../components/GoogleAccountsCard";
 import { McpRunbooksCard } from "../../components/McpRunbooksCard";
-import { PolicyBadge } from "../../components/PolicyBadge";
+import { PolicyBadge } from "@assistant-agent/ui";
 import { SettingsBanner } from "../../components/settings/SettingsBanner";
 import { SettingsGroup } from "../../components/settings/SettingsGroup";
 import { SettingsLayout } from "../../components/settings/SettingsLayout";

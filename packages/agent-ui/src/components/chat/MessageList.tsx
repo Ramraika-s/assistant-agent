@@ -3,6 +3,7 @@ import type { RefObject } from "react";
 import type {
   ApprovalDecision,
   ApprovalResponse,
+  CheckpointRecord,
   CodingChangeActionResponse,
   CodingStagedChange,
   CompactionRecord,
@@ -21,6 +22,7 @@ import { ThinkingDropdown } from "../ThinkingDropdown";
 import type { TimelineEntry } from "./chatUtils";
 import { MessageItem } from "./MessageItem";
 import { ToolStepGroup } from "./ToolStepGroup";
+import { TurnCheckpointBar, type CheckpointRestoreResult } from "./TurnCheckpointBar";
 import { WelcomeHero } from "./WelcomeHero";
 
 export interface MessageListProps {
@@ -52,6 +54,12 @@ export interface MessageListProps {
   onAcceptAllChanges?: () => Promise<CodingChangeActionResponse>;
   onRevertAllChanges?: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
   onViewDiffChange?: (change: CodingStagedChange) => void;
+  checkpoints?: CheckpointRecord[];
+  onRestoreCheckpoint?: (
+    turnId: string,
+    opts?: { force?: boolean },
+  ) => Promise<CheckpointRestoreResult | void>;
+  onViewCheckpointDiff?: (filePath: string) => void;
   welcomeTitle?: string;
   welcomeSubtitle?: string;
   welcomeCompact?: boolean;
@@ -105,6 +113,9 @@ export function MessageList({
   onAcceptAllChanges,
   onRevertAllChanges,
   onViewDiffChange,
+  checkpoints = [],
+  onRestoreCheckpoint,
+  onViewCheckpointDiff,
   welcomeTitle,
   welcomeSubtitle,
   welcomeCompact,
@@ -369,6 +380,15 @@ export function MessageList({
               onViewDiff={onViewDiffChange}
             />
           )}
+
+        {onRestoreCheckpoint && checkpoints.length > 0 && (
+          <TurnCheckpointBar
+            checkpoints={checkpoints}
+            onRestoreCheckpoint={onRestoreCheckpoint}
+            onViewDiff={onViewCheckpointDiff}
+            disabled={actionLocked}
+          />
+        )}
 
         {pendingApprovals.length > 0 && (
           <div ref={approvalDeckRef} className="approval-deck-anchor">

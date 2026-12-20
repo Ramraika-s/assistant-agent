@@ -8,6 +8,9 @@ import type {
   ApprovalResponse,
   ChatRequest,
   ChatResponse,
+  CheckpointRestoreRequest,
+  CheckpointRestoreResponse,
+  CheckpointsListResponse,
   CodingChangeActionResponse,
   CodingChangesListResponse,
   CodingMode,
@@ -15,6 +18,8 @@ import type {
   CompactSessionResponse,
   CreateSessionRequest,
   DeleteSessionResponse,
+  GenerateCommitMessageRequest,
+  GenerateCommitMessageResponse,
   HealthResponse,
   MessageResponse,
   ModelProfileSummary,
@@ -30,7 +35,7 @@ import type {
   UpdateSessionRequest,
   UploadImageRequest,
   UploadImageResponse,
-} from "@web/types";
+} from "@assistant-agent/ui/types";
 
 export class DaemonIpcError extends Error {
   readonly status: number;
@@ -39,6 +44,7 @@ export class DaemonIpcError extends Error {
   readonly active_session_id: string | null;
   readonly active_run_id: string | null;
   readonly resource_pool: string | null;
+  readonly drifted_files: string[];
 
   constructor(
     status: number,
@@ -48,6 +54,7 @@ export class DaemonIpcError extends Error {
       active_session_id?: string | null;
       active_run_id?: string | null;
       resource_pool?: string | null;
+      drifted_files?: string[];
     },
   ) {
     super(detail);
@@ -58,6 +65,7 @@ export class DaemonIpcError extends Error {
     this.active_session_id = options?.active_session_id ?? null;
     this.active_run_id = options?.active_run_id ?? null;
     this.resource_pool = options?.resource_pool ?? null;
+    this.drifted_files = options?.drifted_files ?? [];
   }
 }
 
@@ -227,6 +235,9 @@ export class DaemonIpcClient {
           typeof detailObj?.active_run_id === "string" ? detailObj.active_run_id : null,
         resource_pool:
           typeof detailObj?.resource_pool === "string" ? detailObj.resource_pool : null,
+        drifted_files: Array.isArray(detailObj?.drifted_files)
+          ? detailObj.drifted_files.filter((f): f is string => typeof f === "string")
+          : [],
       });
     } catch {
       return new DaemonIpcError(status, raw || fallback);
@@ -366,6 +377,34 @@ export class DaemonIpcClient {
     return this.requestJson<CodingChangeActionResponse>(`/coding/changes/revert-all${qs}`, {
       method: "POST",
       body: { force: Boolean(opts?.force) },
+    });
+  }
+
+  listCheckpoints(sessionId?: string | null): Promise<CheckpointsListResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson<CheckpointsListResponse>(`/coding/checkpoints${qs}`);
+  }
+
+  restoreCheckpoint(
+    turnId: string,
+    body: CheckpointRestoreRequest,
+  ): Promise<CheckpointRestoreResponse> {
+    return this.requestJson<CheckpointRestoreResponse>(
+      `/coding/checkpoints/${encodeURIComponent(turnId)}/restore`,
+      {
+        method: "POST",
+        body,
+      },
+    );
+  }
+
+  generateCommitMessage(
+    body: GenerateCommitMessageRequest,
+  ): Promise<GenerateCommitMessageResponse> {
+    return this.requestJson<GenerateCommitMessageResponse>("/coding/generate-commit-message", {
+      method: "POST",
+      body,
+      timeoutMs: 120_000,
     });
   }
 

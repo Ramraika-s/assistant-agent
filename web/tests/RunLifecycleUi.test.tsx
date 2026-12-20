@@ -258,19 +258,19 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     // Composer shows Stop button instead of Send
     const stopBtn = screen.getByRole("button", { name: "Stop generation" });
     expect(stopBtn).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send message" })).not.toBeInTheDocument();
 
     // Switch to Idle Chat -> local_gpu busy banner appears with Jump to Active Chat & Stop Active Run
     await user.click(screen.getByText("Idle Chat"));
     expect(await screen.findByText(/is currently using the local model/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
 
     // Switching to non-local resource pool unblocks Send
     await user.click(screen.getByRole("button", { name: "Active model selector" }));
     const listboxCloud = await screen.findByRole("listbox", { name: "Available models" });
     await user.click(listboxCloud.querySelector('[data-model-name="cloud_mock"]') as HTMLElement);
-    await user.type(screen.getByPlaceholderText(/Ask about systemd/i), "Cloud prompt");
-    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
+    await user.type(screen.getByLabelText("Message"), "Cloud prompt");
+    expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
 
     // Switch back to local_gpu model -> busy banner returns
     await user.click(screen.getByRole("button", { name: "Active model selector" }));
@@ -292,7 +292,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
       expect(screen.queryByRole("button", { name: "Stop Active Run" })).not.toBeInTheDocument();
       expect(screen.queryByLabelText("Generating")).not.toBeInTheDocument();
     });
-    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
 
     // Jump to Running Chat and verify Stopped badge on saved partial message
     await user.click(screen.getByText("Running Chat"));
@@ -389,7 +389,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     );
 
     await user.click(await screen.findByText("Second Chat"));
-    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    const input = screen.getByLabelText("Message");
     await user.type(input, "Trigger 409{Enter}");
 
     expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
@@ -543,7 +543,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     await user.click(screen.getByRole("button", { name: "Stop generation" }));
     await waitFor(() => expect(stopCalled).toBe(true));
     expect(await screen.findByText("Stopped")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument();
   });
 
   it("allows concurrent cloud:* chat execution without local_gpu busy banner while another session holds local_gpu", async () => {
@@ -702,14 +702,20 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
 
     // Switch to Cloud Parallel Chat -> auto-selects cloud:* model, hides local_gpu busy banner, keeps Send enabled
     await user.click(screen.getByText("Cloud Parallel Chat"));
-    expect(await screen.findByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
+    await waitFor(() =>
+      expect(
+        screen
+          .getByRole("button", { name: "Active model selector" })
+          .querySelector(".model-picker-trigger-name"),
+      ).toHaveAttribute("title", expect.stringContaining("Cloud · Free")),
+    );
     expect(screen.queryByText(/is currently using the local model/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Thinking level")).not.toBeInTheDocument();
 
-    const input = screen.getByPlaceholderText(/Ask about systemd/i);
+    const input = screen.getByLabelText("Message");
     await user.type(input, "Run cloud query concurrently");
-    expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Send message" }));
 
     expect(await screen.findByText("Concurrent cloud response!")).toBeInTheDocument();
     expect(cloudChatRequests).toHaveLength(1);
@@ -847,9 +853,8 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(screen.getByText("Repo Subagent")).toBeInTheDocument();
     expect(screen.getByText("llama-3.3 · Key A")).toBeInTheDocument();
 
-    // Execution mode segmented control is disabled while streaming
-    expect(screen.getByRole("button", { name: "Individual" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Orchestrator" })).toBeDisabled();
+    // Model selector (with Orchestrator flyout) is disabled while streaming
+    expect(screen.getByRole("button", { name: "Active model selector" })).toBeDisabled();
   });
 
   it("preserves optimistic Operator message above Thinking when delayed getMessages returns empty or stale turns", async () => {
@@ -997,7 +1002,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
 
     // Wait for initial session list to load, then start a new session turn
     expect(await screen.findByText("Existing Chat")).toBeInTheDocument();
-    const input = await screen.findByPlaceholderText(/Ask about systemd/i);
+    const input = await screen.findByLabelText("Message");
     await user.type(input, "@web_llm what is 2 x 6 ?{Enter}");
 
     const timeline = screen.getByLabelText("Conversation timeline");
@@ -1045,7 +1050,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     // Also verify existing session: stale getMessages() returning priorMessages preserves new optimistic Operator turn
     await user.click(screen.getByText("Existing Chat"));
     expect(await within(timeline).findByText("Earlier prompt")).toBeInTheDocument();
-    const existingInput = screen.getByPlaceholderText(/Ask about systemd/i);
+    const existingInput = screen.getByLabelText("Message");
     await user.type(existingInput, "Follow-up prompt{Enter}");
     expect(await within(timeline).findByText("Follow-up prompt")).toBeInTheDocument();
     expect(within(timeline).getByText("Generating...")).toBeInTheDocument();

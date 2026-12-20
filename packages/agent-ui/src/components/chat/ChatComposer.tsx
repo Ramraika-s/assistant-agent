@@ -8,13 +8,24 @@ import {
   type ClipboardEvent,
   type KeyboardEvent,
 } from "react";
-import { ArrowUp, Plus, Square } from "lucide-react";
+import {
+  ArrowUp,
+  ChevronDown,
+  Folder,
+  FolderPlus,
+  GitBranch,
+  Mic,
+  Plus,
+  Square,
+  X,
+} from "lucide-react";
 
 import { useSpeechRecognition } from "../../hooks/useSpeechRecognition";
 import type {
   CodingMode,
   ConnectorItem,
   ModelProfileSummary,
+  PermissionMode,
   SessionMode,
   SkillSummaryResponse,
   SlashCommandItem,
@@ -39,7 +50,62 @@ import {
   THINKING_OPTION_LABELS,
   WEB_LLM_AUTOCOMPLETE_CONNECTORS,
 } from "./chatUtils";
+import { LocalPermissionsPopover } from "./LocalPermissionsPopover";
 import { ModelPickerPopover } from "./ModelPickerPopover";
+
+export interface ExtraSlashCommand extends SlashCommandItem {
+  onExecute?: (args: string) => Promise<void> | void;
+}
+
+const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    name: "plan",
+    command: "/plan",
+    argument_hint: "[prompt]",
+    description: "Switch to Plan mode (read-only exploration)",
+  },
+  {
+    name: "ask",
+    command: "/ask",
+    argument_hint: "[prompt]",
+    description: "Switch to Ask mode (approve writes & commands)",
+  },
+  {
+    name: "code",
+    command: "/code",
+    argument_hint: "[prompt]",
+    description: "Switch to Code mode (write inside active workspace)",
+  },
+  {
+    name: "orch",
+    command: "/orch",
+    argument_hint: "[prompt]",
+    description: "Switch to Orchestrator mode (multi-agent delegation)",
+  },
+  {
+    name: "new",
+    command: "/new",
+    argument_hint: "",
+    description: "Start a fresh chat session",
+  },
+  {
+    name: "compact",
+    command: "/compact",
+    argument_hint: "",
+    description: "Compact older messages to free context",
+  },
+];
+
+const CODING_MODE_META: Record<CodingMode, { label: string; description: string }> = {
+  plan: { label: "Plan", description: "Read-only exploration & planning" },
+  ask: { label: "Ask", description: "Approve file writes and commands" },
+  code: { label: "Code", description: "Edit files directly in workspace" },
+};
+
+function folderBasename(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? rawPath;
+}
 
 export interface ChatComposerProps {
   draft: string;
@@ -50,6 +116,17 @@ export interface ChatComposerProps {
   codingMode: CodingMode;
   updatingCodingMode: boolean;
   onChangeCodingMode?: (mode: CodingMode) => Promise<void> | void;
+  permissionMode?: PermissionMode;
+  updatingPermissionMode?: boolean;
+  onChangePermissionMode?: (mode: PermissionMode) => Promise<void> | void;
+  autoApplyEdits?: boolean;
+  onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
+  workspacePath?: string | null;
+  workspaceBranch?: string | null;
+  onAttachFolder?: () => void;
+  onClearWorkspaceFolder?: () => void;
+  onNewChat?: () => Promise<void> | void;
+  onCompactSession?: () => Promise<void> | void;
   models: ModelProfileSummary[];
   selectedProfile: string;
   onSelectProfile: (profile: string) => void;
@@ -73,19 +150,20 @@ export interface ChatComposerProps {
   workspaceRepos: WorkspaceRepoResponse[];
   onUploadWorkspaceFile?: (file: File) => Promise<void>;
   onDeleteWorkspaceAttachment?: (attachmentId: string) => Promise<void>;
-  onOpenCloneModal: () => void;
+  onOpenCloneModal?: () => void;
   onUnshallowWorkspaceRepo?: (repoId: string) => Promise<void>;
   onDetachWorkspaceRepo?: (repoId: string) => Promise<void>;
   onDeleteWorkspaceRepo?: (repoId: string) => Promise<void>;
   availableSkills: SkillSummaryResponse[];
   connectors: ConnectorItem[];
   slashCommands: SlashCommandItem[];
+  extraSlashCommands?: ExtraSlashCommand[];
   pinnedSkills: string[];
   onUpdatePinnedSkills?: (nextSlugs: string[]) => Promise<void>;
   webLlmStatus: WebLlmStatusResponse | null;
   onOpenBrowser?: () => void;
   visionOpen: boolean;
-  onToggleVision: () => void;
+  onToggleVision?: () => void;
   contextChips?: Array<{ id: string; label: string; title?: string }>;
   onRemoveContextChip?: (id: string) => void;
 }
@@ -99,6 +177,17 @@ export function ChatComposer({
   codingMode,
   updatingCodingMode,
   onChangeCodingMode,
+  permissionMode = "request_review",
+  updatingPermissionMode = false,
+  onChangePermissionMode,
+  autoApplyEdits = false,
+  onChangeAutoApplyEdits,
+  workspacePath = null,
+  workspaceBranch = null,
+  onAttachFolder,
+  onClearWorkspaceFolder,
+  onNewChat,
+  onCompactSession,
   models,
   selectedProfile,
   onSelectProfile,
@@ -125,6 +214,7 @@ export function ChatComposer({
   availableSkills,
   connectors,
   slashCommands,
+  extraSlashCommands = [],
   pinnedSkills,
   onUpdatePinnedSkills,
   webLlmStatus,
@@ -146,6 +236,7 @@ export function ChatComposer({
   const [uploadingWorkspaceFile, setUploadingWorkspaceFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [confirmDeleteAttId, setConfirmDeleteAttId] = useState<string | null>(null);
   const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<string | null>(null);
   const [expandedTreeRepoId, setExpandedTreeRepoId] = useState<string | null>(null);
@@ -157,6 +248,7 @@ export function ChatComposer({
   const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusImageInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const dictationBaseDraftRef = useRef<string>("");
 
   const stt = useSpeechRecognition({
@@ -199,6 +291,28 @@ export function ChatComposer({
     };
   }, [plusMenuOpen]);
 
+  useEffect(() => {
+    if (!modeMenuOpen) {
+      return;
+    }
+    const onDocMouseDown = (event: MouseEvent) => {
+      if (modeMenuRef.current && !modeMenuRef.current.contains(event.target as Node)) {
+        setModeMenuOpen(false);
+      }
+    };
+    const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setModeMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onDocKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onDocKeyDown);
+    };
+  }, [modeMenuOpen]);
+
   const activeModel = models.find((m) => m.name === selectedProfile);
   const isCloudModel = Boolean(activeModel?.is_cloud || selectedProfile.startsWith("cloud:"));
   const thinkingOptions = isCloudModel ? [] : getThinkingOptions(activeModel);
@@ -207,6 +321,20 @@ export function ChatComposer({
     : (activeModel?.default_thinking ?? thinkingOptions[0] ?? reasoningEffort);
   const supportsVision = Boolean(activeModel?.supports_vision);
   const sendBlockedByUnavailableModel = selectedModelUnavailable && !webLlmMainActive;
+
+  const mergedSlashCommands = useMemo(() => {
+    const map = new Map<string, SlashCommandItem>();
+    for (const cmd of BUILTIN_SLASH_COMMANDS) {
+      map.set(cmd.command.toLowerCase(), cmd);
+    }
+    for (const cmd of slashCommands) {
+      map.set(cmd.command.toLowerCase(), cmd);
+    }
+    for (const cmd of extraSlashCommands) {
+      map.set(cmd.command.toLowerCase(), cmd);
+    }
+    return Array.from(map.values());
+  }, [slashCommands, extraSlashCommands]);
 
   const uploadBlob = async (blob: Blob, filename: string) => {
     const mime = blob.type;
@@ -312,7 +440,7 @@ export function ChatComposer({
     if (!activeTrigger) return [];
     const q = activeTrigger.query.trim().toLowerCase();
     if (activeTrigger.trigger === "/") {
-      const cmdOpts: AutocompleteOption[] = slashCommands
+      const cmdOpts: AutocompleteOption[] = mergedSlashCommands
         .filter(
           (cmd) =>
             !q ||
@@ -466,16 +594,6 @@ export function ChatComposer({
     setDismissedTriggerKey(null);
   };
 
-  const handleTriggerButtonClick = (char: "/" | "@") => {
-    const needsSpace = draft.length > 0 && !/\s$/.test(draft);
-    const nextDraft = `${draft}${needsSpace ? " " : ""}${char}`;
-    const nextCursor = nextDraft.length;
-    pendingSelectionRef.current = nextCursor;
-    onChangeDraft(nextDraft);
-    setCursorPos(nextCursor);
-    setDismissedTriggerKey(null);
-  };
-
   const handlePinSkill = async (slug: string) => {
     if (!onUpdatePinnedSkills || pinningSlug) return;
     setPinningSlug(slug);
@@ -498,16 +616,71 @@ export function ChatComposer({
     }
   };
 
+  const tryExecuteSlashCommand = async (rawTrimmed: string): Promise<string | null | undefined> => {
+    const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(rawTrimmed);
+    if (!match) {
+      return rawTrimmed;
+    }
+    const name = match[1].toLowerCase();
+    const rest = (match[2] ?? "").trim();
+
+    const custom = extraSlashCommands.find(
+      (cmd) => cmd.name.toLowerCase() === name || cmd.command.toLowerCase() === `/${name}`,
+    );
+    if (custom?.onExecute) {
+      await custom.onExecute(rest);
+      return null;
+    }
+
+    if (name === "plan" || name === "ask" || name === "code") {
+      await onChangeCodingMode?.(name);
+      return rest ? rest : null;
+    }
+    if (name === "orch") {
+      await onChangeSessionMode?.("orchestrator");
+      return rest ? rest : null;
+    }
+    if (name === "new" && !rest && onNewChat) {
+      await onNewChat();
+      return null;
+    }
+    if (name === "compact" && !rest && onCompactSession) {
+      await onCompactSession();
+      return null;
+    }
+    return rawTrimmed;
+  };
+
   const submitDraft = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending || uploadingImage || localGpuLocked || sendBlockedByUnavailableModel) {
+    if (!trimmed || sending || uploadingImage || localGpuLocked) {
       return;
     }
+
+    // Allow slash commands that only change mode/session even if model is unavailable.
+    const isStandaloneBuiltinCmd = /^\/(plan|ask|code|orch|new|compact)$/i.test(trimmed);
+    if (!isStandaloneBuiltinCmd && sendBlockedByUnavailableModel) {
+      return;
+    }
+
     if (stt.isListening) {
       stt.stop();
     }
     dictationBaseDraftRef.current = "";
-    const { cleanedText, fileConnectors } = extractInlineFileConnectors(trimmed);
+
+    const slashOutcome = await tryExecuteSlashCommand(trimmed);
+    if (slashOutcome === null) {
+      onChangeDraft("");
+      setCursorPos(0);
+      setDismissedTriggerKey(null);
+      return;
+    }
+    const finalInput = slashOutcome ?? trimmed;
+    if (sendBlockedByUnavailableModel) {
+      return;
+    }
+
+    const { cleanedText, fileConnectors } = extractInlineFileConnectors(finalInput);
     const outgoingConnectors = [...activeConnectors];
     if (webLlmMainActive && !outgoingConnectors.includes("web_llm")) {
       outgoingConnectors.push("web_llm");
@@ -586,6 +759,8 @@ export function ChatComposer({
     }
   };
 
+  const cleanWorkspacePath = workspacePath?.trim() || null;
+
   return (
     <div className="chat-composer-dock">
       <form
@@ -595,6 +770,47 @@ export function ChatComposer({
           void submitDraft();
         }}
       >
+        {/* Optional Top Workspace Shelf — hidden when workspacePath is null */}
+        {cleanWorkspacePath && (
+          <div className="agent-workspace-shelf" aria-label="Active workspace">
+            <span className="agent-workspace-pill" title={cleanWorkspacePath}>
+              <Folder size={12} aria-hidden="true" />
+              <span className="agent-workspace-pill-name">
+                {folderBasename(cleanWorkspacePath)}
+              </span>
+            </span>
+            {workspaceBranch && (
+              <span className="agent-workspace-branch-pill" title={`Branch: ${workspaceBranch}`}>
+                <GitBranch size={11} aria-hidden="true" />
+                <span>{workspaceBranch}</span>
+              </span>
+            )}
+            <div className="agent-workspace-shelf-actions">
+              {onAttachFolder && (
+                <button
+                  type="button"
+                  className="agent-workspace-shelf-btn"
+                  title="Change attached folder"
+                  onClick={onAttachFolder}
+                >
+                  Change
+                </button>
+              )}
+              {onClearWorkspaceFolder && (
+                <button
+                  type="button"
+                  className="agent-workspace-shelf-btn is-icon"
+                  aria-label="Detach workspace folder"
+                  title="Detach workspace folder"
+                  onClick={onClearWorkspaceFolder}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         <label className="sr-only" htmlFor="console-workspace-file-input">
           Upload workspace file
         </label>
@@ -1001,8 +1217,8 @@ export function ChatComposer({
             rows={1}
             placeholder={
               supportsVision
-                ? "Ask about the attached image, or type / for skills & @ for connectors..."
-                : "Ask about systemd, journald, code, or git — / for skills & @ for connectors..."
+                ? "Ask about the attached image, or type / for commands & @ for connectors..."
+                : "Message Assistant — / for commands & skills, @ for connectors..."
             }
             value={draft}
             onChange={(e) => {
@@ -1018,14 +1234,16 @@ export function ChatComposer({
           />
         </div>
 
+        {/* Clean Single-Row Bottom Control Bar */}
         <div className="chat-composer-bar">
           <div className="chat-composer-controls">
+            {/* 1. + Action Menu */}
             <div className="composer-plus-wrap" ref={plusMenuRef}>
               <button
                 id="console-plus-menu-btn"
                 type="button"
                 className="chat-tool-icon-btn"
-                aria-label="Add files, images, or GitHub repo"
+                aria-label="Add files, images, folder, or settings"
                 aria-expanded={plusMenuOpen}
                 aria-haspopup="menu"
                 disabled={sending || uploadingWorkspaceFile}
@@ -1035,17 +1253,19 @@ export function ChatComposer({
               </button>
               {plusMenuOpen && (
                 <div className="composer-plus-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="composer-plus-item"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      workspaceFileInputRef.current?.click();
-                    }}
-                  >
-                    Upload File (PDF, DOCX, XLSX, MD, Code)
-                  </button>
+                  {onUploadWorkspaceFile && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        workspaceFileInputRef.current?.click();
+                      }}
+                    >
+                      Upload File (PDF, DOCX, XLSX, MD, Code)
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -1057,142 +1277,145 @@ export function ChatComposer({
                   >
                     Attach Image
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="composer-plus-item"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      onOpenCloneModal();
-                    }}
-                  >
-                    Clone GitHub Repo
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="composer-plus-item"
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      onToggleVision();
-                    }}
-                  >
-                    {visionOpen ? "Close Vision Inspector" : "Inspect Image Path"}
-                  </button>
+                  {onAttachFolder && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onAttachFolder();
+                      }}
+                    >
+                      <FolderPlus size={14} aria-hidden="true" />
+                      <span>Attach Folder</span>
+                    </button>
+                  )}
+                  {onOpenCloneModal && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenCloneModal();
+                      }}
+                    >
+                      Clone GitHub Repo
+                    </button>
+                  )}
+                  {onToggleVision && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="composer-plus-item"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onToggleVision();
+                      }}
+                    >
+                      {visionOpen ? "Close Vision Inspector" : "Inspect Image Path"}
+                    </button>
+                  )}
+                  {thinkingOptions.length > 0 && (
+                    <div className="composer-plus-section">
+                      <div className="composer-plus-section-label">Reasoning Effort</div>
+                      <label className="sr-only" htmlFor="composer-reasoning-select">
+                        Thinking level
+                      </label>
+                      <select
+                        id="composer-reasoning-select"
+                        name="composer_reasoning_effort"
+                        className="chat-reasoning-select composer-plus-select"
+                        value={resolvedThinkingValue}
+                        onChange={(e) => onChangeReasoningEffort(e.target.value as ThinkingLevel)}
+                        disabled={sending}
+                      >
+                        {thinkingOptions.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {THINKING_OPTION_LABELS[opt] ?? `Thinking: ${opt}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            <button
-              id="console-slash-trigger-btn"
-              type="button"
-              className="chat-tool-icon-btn"
-              title="Insert / to browse commands and skills"
-              aria-label="Insert slash command or skill"
-              disabled={sending}
-              onClick={() => handleTriggerButtonClick("/")}
-            >
-              /
-            </button>
+            {/* 2. Compact Mode Dropdown (Ask ▾ / Plan ▾ / Code ▾) */}
+            <div className="agent-mode-dropdown-wrap" ref={modeMenuRef}>
+              <button
+                id="agent-coding-mode-trigger"
+                type="button"
+                className="agent-mode-trigger"
+                aria-label={`Coding mode: ${CODING_MODE_META[codingMode].label}`}
+                aria-haspopup="menu"
+                aria-expanded={modeMenuOpen}
+                disabled={sending || updatingCodingMode}
+                onClick={() => setModeMenuOpen((prev) => !prev)}
+              >
+                <span>{CODING_MODE_META[codingMode].label}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+              {modeMenuOpen && (
+                <div className="agent-mode-menu" role="menu" aria-label="Coding mode">
+                  {(["ask", "plan", "code"] as CodingMode[]).map((cm) => {
+                    const isActive = codingMode === cm;
+                    return (
+                      <button
+                        key={cm}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isActive}
+                        className={`agent-mode-menu-item ${isActive ? "is-active" : ""}`}
+                        onClick={() => {
+                          setModeMenuOpen(false);
+                          void onChangeCodingMode?.(cm);
+                        }}
+                      >
+                        <span className="agent-mode-menu-title">{CODING_MODE_META[cm].label}</span>
+                        <span className="agent-mode-menu-desc">
+                          {CODING_MODE_META[cm].description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-            <button
-              id="console-at-trigger-btn"
-              type="button"
-              className="chat-tool-icon-btn"
-              title="Insert @ to browse connectors"
-              aria-label="Insert @ connector"
-              disabled={sending}
-              onClick={() => handleTriggerButtonClick("@")}
-            >
-              @
-            </button>
-
+            {/* 3. Unified Model Dropdown with Orchestrator ▸ Flyout */}
             <ModelPickerPopover
               models={models}
               selectedProfile={selectedProfile}
               onSelectProfile={onSelectProfile}
-              disabled={sending}
+              sessionMode={sessionMode}
+              onChangeSessionMode={onChangeSessionMode}
+              disabled={sending || updatingMode}
               includeWebLlm={Boolean(onSelectWebLlmMain)}
               webLlmActive={webLlmMainActive}
               onSelectWebLlm={onSelectWebLlmMain}
               selectedUnavailable={selectedModelUnavailable}
             />
 
-            <div className="mode-segmented-control" role="group" aria-label="Coding mode">
-              {(["plan", "ask", "code"] as CodingMode[]).map((cm) => (
-                <button
-                  key={cm}
-                  type="button"
-                  className={codingMode === cm ? "mode-seg-btn is-active" : "mode-seg-btn"}
-                  aria-pressed={codingMode === cm}
-                  title={
-                    cm === "plan"
-                      ? "Plan: read-only exploration"
-                      : cm === "ask"
-                        ? "Ask: approve file writes and commands"
-                        : "Code: auto-write inside active workspace"
-                  }
-                  disabled={sending || updatingCodingMode}
-                  onClick={() => void onChangeCodingMode?.(cm)}
-                >
-                  {cm === "plan" ? "Plan" : cm === "ask" ? "Ask" : "Code"}
-                </button>
-              ))}
-            </div>
-
-            <div className="mode-segmented-control" role="group" aria-label="Execution mode">
-              <button
-                type="button"
-                className={sessionMode === "solo" ? "mode-seg-btn is-active" : "mode-seg-btn"}
-                aria-pressed={sessionMode === "solo"}
-                title="Individual: direct execution + cloud.consult"
-                disabled={sending || updatingMode}
-                onClick={() => void onChangeSessionMode?.("solo")}
-              >
-                Individual
-              </button>
-              <button
-                type="button"
-                className={
-                  sessionMode === "orchestrator" ? "mode-seg-btn is-active" : "mode-seg-btn"
-                }
-                aria-pressed={sessionMode === "orchestrator"}
-                title="Orchestrator: delegates up to 4 parallel subagents"
-                disabled={sending || updatingMode}
-                onClick={() => void onChangeSessionMode?.("orchestrator")}
-              >
-                Orchestrator
-              </button>
-            </div>
-
-            {thinkingOptions.length > 0 && (
-              <div className="reasoning-control">
-                <label className="sr-only" htmlFor="composer-reasoning-select">
-                  Thinking level
-                </label>
-                <select
-                  id="composer-reasoning-select"
-                  name="composer_reasoning_effort"
-                  className="chat-reasoning-select"
-                  value={resolvedThinkingValue}
-                  onChange={(e) => onChangeReasoningEffort(e.target.value as ThinkingLevel)}
-                  disabled={sending}
-                >
-                  {thinkingOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {THINKING_OPTION_LABELS[opt] ?? `Thinking: ${opt}`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            {/* 4. Local Permissions Popover */}
+            <LocalPermissionsPopover
+              permissionMode={permissionMode}
+              onChangePermissionMode={onChangePermissionMode}
+              autoApplyEdits={autoApplyEdits}
+              onChangeAutoApplyEdits={onChangeAutoApplyEdits}
+              disabled={sending}
+              updating={updatingPermissionMode}
+            />
           </div>
 
+          {/* 5. Voice Mic + Send / Stop Button */}
           <div className="chat-composer-actions">
             <button
               id="console-mic-dictation-btn"
               type="button"
-              className={`btn-ghost btn-xs composer-mic-btn ${stt.isListening ? "is-listening" : ""}`}
+              className={`chat-tool-icon-btn composer-mic-btn ${stt.isListening ? "is-listening" : ""}`}
               aria-label={
                 stt.isListening ? "Stop live voice dictation" : "Start live voice dictation"
               }
@@ -1214,11 +1437,7 @@ export function ChatComposer({
                 }
               }}
             >
-              <span
-                className={stt.isListening ? "mic-rec-dot is-pulsing" : "mic-icon-dot"}
-                aria-hidden="true"
-              />
-              <span>{stt.isListening ? "Listening…" : "Mic"}</span>
+              <Mic size={15} aria-hidden="true" />
             </button>
 
             {sending ? (
@@ -1229,18 +1448,20 @@ export function ChatComposer({
                 disabled={stopping}
                 onClick={() => void onStopRun?.()}
               >
-                <Square size={13} fill="currentColor" aria-hidden="true" />
-                <span>{stopping ? "Stopping..." : "Stop"}</span>
+                <Square size={12} fill="currentColor" aria-hidden="true" />
+                <span>{stopping ? "Stopping" : "Stop"}</span>
               </button>
             ) : (
               <button
                 type="submit"
-                className="chat-send-btn"
+                className="chat-send-btn is-icon-pill"
+                aria-label="Send message"
                 disabled={
                   uploadingImage ||
                   !draft.trim() ||
                   localGpuLocked ||
-                  sendBlockedByUnavailableModel
+                  (sendBlockedByUnavailableModel &&
+                    !/^\/(plan|ask|code|orch|new|compact)$/i.test(draft.trim()))
                 }
                 title={
                   sendBlockedByUnavailableModel
@@ -1248,8 +1469,7 @@ export function ChatComposer({
                     : "Send message"
                 }
               >
-                <ArrowUp size={15} strokeWidth={2.3} aria-hidden="true" />
-                <span>Send</span>
+                <ArrowUp size={15} strokeWidth={2.4} aria-hidden="true" />
               </button>
             )}
           </div>

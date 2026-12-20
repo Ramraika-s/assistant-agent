@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
-import { getWebLlmAlertFingerprint } from "./components/chat/chatUtils";
+import {
+  getWebLlmAlertFingerprint,
+  normalizeLiveSubagentBatches,
+  type CheckpointRestoreResult,
+} from "@assistant-agent/ui";
 import { AppShell } from "./components/layout/AppShell";
-import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
 import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import { ActivityPage } from "./pages/ActivityPage";
@@ -21,6 +24,7 @@ import type {
   ApprovalDecision,
   BrowserSubagentStepEvent,
   ChatResponse,
+  CheckpointRecord,
   CloneWorkspaceRepoRequest,
   CodingMode,
   CodingPolicyResponse,
@@ -30,6 +34,7 @@ import type {
   LiveBrowserRunState,
   MessageResponse,
   ModelProfileSummary,
+  PermissionMode,
   SessionMode,
   SessionWsEvent,
   SkillSummaryResponse,
@@ -291,6 +296,12 @@ export function App({ client: injectedClient }: AppProps) {
   const [updatingMode, setUpdatingMode] = useState(false);
   const [draftCodingMode, setDraftCodingMode] = useState<CodingMode>("ask");
   const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
+  const [draftPermissionMode, setDraftPermissionMode] =
+    useState<PermissionMode>("request_review");
+  const [updatingPermissionMode, setUpdatingPermissionMode] = useState(false);
+  const [draftAutoApplyEdits, setDraftAutoApplyEdits] = useState(false);
+  const [draftWorkspacePath, setDraftWorkspacePath] = useState<string | null>(null);
+  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
   const codingModeInitializedRef = useRef(false);
   const lastDefaultCodingModeRef = useRef<CodingMode | null>(null);
   const [webLlmMainActive, setWebLlmMainActive] = useState(false);
@@ -1211,6 +1222,13 @@ export function App({ client: injectedClient }: AppProps) {
           void refreshGlobalsRef.current();
         } else if (event.type === "coding_pending_changes_updated") {
           void refreshPendingChanges();
+        } else if (
+          event.type === "checkpoint_created" ||
+          event.type === "checkpoint_restored"
+        ) {
+          if (activeSessionIdRef.current) {
+            void loadSessionCheckpoints(activeSessionIdRef.current);
+          }
         } else if (event.type === "session_created" || event.type === "session_updated") {
           const incoming = event.session;
           if (
@@ -1344,6 +1362,34 @@ export function App({ client: injectedClient }: AppProps) {
   );
   const activeSessionMode: SessionMode = activeSession?.mode ?? draftSessionMode;
   const activeCodingMode: CodingMode = activeSession?.coding_mode ?? draftCodingMode;
+  const activePermissionMode: PermissionMode =
+    activeSession?.permission_mode ?? draftPermissionMode;
+  const activeAutoApplyEdits: boolean =
+    activeSession?.auto_apply_edits ?? draftAutoApplyEdits;
+  const activeWorkspacePath: string | null =
+    activeSession?.workspace_path ?? draftWorkspacePath;
+
+  const loadSessionCheckpoints = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await client.listCheckpoints(sessionId);
+        if (activeSessionIdRef.current === sessionId) {
+          setCheckpoints(res.checkpoints ?? []);
+        }
+      } catch {
+        /* ignore when /coding/checkpoints is unavailable in minimal mocks */
+      }
+    },
+    [client],
+  );
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setCheckpoints([]);
+      return;
+    }
+    void loadSessionCheckpoints(activeSessionId);
+  }, [activeSessionId, loadSessionCheckpoints]);
 
   const handleCodingPolicyChanged = useCallback(
     (next: CodingPolicyResponse) => {
@@ -1357,6 +1403,12 @@ export function App({ client: injectedClient }: AppProps) {
       ) {
         codingModeInitializedRef.current = true;
         setDraftCodingMode(next.default_coding_mode);
+        if (next.default_permission_mode) {
+          setDraftPermissionMode(next.default_permission_mode);
+        }
+        if (typeof next.default_auto_apply_edits === "boolean") {
+          setDraftAutoApplyEdits(next.default_auto_apply_edits);
+        }
       }
     },
     [setCodingPolicy],
@@ -1398,6 +1450,119 @@ export function App({ client: injectedClient }: AppProps) {
       setDiagnosticError(err instanceof Error ? err.message : String(err));
     } finally {
       setUpdatingCodingMode(false);
+    }
+  };
+
+  const handleChangePermissionMode = async (nextMode: PermissionMode) => {
+    if (isCurrentSessionRunning || updatingPermissionMode || nextMode === activePermissionMode) {
+      return;
+    }
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftPermissionMode(nextMode);
+      return;
+    }
+    setUpdatingPermissionMode(true);
+    try {
+      const updated = await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { permission_mode: nextMode });
+      setDraftPermissionMode(updated.permission_mode ?? nextMode);
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingPermissionMode(false);
+    }
+  };
+
+  const handleChangeAutoApplyEdits = async (enabled: boolean) => {
+    if (isCurrentSessionRunning || updatingPermissionMode || enabled === activeAutoApplyEdits) {
+      return;
+    }
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftAutoApplyEdits(enabled);
+      return;
+    }
+    setUpdatingPermissionMode(true);
+    try {
+      const updated = await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { auto_apply_edits: enabled });
+      setDraftAutoApplyEdits(Boolean(updated.auto_apply_edits ?? enabled));
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingPermissionMode(false);
+    }
+  };
+
+  const handleAttachWorkspaceFolder = async () => {
+    const raw = window.prompt(
+      "Enter an allowed local workspace folder path to pin to this chat:",
+      activeWorkspacePath ?? codingPolicy?.active_workspace ?? "",
+    );
+    if (raw === null) {
+      return;
+    }
+    const cleaned = raw.trim();
+    if (!cleaned) {
+      return;
+    }
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftWorkspacePath(cleaned);
+      return;
+    }
+    try {
+      await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { workspace_path: cleaned });
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearWorkspaceFolder = async () => {
+    setDiagnosticError(null);
+    if (!activeSessionId) {
+      setDraftWorkspacePath(null);
+      return;
+    }
+    try {
+      await useAppStore
+        .getState()
+        .updateSession(activeSessionId, { workspace_path: null });
+    } catch (err) {
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRestoreCheckpoint = async (
+    turnId: string,
+    opts?: { force?: boolean },
+  ): Promise<CheckpointRestoreResult> => {
+    if (!activeSessionId) {
+      throw new Error("No active session.");
+    }
+    try {
+      const res = await client.restoreCheckpoint(turnId, {
+        session_id: activeSessionId,
+        force: Boolean(opts?.force),
+      });
+      await loadSessionCheckpoints(activeSessionId);
+      return res;
+    } catch (err) {
+      if (err instanceof DaemonApiError && err.status === 409) {
+        return {
+          conflict: true,
+          detail: {
+            message: err.detail,
+            drifted_files: err.drifted_files,
+          },
+        };
+      }
+      throw err;
     }
   };
 
@@ -1834,6 +1999,9 @@ export function App({ client: injectedClient }: AppProps) {
           last_model_id: selectedProfile,
           mode: activeSessionMode,
           coding_mode: activeCodingMode,
+          permission_mode: activePermissionMode,
+          auto_apply_edits: activeAutoApplyEdits,
+          ...(activeWorkspacePath ? { workspace_path: activeWorkspacePath } : {}),
         });
         sid = created.id;
         createdNewSession = true;
@@ -2256,6 +2424,17 @@ export function App({ client: injectedClient }: AppProps) {
       codingMode={activeCodingMode}
       updatingCodingMode={updatingCodingMode}
       onChangeCodingMode={handleChangeCodingMode}
+      permissionMode={activePermissionMode}
+      updatingPermissionMode={updatingPermissionMode}
+      onChangePermissionMode={handleChangePermissionMode}
+      autoApplyEdits={activeAutoApplyEdits}
+      onChangeAutoApplyEdits={handleChangeAutoApplyEdits}
+      workspacePath={activeWorkspacePath}
+      onAttachFolder={() => void handleAttachWorkspaceFolder()}
+      onClearWorkspaceFolder={() => void handleClearWorkspaceFolder()}
+      onNewChat={handleNewChat}
+      checkpoints={checkpoints}
+      onRestoreCheckpoint={handleRestoreCheckpoint}
       activeWorkspace={codingPolicy?.active_workspace ?? null}
       onOpenWorkspace={() => navigate("/settings/workspace")}
       webLlmMainActive={webLlmMainActive}

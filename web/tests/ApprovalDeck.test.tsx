@@ -3,7 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { ApprovalDeck, type ResolveApprovalOptions } from "../src/components/ApprovalDeck";
+import { ApprovalDeck, type ResolveApprovalOptions } from "@assistant-agent/ui";
 import type { ApprovalDecision, ApprovalResponse } from "../src/types";
 
 function assertUniqueFormIdsAndNames(container: HTMLElement) {

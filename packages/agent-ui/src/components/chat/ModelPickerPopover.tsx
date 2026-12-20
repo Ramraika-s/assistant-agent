@@ -5,14 +5,16 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, Network } from "lucide-react";
 
-import type { ModelProfileSummary } from "../../types";
+import type { ModelProfileSummary, SessionMode } from "../../types";
 
 export interface ModelPickerPopoverProps {
   models: ModelProfileSummary[];
   selectedProfile: string;
   onSelectProfile: (profile: string) => void;
+  sessionMode?: SessionMode;
+  onChangeSessionMode?: (mode: SessionMode) => Promise<void> | void;
   disabled?: boolean;
   includeWebLlm?: boolean;
   webLlmActive?: boolean;
@@ -98,6 +100,8 @@ export function ModelPickerPopover({
   models,
   selectedProfile,
   onSelectProfile,
+  sessionMode = "solo",
+  onChangeSessionMode,
   disabled = false,
   includeWebLlm = false,
   webLlmActive = false,
@@ -105,12 +109,40 @@ export function ModelPickerPopover({
   selectedUnavailable = false,
 }: ModelPickerPopoverProps) {
   const [open, setOpen] = useState(false);
+  const [orchFlyoutOpen, setOrchFlyoutOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const orchHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openOrchFlyout = () => {
+    if (orchHoverTimerRef.current) {
+      clearTimeout(orchHoverTimerRef.current);
+      orchHoverTimerRef.current = null;
+    }
+    setOrchFlyoutOpen(true);
+  };
+
+  const scheduleCloseOrchFlyout = () => {
+    if (orchHoverTimerRef.current) {
+      clearTimeout(orchHoverTimerRef.current);
+    }
+    orchHoverTimerRef.current = setTimeout(() => {
+      setOrchFlyoutOpen(false);
+      orchHoverTimerRef.current = null;
+    }, 120);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (orchHoverTimerRef.current) {
+        clearTimeout(orchHoverTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeModel = useMemo(
     () => models.find((m) => m.name === selectedProfile),
@@ -136,6 +168,13 @@ export function ModelPickerPopover({
     };
   }, [eligibleModels, query]);
 
+  const allOrchModels = useMemo(() => {
+    const local = eligibleModels.filter((m) => !m.is_cloud);
+    const freeCloud = sortCloudModels(eligibleModels.filter((m) => m.is_cloud && m.pool !== "paid"));
+    const paidCloud = sortCloudModels(eligibleModels.filter((m) => m.is_cloud && m.pool === "paid"));
+    return { local, freeCloud, paidCloud };
+  }, [eligibleModels]);
+
   const optionIndexByName = useMemo(() => {
     const map = new Map<string, number>();
     flatOptions.forEach((m, idx) => map.set(m.name, idx));
@@ -152,6 +191,7 @@ export function ModelPickerPopover({
 
   const closePicker = (focusTrigger = false) => {
     setOpen(false);
+    setOrchFlyoutOpen(false);
     setQuery("");
     if (focusTrigger) {
       triggerRef.current?.focus();
@@ -171,7 +211,11 @@ export function ModelPickerPopover({
     };
     const onDocKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
-        closePicker(true);
+        if (orchFlyoutOpen) {
+          setOrchFlyoutOpen(false);
+        } else {
+          closePicker(true);
+        }
       }
     };
     document.addEventListener("mousedown", onDocMouseDown);
@@ -180,18 +224,57 @@ export function ModelPickerPopover({
       document.removeEventListener("mousedown", onDocMouseDown);
       document.removeEventListener("keydown", onDocKeyDown);
     };
-  }, [open]);
+  }, [open, orchFlyoutOpen]);
 
-  const handleSelect = (profileName: string) => {
+  const handleSelectIndividual = (profileName: string) => {
     onSelectWebLlm?.(false);
+    if (sessionMode === "orchestrator") {
+      void onChangeSessionMode?.("solo");
+    }
     onSelectProfile(profileName);
+    closePicker(true);
+  };
+
+  const handleSelectWebLlmIndividual = () => {
+    onSelectWebLlm?.(true);
+    if (sessionMode === "orchestrator") {
+      void onChangeSessionMode?.("solo");
+    }
+    closePicker(true);
+  };
+
+  const handleSelectOrchestratorLead = (profileName: string) => {
+    onSelectWebLlm?.(false);
+    void onChangeSessionMode?.("orchestrator");
+    onSelectProfile(profileName);
+    closePicker(true);
+  };
+
+  const handleSelectOrchestratorWebLlm = () => {
+    onSelectWebLlm?.(true);
+    void onChangeSessionMode?.("orchestrator");
     closePicker(true);
   };
 
   const handlePopoverKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      closePicker(true);
+      if (orchFlyoutOpen) {
+        setOrchFlyoutOpen(false);
+      } else {
+        closePicker(true);
+      }
+      return;
+    }
+    // Let buttons inside the orchestrator flyout handle their own Enter key.
+    if (orchFlyoutOpen && (event.target as HTMLElement)?.closest?.(".orch-flyout-panel")) {
+      return;
+    }
+    if ((event.target as HTMLElement)?.id === "console-orchestrator-flyout-trigger") {
+      if (event.key === "ArrowRight" || event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        setOrchFlyoutOpen((prev) => (event.key === "ArrowRight" ? true : !prev));
+      }
       return;
     }
     if (flatOptions.length === 0) {
@@ -211,16 +294,19 @@ export function ModelPickerPopover({
       event.preventDefault();
       const chosen = flatOptions[highlightedIndex] ?? flatOptions[0];
       if (chosen) {
-        handleSelect(chosen.name);
+        handleSelectIndividual(chosen.name);
       }
     }
   };
 
-  const triggerLabel = webLlmActive
+  const baseModelLabel = webLlmActive
     ? "@web_llm"
     : activeModel
       ? getModelDisplayName(activeModel)
       : selectedProfile || "Select Model";
+
+  const isOrchMode = sessionMode === "orchestrator";
+  const triggerLabel = isOrchMode ? `Orch · ${baseModelLabel}` : baseModelLabel;
 
   const isCloudSelected = Boolean(
     !webLlmActive && (activeModel?.is_cloud || selectedProfile.startsWith("cloud:")),
@@ -234,15 +320,6 @@ export function ModelPickerPopover({
           ? "Cloud · Paid"
           : "Cloud · Free"
         : "Local";
-  const selectedPoolPillClass = selectedUnavailable
-    ? "pill pill-amber"
-    : webLlmActive
-      ? "pill pill-mcp"
-      : isCloudSelected
-        ? activeModel?.pool === "paid"
-          ? "pill pill-mcp"
-          : "pill pill-ok"
-        : "pill pill-neutral";
 
   const renderGroup = (title: string, groupModels: ModelProfileSummary[]) => {
     if (groupModels.length === 0) {
@@ -254,7 +331,8 @@ export function ModelPickerPopover({
         {groupModels.map((model) => {
           const idx = optionIndexByName.get(model.name) ?? -1;
           const isHighlighted = idx === highlightedIndex;
-          const isSelected = model.name === selectedProfile && !webLlmActive;
+          const isSelected =
+            !isOrchMode && model.name === selectedProfile && !webLlmActive;
           const hasVision = Boolean(
             model.supports_vision || model.capability === "text+vision",
           );
@@ -275,11 +353,12 @@ export function ModelPickerPopover({
                 isSelected ? "is-selected" : ""
               }`}
               onMouseEnter={() => {
+                setOrchFlyoutOpen(false);
                 if (idx >= 0) {
                   setHighlightedIndex(idx);
                 }
               }}
-              onClick={() => handleSelect(model.name)}
+              onClick={() => handleSelectIndividual(model.name)}
             >
               <div className="model-picker-option-main">
                 <span className={getHealthDotClass(model)} aria-hidden="true" />
@@ -307,13 +386,58 @@ export function ModelPickerPopover({
     );
   };
 
+  const renderOrchGroup = (title: string, groupModels: ModelProfileSummary[]) => {
+    if (groupModels.length === 0) {
+      return null;
+    }
+    return (
+      <div className="model-picker-group" role="group" aria-label={`Orchestrator ${title}`}>
+        <div className="model-picker-group-label">{title}</div>
+        {groupModels.map((model) => {
+          const isSelected =
+            isOrchMode && model.name === selectedProfile && !webLlmActive;
+          return (
+            <button
+              key={`orch:${model.name}`}
+              type="button"
+              role="option"
+              aria-selected={isSelected}
+              data-orch-model-name={model.name}
+              className={`model-picker-option ${isSelected ? "is-selected" : ""}`}
+              onClick={() => handleSelectOrchestratorLead(model.name)}
+            >
+              <div className="model-picker-option-main">
+                <span className={getHealthDotClass(model)} aria-hidden="true" />
+                <div className="model-picker-option-text">
+                  <span className="model-picker-option-name">{getModelDisplayName(model)}</span>
+                  <span className="model-picker-option-sub">
+                    {model.is_cloud
+                      ? `${model.provider_id ?? "cloud"} · ${model.pool === "paid" ? "Paid" : "Free"}`
+                      : `Local${model.parameter_size ? ` · ${model.parameter_size}` : ""}`}
+                  </span>
+                </div>
+              </div>
+              <div className="model-picker-option-badges">
+                {isSelected && <span className="pill pill-orch">Lead</span>}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const showOrchEntry =
+    Boolean(onChangeSessionMode) &&
+    (!query.trim() || "orchestrator orch lead multi agent".includes(query.trim().toLowerCase()));
+
   return (
     <div className="model-picker-wrap" ref={containerRef}>
       <button
         ref={triggerRef}
         id="console-model-picker-trigger"
         type="button"
-        className="model-picker-trigger"
+        className={`model-picker-trigger ${isOrchMode ? "is-orchestrator" : ""}`}
         aria-label="Active model selector"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -321,19 +445,16 @@ export function ModelPickerPopover({
         onClick={() => (open ? closePicker(false) : setOpen(true))}
       >
         <span className={getHealthDotClass(activeModel, selectedUnavailable)} aria-hidden="true" />
-        <span className="model-picker-trigger-name" title={triggerLabel}>
+        <span className="model-picker-trigger-name" title={`${triggerLabel} (${selectedPoolLabel})`}>
           {triggerLabel}
         </span>
-        <span
-          className={selectedPoolPillClass}
-          aria-label={isCloudSelected ? "Active cloud pool" : undefined}
-        >
-          {selectedPoolLabel}
-        </span>
+        {selectedUnavailable && (
+          <span className="pill pill-amber">Unavailable</span>
+        )}
         {open ? (
-          <ChevronUp size={13} aria-hidden="true" />
+          <ChevronUp size={12} aria-hidden="true" />
         ) : (
-          <ChevronDown size={13} aria-hidden="true" />
+          <ChevronDown size={12} aria-hidden="true" />
         )}
       </button>
 
@@ -360,6 +481,81 @@ export function ModelPickerPopover({
             />
           </div>
 
+          {showOrchEntry && (
+            <div
+              className="orch-pinned-section"
+              onMouseEnter={openOrchFlyout}
+              onMouseLeave={scheduleCloseOrchFlyout}
+            >
+              <button
+                id="console-orchestrator-flyout-trigger"
+                type="button"
+                className={`model-picker-option orch-trigger-row ${
+                  isOrchMode ? "is-selected" : ""
+                } ${orchFlyoutOpen ? "is-open" : ""}`}
+                aria-haspopup="listbox"
+                aria-expanded={orchFlyoutOpen}
+                onClick={() => (orchFlyoutOpen ? setOrchFlyoutOpen(false) : openOrchFlyout())}
+                onFocus={openOrchFlyout}
+              >
+                <div className="model-picker-option-main">
+                  <Network size={14} className="orch-trigger-icon" aria-hidden="true" />
+                  <div className="model-picker-option-text">
+                    <span className="model-picker-option-name">Orchestrator</span>
+                    <span className="model-picker-option-sub">
+                      Pick lead model for multi-agent delegation
+                    </span>
+                  </div>
+                </div>
+                <div className="model-picker-option-badges">
+                  {isOrchMode && <span className="pill pill-orch">Active</span>}
+                  <ChevronRight size={14} aria-hidden="true" />
+                </div>
+              </button>
+
+              {orchFlyoutOpen && (
+                <div
+                  className="orch-flyout-panel"
+                  role="listbox"
+                  aria-label="Orchestrator lead models"
+                >
+                  <div className="orch-flyout-header">Lead Orchestrator Model</div>
+                  <div className="orch-flyout-list">
+                    {includeWebLlm && (
+                      <div className="model-picker-group" role="group" aria-label="Orchestrator Web-LLM">
+                        <div className="model-picker-group-label">Web-LLM Browser</div>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={isOrchMode && webLlmActive}
+                          data-orch-model-name="@web_llm"
+                          className={`model-picker-option ${
+                            isOrchMode && webLlmActive ? "is-selected" : ""
+                          }`}
+                          onClick={handleSelectOrchestratorWebLlm}
+                        >
+                          <div className="model-picker-option-main">
+                            <span className="model-health-dot is-healthy" aria-hidden="true" />
+                            <div className="model-picker-option-text">
+                              <span className="model-picker-option-name">@web_llm</span>
+                              <span className="model-picker-option-sub">Browser LLM lead</span>
+                            </div>
+                          </div>
+                          <div className="model-picker-option-badges">
+                            {isOrchMode && webLlmActive && <span className="pill pill-orch">Lead</span>}
+                          </div>
+                        </button>
+                      </div>
+                    )}
+                    {renderOrchGroup("Local", allOrchModels.local)}
+                    {renderOrchGroup("Cloud — Free", allOrchModels.freeCloud)}
+                    {renderOrchGroup("Cloud — Paid", allOrchModels.paidCloud)}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="model-picker-list" role="listbox" aria-label="Available models">
             {includeWebLlm &&
               (!query.trim() ||
@@ -369,13 +565,13 @@ export function ModelPickerPopover({
                   <button
                     type="button"
                     role="option"
-                    aria-selected={webLlmActive}
+                    aria-selected={!isOrchMode && webLlmActive}
                     data-model-name="@web_llm"
-                    className={`model-picker-option ${webLlmActive ? "is-selected" : ""}`}
-                    onClick={() => {
-                      onSelectWebLlm?.(true);
-                      closePicker(true);
-                    }}
+                    className={`model-picker-option ${
+                      !isOrchMode && webLlmActive ? "is-selected" : ""
+                    }`}
+                    onMouseEnter={() => setOrchFlyoutOpen(false)}
+                    onClick={handleSelectWebLlmIndividual}
                   >
                     <div className="model-picker-option-main">
                       <span className="model-health-dot is-healthy" aria-hidden="true" />

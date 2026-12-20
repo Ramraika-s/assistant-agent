@@ -1,47 +1,48 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { AlertTriangle, FileDiff, FolderGit2, Minimize2, Pencil } from "lucide-react";
 
-import type {
-  ApprovalDecision,
-  ApprovalResponse,
-  CloneWorkspaceRepoRequest,
-  CodingChangeActionResponse,
-  CodingMode,
-  CodingStagedChange,
-  CompactionRecord,
-  ConnectorItem,
-  ContextUsage,
-  EditImpactResponse,
-  LiveBrowserRunState,
-  MessageResponse,
-  ModelProfileSummary,
-  SessionClientSource,
-  SessionMode,
-  SkillSummaryResponse,
-  SlashCommandItem,
-  SubagentBatchResponse,
-  ThinkingLevel,
-  ToolEventResponse,
-  ToolTraceItem,
-  UploadImageRequest,
-  UploadImageResponse,
-  VisionInspectResponse,
-  WebLlmSiteId,
-  WebLlmStatusResponse,
-  WorkspaceAttachmentResponse,
-  WorkspaceRepoResponse,
-} from "../../types";
-import { GitHubCloneModal } from "../GitHubCloneModal";
-import { VisionInspectPanel } from "../VisionInspectPanel";
-import { getNeedsHumanLoginProviders } from "../WebLlmSection";
-import { ChatComposer } from "./ChatComposer";
 import {
   buildTimelineEntries,
+  ChatComposer,
   formatTokenShort,
   getWebLlmAlertFingerprint,
   mergeBatchLists,
-} from "./chatUtils";
-import { MessageList } from "./MessageList";
+  MessageList,
+  type ApprovalDecision,
+  type ApprovalResponse,
+  type CheckpointRecord,
+  type CheckpointRestoreResult,
+  type CodingChangeActionResponse,
+  type CodingMode,
+  type CodingStagedChange,
+  type CompactionRecord,
+  type ConnectorItem,
+  type ContextUsage,
+  type EditImpactResponse,
+  type LiveBrowserRunState,
+  type MessageResponse,
+  type ModelProfileSummary,
+  type PermissionMode,
+  type SessionClientSource,
+  type SessionMode,
+  type SkillSummaryResponse,
+  type SlashCommandItem,
+  type SubagentBatchResponse,
+  type ThinkingLevel,
+  type ToolEventResponse,
+  type ToolTraceItem,
+  type UploadImageRequest,
+  type UploadImageResponse,
+  type WebLlmSiteId,
+  type WebLlmStatusResponse,
+  type WorkspaceAttachmentResponse,
+  type WorkspaceRepoResponse,
+} from "@assistant-agent/ui";
+
+import type { CloneWorkspaceRepoRequest, VisionInspectResponse } from "../../types";
+import { GitHubCloneModal } from "../GitHubCloneModal";
+import { VisionInspectPanel } from "../VisionInspectPanel";
+import { getNeedsHumanLoginProviders } from "../WebLlmSection";
 
 export interface ChatWorkspaceProps {
   activeSessionId: string | null;
@@ -56,6 +57,21 @@ export interface ChatWorkspaceProps {
   codingMode?: CodingMode;
   updatingCodingMode?: boolean;
   onChangeCodingMode?: (mode: CodingMode) => Promise<void> | void;
+  permissionMode?: PermissionMode;
+  updatingPermissionMode?: boolean;
+  onChangePermissionMode?: (mode: PermissionMode) => Promise<void> | void;
+  autoApplyEdits?: boolean;
+  onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
+  workspacePath?: string | null;
+  workspaceBranch?: string | null;
+  onAttachFolder?: () => void;
+  onClearWorkspaceFolder?: () => void;
+  onNewChat?: () => Promise<void> | void;
+  checkpoints?: CheckpointRecord[];
+  onRestoreCheckpoint?: (
+    turnId: string,
+    opts?: { force?: boolean },
+  ) => Promise<CheckpointRestoreResult | void>;
   activeWorkspace?: string | null;
   onOpenWorkspace?: () => void;
   webLlmMainActive?: boolean;
@@ -161,6 +177,18 @@ export function ChatWorkspace({
   codingMode = "ask",
   updatingCodingMode = false,
   onChangeCodingMode,
+  permissionMode = "request_review",
+  updatingPermissionMode = false,
+  onChangePermissionMode,
+  autoApplyEdits = false,
+  onChangeAutoApplyEdits,
+  workspacePath = null,
+  workspaceBranch = null,
+  onAttachFolder,
+  onClearWorkspaceFolder,
+  onNewChat,
+  checkpoints = [],
+  onRestoreCheckpoint,
   activeWorkspace = null,
   onOpenWorkspace,
   webLlmMainActive = false,
@@ -606,6 +634,8 @@ export function ChatWorkspace({
           onRevertChange={onRevertChange}
           onAcceptAllChanges={onAcceptAllChanges}
           onRevertAllChanges={onRevertAllChanges}
+          checkpoints={checkpoints}
+          onRestoreCheckpoint={onRestoreCheckpoint}
           pendingApprovals={pendingApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={onResolveApproval}
@@ -766,6 +796,17 @@ export function ChatWorkspace({
         codingMode={codingMode}
         updatingCodingMode={updatingCodingMode}
         onChangeCodingMode={onChangeCodingMode}
+        permissionMode={permissionMode}
+        updatingPermissionMode={updatingPermissionMode}
+        onChangePermissionMode={onChangePermissionMode}
+        autoApplyEdits={autoApplyEdits}
+        onChangeAutoApplyEdits={onChangeAutoApplyEdits}
+        workspacePath={workspacePath}
+        workspaceBranch={workspaceBranch}
+        onAttachFolder={onAttachFolder}
+        onClearWorkspaceFolder={onClearWorkspaceFolder}
+        onNewChat={onNewChat}
+        onCompactSession={onCompactSession}
         models={models}
         selectedProfile={selectedProfile}
         onSelectProfile={onSelectProfile}

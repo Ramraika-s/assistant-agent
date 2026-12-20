@@ -18,6 +18,9 @@ import type {
   BrowserRunActionResponse,
   BrowserStatusResponse,
   ChatRequest,
+  CheckpointsListResponse,
+  CheckpointRestoreRequest,
+  CheckpointRestoreResponse,
   CodingCacheClearResponse,
   CodingChangeActionResponse,
   CodingChangesListResponse,
@@ -25,6 +28,8 @@ import type {
   CodingHistoryDeleteResponse,
   CodingHistoryListResponse,
   CodingPolicyResponse,
+  GenerateCommitMessageRequest,
+  GenerateCommitMessageResponse,
   OrchestratorSettingsResponse,
   UpdateCodingPolicyRequest,
   UpdateOrchestratorSettingsRequest,
@@ -225,6 +230,7 @@ export class DaemonApiError extends Error {
   readonly active_session_id: string | null;
   readonly active_run_id: string | null;
   readonly resource_pool: string | null;
+  readonly drifted_files: string[];
 
   constructor(
     status: number,
@@ -236,6 +242,7 @@ export class DaemonApiError extends Error {
       active_session_id?: string | null;
       active_run_id?: string | null;
       resource_pool?: string | null;
+      drifted_files?: string[];
     },
   ) {
     super(detail);
@@ -248,6 +255,7 @@ export class DaemonApiError extends Error {
     this.active_session_id = options?.active_session_id ?? null;
     this.active_run_id = options?.active_run_id ?? null;
     this.resource_pool = options?.resource_pool ?? null;
+    this.drifted_files = options?.drifted_files ?? [];
   }
 
   get isLlmUnavailable(): boolean {
@@ -307,6 +315,7 @@ export class DaemonApiClient {
     let activeSessionId: string | null = null;
     let activeRunId: string | null = null;
     let resourcePool: string | null = null;
+    let driftedFiles: string[] = [];
     try {
       const body = (await response.json()) as {
         detail?: unknown;
@@ -371,6 +380,11 @@ export class DaemonApiClient {
       if (typeof rawPool === "string" && rawPool.trim()) {
         resourcePool = rawPool;
       }
+      if (Array.isArray(detailObj?.drifted_files)) {
+        driftedFiles = detailObj.drifted_files.filter(
+          (f): f is string => typeof f === "string",
+        );
+      }
     } catch {
       const text = await response.text().catch(() => "");
       if (text.trim()) {
@@ -390,6 +404,7 @@ export class DaemonApiClient {
       active_session_id: activeSessionId,
       active_run_id: activeRunId,
       resource_pool: resourcePool,
+      drifted_files: driftedFiles,
     });
   }
 
@@ -1772,6 +1787,33 @@ export class DaemonApiClient {
   clearCodingSandboxCache(): Promise<CodingCacheClearResponse> {
     return this.requestJson<CodingCacheClearResponse>("/coding/cache/clear", {
       method: "POST",
+    });
+  }
+
+  listCheckpoints(sessionId?: string | null): Promise<CheckpointsListResponse> {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.requestJson<CheckpointsListResponse>(`/coding/checkpoints${qs}`);
+  }
+
+  restoreCheckpoint(
+    turnId: string,
+    payload: CheckpointRestoreRequest,
+  ): Promise<CheckpointRestoreResponse> {
+    return this.requestJson<CheckpointRestoreResponse>(
+      `/coding/checkpoints/${encodeURIComponent(turnId)}/restore`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  generateCommitMessage(
+    payload: GenerateCommitMessageRequest,
+  ): Promise<GenerateCommitMessageResponse> {
+    return this.requestJson<GenerateCommitMessageResponse>("/coding/generate-commit-message", {
+      method: "POST",
+      body: JSON.stringify(payload),
     });
   }
 

@@ -4,8 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
-import { ApprovalCard } from "../src/components/chat/ApprovalCard";
-import { ToolStepGroup } from "../src/components/chat/ToolStepGroup";
+import { ApprovalCard } from "@assistant-agent/ui";
+import { ToolStepGroup } from "@assistant-agent/ui";
 import { DaemonApiClient } from "../src/lib/api";
 import type {
   ApprovalResponse,
@@ -262,7 +262,9 @@ describe("ChatWorkspace — Gemini-Style Layout, Exact last_model_id Restore & O
         "Llama 3.3 70B",
       );
     });
-    expect(screen.getByLabelText("Active cloud pool")).toHaveTextContent("Cloud · Free");
+    expect(
+      screen.getByRole("button", { name: "Active model selector" }).querySelector(".model-picker-trigger-name"),
+    ).toHaveAttribute("title", expect.stringContaining("Cloud · Free"));
 
     await user.click(within(rail).getByRole("button", { name: /^Local Kernel Chat/i }));
     await waitFor(() => {
@@ -270,9 +272,9 @@ describe("ChatWorkspace — Gemini-Style Layout, Exact last_model_id Restore & O
         "GPT-OSS (20B)",
       );
     });
-    expect(screen.getByRole("button", { name: "Active model selector" })).toHaveTextContent(
-      "Local",
-    );
+    expect(
+      screen.getByRole("button", { name: "Active model selector" }).querySelector(".model-picker-trigger-name"),
+    ).toHaveAttribute("title", expect.stringContaining("Local"));
   });
 
   it("shows unavailable-model warning and disables Send without silent fallback until an active model is chosen", async () => {
@@ -297,7 +299,7 @@ describe("ChatWorkspace — Gemini-Style Layout, Exact last_model_id Restore & O
 
     // Typing a message keeps Send disabled while the model is unavailable
     await user.type(screen.getByLabelText("Message"), "Hello there");
-    const sendBtn = screen.getByRole("button", { name: "Send" });
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
     expect(sendBtn).toBeDisabled();
 
     // Selecting an active model clears the guard, enables Send, and persists last_model_id via PATCH

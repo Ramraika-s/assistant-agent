@@ -14,10 +14,6 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "skipLibCheck": true,
-    "baseUrl": ".",
-    "paths": {
-      "@web/*": ["../../web/src/*"]
-    },
     "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom"]
   },
   "include": ["webview/**/*.ts", "webview/**/*.tsx", "src/protocol.ts", "tests/**/*.tsx", "vite.config.ts"]

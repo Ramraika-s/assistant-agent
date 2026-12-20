@@ -3,8 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
-import { extractConsultProviderBadge } from "../src/components/chat/chatUtils";
-import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
+import { extractConsultProviderBadge } from "@assistant-agent/ui";
+import { ToolCallsDropdown } from "@assistant-agent/ui";
 import type {
   ApprovalResponse,
   MessageResponse,
@@ -317,8 +317,9 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
     expect(rec.interimResults).toBe(true);
     expect(rec.processLocally).toBe(true);
     expect(rec.start).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Stop live voice dictation" })).toHaveTextContent(
-      "Listening…",
+    expect(screen.getByRole("button", { name: "Stop live voice dictation" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
     );
 
     // Emit interim then final transcript -> appends cleanly after "Check logs"
@@ -344,7 +345,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
     expect(composer.value).toBe("Check logs for nginx errors today");
 
     // Submit stops dictation and sends combined prompt
-    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByRole("button", { name: "Send message" }));
     expect(rec.stop).toHaveBeenCalled();
     expect(onSendMessage).toHaveBeenCalledWith(
       "Check logs for nginx errors today",

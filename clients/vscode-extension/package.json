@@ -115,6 +115,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@assistant-agent/ui": "workspace:*",
     "ws": "^8.18.0"
   },
   "devDependencies": {

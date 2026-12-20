@@ -8,31 +8,39 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { ChatComposer } from "@web/components/chat/ChatComposer";
-import { buildTimelineEntries, mergeBatchLists } from "@web/components/chat/chatUtils";
-import { MessageList } from "@web/components/chat/MessageList";
-import type {
-  ApprovalDecision,
-  ApprovalResponse,
-  CodingChangeActionResponse,
-  CodingMode,
-  CodingPolicyResponse,
-  CodingStagedChange,
-  CompactionRecord,
-  HealthResponse,
-  MessageResponse,
-  ModelProfileSummary,
-  SessionMode,
-  SessionResponse,
-  SessionWsEvent,
-  SubagentBatchResponse,
-  ThinkingLevel,
-  ToolEventResponse,
-  ToolTraceItem,
-} from "@web/types";
+import {
+  buildTimelineEntries,
+  ChatComposer,
+  mergeBatchLists,
+  MessageList,
+  type ApprovalDecision,
+  type ApprovalResponse,
+  type CheckpointRecord,
+  type CheckpointRestoreResult,
+  type CodingChangeActionResponse,
+  type CodingMode,
+  type CodingPolicyResponse,
+  type CodingStagedChange,
+  type CompactionRecord,
+  type HealthResponse,
+  type MessageResponse,
+  type ModelProfileSummary,
+  type PermissionMode,
+  type SessionMode,
+  type SessionResponse,
+  type SessionWsEvent,
+  type SubagentBatchResponse,
+  type ThinkingLevel,
+  type ToolEventResponse,
+  type ToolTraceItem,
+} from "@assistant-agent/ui";
 
 import type { EditorSelectionContext, HostToWebviewMessage } from "../src/protocol";
-import { createVsCodeHostBridge, type AgentHostBridge } from "./vscodeApi";
+import {
+  createVsCodeHostBridge,
+  type AgentHostBridge,
+  type RpcClientError,
+} from "./vscodeApi";
 
 export interface AgentPanelAppProps {
   bridge?: AgentHostBridge;
@@ -83,10 +91,14 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
   const [sessionMode, setSessionMode] = useState<SessionMode>("solo");
   const [codingMode, setCodingMode] = useState<CodingMode>("plan");
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("request_review");
+  const [autoApplyEdits, setAutoApplyEdits] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
   const [updatingMode, setUpdatingMode] = useState(false);
   const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
+  const [updatingPermissionMode, setUpdatingPermissionMode] = useState(false);
   const [webLlmMainActive, setWebLlmMainActive] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
 
   const [draft, setDraft] = useState("");
   const [selections, setSelections] = useState<EditorSelectionContext[]>([]);
@@ -155,18 +167,20 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const refreshSessionMessages = useCallback(
     async (sessionId: string) => {
       try {
-        const [msgs, subagentsResp] = await Promise.all([
+        const [msgs, subagentsResp, cps] = await Promise.all([
           bridge.rpc("getMessages", { sessionId }),
           bridge.rpc("getSessionSubagents", { sessionId }).catch(() => ({
             session_id: sessionId,
             batches: [],
           })),
+          bridge.rpc("listCheckpoints", { sessionId }).catch(() => [] as CheckpointRecord[]),
         ]);
         if (activeSessionIdRef.current !== sessionId) {
           return;
         }
         setMessages(msgs);
         setSubagentBatches(subagentsResp.batches ?? []);
+        setCheckpoints(Array.isArray(cps) ? cps : []);
       } catch (err) {
         if (activeSessionIdRef.current === sessionId) {
           setActionError(err instanceof Error ? err.message : String(err));
@@ -190,6 +204,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setActiveSessionId(null);
         setMessages([]);
         setSubagentBatches([]);
+        setCheckpoints([]);
         return;
       }
 
@@ -202,6 +217,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setSessionMode(session.mode === "orchestrator" ? "orchestrator" : "solo");
       if (session.coding_mode) {
         setCodingMode(session.coding_mode);
+      }
+      if (session.permission_mode) {
+        setPermissionMode(session.permission_mode);
+      }
+      if (typeof session.auto_apply_edits === "boolean") {
+        setAutoApplyEdits(session.auto_apply_edits);
       }
     },
     [],
@@ -221,6 +242,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setCodingPolicy(data.codingPolicy);
       if (data.codingPolicy?.default_coding_mode) {
         setCodingMode(data.codingPolicy.default_coding_mode);
+      }
+      if (data.codingPolicy?.default_permission_mode) {
+        setPermissionMode(data.codingPolicy.default_permission_mode);
+      }
+      if (typeof data.codingPolicy?.default_auto_apply_edits === "boolean") {
+        setAutoApplyEdits(data.codingPolicy.default_auto_apply_edits);
       }
       setPendingApprovals(data.pendingApprovals);
       setPendingChanges(data.pendingChanges);
@@ -322,6 +349,16 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               .rpc("getPendingChanges", {})
               .then((changes) => setPendingChanges(changes))
               .catch(() => {});
+            break;
+          }
+          case "checkpoint_created":
+          case "checkpoint_restored": {
+            if (activeSessionIdRef.current) {
+              void bridge
+                .rpc("listCheckpoints", { sessionId: activeSessionIdRef.current })
+                .then((cps) => setCheckpoints(Array.isArray(cps) ? cps : []))
+                .catch(() => {});
+            }
             break;
           }
           case "run_snapshot": {
@@ -551,6 +588,77 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     }
   };
 
+  const handleChangePermissionMode = async (nextMode: PermissionMode) => {
+    setPermissionMode(nextMode);
+    if (!activeSessionId) {
+      return;
+    }
+    setUpdatingPermissionMode(true);
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { permission_mode: nextMode },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingPermissionMode(false);
+    }
+  };
+
+  const handleChangeAutoApplyEdits = async (enabled: boolean) => {
+    setAutoApplyEdits(enabled);
+    if (!activeSessionId) {
+      return;
+    }
+    setUpdatingPermissionMode(true);
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { auto_apply_edits: enabled },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingPermissionMode(false);
+    }
+  };
+
+  const handleRestoreCheckpoint = async (
+    turnId: string,
+    opts?: { force?: boolean },
+  ): Promise<CheckpointRestoreResult> => {
+    if (!activeSessionId) {
+      throw new Error("No active session.");
+    }
+    try {
+      const res = await bridge.rpc("restoreCheckpoint", {
+        turnId,
+        sessionId: activeSessionId,
+        force: Boolean(opts?.force),
+      });
+      const updatedCps = await bridge
+        .rpc("listCheckpoints", { sessionId: activeSessionId })
+        .catch(() => [] as CheckpointRecord[]);
+      setCheckpoints(Array.isArray(updatedCps) ? updatedCps : []);
+      return res;
+    } catch (err) {
+      const rpcErr = err as RpcClientError;
+      if (rpcErr?.status === 409) {
+        return {
+          conflict: true,
+          detail: {
+            message: rpcErr.message,
+            drifted_files: rpcErr.drifted_files ?? [],
+          },
+        };
+      }
+      throw err;
+    }
+  };
+
   const handleSyncWorkspace = async () => {
     if (!workspaceFolder || syncingWorkspace) {
       return;
@@ -594,8 +702,11 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           last_model_id: webLlmMainActive ? "web_llm" : selectedProfile,
           mode: sessionMode,
           coding_mode: codingMode,
+          permission_mode: permissionMode,
+          auto_apply_edits: autoApplyEdits,
           client_source: "ide",
           cwd: workspaceFolder ?? undefined,
+          workspace_path: workspaceFolder ?? undefined,
         });
         setSessions((prev) =>
           prev.some((s) => s.id === created.id) ? prev : [created, ...prev],
@@ -1030,6 +1141,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           onAcceptAllChanges={handleAcceptAllChanges}
           onRevertAllChanges={handleRevertAllChanges}
           onViewDiffChange={handleViewDiff}
+          checkpoints={checkpoints}
+          onRestoreCheckpoint={handleRestoreCheckpoint}
           pendingApprovals={sessionApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={handleResolveApproval}
@@ -1056,6 +1169,26 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           codingMode={codingMode}
           updatingCodingMode={updatingCodingMode}
           onChangeCodingMode={handleChangeCodingMode}
+          permissionMode={permissionMode}
+          updatingPermissionMode={updatingPermissionMode}
+          onChangePermissionMode={handleChangePermissionMode}
+          autoApplyEdits={autoApplyEdits}
+          onChangeAutoApplyEdits={handleChangeAutoApplyEdits}
+          workspacePath={workspaceFolder}
+          onNewChat={() => {
+            applySessionSelection(null);
+            setSessionMenuOpen(false);
+          }}
+          onCompactSession={async () => {
+            if (!activeSessionId) {
+              return;
+            }
+            await bridge.rpc("compactSession", {
+              sessionId: activeSessionId,
+              modelProfile: selectedProfile,
+            });
+            await refreshSessionMessages(activeSessionId);
+          }}
           models={models}
           selectedProfile={selectedProfile}
           onSelectProfile={(profile) => void handleSelectProfile(profile)}

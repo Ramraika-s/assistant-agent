@@ -1,8 +1,7 @@
 import { useState } from "react";
 
 import type { ApprovalResponse } from "../types";
-import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
-import { PolicyBadge } from "./PolicyBadge";
+import { DraftApprovalPreview, isDraftPreviewTool, PolicyBadge } from "@assistant-agent/ui";
 
 interface ApprovalCardProps {
   approval: ApprovalResponse;

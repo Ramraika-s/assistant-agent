@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 
-import { DaemonApiError } from "../lib/api";
 import type { ApprovalDecision, ApprovalResponse, PayloadPreview } from "../types";
 import { DraftApprovalPreview, isDraftPreviewTool } from "./DraftApprovalPreview";
 import { PolicyBadge } from "./PolicyBadge";
@@ -137,19 +136,42 @@ function extractPayloadSummary(approval: ApprovalResponse): {
   return { summaryFields, fullSha256, shortFingerprint };
 }
 
+interface DaemonApiErrorLike {
+  status: number;
+  detail: string;
+  code?: string | null;
+  remaining_attempts?: number | null;
+  retry_after_seconds?: number | null;
+}
+
+function isDaemonApiErrorLike(err: unknown): err is DaemonApiErrorLike {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "status" in err &&
+    typeof (err as { status?: unknown }).status === "number" &&
+    "detail" in err &&
+    typeof (err as { detail?: unknown }).detail === "string"
+  );
+}
+
 function formatResolveError(err: unknown): string {
-  if (err instanceof DaemonApiError) {
+  if (isDaemonApiErrorLike(err)) {
     if (err.status === 403 && err.code === "invalid_send_pin") {
+      const remaining =
+        typeof err.remaining_attempts === "number" ? err.remaining_attempts : null;
       const attemptsNote =
-        err.remaining_attempts !== null && !err.detail.toLowerCase().includes("attempt")
-          ? ` (${err.remaining_attempts} attempt(s) remaining)`
+        remaining !== null && !err.detail.toLowerCase().includes("attempt")
+          ? ` (${remaining} attempt(s) remaining)`
           : "";
       return `${err.detail}${attemptsNote}`;
     }
     if (err.status === 429 || err.code === "send_pin_locked") {
+      const retryAfter =
+        typeof err.retry_after_seconds === "number" ? err.retry_after_seconds : null;
       const retryNote =
-        err.retry_after_seconds !== null && !err.detail.includes(`${err.retry_after_seconds}`)
-          ? ` Retry in ${err.retry_after_seconds}s.`
+        retryAfter !== null && !err.detail.includes(`${retryAfter}`)
+          ? ` Retry in ${retryAfter}s.`
           : "";
       return `${err.detail}${retryNote}`;
     }
