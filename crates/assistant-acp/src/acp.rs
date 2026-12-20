@@ -1,6 +1,6 @@
 //! ACP v1 JSON-RPC 2.0 protocol bridge between Zed (stdio) and the host daemon (UDS).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -108,6 +108,9 @@ struct ActivePrompt {
 struct PendingPermission {
     approval_id: String,
     session_id: String,
+    tool_call_id: String,
+    tool_name: String,
+    title: String,
 }
 
 #[derive(Default)]
@@ -116,6 +119,8 @@ struct BridgeState {
     active_prompts: HashMap<String, ActivePrompt>,
     pending_by_rpc_id: HashMap<u64, PendingPermission>,
     pending_by_approval_id: HashMap<String, u64>,
+    seen_approval_ids: HashSet<String>,
+    tool_args_by_call_id: HashMap<String, Value>,
     subagent_plans: HashMap<String, Vec<Value>>,
 }
 
@@ -627,7 +632,13 @@ impl AcpBridge {
             return;
         };
 
-        let decision = parse_permission_decision(msg);
+        let (decision, diag) = parse_permission_decision_detailed(msg);
+        if let Some(reason) = diag {
+            eprintln!(
+                "assistant-acp: permission response fallback to deny_once for approval {} (session {}, tool_call_id {}): {reason}",
+                pending.approval_id, pending.session_id, pending.tool_call_id
+            );
+        }
         let payload = json!({
             "decision": decision,
             "approved_by": "zed",
@@ -794,17 +805,28 @@ impl AcpBridge {
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
                     let args = ev.get("arguments").cloned().unwrap_or(Value::Null);
+                    if is_non_empty_object(&args)
+                        && let Ok(mut st) = self.state.lock()
+                    {
+                        st.tool_args_by_call_id
+                            .insert(call_id.to_owned(), args.clone());
+                    }
+                    let title = format_tool_title(tool_name, &args, None);
                     let locations = extract_locations(&args);
+                    let content_blocks = format_command_content(tool_name, &args, None);
                     let mut update = json!({
                         "sessionUpdate": "tool_call",
                         "toolCallId": call_id,
-                        "title": tool_name,
+                        "title": title,
                         "kind": infer_tool_kind(tool_name),
                         "status": "in_progress",
                         "rawInput": args,
                     });
                     if !locations.is_empty() {
                         update["locations"] = Value::Array(locations);
+                    }
+                    if !content_blocks.is_empty() {
+                        update["content"] = Value::Array(content_blocks);
                     }
                     self.emit_session_update(session_id, update);
                 }
@@ -817,18 +839,41 @@ impl AcpBridge {
                         .get("tool_name")
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
-                    let args = ev.get("arguments").cloned().unwrap_or(Value::Null);
+                    let raw_args = ev.get("arguments").cloned().unwrap_or(Value::Null);
+                    let args = if is_non_empty_object(&raw_args) {
+                        if let Ok(mut st) = self.state.lock() {
+                            st.tool_args_by_call_id
+                                .insert(call_id.to_owned(), raw_args.clone());
+                        }
+                        raw_args
+                    } else if let Ok(st) = self.state.lock()
+                        && let Some(cached) = st.tool_args_by_call_id.get(call_id)
+                    {
+                        cached.clone()
+                    } else {
+                        raw_args
+                    };
                     let raw_output = parse_raw_output(ev.get("output"));
-                    let status = map_tool_status(ev.get("status").and_then(Value::as_str));
+                    let base_status = map_tool_status(ev.get("status").and_then(Value::as_str));
+                    let status = resolve_raw_output_status(base_status, &raw_output);
+                    if status != "pending"
+                        && status != "in_progress"
+                        && let Ok(mut st) = self.state.lock()
+                    {
+                        st.tool_args_by_call_id.remove(call_id);
+                    }
+                    let title = format_tool_title(tool_name, &args, None);
                     let locations = extract_locations(&args);
                     let mut content_blocks: Vec<Value> = Vec::new();
                     if let Some(diff_block) = extract_diff_content(tool_name, &args, &raw_output) {
                         content_blocks.push(diff_block);
+                    } else {
+                        content_blocks.extend(format_command_content(tool_name, &args, None));
                     }
                     let mut update = json!({
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": call_id,
-                        "title": tool_name,
+                        "title": title,
                         "status": status,
                         "rawInput": args,
                         "rawOutput": raw_output,
@@ -948,36 +993,58 @@ impl AcpBridge {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let was_pending = if let Ok(mut st) = self.state.lock() {
-                        if let Some(rpc_id) = st.pending_by_approval_id.remove(&approval_id) {
-                            st.pending_by_rpc_id.remove(&rpc_id);
-                            true
-                        } else {
-                            false
-                        }
+                    let pending_entry = if let Ok(mut st) = self.state.lock() {
+                        st.pending_by_approval_id
+                            .remove(&approval_id)
+                            .and_then(|rpc_id| st.pending_by_rpc_id.remove(&rpc_id))
                     } else {
-                        false
+                        None
                     };
-                    if was_pending {
-                        let tool_name = ev.get("tool_name").and_then(Value::as_str).unwrap_or("");
+                    if let Some(pending) = pending_entry {
+                        let tool_name = ev
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&pending.tool_name);
                         let decision = ev
                             .get("decision")
                             .or_else(|| ev.get("status"))
                             .and_then(Value::as_str)
                             .unwrap_or("resolved");
-                        self.emit_session_update(
-                            session_id,
-                            json!({
-                                "sessionUpdate": "tool_call_update",
-                                "toolCallId": format!("approval:{approval_id}"),
-                                "title": format!("{tool_name} ({decision})"),
-                                "status": if decision.contains("deny") || decision == "block" || decision == "denied" {
-                                    "failed"
-                                } else {
-                                    "completed"
-                                },
-                            }),
-                        );
+                        let raw_args = ev.get("arguments").cloned().unwrap_or(Value::Null);
+                        let title = if is_non_empty_object(&raw_args) {
+                            format_tool_title(tool_name, &raw_args, None)
+                        } else if !pending.title.is_empty() {
+                            pending.title.clone()
+                        } else {
+                            tool_name.to_owned()
+                        };
+                        let is_denied = decision.contains("deny")
+                            || decision == "block"
+                            || decision == "denied";
+                        let is_failed = is_denied
+                            || ev.get("ok") == Some(&Value::Bool(false))
+                            || ev
+                                .get("exit_code")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|c| c != 0);
+                        let status = if is_failed {
+                            "failed"
+                        } else if ev.get("ok") == Some(&Value::Bool(true)) {
+                            "completed"
+                        } else {
+                            "in_progress"
+                        };
+                        let mut update = json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": pending.tool_call_id,
+                            "title": title,
+                            "status": status,
+                        });
+                        if is_non_empty_object(&raw_args) {
+                            update["rawInput"] = raw_args;
+                        }
+                        self.emit_session_update(session_id, update);
                     }
                 }
                 "session_updated" => {
@@ -1055,26 +1122,72 @@ impl AcpBridge {
             .get("tool_name")
             .and_then(Value::as_str)
             .unwrap_or("tool_call");
-        let preview = ev
+        let preview_obj = ev.get("payload_preview").filter(|v| v.is_object());
+        let parsed_dry_run = ev
             .get("dry_run_preview")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let title = if preview.is_empty() {
-            format!("Approve {tool_name}")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let effective_preview = preview_obj.or(parsed_dry_run.as_ref());
+
+        let tool_call_id = ev
+            .get("call_id")
+            .or_else(|| effective_preview.and_then(|p| p.get("call_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("approval:{approval_id}"));
+
+        let raw_args = ev.get("arguments").cloned().unwrap_or(Value::Null);
+        let args = if is_non_empty_object(&raw_args) {
+            raw_args
+        } else if let Ok(st) = self.state.lock()
+            && let Some(cached) = st.tool_args_by_call_id.get(&tool_call_id)
+        {
+            cached.clone()
         } else {
-            format!("{tool_name}: {preview}")
+            extract_clean_input_from_preview(effective_preview)
         };
 
+        let title = format_tool_title(tool_name, &args, effective_preview);
+        let content_blocks = format_command_content(tool_name, &args, effective_preview);
+        let locations = extract_locations(&args);
+
         if let Ok(mut st) = self.state.lock() {
+            if !st.seen_approval_ids.insert(approval_id.to_owned()) {
+                return;
+            }
+            if is_non_empty_object(&args) {
+                st.tool_args_by_call_id
+                    .insert(tool_call_id.clone(), args.clone());
+            }
             st.pending_by_rpc_id.insert(
                 rpc_id,
                 PendingPermission {
                     approval_id: approval_id.to_owned(),
                     session_id: session_id.to_owned(),
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.to_owned(),
+                    title: title.clone(),
                 },
             );
             st.pending_by_approval_id
                 .insert(approval_id.to_owned(), rpc_id);
+        }
+
+        let mut tool_call_obj = json!({
+            "toolCallId": tool_call_id,
+            "title": title,
+            "kind": infer_tool_kind(tool_name),
+            "status": "pending",
+        });
+        if is_non_empty_object(&args) {
+            tool_call_obj["rawInput"] = args;
+        }
+        if !locations.is_empty() {
+            tool_call_obj["locations"] = Value::Array(locations);
+        }
+        if !content_blocks.is_empty() {
+            tool_call_obj["content"] = Value::Array(content_blocks);
         }
 
         self.out.send_request(
@@ -1082,12 +1195,7 @@ impl AcpBridge {
             "session/request_permission",
             json!({
                 "sessionId": session_id,
-                "toolCall": {
-                    "toolCallId": format!("approval:{approval_id}"),
-                    "title": title,
-                    "kind": infer_tool_kind(tool_name),
-                    "status": "pending",
-                },
+                "toolCall": tool_call_obj,
                 "options": [
                     {
                         "optionId": "allow_once",
@@ -1452,25 +1560,168 @@ fn extract_prompt_text(prompt: Option<&Value>) -> String {
     parts.join("\n")
 }
 
-fn parse_permission_decision(msg: &Value) -> &'static str {
-    let option_id = msg
-        .get("result")
-        .and_then(|r| r.get("outcome"))
-        .and_then(|o| {
-            if o.get("outcome").and_then(Value::as_str) == Some("cancelled") {
-                return Some("deny_once");
-            }
-            o.get("optionId").and_then(Value::as_str)
-        })
-        .unwrap_or("deny_once");
-
-    match option_id {
-        "allow_once" => "allow_once",
-        "always_allow" | "allow_always" => "always_allow",
-        "deny_once" | "reject_once" => "deny_once",
-        "block" | "reject_always" => "block",
-        _ => "deny_once",
+fn parse_permission_decision_detailed(msg: &Value) -> (&'static str, Option<String>) {
+    if let Some(err) = msg.get("error") {
+        return ("deny_once", Some(format!("JSON-RPC error: {err}")));
     }
+
+    let Some(outcome) = msg.get("result").and_then(|r| r.get("outcome")) else {
+        return (
+            "deny_once",
+            Some(format!("missing result.outcome in payload: {msg}")),
+        );
+    };
+
+    if outcome.as_str() == Some("cancelled") {
+        return ("deny_once", None);
+    }
+
+    match outcome.get("outcome").and_then(Value::as_str) {
+        Some("cancelled") => ("deny_once", None),
+        Some("selected") => match outcome.get("optionId").and_then(Value::as_str) {
+            Some("allow_once") => ("allow_once", None),
+            Some("always_allow" | "allow_always") => ("always_allow", None),
+            Some("deny_once" | "reject_once") => ("deny_once", None),
+            Some("block" | "reject_always") => ("block", None),
+            Some(other) => (
+                "deny_once",
+                Some(format!("unrecognized selected optionId: {other:?}")),
+            ),
+            None => (
+                "deny_once",
+                Some(format!(
+                    "selected outcome missing optionId in payload: {msg}"
+                )),
+            ),
+        },
+        other => (
+            "deny_once",
+            Some(format!("unrecognized outcome {other:?} in payload: {msg}")),
+        ),
+    }
+}
+
+#[cfg(test)]
+fn parse_permission_decision(msg: &Value) -> &'static str {
+    parse_permission_decision_detailed(msg).0
+}
+
+fn is_non_empty_object(val: &Value) -> bool {
+    val.as_object().is_some_and(|m| !m.is_empty())
+}
+
+fn is_command_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "coding.code_run" | "coding.code_bg_start")
+}
+
+fn extract_clean_input_from_preview(preview: Option<&Value>) -> Value {
+    let Some(p) = preview.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["command", "cwd", "path", "timeout_s"] {
+        if let Some(v) = p.get(key)
+            && !v.is_null()
+        {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
+}
+
+fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let one_line = text.lines().next().unwrap_or(text).trim();
+    let count = one_line.chars().count();
+    if count <= max_chars {
+        one_line.to_owned()
+    } else {
+        let mut s: String = one_line.chars().take(max_chars.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn format_tool_title(tool_name: &str, args: &Value, preview: Option<&Value>) -> String {
+    if is_command_tool(tool_name)
+        && let Some(cmd) = args
+            .get("command")
+            .or_else(|| preview.and_then(|p| p.get("command")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return format!("$ {}", truncate_single_line(cmd, 120));
+    }
+    if let Some(path) = args
+        .get("path")
+        .or_else(|| preview.and_then(|p| p.get("path")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let short = tool_name.split('.').next_back().unwrap_or(tool_name);
+        return format!("{short} {path}");
+    }
+    tool_name.to_owned()
+}
+
+fn format_command_content(tool_name: &str, args: &Value, preview: Option<&Value>) -> Vec<Value> {
+    if !is_command_tool(tool_name) {
+        return Vec::new();
+    }
+    let cmd = args
+        .get("command")
+        .or_else(|| preview.and_then(|p| p.get("command")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(cmd) = cmd else {
+        return Vec::new();
+    };
+    let cwd = args
+        .get("cwd")
+        .or_else(|| preview.and_then(|p| p.get("cwd")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sandboxed = preview
+        .and_then(|p| p.get("sandboxed"))
+        .and_then(Value::as_bool);
+
+    let mut lines = vec![format!("$ {cmd}")];
+    if let Some(dir) = cwd {
+        lines.push(format!("cwd: {dir}"));
+    }
+    if let Some(sb) = sandboxed {
+        lines.push(format!("sandboxed: {}", if sb { "yes" } else { "no" }));
+    }
+    vec![json!({
+        "type": "content",
+        "content": {
+            "type": "text",
+            "text": lines.join("\n"),
+        }
+    })]
+}
+
+fn resolve_raw_output_status(base_status: &'static str, raw_output: &Value) -> &'static str {
+    if let Some(obj) = raw_output.as_object() {
+        if obj.get("ok") == Some(&Value::Bool(false)) {
+            return "failed";
+        }
+        if obj
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
+        {
+            return "failed";
+        }
+    }
+    base_status
 }
 
 fn infer_tool_kind(tool_name: &str) -> &'static str {
@@ -1492,7 +1743,7 @@ fn map_tool_status(raw: Option<&str>) -> &'static str {
     match raw.unwrap_or("") {
         "completed" | "ok" | "success" => "completed",
         "failed" | "error" | "denied" | "blocked" => "failed",
-        "pending" => "pending",
+        "pending" | "awaiting_approval" => "pending",
         _ => "in_progress",
     }
 }
@@ -1915,9 +2166,9 @@ mod tests {
         )
     }
 
-    fn recv_until<F>(rx: &mpsc::Receiver<Value>, pred: F) -> Value
+    fn recv_until<F>(rx: &mpsc::Receiver<Value>, mut pred: F) -> Value
     where
-        F: Fn(&Value) -> bool,
+        F: FnMut(&Value) -> bool,
     {
         for _ in 0..80 {
             let v = rx
@@ -2129,6 +2380,207 @@ mod tests {
         let resp = recv_until(&rx, |v| v.get("id") == Some(&json!(30)));
         assert_eq!(resp["result"]["stopReason"], "cancelled");
         assert!(!st.stopped_sessions.lock().unwrap().is_empty());
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn parses_exact_zed_v1_request_permission_responses() {
+        for (option_id, expected) in [
+            ("allow_once", "allow_once"),
+            ("always_allow", "always_allow"),
+            ("deny_once", "deny_once"),
+            ("block", "block"),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id,
+                    }
+                }
+            });
+            assert_eq!(parse_permission_decision(&msg), expected);
+            assert_eq!(parse_permission_decision_detailed(&msg), (expected, None));
+        }
+
+        let cancelled = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "outcome": {
+                    "outcome": "cancelled"
+                }
+            }
+        });
+        assert_eq!(
+            parse_permission_decision_detailed(&cancelled),
+            ("deny_once", None)
+        );
+
+        let rpc_err = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {
+                "code": -32602,
+                "message": "Invalid params"
+            }
+        });
+        let (decision, diag) = parse_permission_decision_detailed(&rpc_err);
+        assert_eq!(decision, "deny_once");
+        assert!(diag.unwrap().contains("JSON-RPC error"));
+    }
+
+    #[test]
+    fn coding_command_cards_are_clean_reuse_call_id_and_mark_failure() {
+        let st = MockState::default();
+        let preview_json = json!({
+            "kind": "coding_command",
+            "tool_name": "coding.code_run",
+            "call_id": "call-cmd-1",
+            "command": "echo ACP_ALLOW_ONCE_LIVE_OK",
+            "cwd": "/tmp/ws",
+            "matched_commands": ["echo ACP_ALLOW_ONCE_LIVE_OK"],
+            "suggested_pattern": "echo ACP_ALLOW_ONCE_LIVE_OK",
+            "sandboxed": true,
+            "coding_mode": "code",
+            "choices": ["allow_once", "always_allow", "deny_once", "block"]
+        });
+        *st.ws_events.lock().unwrap() = vec![
+            json!({
+                "type": "tool_call_started",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "arguments": { "command": "echo ACP_ALLOW_ONCE_LIVE_OK", "cwd": "/tmp/ws" }
+            }),
+            json!({
+                "type": "tool_call_finished",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "arguments": { "command": "echo ACP_ALLOW_ONCE_LIVE_OK", "cwd": "/tmp/ws" },
+                "output": preview_json.to_string(),
+                "status": "awaiting_approval"
+            }),
+            json!({
+                "type": "approval_required",
+                "approval_id": "app-cmd-1",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "arguments": { "command": "echo ACP_ALLOW_ONCE_LIVE_OK", "cwd": "/tmp/ws" },
+                "dry_run_preview": preview_json.to_string(),
+                "payload_preview": preview_json
+            }),
+            json!({
+                "type": "approval_required",
+                "approval_id": "app-cmd-1",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "arguments": { "command": "echo ACP_ALLOW_ONCE_LIVE_OK", "cwd": "/tmp/ws" },
+                "dry_run_preview": preview_json.to_string(),
+                "payload_preview": preview_json
+            }),
+            json!({
+                "type": "approval_resolved",
+                "approval_id": "app-cmd-1",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "decision": "allow_once",
+                "ok": false,
+                "exit_code": 2,
+                "status": "approved"
+            }),
+            json!({
+                "type": "tool_call_finished",
+                "call_id": "call-cmd-1",
+                "tool_name": "coding.code_run",
+                "arguments": {},
+                "output": "{\"ok\":false,\"exit_code\":2,\"stdout\":\"\",\"stderr\":\"boom\"}",
+                "status": "completed"
+            }),
+            json!({ "type": "assistant_message", "content": "Done" }),
+        ];
+        let sock = spawn_mock_daemon("cmd_card", st.clone());
+        let (bridge, rx) = make_bridge(&sock);
+
+        let handle = bridge
+            .handle_incoming_call(
+                "session/prompt",
+                Some(json!(40)),
+                json!({ "sessionId": "sess-1", "prompt": [{ "type": "text", "text": "run echo" }] }),
+            )
+            .unwrap();
+
+        let pending_update = recv_until(&rx, |v| {
+            v.pointer("/params/update/sessionUpdate") == Some(&json!("tool_call_update"))
+                && v.pointer("/params/update/status") == Some(&json!("pending"))
+        });
+        assert_eq!(
+            pending_update["params"]["update"]["toolCallId"],
+            "call-cmd-1"
+        );
+        assert_eq!(
+            pending_update["params"]["update"]["title"],
+            "$ echo ACP_ALLOW_ONCE_LIVE_OK"
+        );
+
+        let perm_req = recv_until(&rx, |v| {
+            v.get("method") == Some(&json!("session/request_permission"))
+        });
+        assert_eq!(perm_req["params"]["toolCall"]["toolCallId"], "call-cmd-1");
+        let perm_title = perm_req["params"]["toolCall"]["title"].as_str().unwrap();
+        assert_eq!(perm_title, "$ echo ACP_ALLOW_ONCE_LIVE_OK");
+        assert!(!perm_title.contains("matched_commands"));
+        assert!(!perm_title.contains("choices"));
+        let perm_text = perm_req["params"]["toolCall"]["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(perm_text.contains("$ echo ACP_ALLOW_ONCE_LIVE_OK"));
+        assert!(perm_text.contains("cwd: /tmp/ws"));
+        assert!(perm_text.contains("sandboxed: yes"));
+        assert!(!perm_text.contains("matched_commands"));
+
+        bridge.handle_client_response(
+            &perm_req["id"],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": perm_req["id"],
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": "allow_once"
+                    }
+                }
+            }),
+        );
+
+        let mut dup_perm_count = 0usize;
+        let final_update = recv_until(&rx, |v| {
+            if v.get("method") == Some(&json!("session/request_permission")) {
+                dup_perm_count += 1;
+            }
+            v.pointer("/params/update/sessionUpdate") == Some(&json!("tool_call_update"))
+                && v.pointer("/params/update/rawOutput/exit_code") == Some(&json!(2))
+        });
+        assert_eq!(
+            dup_perm_count, 0,
+            "duplicate session/request_permission emitted"
+        );
+        assert_eq!(final_update["params"]["update"]["toolCallId"], "call-cmd-1");
+        assert_eq!(final_update["params"]["update"]["status"], "failed");
+        assert_eq!(
+            final_update["params"]["update"]["rawInput"]["command"],
+            "echo ACP_ALLOW_ONCE_LIVE_OK"
+        );
+
+        let prompt_resp = recv_until(&rx, |v| v.get("id") == Some(&json!(40)));
+        assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+        assert_eq!(
+            st.resolved_approvals.lock().unwrap()[0].1["decision"],
+            "allow_once"
+        );
 
         handle.join().unwrap();
         let _ = std::fs::remove_file(&sock);

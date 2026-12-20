@@ -4925,6 +4925,7 @@ class AgentOrchestrator:
                         await _emit(on_event, "tool_event", asdict(event))
                         continue
                     if gate_action == "approve" and gate_payload is not None:
+                        approval_payload = {**gate_payload, "call_id": tc.id}
                         ap_audit = self.db.record_audit_event(
                             session_id=session_id,
                             tool_name=canonical_name,
@@ -4949,7 +4950,7 @@ class AgentOrchestrator:
                             arguments=args,
                             policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
                             dry_run_preview=gate_preview,
-                            payload_preview=gate_payload,
+                            payload_preview=approval_payload,
                             requires_send_pin=False,
                         )
                         self._append_tool_message(
@@ -5001,11 +5002,13 @@ class AgentOrchestrator:
                                 "approval_id": approval.id,
                                 "audit_id": approval.audit_id,
                                 "session_id": session_id,
+                                "call_id": tc.id,
                                 "tool_name": approval.tool_name,
+                                "arguments": safe_args,
                                 "policy_tier": approval.policy_tier,
                                 "dry_run_preview": approval.dry_run_preview,
                                 "payload_sha256": approval.payload_sha256,
-                                "payload_preview": gate_payload,
+                                "payload_preview": approval_payload,
                                 "requires_send_pin": False,
                             },
                         )
@@ -6335,6 +6338,10 @@ class AgentOrchestrator:
             norm = "deny_once"
 
         preview_kind = str(payload_preview.get("kind") or "coding_command")
+        raw_call_id = payload_preview.get("call_id")
+        orig_call_id = (
+            raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
+        )
         args = json.loads(existing.arguments_json)
         cfg = self.coding_policy_store.get()
         suggested = str(payload_preview.get("suggested_pattern") or "").strip()
@@ -6347,6 +6354,8 @@ class AgentOrchestrator:
         )
         path_text = str(payload_preview.get("path") or args.get("path") or "")
         extra_secrets = self.memory_manager._extra_secrets()
+        safe_args = _redact_audit_value(args, extra_secrets)
+        trace_call_id = orig_call_id or f"approval:{existing.id}"
 
         if norm in {"deny_once", "block"}:
             if norm == "block":
@@ -6382,6 +6391,7 @@ class AgentOrchestrator:
                 if norm == "block"
                 else f"Denied once by {approved_by}."
             )
+            deny_output = json.dumps({"ok": False, "decision": norm, "error": err_msg})
             self.db.update_audit_result(existing.audit_id, error_text=err_msg)
             await self._emit_with_global(
                 on_event,
@@ -6389,9 +6399,28 @@ class AgentOrchestrator:
                 {
                     "approval_id": resolved.id,
                     "session_id": resolved.session_id,
+                    "call_id": orig_call_id,
                     "status": resolved.status.value,
                     "decision": norm,
+                    "ok": False,
                     "tool_name": resolved.tool_name,
+                    "arguments": safe_args,
+                    "error_text": err_msg,
+                },
+            )
+            await self._emit_with_global(
+                on_event,
+                "tool_call_finished",
+                {
+                    "session_id": resolved.session_id,
+                    "call_id": trace_call_id,
+                    "tool_name": resolved.tool_name,
+                    "arguments": safe_args,
+                    "output": deny_output,
+                    "tier": resolved.policy_tier,
+                    "decision": norm,
+                    "duration_ms": 0,
+                    "status": "failed",
                 },
             )
             if resolved.session_id is not None:
@@ -6399,12 +6428,21 @@ class AgentOrchestrator:
                     wire_name = canonical_to_wire_name(resolved.tool_name)
                 except ValueError:
                     wire_name = resolved.tool_name
-                self._append_tool_message(
-                    resolved.session_id,
-                    tool_call_id=f"approval_{resolved.id}",
-                    wire_name=wire_name,
-                    content=json.dumps({"ok": False, "decision": norm, "error": err_msg}),
+                updated = bool(
+                    orig_call_id
+                    and self.db.update_tool_message_content_by_call_id(
+                        resolved.session_id,
+                        orig_call_id,
+                        deny_output,
+                    )
                 )
+                if not updated:
+                    self._append_tool_message(
+                        resolved.session_id,
+                        tool_call_id=f"approval_{resolved.id}",
+                        wire_name=wire_name,
+                        content=deny_output,
+                    )
             return ApprovalResolutionResult(
                 approval=resolved,
                 assistant_message=None,
@@ -6445,6 +6483,22 @@ class AgentOrchestrator:
             error_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
             tool_output = json.dumps({"ok": False, "error": error_text})
 
+        parsed_out: Any = None
+        try:
+            parsed_out = json.loads(tool_output)
+        except ValueError:
+            parsed_out = None
+        exit_code: int | None = (
+            parsed_out.get("exit_code")
+            if isinstance(parsed_out, dict) and isinstance(parsed_out.get("exit_code"), int)
+            else None
+        )
+        is_ok = error_text is None and (
+            not isinstance(parsed_out, dict)
+            or (parsed_out.get("ok") is not False and (exit_code is None or exit_code == 0))
+        )
+        tool_status = "completed" if is_ok else "failed"
+
         resolved = self.db.resolve_approval(
             existing.id,
             ApprovalStatus.APPROVED,
@@ -6462,12 +6516,31 @@ class AgentOrchestrator:
             {
                 "approval_id": resolved.id,
                 "session_id": resolved.session_id,
+                "call_id": orig_call_id,
                 "status": resolved.status.value,
                 "decision": norm,
+                "ok": is_ok,
+                "exit_code": exit_code,
                 "tool_name": resolved.tool_name,
+                "arguments": safe_args,
                 "result_summary": result_summary,
                 "error_text": error_text,
                 "duration_ms": elapsed_ms,
+            },
+        )
+        await self._emit_with_global(
+            on_event,
+            "tool_call_finished",
+            {
+                "session_id": resolved.session_id,
+                "call_id": trace_call_id,
+                "tool_name": resolved.tool_name,
+                "arguments": safe_args,
+                "output": result_summary or tool_output,
+                "tier": resolved.policy_tier,
+                "decision": norm,
+                "duration_ms": elapsed_ms,
+                "status": tool_status,
             },
         )
         if resolved.session_id is not None:
@@ -6475,12 +6548,21 @@ class AgentOrchestrator:
                 wire_name = canonical_to_wire_name(resolved.tool_name)
             except ValueError:
                 wire_name = resolved.tool_name
-            self._append_tool_message(
-                resolved.session_id,
-                tool_call_id=f"approval_{resolved.id}",
-                wire_name=wire_name,
-                content=tool_output,
+            updated = bool(
+                orig_call_id
+                and self.db.update_tool_message_content_by_call_id(
+                    resolved.session_id,
+                    orig_call_id,
+                    tool_output,
+                )
             )
+            if not updated:
+                self._append_tool_message(
+                    resolved.session_id,
+                    tool_call_id=f"approval_{resolved.id}",
+                    wire_name=wire_name,
+                    content=tool_output,
+                )
         return ApprovalResolutionResult(
             approval=resolved,
             assistant_message=None,

@@ -1393,6 +1393,7 @@ def create_app(
         )
     )
     ws_emitters: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
+    active_ws_run_emitters: dict[Callable[[str, dict[str, Any]], Awaitable[None]], str] = {}
 
     async def _broadcast_global_event(
         event_type: str,
@@ -1400,9 +1401,13 @@ def create_app(
         *,
         exclude: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
+        target_sid = payload.get("session_id")
         for emitter in list(ws_emitters):
-            if exclude is not None and emitter is exclude:
-                continue
+            if exclude is not None:
+                if emitter is exclude:
+                    continue
+                if target_sid and active_ws_run_emitters.get(emitter) == target_sid:
+                    continue
             with suppress(Exception):
                 await emitter(event_type, payload)
 
@@ -6290,9 +6295,12 @@ def create_app(
                         await websocket.send_json(event)
             except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 return
+            finally:
+                active_ws_run_emitters.pop(_send_event, None)
 
         async def _stop_forwarder() -> None:
             nonlocal active_subscription, forward_task
+            active_ws_run_emitters.pop(_send_event, None)
             if forward_task is not None:
                 forward_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -6308,6 +6316,7 @@ def create_app(
         if existing_sub is not None:
             ex_run, _replay, ex_queue = existing_sub
             active_subscription = (ex_run, ex_queue)
+            active_ws_run_emitters[_send_event] = session_id
             await _send_event("run_snapshot", ex_run.snapshot(include_events=True))
             forward_task = asyncio.create_task(_forward_queue(ex_queue))
 
@@ -6422,6 +6431,7 @@ def create_app(
                         )
                         replay, sub_queue = st.run_manager.subscribe_run(run)
                         active_subscription = (run, sub_queue)
+                        active_ws_run_emitters[_send_event] = session_id
                         for ev in replay:
                             async with send_lock:
                                 await websocket.send_json(ev)
@@ -6481,6 +6491,7 @@ def create_app(
         except WebSocketDisconnect:
             return
         finally:
+            active_ws_run_emitters.pop(_send_event, None)
             ws_emitters.discard(_send_event)
             await _stop_forwarder()
 

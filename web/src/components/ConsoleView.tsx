@@ -793,16 +793,48 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
       const rawName =
         typeof metaObj?.name === "string" ? metaObj.name : "tool";
 
+      const parsedContent = parseJsonSafe(msg.content);
+      const contentObj =
+        parsedContent && typeof parsedContent === "object" && !Array.isArray(parsedContent)
+          ? (parsedContent as Record<string, unknown>)
+          : null;
+      const inferredStatus =
+        contentObj?.ok === false ||
+        (typeof contentObj?.exit_code === "number" && contentObj.exit_code !== 0)
+          ? "failed"
+          : contentObj?.status === "awaiting_approval"
+            ? "awaiting_approval"
+            : "completed";
+
       let matched = toolCallId
         ? pendingCalls.find((c) => c.call_id === toolCallId)
         : undefined;
+      if (!matched && toolCallId.startsWith("approval_")) {
+        const approvalId = toolCallId.slice("approval_".length);
+        if (approvalId) {
+          matched = pendingCalls.find((c) => {
+            if (typeof c.output !== "string") return false;
+            const outObj = parseJsonSafe(c.output);
+            return (
+              outObj &&
+              typeof outObj === "object" &&
+              !Array.isArray(outObj) &&
+              (outObj as Record<string, unknown>).approval_id === approvalId
+            );
+          });
+        }
+      }
       if (!matched) {
         matched = pendingCalls.find((c) => c.output === null);
       }
       if (matched) {
         matched.output = msg.content;
-        if (matched.status === "running" || matched.status === "pending") {
-          matched.status = "completed";
+        if (
+          matched.status === "running" ||
+          matched.status === "pending" ||
+          matched.status === "awaiting_approval"
+        ) {
+          matched.status = inferredStatus;
         }
       } else {
         pendingCalls.push({
@@ -813,7 +845,7 @@ function buildTimelineEntries(messages: MessageResponse[]): TimelineEntry[] {
           tier: "pending",
           decision: "pending",
           duration_ms: null,
-          status: "completed",
+          status: inferredStatus,
         });
       }
       continue;

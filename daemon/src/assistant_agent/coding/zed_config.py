@@ -30,6 +30,22 @@ _MERGED_ENFORCED_SECTIONS: tuple[str, ...] = (
     "experimental",
 )
 
+# Top-level UI/layout keys applied ONLY when missing (fill-if-missing defaults),
+# so existing configs pick up dark theme & dock layout while preserving user edits.
+_DEFAULT_SCALAR_KEYS: tuple[str, ...] = (
+    "icon_theme",
+    "buffer_font_size",
+    "ui_font_size",
+    "buffer_line_height",
+)
+
+_DEFAULT_DICT_SECTIONS: tuple[str, ...] = (
+    "theme",
+    "project_panel",
+    "agent",
+    "tabs",
+)
+
 
 def _deep_merge_enforced(template_val: dict[str, Any], existing_val: Any) -> dict[str, Any]:
     base = copy.deepcopy(existing_val) if isinstance(existing_val, dict) else {}
@@ -38,6 +54,18 @@ def _deep_merge_enforced(template_val: dict[str, Any], existing_val: Any) -> dic
             base[key] = _deep_merge_enforced(t_item, base.get(key))
         else:
             base[key] = copy.deepcopy(t_item)
+    return base
+
+
+def _deep_fill_missing(
+    template_val: dict[str, Any], existing_val: dict[str, Any]
+) -> dict[str, Any]:
+    base = copy.deepcopy(existing_val)
+    for key, t_item in template_val.items():
+        if key not in base:
+            base[key] = copy.deepcopy(t_item)
+        elif isinstance(t_item, dict) and isinstance(base[key], dict):
+            base[key] = _deep_fill_missing(t_item, base[key])
     return base
 
 
@@ -68,6 +96,20 @@ def _merge_enforced(template: dict[str, Any], existing: dict[str, Any]) -> dict[
         t_sec = template.get(section)
         if isinstance(t_sec, dict):
             merged[section] = _deep_merge_enforced(t_sec, merged.get(section))
+
+    # Fill-if-missing UI/theme/layout defaults (preserve user customization once set).
+    for key in _DEFAULT_SCALAR_KEYS:
+        if key in template and key not in merged:
+            merged[key] = copy.deepcopy(template[key])
+
+    for section in _DEFAULT_DICT_SECTIONS:
+        t_sec = template.get(section)
+        if not isinstance(t_sec, dict):
+            continue
+        if section not in merged:
+            merged[section] = copy.deepcopy(t_sec)
+        elif isinstance(merged[section], dict):
+            merged[section] = _deep_fill_missing(t_sec, merged[section])
 
     # agent_servers: force-overwrite "Assistant Agent" while keeping any other user servers.
     if isinstance(template.get("agent_servers"), dict):

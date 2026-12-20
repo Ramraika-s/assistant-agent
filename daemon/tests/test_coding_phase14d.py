@@ -401,3 +401,228 @@ def test_coding_doctor_checks_assistant_acp_and_socket(tmp_path: Path) -> None:
     finally:
         srv.close()
         sock_path.unlink(missing_ok=True)
+
+
+def test_zed_config_sync_fills_missing_ui_defaults_and_preserves_user_edits(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    template = repo_root / "config" / "zed" / "settings.json"
+    target = tmp_path / "runtime" / "zed-data" / "config" / "settings.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Start from a legacy target that has no UI/theme/dock keys at all.
+    target.write_text(
+        json.dumps(
+            {
+                "auto_update": True,
+                "telemetry": {"diagnostics": True, "metrics": True, "anthropic_retention": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    syncer = ZedConfigSync(template_path=template, target_path=target)
+    merged = syncer.sync()
+    assert merged["auto_update"] is False
+    assert merged["telemetry"]["diagnostics"] is False
+    assert merged["theme"] == {"mode": "dark", "light": "One Light", "dark": "One Dark"}
+    assert merged["project_panel"]["dock"] == "left"
+    assert merged["project_panel"]["file_icons"] is True
+    assert merged["agent"]["dock"] == "right"
+    assert merged["tabs"]["file_icons"] is True
+    assert merged["icon_theme"] == "Zed (Default)"
+    assert syncer.status()["synced"] is True
+
+    # User customizes theme & docks, and sync() MUST preserve those choices (and stay synced).
+    merged["theme"] = {"mode": "light", "light": "Ayu Light", "dark": "Ayu Dark"}
+    merged["project_panel"]["dock"] = "right"
+    merged["agent"]["dock"] = "bottom"
+    merged["buffer_font_size"] = 16
+    target.write_text(json.dumps(merged), encoding="utf-8")
+
+    assert syncer.status()["synced"] is True
+    re_merged = syncer.sync()
+    assert re_merged["theme"] == {"mode": "light", "light": "Ayu Light", "dark": "Ayu Dark"}
+    assert re_merged["project_panel"]["dock"] == "right"
+    assert re_merged["agent"]["dock"] == "bottom"
+    assert re_merged["buffer_font_size"] == 16
+    assert re_merged["project_panel"]["file_icons"] is True
+
+
+def test_coding_approval_resolution_updates_original_tool_message_in_place(
+    tmp_path: Path,
+) -> None:
+    from assistant_agent.agent.orchestrator import AgentOrchestrator
+    from assistant_agent.coding.history import CodingCommandHistoryStore
+    from assistant_agent.coding.orchestrator_policy import OrchestratorPolicyStore
+    from assistant_agent.coding.policy_store import CodingPolicyStore
+    from assistant_agent.coding.staging import CodingStagingManager
+    from assistant_agent.llm import LLMResponse, LLMToolCall
+    from assistant_agent.storage import Database
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    creds = runtime / "creds"
+    creds.mkdir(mode=0o700)
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "data").mkdir()
+
+    class _FakeCodingLLM(LocalLLMClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:8080/v1")
+            self.calls = 0
+
+        async def health_check(self) -> bool:
+            return True
+
+        async def chat_completion(self, *_args: Any, **_kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            cmd = "npx demo-fail-pkg --check" if self.calls == 1 else "npx demo-deny-pkg --check"
+            return LLMResponse(
+                content="",
+                reasoning_content=None,
+                model="primary",
+                usage={},
+                tool_calls=(
+                    LLMToolCall(
+                        id=f"call_cmd_{self.calls}",
+                        name="coding__code_run",
+                        arguments_raw=json.dumps({"command": cmd, "cwd": str(ws)}),
+                    ),
+                ),
+            )
+
+    class _FakeCodingHub(MCPHub):
+        def __init__(self) -> None:
+            super().__init__([])
+
+        def list_connected_servers(self) -> dict[str, int]:
+            return {"coding": 1}
+
+        def list_openai_tools(
+            self, allowed_canonical_names: set[str] | None = None
+        ) -> list[dict[str, Any]]:
+            schema = {
+                "type": "function",
+                "function": {
+                    "name": "coding__code_run",
+                    "description": "Run command",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "cwd": {"type": "string"},
+                        },
+                        "required": ["command"],
+                    },
+                },
+            }
+            if allowed_canonical_names is None or "coding.code_run" in allowed_canonical_names:
+                return [schema]
+            return []
+
+        async def call_tool(self, canonical_name: str, arguments: dict[str, Any]) -> str:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "cwd": arguments.get("cwd", str(ws)),
+                    "stdout": "",
+                    "stderr": "intentional failure",
+                    "sandboxed": True,
+                }
+            )
+
+    async def _run() -> None:
+        db = Database(runtime / "test.db")
+        try:
+            policy = PolicyEngine(repo_root=tmp_path, home_dir=tmp_path)
+            cfg = DaemonConfig(
+                daemon_host="127.0.0.1",
+                daemon_port=8765,
+                db_path=runtime / "test.db",
+                token_path=runtime / "daemon.token",
+                uploads_dir=runtime / "uploads",
+                google_credentials_dir=creds,
+                github_credentials_dir=creds,
+                custom_mcps_path=runtime / "custom_mcps.json",
+                skills_dir=tmp_path / "skills",
+                data_dir=tmp_path / "data",
+            )
+            coding_store = CodingPolicyStore(
+                repo_root=tmp_path, runtime_dir=runtime, home_dir=tmp_path
+            )
+            coding_store.update(
+                active_workspace=str(ws),
+                allowed_directories=[str(ws)],
+                default_coding_mode="code",
+            )
+            events: list[tuple[str, dict[str, Any]]] = []
+
+            def _record(ev_type: str, payload: dict[str, Any]) -> None:
+                events.append((ev_type, payload))
+
+            orch = AgentOrchestrator(
+                config=cfg,
+                db=db,
+                policy=policy,
+                llm_client=_FakeCodingLLM(),
+                mcp_hub=_FakeCodingHub(),
+                coding_policy_store=coding_store,
+                coding_staging=CodingStagingManager(coding_store.staging_dir, db=db),
+                coding_history_store=CodingCommandHistoryStore(db),
+                orchestrator_policy_store=OrchestratorPolicyStore(runtime_dir=runtime),
+                enable_auto_summarize=False,
+            )
+
+            sess = db.create_session("cmd-approval", coding_mode="code")
+
+            # Case 1: allow_once where command exits non-zero (ok=False, exit_code=2).
+            turn1 = await orch.run_turn(
+                sess.id, "run fail", connectors=["coding"], on_event=_record
+            )
+            assert turn1.status == "awaiting_approval"
+            ap1 = turn1.pending_approvals[0]
+            ap1_ev = next(e[1] for e in events if e[0] == "approval_required")
+            assert ap1_ev["call_id"] == "call_cmd_1"
+            assert ap1_ev["arguments"]["command"] == "npx demo-fail-pkg --check"
+
+            events.clear()
+            await orch.resolve_approval(ap1.id, "allow_once", approved_by="zed", on_event=_record)
+            tcf1 = next(e[1] for e in events if e[0] == "tool_call_finished")
+            assert tcf1["call_id"] == "call_cmd_1"
+            assert tcf1["arguments"]["command"] == "npx demo-fail-pkg --check"
+            assert tcf1["status"] == "failed"
+
+            tool_msgs_1 = [m for m in db.get_messages(sess.id) if m.role == "tool"]
+            assert len(tool_msgs_1) == 1
+            assert (
+                json.loads(tool_msgs_1[0].tool_calls_json or "{}")["tool_call_id"] == "call_cmd_1"
+            )
+            assert json.loads(tool_msgs_1[0].content)["exit_code"] == 2
+
+            # Case 2: deny_once updates in-place with status="failed" and zero duplicate tool row.
+            events.clear()
+            turn2 = await orch.run_turn(
+                sess.id, "run deny", connectors=["coding"], on_event=_record
+            )
+            assert turn2.status == "awaiting_approval"
+            ap2 = turn2.pending_approvals[0]
+            events.clear()
+            await orch.resolve_approval(ap2.id, "deny_once", approved_by="zed", on_event=_record)
+            tcf2 = next(e[1] for e in events if e[0] == "tool_call_finished")
+            assert tcf2["call_id"] == "call_cmd_2"
+            assert tcf2["arguments"]["command"] == "npx demo-deny-pkg --check"
+            assert tcf2["status"] == "failed"
+
+            tool_msgs_2 = [m for m in db.get_messages(sess.id) if m.role == "tool"]
+            assert len(tool_msgs_2) == 2
+            call_ids = [json.loads(m.tool_calls_json or "{}")["tool_call_id"] for m in tool_msgs_2]
+            assert call_ids == ["call_cmd_1", "call_cmd_2"]
+        finally:
+            db.close()
+
+    asyncio.run(_run())

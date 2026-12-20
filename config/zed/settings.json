@@ -28,6 +28,34 @@
       "management": "never"
     }
   },
+  "theme": {
+    "mode": "dark",
+    "light": "One Light",
+    "dark": "One Dark"
+  },
+  "icon_theme": "Zed (Default)",
+  "buffer_font_size": 14,
+  "ui_font_size": 15,
+  "buffer_line_height": "comfortable",
+  "project_panel": {
+    "dock": "left",
+    "default_width": 260,
+    "file_icons": true,
+    "folder_indicator": "icon",
+    "git_status": true,
+    "auto_reveal_entries": true
+  },
+  "agent": {
+    "dock": "right",
+    "default_width": 440,
+    "threads_sidebar": {
+      "position": "right"
+    }
+  },
+  "tabs": {
+    "file_icons": true,
+    "git_status": true
+  },
   "agent_servers": {
     "Assistant Agent": {
       "type": "custom",
