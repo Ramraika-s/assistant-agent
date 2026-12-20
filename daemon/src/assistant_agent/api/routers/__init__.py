@@ -8,6 +8,7 @@ from .connectors import build_connectors_router
 from .models import build_models_router
 from .sessions import build_sessions_router
 from .settings import build_settings_router
+from .telegram import build_telegram_router
 from .ws import build_ws_router
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "build_models_router",
     "build_sessions_router",
     "build_settings_router",
+    "build_telegram_router",
     "build_ws_router",
 ]

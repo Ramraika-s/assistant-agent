@@ -76,6 +76,7 @@ from assistant_agent.skills import (
     SkillRegistry,
 )
 from assistant_agent.storage import Database
+from assistant_agent.telegram import TelegramBotService, TelegramConfigStore
 from assistant_agent.vision import (
     VisionInspector,
 )
@@ -107,6 +108,7 @@ from .routers import (
     build_models_router,
     build_sessions_router,
     build_settings_router,
+    build_telegram_router,
     build_ws_router,
 )
 from .routers.sessions import _to_session_response
@@ -146,6 +148,8 @@ class AppState:
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     event_bus: EventBus
+    telegram_store: TelegramConfigStore
+    telegram_service: TelegramBotService
     ops_service: OpsService
     api_token: str
     sync_google_mcp: Callable[[], Awaitable[None]] | None = None
@@ -230,6 +234,8 @@ def create_app(
     web_llm_driver: WebLlmDriver | None = None,
     browser_profile_manager: BrowserProfileManager | None = None,
     browser_service: BrowserService | None = None,
+    telegram_store: TelegramConfigStore | None = None,
+    telegram_service: TelegramBotService | None = None,
     enable_cloud_auto_sync: bool = True,
     api_token: str | None = None,
 ) -> FastAPI:
@@ -583,6 +589,23 @@ def create_app(
             session_updated_callback=_emit_session_updated,
         )
         run_manager = RunManager(db, event_bus=event_bus)
+        resolved_telegram_path = (
+            resolved_db_path.parent / "credentials" / "telegram.json"
+        ).resolve(strict=False)
+        resolved_telegram_store = (
+            telegram_store
+            if telegram_store is not None
+            else TelegramConfigStore(resolved_telegram_path)
+        )
+        resolved_telegram_service = (
+            telegram_service
+            if telegram_service is not None
+            else TelegramBotService(
+                store=resolved_telegram_store,
+                get_state=_state,
+                event_bus=event_bus,
+            )
+        )
         app.state.sync_google_mcp = sync_google_mcp
         app.state.sync_github_mcp = sync_github_mcp
         app.state.daemon = AppState(
@@ -614,6 +637,8 @@ def create_app(
             orchestrator=orchestrator,
             run_manager=run_manager,
             event_bus=event_bus,
+            telegram_store=resolved_telegram_store,
+            telegram_service=resolved_telegram_service,
             ops_service=resolved_ops,
             api_token=resolved_token,
             sync_google_mcp=sync_google_mcp,
@@ -621,9 +646,11 @@ def create_app(
         )
         if enable_cloud_auto_sync:
             resolved_cloud_discovery.start_auto_sync_loop()
+        await resolved_telegram_service.start_if_enabled()
         try:
             yield
         finally:
+            await resolved_telegram_service.stop()
             await resolved_cloud_discovery.stop_auto_sync_loop()
             await resolved_cloud_router.aclose()
             await resolved_web_llm_driver.aclose()
@@ -750,6 +777,7 @@ def create_app(
     app.include_router(build_sessions_router(api_ctx))
     app.include_router(build_approvals_router(api_ctx))
     app.include_router(build_settings_router(api_ctx))
+    app.include_router(build_telegram_router(api_ctx))
     app.include_router(build_ws_router(api_ctx))
 
     @app.get("/favicon.ico", include_in_schema=False)

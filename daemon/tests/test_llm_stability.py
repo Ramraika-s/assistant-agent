@@ -301,7 +301,11 @@ async def test_intraturn_reasoning_preserved_and_prior_turn_stripped(tmp_path: P
 async def test_write_argument_sanity_guard_blocks_corrupted_gmail_and_retries(
     tmp_path: Path,
 ) -> None:
-    cfg = DaemonConfig(db_path=tmp_path / "guard.db")
+    cfg = DaemonConfig(
+        db_path=tmp_path / "guard.db",
+        google_credentials_dir=tmp_path / "creds",
+        github_credentials_dir=tmp_path / "creds",
+    )
     llm = _RecordingLLM(
         [
             LLMResponse(

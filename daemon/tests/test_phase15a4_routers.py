@@ -77,7 +77,7 @@ def _make_app(tmp_path: Path) -> Any:
     )
 
 
-def test_all_seven_routers_exact_166_route_parity(tmp_path: Path) -> None:
+def test_all_eight_routers_exact_172_route_parity(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     flat = _flatten_routes(app)
 
@@ -104,10 +104,10 @@ def test_all_seven_routers_exact_166_route_parity(tmp_path: Path) -> None:
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 166
+    assert len(flat) == 172
     # Composition root only registers /health, /favicon.ico, /assets, /, /{full_path:path} directly.
     included = [r for r in app.routes if getattr(r, "original_router", None) is not None]
-    assert len(included) == 7
+    assert len(included) == 8
 
     # SPA fallback remains last in flattened route order.
     assert isinstance(flat[-1], Route)
@@ -128,6 +128,7 @@ def test_content_negotiation_and_router_smoke_after_full_split(tmp_path: Path) -
             "/models",
             "/mcps/custom",
             "/browser/policy",
+            "/telegram/status",
         ):
             headers = (
                 {"Accept": "application/json", **AUTH_HEADERS} if api_path != "/health" else {}
@@ -146,8 +147,11 @@ def test_content_negotiation_and_router_smoke_after_full_split(tmp_path: Path) -
             assert "no-store" in html.headers["cache-control"]
             assert "no-cache" in html.headers["cache-control"]
 
+        # Unauthenticated JSON request to /telegram/status remains 401.
+        assert client.get("/telegram/status").status_code == 401
+
         # SPA deep links still serve HTML.
-        for spa_path in ("/chat", "/settings/models"):
+        for spa_path in ("/chat", "/settings/models", "/settings/telegram"):
             resp = client.get(spa_path)
             assert resp.status_code == 200
             assert "text/html" in resp.headers["content-type"]
