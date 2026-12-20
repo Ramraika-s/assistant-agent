@@ -14,6 +14,7 @@ interface PendingChangesCardProps {
   ) => Promise<CodingChangeActionResponse>;
   onAcceptAll: () => Promise<CodingChangeActionResponse>;
   onRevertAll: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
+  onViewDiff?: (change: CodingStagedChange) => void;
 }
 
 function shortenPath(fullPath: string): string {
@@ -30,6 +31,7 @@ export function PendingChangesCard({
   onRevert,
   onAcceptAll,
   onRevertAll,
+  onViewDiff,
 }: PendingChangesCardProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [conflictsById, setConflictsById] = useState<Record<string, string>>({});
@@ -234,6 +236,16 @@ export function PendingChangesCard({
                   </code>
                 </button>
                 <div className="pending-change-actions">
+                  {onViewDiff && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={isBusy}
+                      onClick={() => onViewDiff(change)}
+                    >
+                      View Diff
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-approve btn-xs"

@@ -3,6 +3,9 @@ import { Code2, Globe, Sparkles, Terminal } from "lucide-react";
 export interface WelcomeHeroProps {
   onSelectPrompt?: (prompt: string) => void;
   disabled?: boolean;
+  title?: string;
+  subtitle?: string;
+  compact?: boolean;
 }
 
 const QUICK_PROMPTS = [
@@ -26,17 +29,23 @@ const QUICK_PROMPTS = [
   },
 ];
 
-export function WelcomeHero({ onSelectPrompt, disabled = false }: WelcomeHeroProps) {
+export function WelcomeHero({
+  onSelectPrompt,
+  disabled = false,
+  title = "What should we work on?",
+  subtitle = "Local-first coding, research, and Fedora operator assistance. Read-only checks run automatically; writes and privileged actions pause for your approval.",
+  compact = false,
+}: WelcomeHeroProps) {
   return (
-    <section className="chat-welcome-hero" aria-label="New chat welcome">
+    <section
+      className={`chat-welcome-hero ${compact ? "is-compact" : ""}`}
+      aria-label="New chat welcome"
+    >
       <span className="chat-welcome-mark" aria-hidden="true">
-        <Sparkles size={22} strokeWidth={1.9} />
+        <Sparkles size={compact ? 18 : 22} strokeWidth={1.9} />
       </span>
-      <h1 className="chat-welcome-title">What should we work on?</h1>
-      <p className="chat-welcome-subtitle">
-        Local-first coding, research, and Fedora operator assistance. Read-only checks run
-        automatically; writes and privileged actions pause for your approval.
-      </p>
+      <h1 className="chat-welcome-title">{title}</h1>
+      {subtitle && <p className="chat-welcome-subtitle">{subtitle}</p>}
       {onSelectPrompt && (
         <div className="chat-welcome-chips" role="group" aria-label="Quick-start prompts">
           {QUICK_PROMPTS.map((item) => {

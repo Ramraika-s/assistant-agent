@@ -44,7 +44,6 @@ browser-profile/
 !/data/.gitkeep
 !/data/README.md
 
-# Local personal knowledge vault (keep only README and .gitkeep tracked)
-/data/*
-!/data/.gitkeep
-!/data/README.md
+# VS Code extension build & dependency artifacts
+clients/vscode-extension/dist/
+clients/vscode-extension/node_modules/

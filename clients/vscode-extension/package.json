@@ -1,0 +1,145 @@
+{
+  "name": "assistant-ide-agent",
+  "displayName": "Assistant Agent",
+  "description": "Local-first AI Agent panel connected over kernel SO_PEERCRED Unix Domain Socket IPC.",
+  "version": "0.1.0",
+  "publisher": "assistant-local",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Programming Languages"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:assistantAgent.chatView",
+    "onCommand:assistantAgent.focus",
+    "onCommand:assistantAgent.newChat",
+    "onCommand:assistantAgent.sendSelection",
+    "onCommand:assistantAgent.openStagedDiff"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "assistantAgent",
+          "title": "Assistant Agent",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "activitybar": [
+        {
+          "id": "assistantAgentActivity",
+          "title": "Assistant Agent",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "assistantAgent": [
+        {
+          "type": "webview",
+          "id": "assistantAgent.chatView",
+          "name": "Agent",
+          "icon": "media/icon.svg",
+          "contextualTitle": "Assistant Agent"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "assistantAgent.focus",
+        "title": "Code with Agent",
+        "category": "Assistant Agent"
+      },
+      {
+        "command": "assistantAgent.newChat",
+        "title": "New Agent Chat",
+        "category": "Assistant Agent",
+        "icon": "$(add)"
+      },
+      {
+        "command": "assistantAgent.sendSelection",
+        "title": "Send Selection to Agent",
+        "category": "Assistant Agent"
+      },
+      {
+        "command": "assistantAgent.openStagedDiff",
+        "title": "Review Staged Diff",
+        "category": "Assistant Agent"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "assistantAgent.focus",
+        "key": "ctrl+l",
+        "mac": "cmd+l"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "assistantAgent.sendSelection",
+          "when": "editorHasSelection",
+          "group": "assistantAgent@1"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "assistantAgent.newChat",
+          "when": "view == assistantAgent.chatView",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Assistant Agent",
+      "properties": {
+        "assistantAgent.ipcSocketPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path override for the daemon Unix Domain Socket (defaults to ASSISTANT_IPC_SOCK or <repo>/runtime/ipc/assistant-agent.sock)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:ext": "node esbuild.mjs",
+    "build:webview": "vite build",
+    "build": "pnpm run build:ext && pnpm run build:webview",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "6.9.1",
+    "@testing-library/react": "^16.2.0",
+    "@testing-library/user-event": "^14.6.1",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@types/vscode": "^1.95.0",
+    "@types/ws": "^8.5.13",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "katex": "^0.19.1",
+    "lucide-react": "^1.94.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  }
+}

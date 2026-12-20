@@ -1,0 +1,230 @@
+import type {
+  ActiveRunResponse,
+  ApprovalDecision,
+  ApprovalResponse,
+  ChatRequest,
+  ChatResponse,
+  CodingChangeActionResponse,
+  CodingMode,
+  CodingPolicyResponse,
+  CodingStagedChange,
+  CompactSessionResponse,
+  CreateSessionRequest,
+  DeleteSessionResponse,
+  HealthResponse,
+  MessageResponse,
+  ModelProfileSummary,
+  ResolveApprovalResponse,
+  SessionContextResponse,
+  SessionMode,
+  SessionResponse,
+  SessionSubagentsResponse,
+  SessionWsEvent,
+  StopRunResponse,
+  ThinkingLevel,
+  UpdateCodingPolicyRequest,
+  UpdateSessionRequest,
+  UploadImageRequest,
+  UploadImageResponse,
+} from "@web/types";
+
+export interface EditorSelectionContext {
+  id: string;
+  filePath: string;
+  displayPath: string;
+  startLine: number;
+  endLine: number;
+  languageId: string;
+  text: string;
+}
+
+export interface HostBootstrapPayload {
+  socketPath: string;
+  workspaceFolder: string | null;
+  health: HealthResponse | null;
+  healthError: string | null;
+  models: ModelProfileSummary[];
+  sessions: SessionResponse[];
+  codingPolicy: CodingPolicyResponse | null;
+  pendingApprovals: ApprovalResponse[];
+  pendingChanges: CodingStagedChange[];
+  activeRuns: ActiveRunResponse[];
+}
+
+export interface RpcMethodMap {
+  bootstrap: {
+    params: Record<string, never>;
+    result: HostBootstrapPayload;
+  };
+  getHealth: {
+    params: Record<string, never>;
+    result: HealthResponse;
+  };
+  listSessions: {
+    params: { limit?: number };
+    result: SessionResponse[];
+  };
+  getSession: {
+    params: { sessionId: string };
+    result: SessionResponse;
+  };
+  getMessages: {
+    params: { sessionId: string };
+    result: MessageResponse[];
+  };
+  getSessionContext: {
+    params: { sessionId: string; modelProfile?: string; reasoningEffort?: string };
+    result: SessionContextResponse;
+  };
+  compactSession: {
+    params: { sessionId: string; modelProfile?: string };
+    result: CompactSessionResponse;
+  };
+  getSessionSubagents: {
+    params: { sessionId: string };
+    result: SessionSubagentsResponse;
+  };
+  createSession: {
+    params: Omit<CreateSessionRequest, "client_source"> & {
+      client_source?: "ide";
+      cwd?: string | null;
+    };
+    result: SessionResponse;
+  };
+  patchSession: {
+    params: { sessionId: string; body: UpdateSessionRequest };
+    result: SessionResponse;
+  };
+  deleteSession: {
+    params: { sessionId: string };
+    result: DeleteSessionResponse;
+  };
+  listModels: {
+    params: Record<string, never>;
+    result: ModelProfileSummary[];
+  };
+  getCodingPolicy: {
+    params: Record<string, never>;
+    result: CodingPolicyResponse;
+  };
+  patchCodingPolicy: {
+    params: { body: UpdateCodingPolicyRequest };
+    result: CodingPolicyResponse;
+  };
+  getPendingChanges: {
+    params: { sessionId?: string | null };
+    result: CodingStagedChange[];
+  };
+  acceptStagedChange: {
+    params: { changeId: string };
+    result: CodingChangeActionResponse;
+  };
+  revertStagedChange: {
+    params: { changeId: string; force?: boolean };
+    result: CodingChangeActionResponse;
+  };
+  acceptAllStagedChanges: {
+    params: { sessionId?: string | null };
+    result: CodingChangeActionResponse;
+  };
+  revertAllStagedChanges: {
+    params: { sessionId?: string | null; force?: boolean };
+    result: CodingChangeActionResponse;
+  };
+  openStagedDiff: {
+    params: { change: CodingStagedChange };
+    result: { ok: boolean };
+  };
+  listApprovals: {
+    params: { status?: "pending" | "approved" | "denied" | "expired"; sessionId?: string | null };
+    result: ApprovalResponse[];
+  };
+  resolveApproval: {
+    params: {
+      approvalId: string;
+      decision: ApprovalDecision;
+      approved_by?: string;
+      send_pin?: string;
+      payload_sha256?: string;
+      feedback?: string;
+    };
+    result: ResolveApprovalResponse;
+  };
+  sendMessage: {
+    params: {
+      sessionId: string;
+      body: ChatRequest & {
+        model_profile?: string;
+        reasoning_effort?: ThinkingLevel;
+        mode?: SessionMode;
+        coding_mode?: CodingMode;
+      };
+    };
+    result: ChatResponse;
+  };
+  cancelRun: {
+    params: { sessionId: string };
+    result: StopRunResponse;
+  };
+  uploadImage: {
+    params: { body: UploadImageRequest };
+    result: UploadImageResponse;
+  };
+  subscribeSession: {
+    params: { sessionId: string | null };
+    result: { ok: boolean };
+  };
+}
+
+export type RpcMethod = keyof RpcMethodMap;
+
+export type WebviewToHostMessage =
+  | {
+      type: "rpc_request";
+      id: string;
+      method: RpcMethod;
+      params: Record<string, unknown>;
+    }
+  | {
+      type: "webview_ready";
+    };
+
+export type HostToWebviewMessage =
+  | {
+      type: "rpc_response";
+      id: string;
+      ok: true;
+      result: unknown;
+    }
+  | {
+      type: "rpc_response";
+      id: string;
+      ok: false;
+      error: {
+        message: string;
+        status?: number;
+        code?: string | null;
+      };
+    }
+  | {
+      type: "ws_event";
+      sessionId: string;
+      event: SessionWsEvent | Record<string, unknown>;
+    }
+  | {
+      type: "ws_status";
+      sessionId: string | null;
+      state: "connected" | "reconnecting" | "disconnected";
+      attempt?: number;
+    }
+  | {
+      type: "workspace_folder";
+      path: string | null;
+    }
+  | {
+      type: "selection_context";
+      selection: EditorSelectionContext;
+    }
+  | {
+      type: "new_chat_command";
+    };

@@ -1,0 +1,1090 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  FolderGit2,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
+
+import { ChatComposer } from "@web/components/chat/ChatComposer";
+import { buildTimelineEntries, mergeBatchLists } from "@web/components/chat/chatUtils";
+import { MessageList } from "@web/components/chat/MessageList";
+import type {
+  ApprovalDecision,
+  ApprovalResponse,
+  CodingChangeActionResponse,
+  CodingMode,
+  CodingPolicyResponse,
+  CodingStagedChange,
+  CompactionRecord,
+  HealthResponse,
+  MessageResponse,
+  ModelProfileSummary,
+  SessionMode,
+  SessionResponse,
+  SessionWsEvent,
+  SubagentBatchResponse,
+  ThinkingLevel,
+  ToolEventResponse,
+  ToolTraceItem,
+} from "@web/types";
+
+import type { EditorSelectionContext, HostToWebviewMessage } from "../src/protocol";
+import { createVsCodeHostBridge, type AgentHostBridge } from "./vscodeApi";
+
+export interface AgentPanelAppProps {
+  bridge?: AgentHostBridge;
+}
+
+function basename(fullPath: string): string {
+  const parts = fullPath.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? fullPath;
+}
+
+function formatSelectionBlock(selections: EditorSelectionContext[], userPrompt: string): string {
+  if (selections.length === 0) {
+    return userPrompt;
+  }
+  const blocks = selections.map((sel) => {
+    const lang = sel.languageId || "";
+    const rangeLabel =
+      sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
+    return `Context from \`${sel.displayPath}:${rangeLabel}\`:\n\`\`\`${lang}\n${sel.text}\n\`\`\``;
+  });
+  return `${blocks.join("\n\n")}\n\n${userPrompt}`;
+}
+
+export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
+  const bridge = useMemo(() => propBridge ?? createVsCodeHostBridge(), [propBridge]);
+
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [socketPath, setSocketPath] = useState("");
+  const [workspaceFolder, setWorkspaceFolder] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [wsState, setWsState] = useState<"connected" | "reconnecting" | "disconnected">(
+    "disconnected",
+  );
+
+  const [models, setModels] = useState<ModelProfileSummary[]>([]);
+  const [sessions, setSessions] = useState<SessionResponse[]>([]);
+  const [codingPolicy, setCodingPolicy] = useState<CodingPolicyResponse | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
+  const [pendingChanges, setPendingChanges] = useState<CodingStagedChange[]>([]);
+
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageResponse[]>([]);
+  const [subagentBatches, setSubagentBatches] = useState<SubagentBatchResponse[]>([]);
+  const [compactions] = useState<CompactionRecord[]>([]);
+
+  const [selectedProfile, setSelectedProfile] = useState<string>("primary");
+  const [sessionMode, setSessionMode] = useState<SessionMode>("solo");
+  const [codingMode, setCodingMode] = useState<CodingMode>("plan");
+  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
+  const [updatingMode, setUpdatingMode] = useState(false);
+  const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
+  const [webLlmMainActive, setWebLlmMainActive] = useState(false);
+
+  const [draft, setDraft] = useState("");
+  const [selections, setSelections] = useState<EditorSelectionContext[]>([]);
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [liveContent, setLiveContent] = useState("");
+  const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
+  const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
+  const [toolEvents, setToolEvents] = useState<ToolEventResponse[]>([]);
+  const [focusedApprovalId, setFocusedApprovalId] = useState<string | null>(null);
+  const [focusRequestNonce, setFocusRequestNonce] = useState(0);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
+  const [sessionQuery, setSessionQuery] = useState("");
+  const [syncingWorkspace, setSyncingWorkspace] = useState(false);
+
+  const approvalDeckRef = useRef<HTMLDivElement | null>(null);
+  const sessionMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId],
+  );
+
+  // Exact per-chat model restore & unavailable-model guardrail (never silently swap providers).
+  const unavailableSavedModelId = useMemo(() => {
+    if (!activeSession) {
+      return null;
+    }
+    if (activeSession.last_model_id && activeSession.last_model_available === false) {
+      return activeSession.last_model_id;
+    }
+    return null;
+  }, [activeSession]);
+
+  const selectedModelUnavailable = Boolean(
+    unavailableSavedModelId && selectedProfile === unavailableSavedModelId,
+  );
+
+  const activeModelSummary = useMemo(
+    () => models.find((m) => m.name === selectedProfile),
+    [models, selectedProfile],
+  );
+
+  const currentModelPool = activeModelSummary?.is_cloud
+    ? activeModelSummary.pool === "paid"
+      ? "cloud_paid"
+      : "cloud_free"
+    : "local";
+
+  const refreshPendingState = useCallback(async () => {
+    try {
+      const [approvals, changes] = await Promise.all([
+        bridge.rpc("listApprovals", { status: "pending" }),
+        bridge.rpc("getPendingChanges", {}),
+      ]);
+      setPendingApprovals(approvals);
+      setPendingChanges(changes);
+    } catch {
+      /* ignore transient background refresh errors */
+    }
+  }, [bridge]);
+
+  const refreshSessionMessages = useCallback(
+    async (sessionId: string) => {
+      try {
+        const [msgs, subagentsResp] = await Promise.all([
+          bridge.rpc("getMessages", { sessionId }),
+          bridge.rpc("getSessionSubagents", { sessionId }).catch(() => ({
+            session_id: sessionId,
+            batches: [],
+          })),
+        ]);
+        if (activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        setMessages(msgs);
+        setSubagentBatches(subagentsResp.batches ?? []);
+      } catch (err) {
+        if (activeSessionIdRef.current === sessionId) {
+          setActionError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const applySessionSelection = useCallback(
+    (session: SessionResponse | null) => {
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
+      setToolEvents([]);
+      setSending(false);
+      setActionError(null);
+      setEditingMessageId(null);
+
+      if (!session) {
+        setActiveSessionId(null);
+        setMessages([]);
+        setSubagentBatches([]);
+        return;
+      }
+
+      setActiveSessionId(session.id);
+      const restoredModel = session.last_model_id ?? session.model_profile;
+      if (restoredModel) {
+        setSelectedProfile(restoredModel);
+        setWebLlmMainActive(restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"));
+      }
+      setSessionMode(session.mode === "orchestrator" ? "orchestrator" : "solo");
+      if (session.coding_mode) {
+        setCodingMode(session.coding_mode);
+      }
+    },
+    [],
+  );
+
+  const loadBootstrap = useCallback(async () => {
+    setBootstrapping(true);
+    setActionError(null);
+    try {
+      const data = await bridge.rpc("bootstrap", {});
+      setSocketPath(data.socketPath);
+      setWorkspaceFolder(data.workspaceFolder);
+      setHealth(data.health);
+      setDaemonError(data.healthError);
+      setModels(data.models);
+      setSessions(data.sessions);
+      setCodingPolicy(data.codingPolicy);
+      if (data.codingPolicy?.default_coding_mode) {
+        setCodingMode(data.codingPolicy.default_coding_mode);
+      }
+      setPendingApprovals(data.pendingApprovals);
+      setPendingChanges(data.pendingChanges);
+
+      if (!activeSessionIdRef.current && data.models.length > 0) {
+        const defaultModel =
+          data.models.find((m) => !m.is_cloud && !m.hidden_in_selector)?.name ??
+          data.models[0].name;
+        setSelectedProfile(defaultModel);
+      }
+    } catch (err) {
+      setDaemonError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBootstrapping(false);
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    void loadBootstrap();
+    bridge.notifyReady();
+  }, [bridge, loadBootstrap]);
+
+  // Subscribe to active session WS via extension host.
+  useEffect(() => {
+    void bridge.rpc("subscribeSession", { sessionId: activeSessionId }).catch(() => {
+      /* ignore */
+    });
+    if (activeSessionId) {
+      void refreshSessionMessages(activeSessionId);
+    }
+  }, [bridge, activeSessionId, refreshSessionMessages]);
+
+  // Handle host push messages (WS events, workspace changes, sendSelection, newChat).
+  useEffect(() => {
+    return bridge.onHostMessage((msg: HostToWebviewMessage) => {
+      if (msg.type === "workspace_folder") {
+        setWorkspaceFolder(msg.path);
+        return;
+      }
+      if (msg.type === "selection_context") {
+        setSelections((prev) => [...prev, msg.selection]);
+        return;
+      }
+      if (msg.type === "new_chat_command") {
+        applySessionSelection(null);
+        setSessionMenuOpen(false);
+        return;
+      }
+      if (msg.type === "ws_status") {
+        setWsState(msg.state);
+        return;
+      }
+      if (msg.type === "ws_event") {
+        const ev = msg.event as SessionWsEvent & { type: string; [key: string]: unknown };
+        switch (ev.type) {
+          case "session_created": {
+            const created = ev.session as SessionResponse | undefined;
+            if (created?.id) {
+              setSessions((prev) =>
+                prev.some((s) => s.id === created.id) ? prev : [created, ...prev],
+              );
+            }
+            break;
+          }
+          case "session_updated": {
+            const updated = ev.session as SessionResponse | undefined;
+            if (updated?.id) {
+              setSessions((prev) =>
+                prev.map((s) => (s.id === updated.id ? updated : s)),
+              );
+            }
+            break;
+          }
+          case "approval_required": {
+            const approval = ev.approval as ApprovalResponse | undefined;
+            if (approval?.id) {
+              setPendingApprovals((prev) =>
+                prev.some((a) => a.id === approval.id) ? prev : [...prev, approval],
+              );
+            } else {
+              void refreshPendingState();
+            }
+            break;
+          }
+          case "approval_resolved": {
+            const approvalId =
+              typeof ev.approval_id === "string"
+                ? ev.approval_id
+                : (ev.approval as ApprovalResponse | undefined)?.id;
+            if (approvalId) {
+              setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+            } else {
+              void refreshPendingState();
+            }
+            break;
+          }
+          case "coding_pending_changes_updated": {
+            void bridge
+              .rpc("getPendingChanges", {})
+              .then((changes) => setPendingChanges(changes))
+              .catch(() => {});
+            break;
+          }
+          case "run_snapshot": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const status = typeof ev.status === "string" ? ev.status : "";
+            const isRunning = status === "running";
+            setSending(isRunning);
+            setLiveContent(typeof ev.partial_content === "string" ? ev.partial_content : "");
+            setLiveReasoning(
+              typeof ev.partial_reasoning === "string" && ev.partial_reasoning
+                ? ev.partial_reasoning
+                : null,
+            );
+            setLiveToolTrace(Array.isArray(ev.tool_trace) ? (ev.tool_trace as ToolTraceItem[]) : []);
+            break;
+          }
+          case "turn_started": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            setSending(true);
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
+            break;
+          }
+          case "content_chunk": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const text = typeof ev.text === "string" ? ev.text : "";
+            if (text) {
+              setLiveContent((prev) => prev + text);
+            }
+            break;
+          }
+          case "reasoning_chunk": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const text = typeof ev.text === "string" ? ev.text : "";
+            if (text) {
+              setLiveReasoning((prev) => (prev ?? "") + text);
+            }
+            break;
+          }
+          case "reasoning_done": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            if (typeof ev.reasoning_content === "string") {
+              setLiveReasoning(ev.reasoning_content);
+            }
+            break;
+          }
+          case "tool_call_started": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const callId = String(ev.call_id ?? "");
+            const toolName = String(ev.tool_name ?? "");
+            setLiveToolTrace((prev) => {
+              if (prev.some((t) => t.call_id === callId)) {
+                return prev;
+              }
+              return [
+                ...prev,
+                {
+                  call_id: callId,
+                  tool_name: toolName,
+                  arguments: ev.arguments ?? {},
+                  output: null,
+                  tier: "tier_0_read_only",
+                  decision: "auto_allow",
+                  duration_ms: null,
+                  status: "running",
+                },
+              ];
+            });
+            break;
+          }
+          case "tool_call_finished": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const callId = String(ev.call_id ?? "");
+            const finishedItem: ToolTraceItem = {
+              call_id: callId,
+              tool_name: String(ev.tool_name ?? ""),
+              arguments: ev.arguments ?? {},
+              output: typeof ev.output === "string" ? ev.output : null,
+              tier: String(ev.tier ?? "tier_0_read_only"),
+              decision: String(ev.decision ?? "auto_allow"),
+              duration_ms: typeof ev.duration_ms === "number" ? ev.duration_ms : null,
+              status: String(ev.status ?? "completed"),
+            };
+            setLiveToolTrace((prev) => {
+              const idx = prev.findIndex((t) => t.call_id === callId);
+              if (idx === -1) {
+                return [...prev, finishedItem];
+              }
+              const next = [...prev];
+              next[idx] = finishedItem;
+              return next;
+            });
+            break;
+          }
+          case "tool_event": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            setToolEvents((prev) => [...prev, ev as unknown as ToolEventResponse]);
+            break;
+          }
+          case "assistant_message":
+          case "run_stopped": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            setSending(false);
+            setStopping(false);
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
+            void refreshSessionMessages(msg.sessionId);
+            void refreshPendingState();
+            break;
+          }
+          case "error": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const detail =
+              typeof ev.detail === "string"
+                ? ev.detail
+                : typeof ev.message === "string"
+                  ? ev.message
+                  : "Agent error";
+            setActionError(detail);
+            setSending(false);
+            setStopping(false);
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    });
+  }, [bridge, applySessionSelection, refreshPendingState, refreshSessionMessages]);
+
+  // Close session popover on outside click / Escape.
+  useEffect(() => {
+    if (!sessionMenuOpen) {
+      return;
+    }
+    const onDown = (event: MouseEvent) => {
+      if (sessionMenuRef.current && !sessionMenuRef.current.contains(event.target as Node)) {
+        setSessionMenuOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSessionMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [sessionMenuOpen]);
+
+  const handleSelectProfile = async (nextProfile: string) => {
+    setSelectedProfile(nextProfile);
+    if (!activeSessionId) {
+      return;
+    }
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { last_model_id: nextProfile },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChangeSessionMode = async (nextMode: SessionMode) => {
+    setSessionMode(nextMode);
+    if (!activeSessionId) {
+      return;
+    }
+    setUpdatingMode(true);
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { mode: nextMode },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingMode(false);
+    }
+  };
+
+  const handleChangeCodingMode = async (nextMode: CodingMode) => {
+    setCodingMode(nextMode);
+    if (!activeSessionId) {
+      return;
+    }
+    setUpdatingCodingMode(true);
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { coding_mode: nextMode },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingCodingMode(false);
+    }
+  };
+
+  const handleSyncWorkspace = async () => {
+    if (!workspaceFolder || syncingWorkspace) {
+      return;
+    }
+    setSyncingWorkspace(true);
+    setActionError(null);
+    try {
+      const updated = await bridge.rpc("patchCodingPolicy", {
+        body: { active_workspace: workspaceFolder },
+      });
+      setCodingPolicy(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingWorkspace(false);
+    }
+  };
+
+  const handleSendMessage = async (
+    content: string,
+    attachments: string[] = [],
+    options?: { activeSkills?: string[]; connectors?: string[] },
+  ) => {
+    if (selectedModelUnavailable) {
+      setActionError(
+        `Saved model "${unavailableSavedModelId}" is unavailable. Pick another model before sending.`,
+      );
+      return;
+    }
+    setActionError(null);
+    const activeSelections = [...selections];
+    setSelections([]);
+
+    let targetSessionId = activeSessionId;
+    if (!targetSessionId) {
+      const titleSource = content.trim().split("\n")[0].slice(0, 60) || "IDE Chat";
+      try {
+        const created = await bridge.rpc("createSession", {
+          title: titleSource,
+          model_profile: webLlmMainActive ? undefined : selectedProfile,
+          last_model_id: webLlmMainActive ? "web_llm" : selectedProfile,
+          mode: sessionMode,
+          coding_mode: codingMode,
+          client_source: "ide",
+          cwd: workspaceFolder ?? undefined,
+        });
+        setSessions((prev) =>
+          prev.some((s) => s.id === created.id) ? prev : [created, ...prev],
+        );
+        targetSessionId = created.id;
+        setActiveSessionId(created.id);
+        activeSessionIdRef.current = created.id;
+        await bridge.rpc("subscribeSession", { sessionId: created.id }).catch(() => {});
+      } catch (err) {
+        setSelections(activeSelections);
+        setActionError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
+    const outgoingContent = formatSelectionBlock(activeSelections, content);
+    const optimisticMsg: MessageResponse = {
+      id: `temp_${Date.now()}`,
+      session_id: targetSessionId,
+      role: "user",
+      content: outgoingContent,
+      reasoning_content: null,
+      tool_calls_json: null,
+      attachments,
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setSending(true);
+    setLiveContent("");
+    setLiveReasoning(null);
+    setLiveToolTrace([]);
+
+    try {
+      const res = await bridge.rpc("sendMessage", {
+        sessionId: targetSessionId,
+        body: {
+          content: outgoingContent,
+          model_profile: webLlmMainActive ? undefined : selectedProfile,
+          reasoning_effort: reasoningEffort,
+          mode: sessionMode,
+          coding_mode: codingMode,
+          attachments,
+          active_skills: options?.activeSkills ?? [],
+          connectors: options?.connectors ?? [],
+        },
+      });
+      if (res.pending_approvals?.length) {
+        const nextPending = res.pending_approvals;
+        setPendingApprovals((prev) => {
+          const map = new Map(prev.map((a) => [a.id, a]));
+          for (const ap of nextPending) {
+            map.set(ap.id, ap);
+          }
+          return [...map.values()];
+        });
+      }
+      await refreshSessionMessages(targetSessionId);
+      await refreshPendingState();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+      setStopping(false);
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
+    }
+  };
+
+  const handleStopRun = async (sessionId?: string) => {
+    const target = sessionId ?? activeSessionId;
+    if (!target) {
+      return;
+    }
+    setStopping(true);
+    try {
+      await bridge.rpc("cancelRun", { sessionId: target });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      setStopping(false);
+    }
+  };
+
+  const handleResolveApproval = async (
+    approvalId: string,
+    decision: ApprovalDecision,
+    options?: {
+      send_pin?: string;
+      payload_sha256?: string;
+      approved_by?: string;
+      feedback?: string;
+    },
+  ) => {
+    setActionError(null);
+    try {
+      const res = await bridge.rpc("resolveApproval", {
+        approvalId,
+        decision,
+        approved_by: options?.approved_by ?? "ide_user",
+        send_pin: options?.send_pin,
+        payload_sha256: options?.payload_sha256,
+        feedback: options?.feedback,
+      });
+      setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+      if (res.pending_approvals?.length) {
+        const nextPending = res.pending_approvals;
+        setPendingApprovals((prev) => {
+          const map = new Map(prev.map((a) => [a.id, a]));
+          for (const ap of nextPending) {
+            map.set(ap.id, ap);
+          }
+          return [...map.values()];
+        });
+      }
+      if (activeSessionIdRef.current) {
+        await refreshSessionMessages(activeSessionIdRef.current);
+      }
+      await refreshPendingState();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAcceptChange = async (changeId: string): Promise<CodingChangeActionResponse> => {
+    const res = await bridge.rpc("acceptStagedChange", { changeId });
+    await refreshPendingState();
+    return res;
+  };
+
+  const handleRevertChange = async (
+    changeId: string,
+    opts?: { force?: boolean },
+  ): Promise<CodingChangeActionResponse> => {
+    const res = await bridge.rpc("revertStagedChange", { changeId, force: opts?.force });
+    await refreshPendingState();
+    return res;
+  };
+
+  const handleAcceptAllChanges = async (): Promise<CodingChangeActionResponse> => {
+    const res = await bridge.rpc("acceptAllStagedChanges", { sessionId: activeSessionId });
+    await refreshPendingState();
+    return res;
+  };
+
+  const handleRevertAllChanges = async (opts?: {
+    force?: boolean;
+  }): Promise<CodingChangeActionResponse> => {
+    const res = await bridge.rpc("revertAllStagedChanges", {
+      sessionId: activeSessionId,
+      force: opts?.force,
+    });
+    await refreshPendingState();
+    return res;
+  };
+
+  const handleViewDiff = (change: CodingStagedChange) => {
+    void bridge.rpc("openStagedDiff", { change }).catch((err) => {
+      setActionError(err instanceof Error ? err.message : String(err));
+    });
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await bridge.rpc("deleteSession", { sessionId });
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionId === sessionId) {
+        applySessionSelection(null);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const timelineEntries = useMemo(() => buildTimelineEntries(messages), [messages]);
+  const compactionsByMessageId = useMemo(() => {
+    const map = new Map<string, CompactionRecord[]>();
+    for (const c of compactions) {
+      const existing = map.get(c.compacted_through_message_id) ?? [];
+      existing.push(c);
+      map.set(c.compacted_through_message_id, existing);
+    }
+    return map;
+  }, [compactions]);
+
+  const unattachedBatches = useMemo(() => {
+    const attachedIds = new Set<string>();
+    for (const entry of timelineEntries) {
+      for (const b of entry.subagentBatches) {
+        attachedIds.add(b.id);
+      }
+    }
+    return mergeBatchLists(
+      subagentBatches.filter((b) => !attachedIds.has(b.id)),
+      [],
+    );
+  }, [timelineEntries, subagentBatches]);
+
+  const sessionApprovals = useMemo(
+    () =>
+      activeSessionId
+        ? pendingApprovals.filter((a) => !a.session_id || a.session_id === activeSessionId)
+        : pendingApprovals,
+    [pendingApprovals, activeSessionId],
+  );
+
+  const pendingApprovalIdSet = useMemo(
+    () => new Set(pendingApprovals.map((a) => a.id)),
+    [pendingApprovals],
+  );
+
+  const hasStructuredToolTrace = useMemo(
+    () => timelineEntries.some((entry) => entry.toolTrace.length > 0),
+    [timelineEntries],
+  );
+
+  const filteredSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    if (!q) {
+      return sessions;
+    }
+    return sessions.filter((s) => s.title.toLowerCase().includes(q));
+  }, [sessions, sessionQuery]);
+
+  const contextChips = useMemo(
+    () =>
+      selections.map((sel) => ({
+        id: sel.id,
+        label: `@${sel.displayPath}:${sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`}`,
+        title: sel.filePath,
+      })),
+    [selections],
+  );
+
+  const workspaceSynced = Boolean(
+    workspaceFolder &&
+      codingPolicy?.active_workspace &&
+      codingPolicy.active_workspace === workspaceFolder,
+  );
+
+  const statusDotClass = daemonError
+    ? "ide-status-dot is-err"
+    : health?.llm_reachable
+      ? "ide-status-dot is-ok"
+      : "ide-status-dot is-warn";
+
+  const statusTitle = daemonError
+    ? `IPC unreachable (${socketPath}): ${daemonError}`
+    : health?.llm_reachable
+      ? `Connected via SO_PEERCRED · LLM OK · WS ${wsState}`
+      : `Connected via SO_PEERCRED · LLM unreachable · WS ${wsState}`;
+
+  return (
+    <div className="ide-agent-shell">
+      <header className="ide-topbar" ref={sessionMenuRef}>
+        <div className="ide-topbar-left">
+          <button
+            type="button"
+            className="ide-session-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={sessionMenuOpen}
+            onClick={() => setSessionMenuOpen((prev) => !prev)}
+          >
+            <span className="ide-session-trigger-title">
+              {activeSession ? activeSession.title : "New Chat"}
+            </span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
+          {activeSession?.client_source === "ide" && (
+            <span className="pill pill-client-source">IDE</span>
+          )}
+        </div>
+
+        <div className="ide-topbar-right">
+          {workspaceFolder && (
+            <button
+              type="button"
+              className={`ide-ws-chip ${workspaceSynced ? "is-synced" : ""}`}
+              disabled={syncingWorkspace || Boolean(daemonError)}
+              title={
+                workspaceSynced
+                  ? `Active daemon workspace: ${workspaceFolder}`
+                  : `Click to set daemon active workspace to ${workspaceFolder}`
+              }
+              onClick={() => void handleSyncWorkspace()}
+            >
+              <FolderGit2 size={11} aria-hidden="true" />
+              <span>{basename(workspaceFolder)}</span>
+            </button>
+          )}
+          <span className={statusDotClass} title={statusTitle} aria-label={statusTitle} />
+          <button
+            type="button"
+            className="ide-icon-btn"
+            aria-label="Refresh daemon state"
+            title="Refresh"
+            onClick={() => void loadBootstrap()}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="ide-icon-btn"
+            aria-label="New agent chat"
+            title="New Agent Chat"
+            onClick={() => {
+              applySessionSelection(null);
+              setSessionMenuOpen(false);
+            }}
+          >
+            <Plus size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        {sessionMenuOpen && (
+          <div className="ide-session-popover" role="dialog" aria-label="Switch agent session">
+            <div className="ide-session-popover-search">
+              <input
+                type="search"
+                aria-label="Search sessions"
+                placeholder="Search chats..."
+                value={sessionQuery}
+                onChange={(e) => setSessionQuery(e.target.value)}
+              />
+            </div>
+            <div className="ide-session-popover-list" role="listbox">
+              {filteredSessions.length === 0 ? (
+                <div className="ide-session-empty">
+                  {bootstrapping ? "Loading sessions..." : "No chats found."}
+                </div>
+              ) : (
+                filteredSessions.map((session) => {
+                  const isActive = session.id === activeSessionId;
+                  return (
+                    <div
+                      key={session.id}
+                      className={`ide-session-row ${isActive ? "is-active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        className="ide-session-row-main"
+                        onClick={() => {
+                          applySessionSelection(session);
+                          setSessionMenuOpen(false);
+                        }}
+                      >
+                        <span className="ide-session-row-title">{session.title}</span>
+                        {session.client_source === "ide" && (
+                          <span className="pill pill-client-source">IDE</span>
+                        )}
+                        {session.client_source === "telegram" && (
+                          <span className="pill pill-client-source">TG</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="ide-icon-btn"
+                        aria-label={`Delete chat ${session.title}`}
+                        title="Delete chat"
+                        onClick={() => void handleDeleteSession(session.id)}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </header>
+
+      <main className="chat-workspace">
+        {(daemonError || unavailableSavedModelId || actionError) && (
+          <div className="chat-banners-stack">
+            <div className="chat-banners-inner">
+              {daemonError && (
+                <div className="chat-unavailable-banner" role="alert">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span>
+                    Daemon IPC unreachable{socketPath ? ` (${socketPath})` : ""}: {daemonError}
+                  </span>
+                </div>
+              )}
+              {unavailableSavedModelId && (
+                <div className="chat-unavailable-banner" role="alert">
+                  <AlertTriangle size={14} aria-hidden="true" />
+                  <span>
+                    Saved model <code>{unavailableSavedModelId}</code> is unavailable. Select
+                    another model below to continue.
+                  </span>
+                </div>
+              )}
+              {actionError && (
+                <div className="ide-error-banner" role="alert">
+                  <span>{actionError}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    aria-label="Dismiss error"
+                    onClick={() => setActionError(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <MessageList
+          activeSessionId={activeSessionId}
+          timelineEntries={timelineEntries}
+          compactionsByMessageId={compactionsByMessageId}
+          editingMessageId={editingMessageId}
+          onStartEditMessage={setEditingMessageId}
+          onCancelEditMessage={() => setEditingMessageId(null)}
+          actionLocked={sending || Boolean(daemonError)}
+          sending={sending}
+          liveContent={liveContent}
+          liveReasoning={liveReasoning}
+          liveToolTrace={liveToolTrace}
+          liveBrowserRun={null}
+          browserRunBusy={null}
+          unattachedBatches={unattachedBatches}
+          hasStructuredToolTrace={hasStructuredToolTrace}
+          toolEvents={toolEvents}
+          pendingChanges={pendingChanges}
+          onAcceptChange={handleAcceptChange}
+          onRevertChange={handleRevertChange}
+          onAcceptAllChanges={handleAcceptAllChanges}
+          onRevertAllChanges={handleRevertAllChanges}
+          onViewDiffChange={handleViewDiff}
+          pendingApprovals={sessionApprovals}
+          pendingApprovalIdSet={pendingApprovalIdSet}
+          onResolveApproval={handleResolveApproval}
+          onReviewApproval={(id) => {
+            setFocusedApprovalId(id);
+            setFocusRequestNonce((n) => n + 1);
+            approvalDeckRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }}
+          focusedApprovalId={focusedApprovalId}
+          focusRequestNonce={focusRequestNonce}
+          approvalDeckRef={approvalDeckRef}
+          onFetchAttachmentPreview={async () => ""}
+          welcomeTitle="Where should we pick up?"
+          welcomeSubtitle=""
+          welcomeCompact={true}
+        />
+
+        <ChatComposer
+          draft={draft}
+          onChangeDraft={setDraft}
+          sessionMode={sessionMode}
+          updatingMode={updatingMode}
+          onChangeSessionMode={handleChangeSessionMode}
+          codingMode={codingMode}
+          updatingCodingMode={updatingCodingMode}
+          onChangeCodingMode={handleChangeCodingMode}
+          models={models}
+          selectedProfile={selectedProfile}
+          onSelectProfile={(profile) => void handleSelectProfile(profile)}
+          selectedModelUnavailable={selectedModelUnavailable}
+          webLlmMainActive={webLlmMainActive}
+          onSelectWebLlmMain={setWebLlmMainActive}
+          reasoningEffort={reasoningEffort}
+          onChangeReasoningEffort={setReasoningEffort}
+          sending={sending}
+          stopping={stopping}
+          localGpuLocked={Boolean(daemonError)}
+          currentModelPool={currentModelPool}
+          onStopRun={handleStopRun}
+          onSendMessage={handleSendMessage}
+          onUploadImage={(payload) => bridge.rpc("uploadImage", { body: payload })}
+          workspaceAttachments={[]}
+          workspaceRepos={[]}
+          onOpenCloneModal={() => {}}
+          availableSkills={[]}
+          connectors={[]}
+          slashCommands={[]}
+          pinnedSkills={[]}
+          webLlmStatus={null}
+          visionOpen={false}
+          onToggleVision={() => {}}
+          contextChips={contextChips}
+          onRemoveContextChip={(id) => setSelections((prev) => prev.filter((s) => s.id !== id))}
+        />
+      </main>
+    </div>
+  );
+}

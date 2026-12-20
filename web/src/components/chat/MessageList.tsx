@@ -51,6 +51,10 @@ export interface MessageListProps {
   ) => Promise<CodingChangeActionResponse>;
   onAcceptAllChanges?: () => Promise<CodingChangeActionResponse>;
   onRevertAllChanges?: (opts?: { force?: boolean }) => Promise<CodingChangeActionResponse>;
+  onViewDiffChange?: (change: CodingStagedChange) => void;
+  welcomeTitle?: string;
+  welcomeSubtitle?: string;
+  welcomeCompact?: boolean;
   pendingApprovals: ApprovalResponse[];
   pendingApprovalIdSet: Set<string>;
   onResolveApproval: (
@@ -100,6 +104,10 @@ export function MessageList({
   onRevertChange,
   onAcceptAllChanges,
   onRevertAllChanges,
+  onViewDiffChange,
+  welcomeTitle,
+  welcomeSubtitle,
+  welcomeCompact,
   pendingApprovals,
   pendingApprovalIdSet,
   onResolveApproval,
@@ -120,7 +128,13 @@ export function MessageList({
     <div className="chat-timeline-scroll" aria-label="Conversation timeline">
       <div className="chat-timeline-column">
         {showWelcome ? (
-          <WelcomeHero onSelectPrompt={onQuickPrompt} disabled={actionLocked} />
+          <WelcomeHero
+            onSelectPrompt={onQuickPrompt}
+            disabled={actionLocked}
+            title={welcomeTitle}
+            subtitle={welcomeSubtitle}
+            compact={welcomeCompact}
+          />
         ) : (
           timelineEntries.map((entry, idx) => {
             const msgCompactions = entry.foldedMessageIds.flatMap(
@@ -352,6 +366,7 @@ export function MessageList({
               onRevert={onRevertChange}
               onAcceptAll={onAcceptAllChanges}
               onRevertAll={onRevertAllChanges}
+              onViewDiff={onViewDiffChange}
             />
           )}
 

@@ -1,0 +1,136 @@
+import type {
+  HostToWebviewMessage,
+  RpcMethod,
+  RpcMethodMap,
+  WebviewToHostMessage,
+} from "../src/protocol";
+
+export interface VsCodeApiLike {
+  postMessage(message: unknown): void;
+  getState<T = unknown>(): T | undefined;
+  setState<T = unknown>(state: T): void;
+}
+
+declare function acquireVsCodeApi(): VsCodeApiLike;
+
+let cachedApi: VsCodeApiLike | null = null;
+
+function getVsCodeApi(): VsCodeApiLike {
+  if (cachedApi) {
+    return cachedApi;
+  }
+  if (typeof acquireVsCodeApi === "function") {
+    cachedApi = acquireVsCodeApi();
+    return cachedApi;
+  }
+  // Safe fallback for unit tests / standalone dev previews.
+  let memoryState: unknown = undefined;
+  cachedApi = {
+    postMessage: (msg) => {
+      window.postMessage(msg, "*");
+    },
+    getState: <T = unknown>() => memoryState as T | undefined,
+    setState: <T = unknown>(state: T) => {
+      memoryState = state;
+    },
+  };
+  return cachedApi;
+}
+
+export interface RpcClientError extends Error {
+  status?: number;
+  code?: string | null;
+}
+
+export interface AgentHostBridge {
+  rpc<M extends RpcMethod>(
+    method: M,
+    params: RpcMethodMap[M]["params"],
+    timeoutMs?: number,
+  ): Promise<RpcMethodMap[M]["result"]>;
+  notifyReady(): void;
+  onHostMessage(listener: (message: HostToWebviewMessage) => void): () => void;
+}
+
+let seq = 0;
+
+export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBridge {
+  const api = customApi ?? getVsCodeApi();
+  const pending = new Map<
+    string,
+    {
+      resolve: (val: unknown) => void;
+      reject: (err: RpcClientError) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const listeners = new Set<(message: HostToWebviewMessage) => void>();
+
+  const handleWindowMessage = (event: MessageEvent) => {
+    const data = event.data as HostToWebviewMessage | undefined;
+    if (!data || typeof data !== "object" || typeof data.type !== "string") {
+      return;
+    }
+    if (data.type === "rpc_response") {
+      const entry = pending.get(data.id);
+      if (!entry) {
+        return;
+      }
+      pending.delete(data.id);
+      clearTimeout(entry.timer);
+      if (data.ok) {
+        entry.resolve(data.result);
+      } else {
+        const err = new Error(data.error.message) as RpcClientError;
+        err.status = data.error.status;
+        err.code = data.error.code;
+        entry.reject(err);
+      }
+      return;
+    }
+    for (const listener of listeners) {
+      listener(data);
+    }
+  };
+
+  window.addEventListener("message", handleWindowMessage);
+
+  return {
+    rpc<M extends RpcMethod>(
+      method: M,
+      params: RpcMethodMap[M]["params"],
+      timeoutMs = 120_000,
+    ): Promise<RpcMethodMap[M]["result"]> {
+      seq += 1;
+      const id = `rpc_${Date.now()}_${seq}`;
+      const message: WebviewToHostMessage = {
+        type: "rpc_request",
+        id,
+        method,
+        params: params as Record<string, unknown>,
+      };
+      return new Promise<RpcMethodMap[M]["result"]>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`RPC timeout (${method}) after ${timeoutMs}ms`));
+        }, timeoutMs);
+        pending.set(id, {
+          resolve: resolve as (val: unknown) => void,
+          reject,
+          timer,
+        });
+        api.postMessage(message);
+      });
+    },
+    notifyReady() {
+      const msg: WebviewToHostMessage = { type: "webview_ready" };
+      api.postMessage(msg);
+    },
+    onHostMessage(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}

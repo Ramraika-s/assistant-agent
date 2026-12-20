@@ -86,6 +86,8 @@ export interface ChatComposerProps {
   onOpenBrowser?: () => void;
   visionOpen: boolean;
   onToggleVision: () => void;
+  contextChips?: Array<{ id: string; label: string; title?: string }>;
+  onRemoveContextChip?: (id: string) => void;
 }
 
 export function ChatComposer({
@@ -129,6 +131,8 @@ export function ChatComposer({
   onOpenBrowser,
   visionOpen,
   onToggleVision,
+  contextChips = [],
+  onRemoveContextChip,
 }: ChatComposerProps) {
   const [cursorPos, setCursorPos] = useState(0);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
@@ -844,8 +848,30 @@ export function ChatComposer({
           </div>
         )}
 
-        {(pinnedSkills.length > 0 || activeSkills.length > 0 || activeConnectors.length > 0) && (
+        {(contextChips.length > 0 ||
+          pinnedSkills.length > 0 ||
+          activeSkills.length > 0 ||
+          activeConnectors.length > 0) && (
           <div className="composer-chips-bar" aria-label="Active skills and connectors">
+            {contextChips.map((chip) => (
+              <span
+                key={`ctx:${chip.id}`}
+                className="composer-chip composer-chip-connector composer-chip-context"
+                title={chip.title}
+              >
+                <code>{chip.label}</code>
+                {onRemoveContextChip && (
+                  <button
+                    type="button"
+                    className="attachment-chip-remove"
+                    aria-label={`Remove context ${chip.label}`}
+                    onClick={() => onRemoveContextChip(chip.id)}
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            ))}
             {pinnedSkills.map((slug) => (
               <span key={`pinned:${slug}`} className="composer-chip composer-chip-pinned">
                 <span className="pill pill-ok">Pinned</span>
