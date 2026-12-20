@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,7 +30,151 @@ DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
 )
 
 CodingMode = Literal["plan", "ask", "code"]
+PermissionMode = Literal["request_review", "auto", "turbo"]
+ALLOWED_PERMISSION_MODES: frozenset[str] = frozenset({"request_review", "auto", "turbo"})
 _LEGACY_IGNORED_POLICY_KEYS: frozenset[str] = frozenset({"zed_window_mode"})
+
+_IMMUTABLE_SYSTEM_PROTECTED_DIRS: tuple[Path, ...] = (
+    Path("/etc"),
+    Path("/root"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+)
+_IMMUTABLE_HOME_PROTECTED_REL: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".gnupg",),
+    (".aws",),
+    (".kube",),
+    (".pki",),
+    (".config",),
+    (".local", "share", "keyrings"),
+    (".password-store",),
+)
+
+
+def _expand_with_home(raw: Path | str, home_dir: Path | None = None) -> Path:
+    home = home_dir if home_dir is not None else Path.home()
+    text = str(raw).strip()
+    if text == "~":
+        return home
+    if text.startswith("~/"):
+        return home / text[2:]
+    return Path(text).expanduser()
+
+
+def _lexical_abs(path: Path) -> Path:
+    if not path.is_absolute():
+        return Path(os.path.normpath(os.path.abspath(str(path))))
+    return Path(os.path.normpath(str(path)))
+
+
+def is_path_within_protected_dirs(
+    target: Path | str,
+    protected_dirs: Iterable[Path | str] = (),
+    *,
+    home_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True if target (lexical OR resolved symlink) falls inside any protected path.
+
+    Always enforces the immutable Protected Blocklist (system credential dirs, home secret dirs,
+    and ``runtime/credentials``) in addition to configured ``protected_dirs``.
+    """
+    home = (home_dir if home_dir is not None else Path.home()).resolve(strict=False)
+    expanded = _expand_with_home(target, home_dir=home)
+    lexical = _lexical_abs(expanded)
+    resolved = expanded.resolve(strict=False)
+
+    roots: list[Path] = list(_IMMUTABLE_SYSTEM_PROTECTED_DIRS)
+    for rel_parts in _IMMUTABLE_HOME_PROTECTED_REL:
+        sens = home.joinpath(*rel_parts)
+        roots.append(_lexical_abs(sens))
+        roots.append(sens.resolve(strict=False))
+    if repo_root is not None:
+        creds = Path(repo_root).resolve(strict=False) / "runtime" / "credentials"
+        roots.append(_lexical_abs(creds))
+        roots.append(creds.resolve(strict=False))
+    for entry in protected_dirs:
+        p = _expand_with_home(entry, home_dir=home)
+        roots.append(_lexical_abs(p))
+        roots.append(p.resolve(strict=False))
+
+    for root in roots:
+        if (
+            resolved == root
+            or resolved.is_relative_to(root)
+            or lexical == root
+            or lexical.is_relative_to(root)
+        ):
+            return True
+    return False
+
+
+def is_path_within_allowed_dirs(
+    target: Path | str,
+    allowed_dirs: Iterable[Path | str],
+    *,
+    protected_dirs: Iterable[Path | str] | None = None,
+    home_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return True if target resolves inside any allowed directory (recursive) and is not protected.
+
+    Protected Blocklist checks run FIRST and fail closed even if a protected path or symlink
+    escape sits underneath an allowed parent directory.
+    """
+    home = (home_dir if home_dir is not None else Path.home()).resolve(strict=False)
+    expanded = _expand_with_home(target, home_dir=home)
+    if protected_dirs is not None and is_path_within_protected_dirs(
+        expanded,
+        protected_dirs,
+        home_dir=home,
+        repo_root=repo_root,
+    ):
+        return False
+    resolved_target = expanded.resolve(strict=False)
+    for entry in allowed_dirs:
+        root_str = str(entry).strip()
+        if not root_str:
+            continue
+        resolved_root = _expand_with_home(root_str, home_dir=home).resolve(strict=False)
+        if resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root):
+            return True
+    return False
+
+
+def validate_workspace_path(
+    raw_path: str,
+    *,
+    protected_dirs: Iterable[Path | str] = (),
+    home_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Validate and resolve a session workspace directory.
+
+    Raises:
+        PermissionError: If the path (or its symlink target) hits the Protected Blocklist.
+        ValueError: If empty, missing, or not a directory.
+    """
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("workspace_path must not be empty")
+    home = (home_dir if home_dir is not None else Path.home()).resolve(strict=False)
+    expanded = _expand_with_home(cleaned, home_dir=home)
+    if is_path_within_protected_dirs(
+        expanded,
+        protected_dirs,
+        home_dir=home,
+        repo_root=repo_root,
+    ):
+        raise PermissionError(
+            f"workspace_path {raw_path!r} is inside a protected directory and is forbidden."
+        )
+    resolved = expanded.resolve(strict=False)
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"workspace_path {raw_path!r} does not exist or is not a directory.")
+    return str(resolved)
 
 
 def _default_allowed_directories(home_dir: Path | None = None) -> list[str]:
@@ -65,6 +210,8 @@ class CodingPolicyConfig(BaseModel):
     sandbox_enabled: bool = True
     sandbox_network_enabled: bool = True
     default_coding_mode: CodingMode = "ask"
+    default_permission_mode: PermissionMode = "request_review"
+    default_auto_apply_edits: bool = False
     active_workspace: str | None = None
 
 
@@ -99,6 +246,7 @@ class CodingPolicyStore:
         self.ipc_dir = self.runtime_dir / "ipc"
         self.sandbox_cache_dir = self.runtime_dir / "sandbox-cache"
         self.staging_dir = self.runtime_dir / "staging"
+        self.checkpoints_dir = self.runtime_dir / "checkpoints"
         self._lock = threading.RLock()
         self._provision_runtime_dirs()
         self._config = self._load_or_init()
@@ -108,6 +256,7 @@ class CodingPolicyStore:
             self.ipc_dir,
             self.sandbox_cache_dir,
             self.staging_dir,
+            self.checkpoints_dir,
         ):
             _ensure_dir_0700(directory)
 

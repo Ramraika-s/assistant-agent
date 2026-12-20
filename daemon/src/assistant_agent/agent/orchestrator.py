@@ -37,11 +37,13 @@ from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id, parse_
 
 if TYPE_CHECKING:
     from assistant_agent.coding import (
+        CheckpointStore,
         CodingCommandHistoryStore,
         CodingMode,
         CodingPolicyStore,
         CodingStagingManager,
         OrchestratorPolicyStore,
+        PermissionMode,
     )
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -1458,6 +1460,7 @@ class AgentOrchestrator:
         browser_service: BrowserService | None = None,
         coding_policy_store: CodingPolicyStore | None = None,
         coding_staging: CodingStagingManager | None = None,
+        coding_checkpoints: CheckpointStore | None = None,
         coding_history_store: CodingCommandHistoryStore | None = None,
         orchestrator_policy_store: OrchestratorPolicyStore | None = None,
         global_event_callback: EventCallback | None = None,
@@ -1471,6 +1474,7 @@ class AgentOrchestrator:
         self.llm_client = llm_client
         self.mcp_hub = mcp_hub
         runtime_dir = config.db_path.parent.resolve(strict=False)
+        from assistant_agent.coding.checkpoints import CheckpointStore as _CheckpointStore
         from assistant_agent.coding.history import CodingCommandHistoryStore as _HistoryStore
         from assistant_agent.coding.orchestrator_policy import (
             OrchestratorPolicyStore as _OrchPolicyStore,
@@ -1491,6 +1495,11 @@ class AgentOrchestrator:
             coding_staging
             if coding_staging is not None
             else _CodingStaging(self.coding_policy_store.staging_dir, db=db)
+        )
+        self.coding_checkpoints = (
+            coding_checkpoints
+            if coding_checkpoints is not None
+            else _CheckpointStore(self.coding_policy_store.checkpoints_dir)
         )
         self.coding_history_store = (
             coding_history_store if coding_history_store is not None else _HistoryStore(db)
@@ -2435,9 +2444,10 @@ class AgentOrchestrator:
         touched_fs_ns = set(activated) | set(already_active)
         if touched_fs_ns & {"coding", "files_rag"}:
             coding_cfg = self.coding_policy_store.get()
+            effective_ws = self.get_effective_workspace(session_id)
             payload["environment"] = {
                 "home": str(self.policy._home_dir),
-                "active_workspace": coding_cfg.active_workspace,
+                "active_workspace": str(effective_ws) if effective_ws is not None else None,
                 "allowed_roots": list(coding_cfg.allowed_directories),
                 "coding_mode": self.get_effective_coding_mode(session_id),
             }
@@ -2497,6 +2507,76 @@ class AgentOrchestrator:
                 return sess.coding_mode  # type: ignore[return-value]
         return self.coding_policy_store.get().default_coding_mode
 
+    def get_effective_permission_mode(self, session_id: str | None) -> PermissionMode:
+        """Resolve effective permission mode (request_review / auto / turbo) for session_id."""
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.permission_mode in {"request_review", "auto", "turbo"}:
+                return sess.permission_mode  # type: ignore[return-value]
+        return self.coding_policy_store.get().default_permission_mode
+
+    def get_effective_auto_apply_edits(self, session_id: str | None) -> bool:
+        """Resolve whether coding edits auto-apply with hash-verified turn checkpoints."""
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None:
+                return bool(sess.auto_apply_edits)
+        return bool(self.coding_policy_store.get().default_auto_apply_edits)
+
+    def get_effective_workspace(
+        self,
+        session_id: str | None,
+        *,
+        target_path: str | None = None,
+    ) -> Path | None:
+        """Resolve effective workspace in priority order.
+
+        Priority: explicit session ``workspace_path`` -> validated ``target_path`` inside
+        recursive ``allowed_directories`` -> legacy global ``active_workspace``.
+        """
+        from assistant_agent.coding.policy_store import is_path_within_allowed_dirs
+
+        cfg = self.coding_policy_store.get()
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.workspace_path and sess.workspace_path.strip():
+                return self._resolve_coding_path(sess.workspace_path, session_id=None)
+        if target_path and target_path.strip():
+            candidate = self._resolve_coding_path(target_path, session_id=None)
+            if is_path_within_allowed_dirs(
+                candidate,
+                cfg.allowed_directories,
+                protected_dirs=cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            ):
+                return candidate if candidate.is_dir() else candidate.parent
+        ws = cfg.active_workspace
+        if ws and ws.strip():
+            return self._resolve_coding_path(ws, session_id=None)
+        return None
+
+    @staticmethod
+    def _is_destructive_command(command: str) -> bool:
+        """Return True for destructive/irreversible shell commands that prompt in 'auto' mode."""
+        lowered = command.strip().lower()
+        patterns = (
+            r"\brm\s+(?:-[a-z]*[rf]|--recursive|--force)",
+            r"\bgit\s+push\b",
+            r"\bgit\s+reset\s+--hard\b",
+            r"\bgit\s+clean\b[^\n]*-[a-z]*f",
+            r"\bgit\s+branch\s+-D\b",
+            r"\bgit\s+checkout\s+--\s+\.",
+            r"\bchmod\s+-R\b",
+            r"\bchown\s+-R\b",
+            r"\b(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh)\b",
+            r"\b(?:killall|pkill|shred)\b",
+            r"\bdd\b",
+            r"\bmkfs\b",
+            r"\bdrop\s+(?:table|database)\b",
+        )
+        return any(re.search(pat, lowered) for pat in patterns)
+
     def _assistant_code_binary(self) -> Path:
         candidate = (self.policy._repo_root / "bin" / "assistant-code").resolve(strict=False)
         if candidate.is_file():
@@ -2506,7 +2586,7 @@ class AgentOrchestrator:
         fallback = (find_repo_root() / "bin" / "assistant-code").resolve(strict=False)
         return fallback
 
-    def _resolve_coding_path(self, raw_path: str) -> Path:
+    def _resolve_coding_path(self, raw_path: str, *, session_id: str | None = None) -> Path:
         cleaned = raw_path.strip()
         home = self.policy._home_dir.resolve(strict=False)
         if cleaned == "~":
@@ -2516,17 +2596,56 @@ class AgentOrchestrator:
         p = Path(cleaned)
         if p.is_absolute():
             return p.resolve(strict=False)
-        ws = self.coding_policy_store.get().active_workspace
-        base = self._resolve_coding_path(ws) if (ws and ws.strip()) else home
+        base: Path | None = None
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.workspace_path and sess.workspace_path.strip():
+                base = self._resolve_coding_path(sess.workspace_path, session_id=None)
+        if base is None:
+            ws = self.coding_policy_store.get().active_workspace
+            base = self._resolve_coding_path(ws, session_id=None) if (ws and ws.strip()) else home
         return (base / p).resolve(strict=False)
 
-    def _is_inside_active_workspace(self, raw_path: str) -> bool:
-        ws = self.coding_policy_store.get().active_workspace
-        if not ws or not ws.strip():
+    def _is_inside_active_workspace(
+        self,
+        raw_path: str,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        from assistant_agent.coding.policy_store import is_path_within_protected_dirs
+
+        cfg = self.coding_policy_store.get()
+        target_resolved = self._resolve_coding_path(raw_path, session_id=session_id)
+        if is_path_within_protected_dirs(
+            target_resolved,
+            cfg.protected_directories,
+            home_dir=self.policy._home_dir,
+            repo_root=self.policy._repo_root,
+        ):
             return False
-        ws_resolved = self._resolve_coding_path(ws)
-        target_resolved = self._resolve_coding_path(raw_path)
+        ws_candidate: str | None = None
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.workspace_path and sess.workspace_path.strip():
+                ws_candidate = sess.workspace_path
+        if ws_candidate is None:
+            ws_candidate = cfg.active_workspace
+        if not ws_candidate or not ws_candidate.strip():
+            return False
+        ws_resolved = self._resolve_coding_path(ws_candidate, session_id=None)
         return target_resolved == ws_resolved or target_resolved.is_relative_to(ws_resolved)
+
+    def _approved_coding_roots(self, session_id: str | None) -> list[str]:
+        cfg = self.coding_policy_store.get()
+        roots: list[str] = []
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.workspace_path and sess.workspace_path.strip():
+                roots.append(sess.workspace_path)
+        if cfg.active_workspace and cfg.active_workspace.strip():
+            roots.append(cfg.active_workspace)
+        roots.extend(cfg.allowed_directories)
+        return roots
 
     def _run_assistant_code_check(self, sub_args: list[str]) -> dict[str, Any]:
         import subprocess
@@ -2609,9 +2728,16 @@ class AgentOrchestrator:
         *,
         session_id: str | None,
     ) -> tuple[Literal["allow", "deny", "approve"], dict[str, Any] | None, str]:
-        """Apply Plan/Ask/Code mode + assistant-policy checks for coding.* tool calls."""
+        """Apply Plan/Ask/Code mode + permission_mode + assistant-policy checks for coding.*."""
+        from assistant_agent.coding.policy_store import (
+            is_path_within_allowed_dirs,
+            is_path_within_protected_dirs,
+        )
+
         coding_mode = self.get_effective_coding_mode(session_id)
+        permission_mode = self.get_effective_permission_mode(session_id)
         cfg = self.coding_policy_store.get()
+        approved_roots = self._approved_coding_roots(session_id)
 
         if canonical_name in {
             "coding.code_read",
@@ -2626,7 +2752,32 @@ class AgentOrchestrator:
             raw_path = str(args.get("path") or "").strip()
             if not raw_path:
                 return "deny", {"ok": False, "error": "Missing required 'path' argument"}, ""
-            path_verdict = self._check_coding_path_policy(raw_path, "write")
+            resolved_path = self._resolve_coding_path(raw_path, session_id=session_id)
+            resolved_str = str(resolved_path)
+            # Protected Blocklist ALWAYS runs FIRST (even in 'turbo' mode) and catches symlinks.
+            if is_path_within_protected_dirs(
+                raw_path,
+                cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            ) or is_path_within_protected_dirs(
+                resolved_path,
+                cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            ):
+                return (
+                    "deny",
+                    {
+                        "ok": False,
+                        "blocked": True,
+                        "error": (
+                            f"Path {raw_path!r} is blocked by the immutable Protected Blocklist."
+                        ),
+                    },
+                    "",
+                )
+            path_verdict = self._check_coding_path_policy(resolved_str, "write")
             if path_verdict.get("verdict") == "blocked":
                 return (
                     "deny",
@@ -2649,9 +2800,30 @@ class AgentOrchestrator:
                     },
                     "",
                 )
-            resolved_str = str(self._resolve_coding_path(raw_path))
-            inside_ws = self._is_inside_active_workspace(raw_path)
-            if coding_mode == "code" and inside_ws:
+            inside_ws = self._is_inside_active_workspace(raw_path, session_id=session_id)
+            # When an explicit session workspace_path is pinned, restrict auto/turbo scope to it;
+            # otherwise recursive allowed_directories (plus legacy active_workspace) apply.
+            sess = self.db.get_session(session_id) if session_id is not None else None
+            has_session_ws = bool(
+                sess is not None and sess.workspace_path and sess.workspace_path.strip()
+            )
+            scope_roots = (
+                [sess.workspace_path]
+                if (has_session_ws and sess is not None and sess.workspace_path)
+                else approved_roots
+            )
+            inside_scope = is_path_within_allowed_dirs(
+                resolved_path,
+                scope_roots,
+                protected_dirs=cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            )
+            if permission_mode == "turbo" and inside_scope:
+                return "allow", None, ""
+            if permission_mode == "auto" and inside_scope:
+                return "allow", None, ""
+            if permission_mode == "request_review" and coding_mode == "code" and inside_ws:
                 return "allow", None, ""
             preview = {
                 "kind": "coding_write",
@@ -2659,6 +2831,7 @@ class AgentOrchestrator:
                 "path": resolved_str,
                 "inside_workspace": inside_ws,
                 "coding_mode": coding_mode,
+                "permission_mode": permission_mode,
                 "suggested_pattern": str(Path(resolved_str).parent),
                 "choices": ["allow_once", "always_allow", "deny_once", "block"],
             }
@@ -2674,11 +2847,28 @@ class AgentOrchestrator:
                 return "deny", {"ok": False, "error": "Missing required 'command' argument"}, ""
             raw_cwd = args.get("cwd")
             if isinstance(raw_cwd, str) and raw_cwd.strip():
-                cwd_path = self._resolve_coding_path(raw_cwd)
-            elif cfg.active_workspace:
-                cwd_path = self._resolve_coding_path(cfg.active_workspace)
+                cwd_path = self._resolve_coding_path(raw_cwd, session_id=session_id)
             else:
-                cwd_path = self.policy._home_dir.resolve(strict=False)
+                eff_ws = self.get_effective_workspace(session_id)
+                cwd_path = (
+                    eff_ws if eff_ws is not None else self.policy._home_dir.resolve(strict=False)
+                )
+            if is_path_within_protected_dirs(
+                cwd_path,
+                cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            ):
+                reason = f"Command cwd {str(cwd_path)!r} is inside a protected directory."
+                self._record_coding_history(
+                    command=command,
+                    cwd=str(cwd_path),
+                    exit_code=126,
+                    duration_ms=0,
+                    decision="blocked",
+                    sandboxed=True,
+                )
+                return "deny", {"ok": False, "blocked": True, "error": reason}, ""
             cmd_dec = self._check_coding_command_policy(command, cwd_path)
             dec_kind = cmd_dec.get("decision")
             if dec_kind == "block":
@@ -2689,7 +2879,7 @@ class AgentOrchestrator:
                     exit_code=126,
                     duration_ms=0,
                     decision="blocked",
-                    sandboxed=cfg.sandbox_enabled,
+                    sandboxed=True if permission_mode == "turbo" else cfg.sandbox_enabled,
                 )
                 return "deny", {"ok": False, "blocked": True, "error": reason}, ""
             if dec_kind == "allow":
@@ -2726,6 +2916,31 @@ class AgentOrchestrator:
                     },
                     "",
                 )
+            sess = self.db.get_session(session_id) if session_id is not None else None
+            has_session_ws = bool(
+                sess is not None and sess.workspace_path and sess.workspace_path.strip()
+            )
+            scope_roots = (
+                [sess.workspace_path]
+                if (has_session_ws and sess is not None and sess.workspace_path)
+                else approved_roots
+            )
+            cwd_in_scope = is_path_within_allowed_dirs(
+                cwd_path,
+                scope_roots,
+                protected_dirs=cfg.protected_directories,
+                home_dir=self.policy._home_dir,
+                repo_root=self.policy._repo_root,
+            )
+            if permission_mode == "turbo" and cwd_in_scope:
+                # Hard ceiling: turbo keeps bwrap sandbox strictly enforced.
+                return "allow", None, ""
+            if (
+                permission_mode == "auto"
+                and cwd_in_scope
+                and not self._is_destructive_command(command)
+            ):
+                return "allow", None, ""
             suggested = str(cmd_dec.get("suggested_pattern") or command)
             preview = {
                 "kind": "coding_command",
@@ -2734,8 +2949,9 @@ class AgentOrchestrator:
                 "cwd": str(cwd_path),
                 "matched_commands": list(cmd_dec.get("matched_commands") or [command]),
                 "suggested_pattern": suggested,
-                "sandboxed": cfg.sandbox_enabled,
+                "sandboxed": True if permission_mode == "turbo" else cfg.sandbox_enabled,
                 "coding_mode": coding_mode,
+                "permission_mode": permission_mode,
                 "choices": ["allow_once", "always_allow", "deny_once", "block"],
             }
             return (
@@ -2756,18 +2972,38 @@ class AgentOrchestrator:
         decision_label: str,
         on_event: EventCallback | None,
     ) -> str:
-        """Execute a coding.* MCP tool while staging ephemeral diffs and logging command history."""
+        """Execute a coding.* MCP tool with checkpoints (auto-apply) or staged diffs."""
         cfg = self.coding_policy_store.get()
+        permission_mode = self.get_effective_permission_mode(session_id)
+        auto_apply = self.get_effective_auto_apply_edits(session_id)
         pre_edit: tuple[bool, bytes | None, str | None] | None = None
         target_path: Path | None = None
+        checkpoint_session_id = session_id or "default"
         if canonical_name in {"coding.code_edit", "coding.code_write"}:
             raw_path = str(arguments.get("path") or "").strip()
             if raw_path:
-                target_path = self._resolve_coding_path(raw_path)
+                target_path = self._resolve_coding_path(raw_path, session_id=session_id)
                 pre_edit = self.coding_staging.capture_pre_edit(target_path)
+                if auto_apply:
+                    existed_pre, pre_bytes_pre, _sha_pre = pre_edit
+                    self.coding_checkpoints.capture_pre_turn_file(
+                        session_id=checkpoint_session_id,
+                        turn_id=run_id,
+                        target_path=target_path,
+                        existed=existed_pre,
+                        pre_bytes=pre_bytes_pre,
+                    )
+
+        # Hard ceiling: turbo mode never disables bwrap sandbox isolation.
+        exec_arguments = dict(arguments)
+        if permission_mode == "turbo" and canonical_name in {
+            "coding.code_run",
+            "coding.code_bg_start",
+        }:
+            exec_arguments["_require_sandbox"] = True
 
         t0 = time.perf_counter()
-        raw_output = await self.mcp_hub.call_tool(canonical_name, arguments)
+        raw_output = await self.mcp_hub.call_tool(canonical_name, exec_arguments)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
         try:
@@ -2782,47 +3018,68 @@ class AgentOrchestrator:
             and target_path is not None
             and pre_edit is not None
         ):
-            existed_before, pre_bytes, sha_before = pre_edit
-            op_kind: Literal["create", "edit", "write"] = (
-                "edit"
-                if canonical_name == "coding.code_edit"
-                else ("create" if bool(parsed.get("created")) else "write")
-            )
+            resolved_out_path = parsed.get("path") or target_path
             sha_after = str(parsed.get("sha256_after") or "")
-            diff_text = str(parsed.get("diff") or "")
-            staged = self.coding_staging.stage_change(
-                run_id=run_id,
-                session_id=session_id,
-                path=parsed.get("path") or target_path,
-                operation=op_kind,
-                existed_before=existed_before,
-                pre_edit_bytes=pre_bytes,
-                sha256_before=sha_before,
-                sha256_after=sha_after,
-                unified_diff=diff_text,
-            )
-            await self._emit_with_global(
-                on_event,
-                "coding_pending_changes_updated",
-                {
-                    "action": "staged",
-                    "change_id": staged.change_id,
-                    "session_id": session_id,
-                    "path": staged.path,
-                    "pending_count": len(self.coding_staging.list_changes()),
-                },
-            )
+            if auto_apply:
+                cp = self.coding_checkpoints.record_post_write(
+                    session_id=checkpoint_session_id,
+                    turn_id=run_id,
+                    target_path=resolved_out_path,
+                    post_sha256=sha_after or None,
+                )
+                await self._emit_with_global(
+                    on_event,
+                    "checkpoint_created",
+                    {
+                        "session_id": checkpoint_session_id,
+                        "turn_id": cp.turn_id,
+                        "created_at": cp.created_at,
+                        "path": str(Path(resolved_out_path).expanduser().resolve(strict=False)),
+                        "files_count": len(cp.files),
+                    },
+                )
+            else:
+                existed_before, pre_bytes, sha_before = pre_edit
+                op_kind: Literal["create", "edit", "write"] = (
+                    "edit"
+                    if canonical_name == "coding.code_edit"
+                    else ("create" if bool(parsed.get("created")) else "write")
+                )
+                diff_text = str(parsed.get("diff") or "")
+                staged = self.coding_staging.stage_change(
+                    run_id=run_id,
+                    session_id=session_id,
+                    path=resolved_out_path,
+                    operation=op_kind,
+                    existed_before=existed_before,
+                    pre_edit_bytes=pre_bytes,
+                    sha256_before=sha_before,
+                    sha256_after=sha_after,
+                    unified_diff=diff_text,
+                )
+                await self._emit_with_global(
+                    on_event,
+                    "coding_pending_changes_updated",
+                    {
+                        "action": "staged",
+                        "change_id": staged.change_id,
+                        "session_id": session_id,
+                        "path": staged.path,
+                        "pending_count": len(self.coding_staging.list_changes()),
+                    },
+                )
 
         if canonical_name in {"coding.code_run", "coding.code_bg_start"}:
             cmd = str(arguments.get("command") or "")
             raw_cwd = arguments.get("cwd")
+            eff_ws = self.get_effective_workspace(session_id)
             cwd_str = (
                 str(parsed.get("cwd"))
                 if isinstance(parsed, dict) and parsed.get("cwd")
                 else (
                     str(raw_cwd)
                     if isinstance(raw_cwd, str) and raw_cwd.strip()
-                    else (cfg.active_workspace or str(self.policy._home_dir))
+                    else (str(eff_ws) if eff_ws is not None else str(self.policy._home_dir))
                 )
             )
             exit_code = (
@@ -2838,7 +3095,7 @@ class AgentOrchestrator:
             sandboxed = (
                 bool(parsed.get("sandboxed"))
                 if isinstance(parsed, dict) and "sandboxed" in parsed
-                else cfg.sandbox_enabled
+                else (True if permission_mode == "turbo" else cfg.sandbox_enabled)
             )
             self._record_coding_history(
                 command=cmd,

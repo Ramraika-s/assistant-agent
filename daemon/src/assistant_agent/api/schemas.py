@@ -77,6 +77,7 @@ class ModelProfileSummary(BaseModel):
 
 SessionMode = Literal["solo", "orchestrator"]
 CodingMode = Literal["plan", "ask", "code"]
+PermissionMode = Literal["request_review", "auto", "turbo"]
 ExecutionMode = Literal["individual", "orchestrator"]
 SessionClientSource = Literal["web", "ide", "telegram"]
 
@@ -93,6 +94,9 @@ class CreateSessionRequest(BaseModel):
     coding_mode: CodingMode | None = None
     client_source: SessionClientSource = "web"
     cwd: str | None = None
+    workspace_path: str | None = None
+    permission_mode: PermissionMode = "request_review"
+    auto_apply_edits: bool = False
 
 
 class RenameSessionRequest(BaseModel):
@@ -105,6 +109,9 @@ class RenameSessionRequest(BaseModel):
     model_profile: str | None = None
     model: str | None = None
     last_model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    workspace_path: str | None = None
+    permission_mode: PermissionMode | None = None
+    auto_apply_edits: bool | None = None
 
     @field_validator("title")
     @classmethod
@@ -126,10 +133,14 @@ class RenameSessionRequest(BaseModel):
             and self.model_profile is None
             and self.model is None
             and self.last_model_id is None
+            and "workspace_path" not in self.model_fields_set
+            and self.permission_mode is None
+            and self.auto_apply_edits is None
         ):
             raise ValueError(
                 "At least one of 'title', 'mode', 'execution_mode', 'coding_mode', "
-                "'model_profile', 'model', or 'last_model_id' must be provided"
+                "'model_profile', 'model', 'last_model_id', 'workspace_path', "
+                "'permission_mode', or 'auto_apply_edits' must be provided"
             )
         return self
 
@@ -148,6 +159,9 @@ class SessionResponse(BaseModel):
     mode: SessionMode = "solo"
     coding_mode: CodingMode | None = None
     client_source: SessionClientSource = "web"
+    workspace_path: str | None = None
+    permission_mode: PermissionMode = "request_review"
+    auto_apply_edits: bool = False
     pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -1960,6 +1974,8 @@ class CodingPolicyResponse(BaseModel):
     sandbox_enabled: bool = True
     sandbox_network_enabled: bool = True
     default_coding_mode: CodingMode = "ask"
+    default_permission_mode: PermissionMode = "request_review"
+    default_auto_apply_edits: bool = False
     active_workspace: str | None = None
 
 
@@ -1972,6 +1988,8 @@ class UpdateCodingPolicyRequest(BaseModel):
     sandbox_enabled: bool | None = None
     sandbox_network_enabled: bool | None = None
     default_coding_mode: CodingMode | None = None
+    default_permission_mode: PermissionMode | None = None
+    default_auto_apply_edits: bool | None = None
     active_workspace: str | None = None
 
 
@@ -2030,6 +2048,54 @@ class CodingRevertRequest(BaseModel):
 class CodingCacheClearResponse(BaseModel):
     ok: bool = True
     removed_entries: int
+
+
+class CodingCheckpointFileResponse(BaseModel):
+    path: str
+    existed: bool
+    pre_sha256: str | None = None
+    post_sha256: str | None = None
+
+
+class CodingCheckpointResponse(BaseModel):
+    turn_id: str
+    session_id: str
+    created_at: str
+    restored_at: str | None = None
+    files: list[CodingCheckpointFileResponse] = Field(default_factory=list)
+
+
+class CodingCheckpointsListResponse(BaseModel):
+    checkpoints: list[CodingCheckpointResponse] = Field(default_factory=list)
+
+
+class CodingCheckpointRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=128)
+    force: bool = False
+
+
+class CodingCheckpointRestoreResponse(BaseModel):
+    ok: bool = True
+    turn_id: str
+    restored_files: list[str] = Field(default_factory=list)
+    removed_files: list[str] = Field(default_factory=list)
+
+
+class GenerateCommitMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_path: str | None = None
+    session_id: str | None = None
+    model_id: str | None = None
+
+
+class GenerateCommitMessageResponse(BaseModel):
+    message: str
+    model_id: str
+    staged_files: list[str] = Field(default_factory=list)
+    repo_path: str
 
 
 class OrchestratorSettingsResponse(BaseModel):

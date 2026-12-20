@@ -2,27 +2,83 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from assistant_agent.coding import CodingDoctor
+from assistant_agent.cloud import CloudUnavailableError
+from assistant_agent.coding import (
+    CodingDoctor,
+    is_path_within_protected_dirs,
+    validate_workspace_path,
+)
+from assistant_agent.llm import LocalLLMUnavailableError
+from assistant_agent.utils import is_web_llm_model_id
 
 from ..context import ApiContext
 from ..schemas import (
     CodingCacheClearResponse,
     CodingChangesListResponse,
+    CodingCheckpointFileResponse,
+    CodingCheckpointResponse,
+    CodingCheckpointRestoreRequest,
+    CodingCheckpointRestoreResponse,
+    CodingCheckpointsListResponse,
     CodingCommandHistoryItemResponse,
     CodingHistoryDeleteResponse,
     CodingHistoryListResponse,
     CodingPolicyResponse,
     CodingRevertRequest,
     CodingStagedChangeResponse,
+    GenerateCommitMessageRequest,
+    GenerateCommitMessageResponse,
     UpdateCodingPolicyRequest,
     UpdateProtectedCodingPolicyRequest,
 )
 from ..uds_auth import resolve_ipc_socket_path
+
+_MAX_COMMIT_DIFF_BYTES = 16 * 1024
+_COMMIT_DIFF_EXCLUDES: tuple[str, ...] = (
+    ":(exclude)pnpm-lock.yaml",
+    ":(exclude)package-lock.json",
+    ":(exclude)yarn.lock",
+    ":(exclude)uv.lock",
+    ":(exclude)Cargo.lock",
+    ":(exclude)*.lock",
+    ":(exclude)*.min.js",
+    ":(exclude)*.min.css",
+)
+_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n(.*?)\n?```$", re.DOTALL)
+
+
+def _clean_commit_message(raw: str) -> str:
+    text = (raw or "").strip()
+    match = _FENCE_RE.fullmatch(text)
+    if match:
+        text = match.group(1).strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1].strip()
+    return text
+
+
+def _run_git(
+    repo_dir: Path,
+    args: list[str],
+    *,
+    timeout: float = 10.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 def build_coding_router(ctx: ApiContext) -> APIRouter:
@@ -281,5 +337,272 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
     async def clear_coding_sandbox_cache() -> CodingCacheClearResponse:
         removed = _state().coding_policy_store.clear_sandbox_cache()
         return CodingCacheClearResponse(ok=True, removed_entries=removed)
+
+    @router.get(
+        "/coding/checkpoints",
+        response_model=CodingCheckpointsListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_coding_checkpoints(
+        session_id: str | None = Query(default=None),
+    ) -> CodingCheckpointsListResponse:
+        records = _state().coding_checkpoints.list_checkpoints(session_id=session_id)
+        return CodingCheckpointsListResponse(
+            checkpoints=[
+                CodingCheckpointResponse(
+                    turn_id=rec.turn_id,
+                    session_id=rec.session_id,
+                    created_at=rec.created_at,
+                    restored_at=rec.restored_at,
+                    files=[
+                        CodingCheckpointFileResponse(
+                            path=f.path,
+                            existed=f.existed,
+                            pre_sha256=f.pre_sha256,
+                            post_sha256=f.post_sha256,
+                        )
+                        for f in rec.files
+                    ],
+                )
+                for rec in records
+            ]
+        )
+
+    @router.post(
+        "/coding/checkpoints/{turn_id}/restore",
+        response_model=CodingCheckpointRestoreResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def restore_coding_checkpoint(
+        turn_id: str,
+        req: CodingCheckpointRestoreRequest,
+    ) -> CodingCheckpointRestoreResponse:
+        st = _state()
+        cfg = st.coding_policy_store.get()
+
+        def _is_protected(target: Path) -> bool:
+            return is_path_within_protected_dirs(
+                target,
+                cfg.protected_directories,
+                home_dir=st.policy._home_dir,
+                repo_root=st.policy._repo_root,
+            )
+
+        res = st.coding_checkpoints.restore(
+            session_id=req.session_id,
+            turn_id=turn_id,
+            force=req.force,
+            is_protected_path=_is_protected,
+        )
+        if res.get("not_found"):
+            raise HTTPException(
+                status_code=404,
+                detail=str(res.get("error") or "Checkpoint not found"),
+            )
+        if res.get("protected"):
+            raise HTTPException(
+                status_code=403,
+                detail=str(res.get("error") or "Protected path cannot be restored"),
+            )
+        if res.get("conflict"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(res.get("message") or "Checkpoint restore conflict"),
+                    "drifted_files": list(res.get("drifted_files") or []),
+                },
+            )
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=500,
+                detail=str(res.get("error") or "Checkpoint restore failed"),
+            )
+        await _broadcast_global_event(
+            "checkpoint_restored",
+            {
+                "session_id": req.session_id,
+                "turn_id": turn_id,
+                "restored_at": res.get("restored_at"),
+                "restored_files": list(res.get("restored_files") or []),
+                "removed_files": list(res.get("removed_files") or []),
+            },
+        )
+        return CodingCheckpointRestoreResponse(
+            ok=True,
+            turn_id=str(res["turn_id"]),
+            restored_files=list(res.get("restored_files") or []),
+            removed_files=list(res.get("removed_files") or []),
+        )
+
+    @router.post(
+        "/coding/generate-commit-message",
+        response_model=GenerateCommitMessageResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def generate_commit_message(
+        req: GenerateCommitMessageRequest,
+    ) -> GenerateCommitMessageResponse:
+        st = _state()
+        cfg = st.coding_policy_store.get()
+
+        session = st.db.get_session(req.session_id) if req.session_id else None
+        raw_repo = (
+            req.repo_path
+            or (session.workspace_path if session is not None else None)
+            or cfg.active_workspace
+        )
+        if not raw_repo or not raw_repo.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="No repository path provided and no session/active workspace is set.",
+            )
+        try:
+            validated_repo = validate_workspace_path(
+                raw_repo,
+                protected_dirs=cfg.protected_directories,
+                home_dir=st.policy._home_dir,
+                repo_root=st.policy._repo_root,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        repo_dir = Path(validated_repo)
+        try:
+            top_proc = _run_git(repo_dir, ["rev-parse", "--show-toplevel"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(status_code=400, detail=f"Git check failed: {exc}") from exc
+        if top_proc.returncode != 0 or not top_proc.stdout.strip():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Path {validated_repo!r} is not inside a valid Git repository.",
+            )
+        toplevel_raw = top_proc.stdout.strip()
+        try:
+            toplevel = validate_workspace_path(
+                toplevel_raw,
+                protected_dirs=cfg.protected_directories,
+                home_dir=st.policy._home_dir,
+                repo_root=st.policy._repo_root,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        toplevel_dir = Path(toplevel)
+
+        try:
+            names_proc = _run_git(toplevel_dir, ["diff", "--staged", "--name-only"])
+            if names_proc.returncode != 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=names_proc.stderr.strip() or "Failed to inspect staged files.",
+                )
+            staged_files = [line.strip() for line in names_proc.stdout.splitlines() if line.strip()]
+            if not staged_files:
+                raise HTTPException(status_code=400, detail="No staged changes to summarize.")
+
+            stat_proc = _run_git(toplevel_dir, ["diff", "--staged", "--stat"])
+            diff_proc = _run_git(
+                toplevel_dir,
+                ["diff", "--staged", "--", ".", *_COMMIT_DIFF_EXCLUDES],
+            )
+            log_proc = _run_git(toplevel_dir, ["log", "-n", "10", "--pretty=format:%s"])
+        except HTTPException:
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(status_code=400, detail=f"Git diff failed: {exc}") from exc
+
+        raw_diff = diff_proc.stdout or ""
+        diff_bytes = raw_diff.encode("utf-8", errors="replace")
+        truncated = len(diff_bytes) > _MAX_COMMIT_DIFF_BYTES
+        bounded_diff = diff_bytes[:_MAX_COMMIT_DIFF_BYTES].decode("utf-8", errors="ignore")
+        if truncated:
+            bounded_diff += "\n... (diff truncated at 16 KB)"
+        recent_subjects = (
+            [s.strip() for s in log_proc.stdout.splitlines() if s.strip()]
+            if log_proc.returncode == 0
+            else []
+        )
+
+        # Strict model resolution — fail closed with ZERO silent fallback.
+        candidate_model_id = (
+            req.model_id.strip()
+            if isinstance(req.model_id, str) and req.model_id.strip()
+            else (
+                session.last_model_id.strip()
+                if session is not None
+                and isinstance(session.last_model_id, str)
+                and session.last_model_id.strip()
+                else st.config.default_profile
+            )
+        )
+        if is_web_llm_model_id(candidate_model_id):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model {candidate_model_id!r} cannot be used for commit message generation."
+                ),
+            )
+        try:
+            profile, _ = st.orchestrator.resolve_model_profile(candidate_model_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested model {candidate_model_id!r} is disabled or unavailable: {exc}",
+            ) from exc
+
+        prompt_parts = [
+            "Write a concise Git commit message matching the repository's recent style.",
+            "Return ONLY the commit message text (no markdown fences, no surrounding quotes).",
+            "",
+        ]
+        if recent_subjects:
+            prompt_parts.append("Recent commit subjects:")
+            prompt_parts.extend(f"- {subj}" for subj in recent_subjects)
+            prompt_parts.append("")
+        prompt_parts.append(f"Staged files ({len(staged_files)}):")
+        prompt_parts.extend(f"- {f}" for f in staged_files)
+        if stat_proc.stdout.strip():
+            prompt_parts.extend(["", "Diff stat:", stat_proc.stdout.strip()])
+        prompt_parts.extend(["", "Staged diff (lockfiles/minified assets excluded):"])
+        prompt_parts.append(bounded_diff.strip() or "(only excluded lockfile/asset changes staged)")
+
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You write crisp, accurate Git commit messages based strictly on staged diffs."
+                ),
+            },
+            {"role": "user", "content": "\n".join(prompt_parts)},
+        ]
+        try:
+            llm_resp = await st.orchestrator._call_chat_completion(
+                profile,
+                messages,
+                tools=None,
+                reasoning_effort=None,
+                session_id=req.session_id,
+            )
+        except (LocalLLMUnavailableError, CloudUnavailableError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Model {candidate_model_id!r} is unreachable or unavailable: {exc}",
+            ) from exc
+
+        cleaned = _clean_commit_message(llm_resp.content)
+        if not cleaned:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Model {candidate_model_id!r} returned an empty commit message.",
+            )
+        return GenerateCommitMessageResponse(
+            message=cleaned,
+            model_id=candidate_model_id,
+            staged_files=staged_files,
+            repo_path=toplevel,
+        )
 
     return router

@@ -77,7 +77,7 @@ def _make_app(tmp_path: Path) -> Any:
     )
 
 
-def test_all_eight_routers_exact_172_route_parity(tmp_path: Path) -> None:
+def test_all_eight_routers_exact_175_route_parity(tmp_path: Path) -> None:
     app = _make_app(tmp_path)
     flat = _flatten_routes(app)
 
@@ -104,7 +104,7 @@ def test_all_eight_routers_exact_172_route_parity(tmp_path: Path) -> None:
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 172
+    assert len(flat) == 175
     # Composition root only registers /health, /favicon.ico, /assets, /, /{full_path:path} directly.
     included = [r for r in app.routes if getattr(r, "original_router", None) is not None]
     assert len(included) == 8

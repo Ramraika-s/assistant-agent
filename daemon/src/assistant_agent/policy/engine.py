@@ -1417,8 +1417,15 @@ class PolicyEngine:
         allowlisted_roots: Sequence[Path | str] | None = None,
         external_send_enabled: bool | None = None,
         send_pin_configured: bool | None = None,
+        permission_mode: str = "request_review",
     ) -> PolicyEvaluation:
-        """Deterministically evaluate a tool call against the registry and hard guards."""
+        """Deterministically evaluate a tool call against the registry and hard guards.
+
+        Hard ceiling invariant: ``permission_mode`` (including ``'turbo'``) can NEVER bypass
+        hard denies, the immutable Protected Blocklist / credential-exfiltration guard,
+        Tier 2 (``pkexec``), Tier 3 (Send PIN), or Tier 4 (forbidden).
+        """
+        _ = permission_mode  # Explicitly accepted for caller symmetry; never weakens tiers.
         rule = self.get_rule(tool_name)
         if rule is None:
             return PolicyEvaluation(

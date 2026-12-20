@@ -35,6 +35,7 @@ from assistant_agent.cloud import (
 )
 from assistant_agent.cloud.discovery import CloudCatalogSyncService
 from assistant_agent.coding import (
+    CheckpointStore,
     CodingCommandHistoryStore,
     CodingPolicyStore,
     CodingStagingManager,
@@ -143,6 +144,7 @@ class AppState:
     browser_service: BrowserService
     coding_policy_store: CodingPolicyStore
     coding_staging: CodingStagingManager
+    coding_checkpoints: CheckpointStore
     coding_history_store: CodingCommandHistoryStore
     orchestrator_policy_store: OrchestratorPolicyStore
     orchestrator: AgentOrchestrator
@@ -564,6 +566,7 @@ def create_app(
             home_dir=resolved_policy._home_dir,
         )
         coding_staging = CodingStagingManager(coding_policy_store.staging_dir, db=db)
+        coding_checkpoints = CheckpointStore(coding_policy_store.checkpoints_dir)
         coding_history_store = CodingCommandHistoryStore(db)
         orchestrator_policy_store = OrchestratorPolicyStore(runtime_dir=resolved_db_path.parent)
 
@@ -583,6 +586,7 @@ def create_app(
             browser_service=resolved_browser_service,
             coding_policy_store=coding_policy_store,
             coding_staging=coding_staging,
+            coding_checkpoints=coding_checkpoints,
             coding_history_store=coding_history_store,
             orchestrator_policy_store=orchestrator_policy_store,
             global_event_callback=_broadcast_global_event,
@@ -632,6 +636,7 @@ def create_app(
             browser_service=resolved_browser_service,
             coding_policy_store=coding_policy_store,
             coding_staging=coding_staging,
+            coding_checkpoints=coding_checkpoints,
             coding_history_store=coding_history_store,
             orchestrator_policy_store=orchestrator_policy_store,
             orchestrator=orchestrator,

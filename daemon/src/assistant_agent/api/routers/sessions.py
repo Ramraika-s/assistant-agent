@@ -19,11 +19,13 @@ from fastapi.responses import JSONResponse
 
 from assistant_agent.agent.orchestrator import TurnResult
 from assistant_agent.agent.runs import ManagedRun, ResourcePoolBusyError
+from assistant_agent.coding import validate_workspace_path
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.memory import MemoryValidationError
 from assistant_agent.skills import SkillNotFoundError, SkillValidationError, validate_skill_slug
 from assistant_agent.storage import Database, MessageRecord, SessionRecord
 from assistant_agent.storage.db import (
+    _UNSET,
     SessionAttachmentRecord,
     SubagentBatchRecord,
     SubagentRunRecord,
@@ -143,11 +145,30 @@ def _validate_last_model_id(st: AppState, model_id: str) -> bool:
     return False
 
 
+def _validate_session_workspace(st: AppState, raw_path: str) -> str:
+    cfg_policy = st.coding_policy_store.get()
+    try:
+        return validate_workspace_path(
+            raw_path,
+            protected_dirs=cfg_policy.protected_directories,
+            home_dir=st.policy._home_dir,
+            repo_root=st.policy._repo_root,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> SessionResponse:
     raw_mode = getattr(rec, "mode", "solo")
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
     raw_coding_mode = getattr(rec, "coding_mode", None)
     coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
+    raw_perm = getattr(rec, "permission_mode", "request_review")
+    permission_mode: Literal["request_review", "auto", "turbo"] = (
+        raw_perm if raw_perm in {"request_review", "auto", "turbo"} else "request_review"
+    )
     client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
     last_model_id = getattr(rec, "last_model_id", None)
     last_model_available = _is_model_id_available(st, last_model_id) if st is not None else False
@@ -160,6 +181,9 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
         mode=mode,
         coding_mode=coding_mode,  # type: ignore[arg-type]
         client_source=client_source,
+        workspace_path=getattr(rec, "workspace_path", None),
+        permission_mode=permission_mode,
+        auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
@@ -521,6 +545,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             last_model_id = profile_name
         resolved_mode = _normalize_session_mode(req.mode, req.execution_mode, default="solo")
         assert resolved_mode is not None
+        validated_workspace: str | None = None
+        if req.workspace_path is not None:
+            validated_workspace = _validate_session_workspace(st, req.workspace_path)
         if req.cwd is not None:
             _maybe_update_active_workspace(st, req.cwd)
         rec = st.db.create_session(
@@ -530,6 +557,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             mode=resolved_mode,
             coding_mode=req.coding_mode,
             client_source=req.client_source,
+            workspace_path=validated_workspace,
+            permission_mode=req.permission_mode,
+            auto_apply_edits=req.auto_apply_edits,
         )
         resp = _to_session_response(rec, st)
         await _broadcast_global_event("session_created", {"session": resp.model_dump(mode="json")})
@@ -569,6 +599,12 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if next_last_model_id is None:
                 next_last_model_id = next_profile
+        next_workspace: Any = _UNSET
+        if "workspace_path" in req.model_fields_set:
+            if req.workspace_path is None:
+                next_workspace = None
+            else:
+                next_workspace = _validate_session_workspace(st, req.workspace_path)
         updated = st.db.update_session(
             session_id,
             title=req.title,
@@ -576,6 +612,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             coding_mode=req.coding_mode,
             model_profile=next_profile,
             last_model_id=next_last_model_id,
+            workspace_path=next_workspace,
+            permission_mode=req.permission_mode,
+            auto_apply_edits=req.auto_apply_edits,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
@@ -654,6 +693,10 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         )
         raw_coding_mode = getattr(rec, "coding_mode", None)
         coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
+        raw_perm = getattr(rec, "permission_mode", "request_review")
+        permission_mode: Literal["request_review", "auto", "turbo"] = (
+            raw_perm if raw_perm in {"request_review", "auto", "turbo"} else "request_review"
+        )
         client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
         last_model_id = getattr(rec, "last_model_id", None)
         return SessionDetailResponse(
@@ -665,6 +708,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             mode=mode,
             coding_mode=coding_mode,  # type: ignore[arg-type]
             client_source=client_source,
+            workspace_path=getattr(rec, "workspace_path", None),
+            permission_mode=permission_mode,
+            auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,

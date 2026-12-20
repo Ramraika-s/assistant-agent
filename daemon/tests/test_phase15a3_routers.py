@@ -104,7 +104,7 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 172
+    assert len(flat) == 175
 
     expected = {
         # Coding router
@@ -120,6 +120,9 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
         ("HTTP", "POST", "/coding/changes/{change_id}/revert"),
         ("HTTP", "GET", "/coding/doctor"),
         ("HTTP", "POST", "/coding/cache/clear"),
+        ("HTTP", "GET", "/coding/checkpoints"),
+        ("HTTP", "POST", "/coding/checkpoints/{turn_id}/restore"),
+        ("HTTP", "POST", "/coding/generate-commit-message"),
         # Models / Cloud / Web-LLM / Orchestrator router
         ("HTTP", "GET", "/models"),
         ("HTTP", "GET", "/cloud/overview"),

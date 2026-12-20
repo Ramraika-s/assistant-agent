@@ -27,6 +27,7 @@ PROTECTED_NAMES: frozenset[str] = frozenset(
         "searxng",
         "browser-profile",
         "playwright-browsers",
+        "checkpoints",
     }
 )
 SAFE_CLEANUP_WORKSPACE_STATUSES: frozenset[str] = frozenset({"discarded", "restored"})
