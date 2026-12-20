@@ -611,10 +611,10 @@ export function OperationsView({ client }: OperationsViewProps) {
   const cleanupCategories = Object.entries(cleanupPreview?.summary_by_category ?? {});
 
   return (
-    <main className="page-view">
-      <div className="page-header">
+    <div className="settings-stack">
+      <div className="settings-section-subhead">
         <div>
-          <h1 className="page-title">Operations &amp; Maintenance</h1>
+          <h2 className="settings-section-subhead-title">Operations &amp; Maintenance</h2>
           <p className="page-subtitle">
             Manage SQLite WAL checkpoints, verified backups, retention cleanup, diagnostics,
             audits, and read-only service logs.
@@ -1643,6 +1643,6 @@ export function OperationsView({ client }: OperationsViewProps) {
           )}
         </div>
       </section>
-    </main>
+    </div>
   );
 }

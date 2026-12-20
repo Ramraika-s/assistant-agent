@@ -8,8 +8,12 @@ import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
 import { DaemonApiClient, DaemonApiError, LocalModelBusyError } from "./lib/api";
 import { ActivityPage } from "./pages/ActivityPage";
 import { ChatPage } from "./pages/ChatPage";
+import { BrowserSettingsPage } from "./pages/settings/BrowserSettingsPage";
+import { ConnectorsSettingsPage } from "./pages/settings/ConnectorsSettingsPage";
+import { GeneralSettingsPage } from "./pages/settings/GeneralSettingsPage";
+import { ModelsSettingsPage } from "./pages/settings/ModelsSettingsPage";
+import { WorkspaceSettingsPage } from "./pages/settings/WorkspaceSettingsPage";
 import { SettingsHubPage } from "./pages/SettingsHubPage";
-import { SettingsSectionShell } from "./pages/SettingsSectionShell";
 import { useAppStore } from "./store/useAppStore";
 import type {
   ActiveRunResponse,
@@ -258,13 +262,16 @@ export function App({ client: injectedClient }: AppProps) {
   }
 
   // Subscribe to global shell slices from the centralized store.
+  const health = useAppStore((s) => s.health);
   const sessions = useAppStore((s) => s.sessions);
   const models = useAppStore((s) => s.models);
+  const userProfile = useAppStore((s) => s.userProfile);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const activeRuns = useAppStore((s) => s.activeRuns);
   const codingPolicy = useAppStore((s) => s.codingPolicy);
   const webLlmStatus = useAppStore((s) => s.webLlmStatus);
   const pendingChanges = useAppStore((s) => s.pendingChanges);
+  const setUserProfile = useAppStore((s) => s.setUserProfile);
 
   const setSessions = useAppStore((s) => s.setSessions);
   const setPendingApprovals = useAppStore((s) => s.setPendingApprovals);
@@ -2357,29 +2364,90 @@ export function App({ client: injectedClient }: AppProps) {
         />
         <Route path="/settings" element={<SettingsHubPage />} />
         <Route
-          path="/settings/:section"
+          path="/settings/models"
           element={
-            <SettingsSectionShell
+            <ModelsSettingsPage
               client={client}
-              activeSessionId={activeSessionId}
-              onRefreshGlobals={() => void refreshGlobals()}
-              onRefreshModels={() => void refreshModels()}
-              onRefreshComposerCatalog={() => void refreshComposerCatalog()}
-              onRefreshWebLlmStatus={() => void refreshWebLlmStatus()}
-              onApplyWebLlmStatus={applyWebLlmStatus}
-              onCodingPolicyChanged={handleCodingPolicyChanged}
-              onOrchestratorSettingsChanged={handleOrchestratorSettingsChanged}
-              onSettingsProfileUpdated={(updated) => {
-                useAppStore.getState().setUserProfile(updated);
+              models={models}
+              health={health}
+              userProfile={userProfile}
+              webLlmStatus={webLlmStatus}
+              onCloudChanged={() => void refreshModels()}
+              onOpenBrowser={() => navigate("/settings/browser")}
+              onRefreshHealth={() => void refreshGlobals()}
+              onWebLlmChanged={applyWebLlmStatus}
+              onProfileUpdated={(updated) => {
+                setUserProfile(updated);
                 const prefModel = models.find((item) => item.name === updated.preferred_model);
                 setSelectedProfile(updated.preferred_model);
                 setReasoningEffort(
                   reconcileThinkingLevel(prefModel, updated.default_reasoning_effort),
                 );
               }}
+              onOrchestratorSettingsChanged={handleOrchestratorSettingsChanged}
             />
           }
         />
+        <Route
+          path="/settings/workspace"
+          element={
+            <WorkspaceSettingsPage
+              client={client}
+              models={models}
+              onCodingPolicyChanged={handleCodingPolicyChanged}
+              onOpenModels={() => navigate("/settings/models")}
+            />
+          }
+        />
+        <Route
+          path="/settings/connectors"
+          element={
+            <ConnectorsSettingsPage
+              client={client}
+              health={health}
+              onMcpsChanged={() => {
+                void refreshComposerCatalog();
+                void refreshGlobals();
+              }}
+            />
+          }
+        />
+        <Route
+          path="/settings/browser"
+          element={
+            <BrowserSettingsPage
+              client={client}
+              webLlmStatus={webLlmStatus}
+              onWebLlmChanged={applyWebLlmStatus}
+              onOpenModels={() => navigate("/settings/models")}
+            />
+          }
+        />
+        <Route
+          path="/settings/general"
+          element={
+            <GeneralSettingsPage
+              client={client}
+              models={models}
+              health={health}
+              userProfile={userProfile}
+              activeSessionId={activeSessionId}
+              onProfileUpdated={(updated) => {
+                setUserProfile(updated);
+                const prefModel = models.find((item) => item.name === updated.preferred_model);
+                setSelectedProfile(updated.preferred_model);
+                setReasoningEffort(
+                  reconcileThinkingLevel(prefModel, updated.default_reasoning_effort),
+                );
+              }}
+              onLocalProfileUpdated={(updated) => setUserProfile(updated)}
+              onWebLlmReset={() => void refreshWebLlmStatus()}
+              onOpenConnectors={() => navigate("/settings/connectors")}
+              onRefreshHealth={() => void refreshGlobals()}
+            />
+          }
+        />
+        <Route path="/settings/*" element={<Navigate to="/settings" replace />} />
       </Route>
       <Route path="*" element={<Navigate to="/chat" replace />} />
     </Routes>

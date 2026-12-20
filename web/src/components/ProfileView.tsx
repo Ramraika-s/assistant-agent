@@ -220,10 +220,10 @@ export function ProfileView({
   const memoryEnabled = userProfile?.memory_enabled ?? true;
 
   return (
-    <main className="page-view">
-      <div className="page-header">
+    <div className="settings-stack">
+      <div className="settings-section-subhead">
         <div>
-          <h1 className="page-title">Profile &amp; Local Memory</h1>
+          <h2 className="settings-section-subhead-title">Profile &amp; Local Memory</h2>
           <p className="page-subtitle">
             Manage your operator identity and multi-layer local FTS5 + vector memories.
           </p>
@@ -629,6 +629,6 @@ export function ProfileView({
           </div>
         )}
       </section>
-    </main>
+    </div>
   );
 }

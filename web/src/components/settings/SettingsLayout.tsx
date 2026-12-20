@@ -18,6 +18,8 @@ export interface SettingsLayoutProps<T extends string = string> {
   activeTab?: T;
   onTabChange?: (tab: T) => void;
   tabsAriaLabel?: string;
+  wide?: boolean;
+  showBack?: boolean;
   children: ReactNode;
 }
 
@@ -31,15 +33,19 @@ export function SettingsLayout<T extends string = string>({
   activeTab,
   onTabChange,
   tabsAriaLabel = "Settings sections",
+  wide = false,
+  showBack = true,
   children,
 }: SettingsLayoutProps<T>) {
   return (
     <div className="settings-page-scroll">
-      <div className="settings-page-container">
-        <Link to={backTo} className="page-breadcrumb">
-          <ArrowLeft size={15} aria-hidden="true" />
-          <span>{backLabel}</span>
-        </Link>
+      <div className={wide ? "settings-page-container settings-page-wide" : "settings-page-container"}>
+        {showBack && (
+          <Link to={backTo} className="page-breadcrumb">
+            <ArrowLeft size={15} aria-hidden="true" />
+            <span>{backLabel}</span>
+          </Link>
+        )}
 
         <header className="settings-page-header">
           <div className="settings-page-header-top">

@@ -368,101 +368,105 @@ export function WebLlmSection({
             </div>
           )}
 
-          <div className="cloud-provider-settings-bar" aria-label="Web-LLM global settings">
-            <div className="cloud-limit-group">
-              <label className="field-label" htmlFor="web-llm-default-provider">
-                Default Provider
+          <div className="cloud-provider-settings-bar web-llm-toolbar" aria-label="Web-LLM global settings">
+            <div className="web-llm-toolbar-controls">
+              <div className="cloud-limit-group">
+                <label className="field-label" htmlFor="web-llm-default-provider">
+                  Default Provider
+                </label>
+                <select
+                  id="web-llm-default-provider"
+                  name="web_llm_default_provider"
+                  className="select-input select-compact"
+                  value={status.default_provider}
+                  disabled={isBusy}
+                  onChange={(e) =>
+                    void handleDefaultProviderChange(e.target.value as WebLlmSiteId)
+                  }
+                >
+                  <option value="gemini">Google Gemini</option>
+                  <option value="chatgpt">ChatGPT</option>
+                </select>
+              </div>
+
+              <div className="cloud-limit-group">
+                <label className="field-label" htmlFor="web-llm-idle-close">
+                  Idle Auto-Close
+                </label>
+                <select
+                  id="web-llm-idle-close"
+                  name="web_llm_idle_close"
+                  className="select-input select-compact"
+                  value={String(status.idle_close_seconds)}
+                  disabled={isBusy}
+                  onChange={(e) =>
+                    void handleIdleCloseChange(Number.parseInt(e.target.value, 10))
+                  }
+                >
+                  {idlePresets.map((opt) => (
+                    <option key={opt.seconds} value={String(opt.seconds)}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <label className="cloud-inline-toggle" htmlFor="web-llm-redact-pii">
+                <input
+                  id="web-llm-redact-pii"
+                  name="web_llm_redact_pii"
+                  type="checkbox"
+                  checked={status.redact_pii}
+                  disabled={isBusy}
+                  onChange={(e) => void handleToggleRedactPii(e.target.checked)}
+                />
+                <span>PII Redaction</span>
               </label>
-              <select
-                id="web-llm-default-provider"
-                name="web_llm_default_provider"
-                className="select-input select-compact"
-                value={status.default_provider}
-                disabled={isBusy}
-                onChange={(e) =>
-                  void handleDefaultProviderChange(e.target.value as WebLlmSiteId)
-                }
-              >
-                <option value="gemini">Google Gemini</option>
-                <option value="chatgpt">ChatGPT</option>
-              </select>
             </div>
 
-            <div className="cloud-limit-group">
-              <label className="field-label" htmlFor="web-llm-idle-close">
-                Idle Auto-Close
-              </label>
-              <select
-                id="web-llm-idle-close"
-                name="web_llm_idle_close"
-                className="select-input select-compact"
-                value={String(status.idle_close_seconds)}
-                disabled={isBusy}
-                onChange={(e) =>
-                  void handleIdleCloseChange(Number.parseInt(e.target.value, 10))
-                }
+            <div className="web-llm-toolbar-actions">
+              {status.chrome_installed && status.chrome_initialized && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={isBusy}
+                  onClick={() => void handleOpenSignIn()}
+                >
+                  {busyAction === "open_signin" ? "Opening..." : "Open Sign-In Window"}
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn-primary btn-xs"
+                disabled={isBusy || !canRunTest}
+                onClick={() => void handleTestWebLlm()}
               >
-                {idlePresets.map((opt) => (
-                  <option key={opt.seconds} value={String(opt.seconds)}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                {busyAction === "test_web_llm" ? "Testing Web-LLM..." : "Test Web-LLM"}
+              </button>
+
+              {status.browser_open && !hasHumanLoginAlert && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={isBusy}
+                  onClick={() => void handleFocusWindow()}
+                >
+                  {busyAction === "focus" ? "Focusing..." : "Bring Window to Front"}
+                </button>
+              )}
+
+              {status.browser_open && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={isBusy}
+                  onClick={() => void handleCloseBrowser()}
+                >
+                  {busyAction === "close_browser" ? "Closing Chrome..." : "Close Chrome"}
+                </button>
+              )}
             </div>
-
-            <label className="cloud-inline-toggle" htmlFor="web-llm-redact-pii">
-              <input
-                id="web-llm-redact-pii"
-                name="web_llm_redact_pii"
-                type="checkbox"
-                checked={status.redact_pii}
-                disabled={isBusy}
-                onChange={(e) => void handleToggleRedactPii(e.target.checked)}
-              />
-              <span>PII Redaction</span>
-            </label>
-
-            {status.chrome_installed && status.chrome_initialized && (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                disabled={isBusy}
-                onClick={() => void handleOpenSignIn()}
-              >
-                {busyAction === "open_signin" ? "Opening..." : "Open Sign-In Window"}
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn-primary btn-xs"
-              disabled={isBusy || !canRunTest}
-              onClick={() => void handleTestWebLlm()}
-            >
-              {busyAction === "test_web_llm" ? "Testing Web-LLM..." : "Test Web-LLM"}
-            </button>
-
-            {status.browser_open && !hasHumanLoginAlert && (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                disabled={isBusy}
-                onClick={() => void handleFocusWindow()}
-              >
-                {busyAction === "focus" ? "Focusing..." : "Bring Window to Front"}
-              </button>
-            )}
-
-            {status.browser_open && (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                disabled={isBusy}
-                onClick={() => void handleCloseBrowser()}
-              >
-                {busyAction === "close_browser" ? "Closing Chrome..." : "Close Chrome"}
-              </button>
-            )}
           </div>
 
           {testResult && (

@@ -204,10 +204,10 @@ export function SkillsView({ client }: SkillsViewProps) {
   }, [data, searchText, statusFilter]);
 
   return (
-    <main className="page-view">
-      <div className="page-header">
+    <div className="settings-stack">
+      <div className="settings-section-subhead">
         <div>
-          <h1 className="page-title">Local Skills</h1>
+          <h2 className="settings-section-subhead-title">Local Skills</h2>
           <p className="page-subtitle">
             Hot-reloadable <code>skills/&lt;slug&gt;/SKILL.md</code> packages with progressive
             disclosure via <code>skills.load</code> and <code>skills.read_resource</code>.
@@ -565,6 +565,6 @@ export function SkillsView({ client }: SkillsViewProps) {
           </div>
         )}
       </section>
-    </main>
+    </div>
   );
 }

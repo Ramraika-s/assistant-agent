@@ -231,6 +231,12 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
       if (url.endsWith("/sessions/s-other/messages")) {
         return jsonResponse(messagesBySession["s-other"]);
       }
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       return jsonResponse({}, 404);
@@ -364,6 +370,12 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
         });
       }
       if (url.includes("/messages")) return jsonResponse([]);
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       return jsonResponse({}, 404);

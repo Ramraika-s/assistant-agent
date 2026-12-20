@@ -163,7 +163,7 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
     expect(onRevert).toHaveBeenLastCalledWith("chg-1", { force: true });
   });
 
-  it("renders Coding Mode, Execution Mode, Main Model (with @web_llm), and Workspace pill in ConsoleView composer", async () => {
+  it("renders Coding Mode, Execution Mode, Main Model (with @web_llm), and Workspace pill in ChatWorkspace composer", async () => {
     const user = userEvent.setup();
     const onChangeCodingMode = vi.fn();
     const onChangeSessionMode = vi.fn();

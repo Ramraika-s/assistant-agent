@@ -321,10 +321,10 @@ export function SettingsView({
   };
 
   return (
-    <main className="page-view">
-      <div className="page-header">
+    <div className="settings-stack">
+      <div className="settings-section-subhead">
         <div>
-          <h1 className="page-title">Settings &amp; System Prompts</h1>
+          <h2 className="settings-section-subhead-title">Settings &amp; System Prompts</h2>
           <p className="page-subtitle">
             Configure default model/thinking behavior, memory toggles, and modular system prompt
             sections.
@@ -851,6 +851,6 @@ export function SettingsView({
           </div>
         )}
       </section>
-    </main>
+    </div>
   );
 }

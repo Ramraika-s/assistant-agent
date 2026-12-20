@@ -414,7 +414,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
   });
 });
 
-describe("extractConsultProviderBadge & ConsoleView cloud.consult provider badge", () => {
+describe("extractConsultProviderBadge & ChatWorkspace cloud.consult provider badge", () => {
   it("extracts web_llm:chatgpt, truncated failover JSON for web_llm:gemini, cloud provider_id, and parsed object outputs", () => {
     const chatgptBadge = extractConsultProviderBadge([
       {

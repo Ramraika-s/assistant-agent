@@ -251,7 +251,7 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
   });
 });
 
-describe("ConsoleView Tier 3 Multi-Layer Approval Card (Task 9.1B)", () => {
+describe("ChatWorkspace Tier 3 Multi-Layer Approval Card (Task 9.1B)", () => {
   const tier3Approval: ApprovalResponse = {
     id: "ap-t3-1",
     audit_id: "aud-t3-1",

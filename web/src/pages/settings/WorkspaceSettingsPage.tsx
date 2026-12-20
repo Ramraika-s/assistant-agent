@@ -850,7 +850,7 @@ export function WorkspaceSettingsPage({
                     <td>
                       <code className="tool-name">{row.command}</code>
                     </td>
-                    <td>
+                    <td className="workspace-dir-cell" title={row.cwd}>
                       <code className="tool-name">{shortenDir(row.cwd)}</code>
                     </td>
                     <td>

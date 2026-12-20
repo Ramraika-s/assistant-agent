@@ -719,7 +719,6 @@ export function CustomMcpManagerCard({
       )}
 
       <div className="custom-mcp-subsection">
-        <h3 className="custom-mcp-subheading">Custom Local Stdio MCP Servers</h3>
         {loading && !data ? (
           <p className="muted-note">Loading external &amp; custom MCP servers...</p>
         ) : customServers.length === 0 ? (

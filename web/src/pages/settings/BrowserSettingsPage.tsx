@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
-import { DaemonApiClient } from "../lib/api";
+import { SettingsBanner } from "../../components/settings/SettingsBanner";
+import { SettingsGroup } from "../../components/settings/SettingsGroup";
+import { SettingsLayout } from "../../components/settings/SettingsLayout";
+import { SettingsRow } from "../../components/settings/SettingsRow";
+import { WebLlmSection } from "../../components/WebLlmSection";
+import { DaemonApiClient } from "../../lib/api";
 import type {
   ActionGuardrails,
   BrowserDoctorResponse,
@@ -8,20 +13,21 @@ import type {
   BrowserProfileMode,
   BrowserStatusResponse,
   WebLlmStatusResponse,
-} from "../types";
-import { WebLlmSection } from "./WebLlmSection";
+} from "../../types";
 
-interface BrowserViewProps {
+export interface BrowserSettingsPageProps {
   client: DaemonApiClient;
   webLlmStatus?: WebLlmStatusResponse | null;
   onWebLlmChanged?: (next: WebLlmStatusResponse) => void;
+  onOpenModels?: () => void;
 }
 
-export function BrowserView({
+export function BrowserSettingsPage({
   client,
   webLlmStatus: externalWebLlmStatus,
   onWebLlmChanged,
-}: BrowserViewProps) {
+  onOpenModels,
+}: BrowserSettingsPageProps) {
   const [status, setStatus] = useState<BrowserStatusResponse | null>(null);
   const [policy, setPolicy] = useState<BrowserPolicyResponse | null>(null);
   const [localWebLlmStatus, setLocalWebLlmStatus] = useState<WebLlmStatusResponse | null>(
@@ -38,6 +44,9 @@ export function BrowserView({
   const [stepCheckpointDraft, setStepCheckpointDraft] = useState("25");
   const [loopBreakerDraft, setLoopBreakerDraft] = useState("4");
   const [idleCloseDraft, setIdleCloseDraft] = useState("300");
+
+  const onWebLlmChangedRef = useRef(onWebLlmChanged);
+  onWebLlmChangedRef.current = onWebLlmChanged;
 
   useEffect(() => {
     if (externalWebLlmStatus !== undefined) {
@@ -65,14 +74,14 @@ export function BrowserView({
       setPolicy(browserPolicyRes);
       if (webLlmRes !== null) {
         setLocalWebLlmStatus(webLlmRes);
-        onWebLlmChanged?.(webLlmRes);
+        onWebLlmChangedRef.current?.(webLlmRes);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [client, onWebLlmChanged, syncDraftsFromStatus]);
+  }, [client, syncDraftsFromStatus]);
 
   useEffect(() => {
     void loadAll();
@@ -96,7 +105,9 @@ export function BrowserView({
       const next = await client.updateBrowserSettings({ headless });
       setStatus(next);
       syncDraftsFromStatus(next);
-      setNotice(headless ? "Switched browser to headless mode." : "Switched browser to visible mode.");
+      setNotice(
+        headless ? "Switched browser to headless mode." : "Switched browser to visible mode.",
+      );
     });
 
   const handleProfileModeChange = (profile_mode: BrowserProfileMode) =>
@@ -259,16 +270,16 @@ export function BrowserView({
   const strayCount = doctorResult?.live_snapshot_check.stray_pids?.length ?? 0;
 
   return (
-    <main className="page-view">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Browser Agent &amp; Domains</h1>
-          <p className="page-subtitle">
-            Manage the local <code>agent-browser</code> engine, Chrome session mode, domain
-            allow/block policies, loop &amp; action guardrails, and Web-LLM browser fallback.
-          </p>
-        </div>
-        <div className="page-header-actions">
+    <SettingsLayout
+      title="Browser Governance"
+      subtitle="Manage agent-browser profiles, domain allow/blocklists, guardrails, and Web-LLM sessions."
+      actions={
+        <>
+          {onOpenModels && (
+            <button type="button" className="btn-ghost" onClick={onOpenModels}>
+              Models &amp; @web_llm
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost"
@@ -277,31 +288,24 @@ export function BrowserView({
           >
             {loading ? "Refreshing..." : "Refresh"}
           </button>
-        </div>
-      </div>
+        </>
+      }
+    >
+      {notice && <SettingsBanner tone="ok">{notice}</SettingsBanner>}
+      {errorMsg && <SettingsBanner tone="err">{errorMsg}</SettingsBanner>}
 
-      {notice && (
-        <div className="status-banner status-ok" role="status">
-          {notice}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="status-banner status-err" role="alert">
-          {errorMsg}
-        </div>
-      )}
-
-      {/* Card 1: Engine & Session Control */}
-      <section className="panel-card browser-card" aria-label="Engine and Session Control">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Engine &amp; Session Control</h2>
-            <p className="page-subtitle">
-              Controls the dedicated Chrome session used by <code>/browser</code>,{" "}
-              <code>@browser</code>, and autonomous browser subagent runs.
-            </p>
-          </div>
-          <div className="page-header-actions">
+      {/* 1. Engine & Session Control */}
+      <SettingsGroup
+        title="Engine & Session Control"
+        description={
+          <>
+            Controls the dedicated Chrome session used by <code>/browser</code>,{" "}
+            <code>@browser</code>, and autonomous browser subagent runs.
+          </>
+        }
+        ariaLabel="Engine and Session Control"
+        actions={
+          <>
             <button
               type="button"
               className="btn-primary btn-xs"
@@ -320,16 +324,16 @@ export function BrowserView({
                 {busyAction === "close_browser" ? "Closing Chrome..." : "Close Chrome"}
               </button>
             )}
-          </div>
-        </div>
-
+          </>
+        }
+      >
         {!status ? (
-          <p className="muted-note">
+          <p className="settings-empty-note">
             {loading ? "Loading browser engine status..." : "Browser status unavailable."}
           </p>
         ) : (
           <>
-            <div className="overview-strip" aria-label="Browser engine readiness">
+            <div className="settings-chip-row" aria-label="Browser engine readiness">
               <span
                 className={status.binary_available ? "pill pill-ok" : "pill pill-err"}
                 title={status.binary_path ?? "agent-browser binary not found"}
@@ -356,38 +360,38 @@ export function BrowserView({
               </span>
             </div>
 
-            {status.error && (
-              <div className="status-banner status-err" role="alert">
-                {status.error}
-              </div>
-            )}
+            {status.error && <SettingsBanner tone="err">{status.error}</SettingsBanner>}
 
-            <div className="cloud-provider-settings-bar">
-              <label className="cloud-inline-toggle" htmlFor="browser-headless-toggle">
+            <div className="settings-rows-list">
+              <SettingsRow
+                label="Headless Mode"
+                htmlFor="browser-headless-toggle"
+                description={
+                  status.headless
+                    ? "Browser runs hidden in the background."
+                    : "Browser opens a visible Google Chrome window."
+                }
+              >
                 <input
                   id="browser-headless-toggle"
                   name="browser_headless"
                   type="checkbox"
+                  className="settings-switch-input"
                   checked={status.headless}
                   disabled={isBusy}
                   onChange={(e) => void handleToggleHeadless(e.target.checked)}
                 />
-                <span>
-                  Headless Mode{" "}
-                  <span className="muted-note">
-                    ({status.headless ? "Hidden" : "Visible Chrome window"})
-                  </span>
-                </span>
-              </label>
+              </SettingsRow>
 
-              <div className="cloud-limit-group">
-                <label className="field-label" htmlFor="browser-profile-mode">
-                  Profile Mode
-                </label>
+              <SettingsRow
+                label="Profile Mode"
+                htmlFor="browser-profile-mode"
+                description="Use an isolated profile by default, or explicitly attach to your running Chrome."
+              >
                 <select
                   id="browser-profile-mode"
                   name="browser_profile_mode"
-                  className="select-input select-compact"
+                  className="select-input"
                   value={status.profile_mode}
                   disabled={isBusy}
                   onChange={(e) =>
@@ -397,43 +401,33 @@ export function BrowserView({
                   <option value="isolated">Isolated Agent Profile</option>
                   <option value="attach">Attach to My Chrome (--auto-connect)</option>
                 </select>
-              </div>
+              </SettingsRow>
             </div>
 
             {status.profile_mode === "attach" && (
-              <div className="web-llm-setup-banner" role="note">
-                <span>
-                  <strong>Attach Mode:</strong> Enable remote debugging in your running Chrome at{" "}
-                  <code>chrome://inspect/#remote-debugging</code> so <code>--auto-connect</code> can
-                  attach to your logged-in tabs.
-                </span>
-              </div>
+              <SettingsBanner tone="warn" role="status">
+                <strong>Attach Mode:</strong> Enable remote debugging in your running Chrome at{" "}
+                <code>chrome://inspect/#remote-debugging</code> so <code>--auto-connect</code> can
+                attach to your logged-in tabs.
+              </SettingsBanner>
             )}
 
             {doctorResult && (
-              <div
-                className="ops-backup-card browser-doctor-card"
-                role="region"
-                aria-label="Browser Doctor Results"
-              >
-                <div className="ops-backup-top">
-                  <div className="web-llm-site-title-line">
-                    <strong>Browser Doctor</strong>
-                    <span className={doctorResult.ok ? "pill pill-ok" : "pill pill-err"}>
-                      {doctorResult.ok ? "All Checks Passed" : "Issues Detected"}
-                    </span>
-                    <span className={strayCount === 0 ? "pill pill-ok" : "pill pill-err"}>
-                      {strayCount === 0
-                        ? "0 stray PIDs"
-                        : `${strayCount} stray PID(s)`}
-                    </span>
-                  </div>
+              <div role="region" aria-label="Browser Doctor Results" className="settings-stack">
+                <div className="settings-chip-row">
+                  <strong>Browser Doctor</strong>
+                  <span className={doctorResult.ok ? "pill pill-ok" : "pill pill-err"}>
+                    {doctorResult.ok ? "All Checks Passed" : "Issues Detected"}
+                  </span>
+                  <span className={strayCount === 0 ? "pill pill-ok" : "pill pill-err"}>
+                    {strayCount === 0 ? "0 stray PIDs" : `${strayCount} stray PID(s)`}
+                  </span>
                 </div>
 
-                <div className="browser-doctor-grid">
-                  <div className="browser-doctor-check">
-                    <div className="browser-doctor-check-head">
-                      <strong>Binary</strong>
+                <div className="settings-doctor-grid-3">
+                  <div className="settings-doctor-item">
+                    <div className="settings-doctor-top">
+                      <span className="settings-doctor-label">Binary</span>
                       <span
                         className={doctorResult.binary_check.ok ? "pill pill-ok" : "pill pill-err"}
                       >
@@ -441,16 +435,18 @@ export function BrowserView({
                       </span>
                     </div>
                     {doctorResult.binary_check.version && (
-                      <code className="tool-name">{doctorResult.binary_check.version}</code>
+                      <code className="settings-doctor-detail">
+                        {doctorResult.binary_check.version}
+                      </code>
                     )}
                     {doctorResult.binary_check.error && (
                       <span className="tool-error-text">{doctorResult.binary_check.error}</span>
                     )}
                   </div>
 
-                  <div className="browser-doctor-check">
-                    <div className="browser-doctor-check-head">
-                      <strong>System Chrome</strong>
+                  <div className="settings-doctor-item">
+                    <div className="settings-doctor-top">
+                      <span className="settings-doctor-label">System Chrome</span>
                       <span
                         className={doctorResult.chrome_check.ok ? "pill pill-ok" : "pill pill-err"}
                       >
@@ -458,16 +454,18 @@ export function BrowserView({
                       </span>
                     </div>
                     {doctorResult.chrome_check.version && (
-                      <code className="tool-name">{doctorResult.chrome_check.version}</code>
+                      <code className="settings-doctor-detail">
+                        {doctorResult.chrome_check.version}
+                      </code>
                     )}
                     {doctorResult.chrome_check.error && (
                       <span className="tool-error-text">{doctorResult.chrome_check.error}</span>
                     )}
                   </div>
 
-                  <div className="browser-doctor-check">
-                    <div className="browser-doctor-check-head">
-                      <strong>Live Snapshot</strong>
+                  <div className="settings-doctor-item">
+                    <div className="settings-doctor-top">
+                      <span className="settings-doctor-label">Live Snapshot</span>
                       <span
                         className={
                           doctorResult.live_snapshot_check.ok ? "pill pill-ok" : "pill pill-err"
@@ -476,7 +474,7 @@ export function BrowserView({
                         {doctorResult.live_snapshot_check.ok ? "Pass" : "Fail"}
                       </span>
                     </div>
-                    <span className="muted-note">
+                    <span className="settings-doctor-detail">
                       Refs: {doctorResult.live_snapshot_check.refs_count ?? 0} · Closed:{" "}
                       {doctorResult.live_snapshot_check.closed ? "yes" : "no"} · Stray PIDs:{" "}
                       {strayCount}
@@ -492,27 +490,18 @@ export function BrowserView({
             )}
           </>
         )}
-      </section>
+      </SettingsGroup>
 
-      {/* Card 2: Domain Allowlist, Blocklist & Visit History */}
-      <section
-        className="panel-card browser-card"
-        aria-label="Domain Allowlist, Blocklist and Visit History"
+      {/* 2. Domain Allowlist, Blocklist & Visit History */}
+      <SettingsGroup
+        title="Domain Allowlist, Blocklist & Visit History"
+        description="Pre-approved domains execute immediately; unknown domains pause for Allow Once, Always Allow, or Block Domain."
+        ariaLabel="Domain Allowlist, Blocklist and Visit History"
       >
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Domain Allowlist, Blocklist &amp; Visit History</h2>
-            <p className="page-subtitle">
-              Pre-approved domains execute immediately; unknown domains prompt with Allow Once,
-              Always Allow, or Block Domain.
-            </p>
-          </div>
-        </div>
-
-        <div className="browser-policy-columns">
-          <div className="browser-policy-box" role="region" aria-label="Domain Allowlist">
-            <h3 className="browser-subhead">Allowlist ({allowlist.length})</h3>
-            <form className="browser-domain-form" onSubmit={(e) => void handleAddAllowlist(e)}>
+        <div className="workspace-two-col">
+          <div className="workspace-col-box" role="region" aria-label="Domain Allowlist">
+            <h3 className="workspace-subhead">Allowlist ({allowlist.length})</h3>
+            <form className="settings-inline-form" onSubmit={(e) => void handleAddAllowlist(e)}>
               <label className="sr-only" htmlFor="browser-allowlist-input">
                 Add domain to allowlist
               </label>
@@ -520,7 +509,7 @@ export function BrowserView({
                 id="browser-allowlist-input"
                 name="browser_allowlist_domain"
                 type="text"
-                className="text-input text-input-compact"
+                className="text-input settings-grow"
                 placeholder="e.g. docs.python.org"
                 value={allowlistDraft}
                 disabled={isBusy}
@@ -535,12 +524,12 @@ export function BrowserView({
               </button>
             </form>
             {allowlist.length === 0 ? (
-              <p className="muted-note">No allowlisted domains.</p>
+              <p className="settings-empty-note">No allowlisted domains.</p>
             ) : (
-              <div className="browser-domain-chips">
+              <div className="settings-domain-chips">
                 {allowlist.map((domain) => (
-                  <span key={domain} className="browser-domain-chip">
-                    <code className="tool-name">{domain}</code>
+                  <span key={domain} className="settings-domain-chip">
+                    <code>{domain}</code>
                     <button
                       type="button"
                       className="attachment-chip-remove"
@@ -556,9 +545,9 @@ export function BrowserView({
             )}
           </div>
 
-          <div className="browser-policy-box" role="region" aria-label="Domain Blocklist">
-            <h3 className="browser-subhead">Blocklist ({blocklist.length})</h3>
-            <form className="browser-domain-form" onSubmit={(e) => void handleAddBlocklist(e)}>
+          <div className="workspace-col-box" role="region" aria-label="Domain Blocklist">
+            <h3 className="workspace-subhead">Blocklist ({blocklist.length})</h3>
+            <form className="settings-inline-form" onSubmit={(e) => void handleAddBlocklist(e)}>
               <label className="sr-only" htmlFor="browser-blocklist-input">
                 Add domain to blocklist
               </label>
@@ -566,7 +555,7 @@ export function BrowserView({
                 id="browser-blocklist-input"
                 name="browser_blocklist_domain"
                 type="text"
-                className="text-input text-input-compact"
+                className="text-input settings-grow"
                 placeholder="e.g. untrusted.example"
                 value={blocklistDraft}
                 disabled={isBusy}
@@ -574,19 +563,19 @@ export function BrowserView({
               />
               <button
                 type="submit"
-                className="btn-primary btn-xs"
+                className="btn-deny btn-xs"
                 disabled={isBusy || !blocklistDraft.trim()}
               >
                 Add
               </button>
             </form>
             {blocklist.length === 0 ? (
-              <p className="muted-note">No blocklisted domains.</p>
+              <p className="settings-empty-note">No blocklisted domains.</p>
             ) : (
-              <div className="browser-domain-chips">
+              <div className="settings-domain-chips">
                 {blocklist.map((domain) => (
-                  <span key={domain} className="browser-domain-chip is-blocked">
-                    <code className="tool-name">{domain}</code>
+                  <span key={domain} className="settings-domain-chip blocked">
+                    <code>{domain}</code>
                     <button
                       type="button"
                       className="attachment-chip-remove"
@@ -603,9 +592,11 @@ export function BrowserView({
           </div>
         </div>
 
-        <div className="browser-history-box" role="region" aria-label="Visited Domain History">
-          <div className="panel-header-row">
-            <h3 className="browser-subhead">Visited Domain History ({history.length})</h3>
+        <div className="settings-sub-divider" />
+
+        <div className="settings-stack" role="region" aria-label="Visited Domain History">
+          <div className="settings-group-header">
+            <h3 className="workspace-subhead">Visited Domain History ({history.length})</h3>
             {history.length > 0 && (
               <button
                 type="button"
@@ -619,22 +610,22 @@ export function BrowserView({
           </div>
 
           {history.length === 0 ? (
-            <p className="muted-note">No visited domains recorded yet.</p>
+            <p className="settings-empty-note">No visited domains recorded yet.</p>
           ) : (
-            <div className="browser-history-list">
+            <ul className="settings-rule-list">
               {history.map((item) => (
-                <div key={item.domain} className="browser-history-row">
-                  <div className="browser-history-info">
-                    <div className="web-llm-site-title-line">
+                <li key={item.domain} className="settings-rule-row">
+                  <div className="settings-row-info">
+                    <div className="settings-chip-row">
                       <code className="tool-name">{item.domain}</code>
                       <span className="pill pill-neutral">{item.visit_count} visit(s)</span>
                       <span className="pill pill-neutral">{item.last_decision}</span>
                     </div>
-                    <span className="muted-note">
+                    <span className="settings-row-desc">
                       Last visited: {item.last_visited_at} · {item.last_url}
                     </span>
                   </div>
-                  <div className="browser-history-actions">
+                  <div className="settings-row-control">
                     <button
                       type="button"
                       className="btn-ghost btn-xs"
@@ -655,7 +646,7 @@ export function BrowserView({
                     </button>
                     <button
                       type="button"
-                      className="btn-ghost btn-xs"
+                      className="btn-deny btn-xs"
                       aria-label={`Remove ${item.domain} from history`}
                       disabled={isBusy}
                       onClick={() => void handleRemoveHistoryEntry(item.domain)}
@@ -663,25 +654,19 @@ export function BrowserView({
                       Remove
                     </button>
                   </div>
-                </div>
+                </li>
               ))}
-            </div>
+            </ul>
           )}
         </div>
-      </section>
+      </SettingsGroup>
 
-      {/* Card 3: Agent Loop & Action Guardrails */}
-      <section className="panel-card browser-card" aria-label="Agent Loop and Action Guardrails">
-        <div className="panel-header-row">
-          <div>
-            <h2 className="panel-title">Agent Loop &amp; Action Guardrails</h2>
-            <p className="page-subtitle">
-              Configure step checkpoints, repeated-failure loop breakers, idle browser auto-close,
-              and confirmations for sensitive actions even on allowlisted domains.
-            </p>
-          </div>
-        </div>
-
+      {/* 3. Agent Loop & Action Guardrails */}
+      <SettingsGroup
+        title="Agent Loop & Action Guardrails"
+        description="Configure step checkpoints, repeated-failure loop breakers, idle auto-close, and confirmations for sensitive actions."
+        ariaLabel="Agent Loop and Action Guardrails"
+      >
         <form className="browser-loop-form" onSubmit={(e) => void handleSaveLoopSettings(e)}>
           <div className="form-grid-3">
             <div className="form-field">
@@ -744,58 +729,78 @@ export function BrowserView({
         </form>
 
         {guardrails && (
-          <div className="browser-guardrails-row" role="group" aria-label="Action guardrails">
-            <label className="cloud-inline-toggle" htmlFor="browser-guardrail-uploads">
-              <input
-                id="browser-guardrail-uploads"
-                name="browser_confirm_uploads"
-                type="checkbox"
-                checked={guardrails.confirm_uploads}
-                disabled={isBusy}
-                onChange={(e) => void handleToggleGuardrail("confirm_uploads", e.target.checked)}
-              />
-              <span>Confirm File Uploads</span>
-            </label>
+          <>
+            <div className="settings-sub-divider" />
+            <div className="settings-rows-list" role="group" aria-label="Action guardrails">
+              <SettingsRow
+                label="Confirm File Uploads"
+                htmlFor="browser-guardrail-uploads"
+                description="Require approval before uploading local files even on allowlisted domains."
+              >
+                <input
+                  id="browser-guardrail-uploads"
+                  name="browser_confirm_uploads"
+                  type="checkbox"
+                  className="settings-switch-input"
+                  checked={guardrails.confirm_uploads}
+                  disabled={isBusy}
+                  onChange={(e) => void handleToggleGuardrail("confirm_uploads", e.target.checked)}
+                />
+              </SettingsRow>
 
-            <label className="cloud-inline-toggle" htmlFor="browser-guardrail-downloads">
-              <input
-                id="browser-guardrail-downloads"
-                name="browser_confirm_downloads"
-                type="checkbox"
-                checked={guardrails.confirm_downloads}
-                disabled={isBusy}
-                onChange={(e) => void handleToggleGuardrail("confirm_downloads", e.target.checked)}
-              />
-              <span>Confirm Downloads / PDFs</span>
-            </label>
+              <SettingsRow
+                label="Confirm Downloads / PDFs"
+                htmlFor="browser-guardrail-downloads"
+                description="Require approval before downloading files or exporting PDFs."
+              >
+                <input
+                  id="browser-guardrail-downloads"
+                  name="browser_confirm_downloads"
+                  type="checkbox"
+                  className="settings-switch-input"
+                  checked={guardrails.confirm_downloads}
+                  disabled={isBusy}
+                  onChange={(e) =>
+                    void handleToggleGuardrail("confirm_downloads", e.target.checked)
+                  }
+                />
+              </SettingsRow>
 
-            <label className="cloud-inline-toggle" htmlFor="browser-guardrail-auth-checkout">
-              <input
-                id="browser-guardrail-auth-checkout"
-                name="browser_confirm_auth_checkout"
-                type="checkbox"
-                checked={guardrails.confirm_auth_or_checkout_submits}
-                disabled={isBusy}
-                onChange={(e) =>
-                  void handleToggleGuardrail("confirm_auth_or_checkout_submits", e.target.checked)
-                }
-              />
-              <span>Confirm Login / Checkout Submits</span>
-            </label>
-          </div>
+              <SettingsRow
+                label="Confirm Login / Checkout Submits"
+                htmlFor="browser-guardrail-auth-checkout"
+                description="Require approval before submitting authentication, payment, or checkout forms."
+              >
+                <input
+                  id="browser-guardrail-auth-checkout"
+                  name="browser_confirm_auth_checkout"
+                  type="checkbox"
+                  className="settings-switch-input"
+                  checked={guardrails.confirm_auth_or_checkout_submits}
+                  disabled={isBusy}
+                  onChange={(e) =>
+                    void handleToggleGuardrail(
+                      "confirm_auth_or_checkout_submits",
+                      e.target.checked,
+                    )
+                  }
+                />
+              </SettingsRow>
+            </div>
+          </>
         )}
-      </section>
+      </SettingsGroup>
 
-      {/* Card 4: Web-LLM Browser Fallback (Moved from APIs) */}
+      {/* 4. Web-LLM Browser Fallback */}
       <WebLlmSection
         client={client}
         status={localWebLlmStatus}
         loading={loading}
         onStatusChange={(next) => {
           setLocalWebLlmStatus(next);
-          onWebLlmChanged?.(next);
+          onWebLlmChangedRef.current?.(next);
         }}
       />
-    </main>
+    </SettingsLayout>
   );
 }

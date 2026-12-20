@@ -357,6 +357,153 @@
 }
 
 /* Crisp dark inputs & selects inside settings */
+.settings-page-container .cloud-num-input {
+  width: 118px;
+  min-width: 108px;
+}
+
+.settings-page-container .web-llm-section .web-llm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-page-container .web-llm-toolbar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.settings-page-container .web-llm-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-page-container .web-llm-section .cloud-limit-group {
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.settings-page-container .web-llm-section .cloud-inline-toggle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Wider spacious container variant for /activity table */
+.settings-page-container.settings-page-wide {
+  max-width: 1220px;
+}
+
+/* Clean horizontally scrollable table wrapper with unclipped action controls */
+.settings-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--obs-border);
+  border-radius: 12px;
+  background: var(--obs-surface);
+}
+
+.settings-table-wrap .audit-table {
+  min-width: 960px;
+}
+
+.settings-table-wrap .audit-table th,
+.settings-table-wrap .audit-table td {
+  padding: 10px 12px;
+  vertical-align: middle;
+}
+
+.settings-table-wrap .activity-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.settings-table-wrap .activity-controls-col {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.settings-section-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+.settings-section-subhead-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--obs-text);
+}
+
+.settings-section-subhead-desc {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--obs-text-muted);
+}
+
+/* Browser domain chips */
+.settings-domain-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-domain-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--obs-ok-border);
+  background: var(--obs-ok-bg);
+  color: var(--obs-ok);
+  white-space: nowrap;
+}
+
+.settings-domain-chip.blocked {
+  border-color: var(--obs-err-border);
+  background: var(--obs-err-bg);
+  color: var(--obs-err);
+}
+
+.settings-domain-chip code {
+  color: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+}
+
+.settings-doctor-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .settings-doctor-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.settings-page-container .workspace-dir-cell {
+  white-space: nowrap;
+}
+
 .settings-page-container .text-input,
 .settings-page-container .select-input,
 .settings-page-container .textarea-input {
@@ -537,6 +684,43 @@
   border-radius: 6px;
   padding: 1px 6px;
   font-size: 12px;
+}
+
+/* Prevent long cloud model IDs from overflowing System & Tools cards */
+.settings-page-container .model-info-card {
+  background: var(--obs-canvas);
+  border: 1px solid var(--obs-border);
+  border-radius: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.settings-page-container .model-info-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.settings-page-container .model-info-top .tool-name {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+
+/* Refined obsidian-blue active filter pill (Profile & Memory) */
+.settings-page-container .layer-tab {
+  background: var(--obs-surface-raised);
+  border-color: var(--obs-border);
+  color: var(--obs-text-secondary);
+}
+
+.settings-page-container .layer-tab.active {
+  background: var(--obs-accent-soft);
+  border-color: var(--obs-accent-border);
+  color: var(--obs-accent);
 }
 
 .settings-page-container .modal-card {

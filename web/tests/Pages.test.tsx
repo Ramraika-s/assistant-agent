@@ -696,7 +696,7 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
 
     // 5. Navigate to Activity page
     await user.click(nav.querySelector('a[href="/activity"]') as HTMLElement);
-    expect(await screen.findByRole("heading", { name: /Activity Ledger/i })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Activity" })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
     // 6. Navigate to Models & Providers page

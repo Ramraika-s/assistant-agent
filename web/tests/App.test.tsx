@@ -257,6 +257,12 @@ describe("Operator Console App", () => {
         };
         return jsonResponse(chatResp);
       }
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       if (url.includes("/audit")) return jsonResponse([]);
@@ -369,7 +375,7 @@ describe("Operator Console App", () => {
       },
     ];
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
       if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
@@ -377,6 +383,12 @@ describe("Operator Console App", () => {
         return jsonResponse({ detail: "Local LLM unreachable at 127.0.0.1:8080" }, 503);
       }
       if (url.includes("/sessions/s-503/messages")) return jsonResponse([]);
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       if (url.includes("/audit")) return jsonResponse([]);
@@ -542,6 +554,12 @@ describe("Operator Console App", () => {
         return jsonResponse({ deleted: true, session_id: "s-1" });
       }
       if (url.includes("/messages")) return jsonResponse([]);
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       if (url.includes("/activity")) {
@@ -659,7 +677,7 @@ describe("Operator Console App", () => {
 
     // Activity Ledger form controls also have unique id & name
     await user.click(screen.getByRole("link", { name: /Activity/i }));
-    await screen.findByRole("heading", { name: /Activity Ledger/i });
+    await screen.findByRole("heading", { name: "Activity" });
     const activityControls = Array.from(container.querySelectorAll("input, select, textarea"));
     const activityIds = activityControls.map((el) => el.getAttribute("id"));
     for (const el of activityControls) {
@@ -744,6 +762,12 @@ describe("Operator Console App", () => {
           pending_approvals: [],
           tool_trace: [],
         });
+      }
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
       }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
@@ -955,6 +979,12 @@ describe("Operator Console App", () => {
         });
       }
       if (url.includes("/sessions/s-ctx/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       if (url.includes("/audit")) return jsonResponse([]);
@@ -1476,7 +1506,7 @@ describe("Operator Console App", () => {
       },
     ];
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/health")) return jsonResponse(SAMPLE_HEALTH);
       if (url.endsWith("/models")) return jsonResponse(SAMPLE_MODELS);
@@ -1485,6 +1515,12 @@ describe("Operator Console App", () => {
         return jsonResponse({ session_id: "s-mode-1", batches: [] });
       }
       if (url.endsWith("/sessions/s-mode-1/messages")) return jsonResponse([]);
+      if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({ ...found, ...body });
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse(twoApprovals);
       return jsonResponse({}, 404);
@@ -1890,6 +1926,15 @@ describe("Operator Console App", () => {
         });
       }
       if (url.endsWith("/sessions/s-failover/messages")) return jsonResponse(messages);
+      if (url.includes("/sessions/")) {
+        const sid = url.split("/sessions/")[1]?.split("?")[0] ?? "";
+        if (sid && !sid.includes("/")) {
+          const found = sessions.find((s) => s.id === sid) ?? sessions[0];
+          if (found) {
+            return jsonResponse(found);
+          }
+        }
+      }
       if (url.includes("/sessions")) return jsonResponse(sessions);
       if (url.includes("/approvals")) return jsonResponse([]);
       return jsonResponse({}, 404);
@@ -2281,7 +2326,7 @@ describe("Operator Console App", () => {
 
     await user.click(screen.getByRole("button", { name: "Open Browser Settings" }));
     expect(
-      await screen.findByRole("heading", { name: "Browser Agent & Domains" }),
+      await screen.findByRole("heading", { name: "Browser Governance" }),
     ).toBeInTheDocument();
 
     // 2. Navigate back to Console session & resolve 3-choice browser_domain approval
