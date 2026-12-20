@@ -439,6 +439,27 @@ def test_zed_launcher_print_bwrap_cmd_verified_isolation_and_file_mask(tmp_path:
     creds_dir = str(REPO_ROOT / "runtime" / "credentials")
     assert any(argv[i] == "--tmpfs" and argv[i + 1] == creds_dir for i in range(len(argv) - 1))
 
+    # bin/ mounted RO, never mounting directly onto the bin/assistant-acp symlink
+    bin_dir = str(REPO_ROOT / "bin")
+    acp_link = REPO_ROOT / "bin" / "assistant-acp"
+    assert any(
+        argv[i] == "--ro-bind" and argv[i + 1] == bin_dir and argv[i + 2] == bin_dir
+        for i in range(len(argv) - 2)
+    ), f"Expected --ro-bind {bin_dir} {bin_dir}"
+    if acp_link.is_symlink():
+        acp_link_str = str(acp_link)
+        assert not any(
+            argv[i] in ("--ro-bind", "--bind") and argv[i + 2] == acp_link_str
+            for i in range(len(argv) - 2)
+        ), f"Must not mount onto symlink destination {acp_link_str}"
+        real_acp = str(acp_link.resolve())
+        real_acp_mounts = [
+            i
+            for i in range(len(argv) - 2)
+            if argv[i] == "--ro-bind" and argv[i + 1] == real_acp and argv[i + 2] == real_acp
+        ]
+        assert len(real_acp_mounts) == 1, f"Expected single RO bind for {real_acp}"
+
     # 2. Temp-repo copy with a blocked regular file inside allowed root -> --ro-bind /dev/null
     fake_repo = tmp_path / "fake_repo"
     (fake_repo / "infra" / "zed").mkdir(parents=True)
@@ -477,3 +498,108 @@ def test_zed_launcher_print_bwrap_cmd_verified_isolation_and_file_mask(tmp_path:
         and argv2[i + 2] == str(blocked_file)
         for i in range(len(argv2) - 2)
     ), f"Expected --ro-bind /dev/null {blocked_file} in {argv2}"
+
+
+def test_zed_launcher_never_mounts_onto_symlink_destinations(tmp_path: Path) -> None:
+    allowed_root = tmp_path / "desktop"
+    fake_repo = allowed_root / "assistant-agent"
+    (fake_repo / "infra" / "zed").mkdir(parents=True)
+    fake_script = fake_repo / "infra" / "zed" / "zed-launcher.sh"
+    shutil.copy2(REPO_ROOT / "infra" / "zed" / "zed-launcher.sh", fake_script)
+    os.chmod(fake_script, 0o755)
+
+    (fake_repo / "zed").mkdir()
+    (fake_repo / "bin").mkdir()
+    (fake_repo / "runtime" / "credentials").mkdir(parents=True)
+
+    # Symlink bin/assistant-acp -> ../crates/target/release/assistant-acp under mounted root
+    real_acp = fake_repo / "crates" / "target" / "release" / "assistant-acp"
+    _make_fake_exec(real_acp)
+    acp_symlink = fake_repo / "bin" / "assistant-acp"
+    acp_symlink.symlink_to("../crates/target/release/assistant-acp")
+
+    # Symlinked .git/hooks and symlinked protected path inside allowed_root
+    real_hooks = fake_repo / "real_hooks"
+    real_hooks.mkdir()
+    hooks_link = fake_repo / ".git" / "hooks"
+    hooks_link.parent.mkdir(parents=True)
+    hooks_link.symlink_to(real_hooks)
+
+    real_secret = allowed_root / "real_secret.env"
+    real_secret.write_text("SECRET=1\n", encoding="utf-8")
+    secret_link = allowed_root / "secret_link.env"
+    secret_link.symlink_to(real_secret)
+
+    # Symlinked staging dir must not be mounted onto the symlink destination
+    real_staging = fake_repo / "runtime" / "real-staging"
+    real_staging.mkdir(parents=True)
+    (fake_repo / "runtime" / "staging").symlink_to(real_staging)
+
+    (fake_repo / "runtime" / "coding_policy.json").write_text(
+        json.dumps(
+            {
+                "allowed_directories": [str(allowed_root)],
+                "protected_directories": [str(secret_link)],
+                "block_git_hooks_write": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [str(fake_script), "--print-bwrap-cmd"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    argv = proc.stdout.splitlines()
+
+    def _collect_mount_destinations(tokens: list[str]) -> list[str]:
+        dests: list[str] = []
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--":
+                break
+            if tok in ("--bind", "--ro-bind", "--dev-bind") and i + 2 < len(tokens):
+                dests.append(tokens[i + 2])
+                i += 3
+            elif tok == "--tmpfs" and i + 1 < len(tokens):
+                dests.append(tokens[i + 1])
+                i += 2
+            else:
+                i += 1
+        return dests
+
+    dests = _collect_mount_destinations(argv)
+
+    # bin/ is mounted RO, while bin/assistant-acp symlink is never a mount destination
+    bin_dir = str(fake_repo / "bin")
+    assert any(
+        argv[i] == "--ro-bind" and argv[i + 1] == bin_dir and argv[i + 2] == bin_dir
+        for i in range(len(argv) - 2)
+    ), f"Expected --ro-bind {bin_dir} {bin_dir}"
+    assert str(acp_symlink) not in dests
+
+    # Resolved assistant-acp target is mounted RO exactly once
+    real_acp_mounts = [
+        i
+        for i in range(len(argv) - 2)
+        if argv[i] == "--ro-bind" and argv[i + 1] == str(real_acp) and argv[i + 2] == str(real_acp)
+    ]
+    assert len(real_acp_mounts) == 1
+
+    # Symlinked hooks/secret/staging are resolved or skipped, never mounted onto symlinks
+    assert str(hooks_link) not in dests
+    assert str(real_hooks) in dests
+    assert str(secret_link) not in dests
+    assert str(real_secret) in dests
+    assert str(fake_repo / "runtime" / "staging") not in dests
+
+    # No mount destination under allowed_root may be a symlink or traverse one
+    allowed_prefix = str(allowed_root) + os.sep
+    for dest in dests:
+        if dest == str(allowed_root) or dest.startswith(allowed_prefix):
+            p = Path(dest)
+            assert not p.is_symlink(), f"Mount destination is a symlink: {dest}"
+            assert p == p.resolve(strict=False), f"Mount destination traverses a symlink: {dest}"

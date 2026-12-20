@@ -198,21 +198,26 @@ for p in protected:
 emit_mask(creds_dir)
 
 # Overlay read-only .git/hooks where present inside allowed roots when enabled.
+# Always resolve symlinks so bwrap never mounts onto a symlink destination.
 if block_hooks:
     seen_hooks = set()
+
+    def emit_hook(hooks_path: Path) -> None:
+        hooks_real = hooks_path.resolve(strict=False)
+        if hooks_real in seen_hooks or not hooks_real.is_dir():
+            return
+        if not any(hooks_real == r or is_within(hooks_real, r) for r in mounted_allowed):
+            return
+        seen_hooks.add(hooks_real)
+        print(f"RO_DIR\t{hooks_real}")
+
     for root in mounted_allowed:
-        direct_hooks = root / ".git" / "hooks"
-        if direct_hooks.is_dir() and direct_hooks not in seen_hooks:
-            seen_hooks.add(direct_hooks)
-            print(f"RO_DIR\t{direct_hooks}")
+        emit_hook(root / ".git" / "hooks")
         try:
             for child in root.iterdir():
                 if not child.is_dir():
                     continue
-                hooks_dir = child / ".git" / "hooks"
-                if hooks_dir.is_dir() and hooks_dir not in seen_hooks:
-                    seen_hooks.add(hooks_dir)
-                    print(f"RO_DIR\t{hooks_dir}")
+                emit_hook(child / ".git" / "hooks")
         except OSError:
             pass
 PY
@@ -229,16 +234,28 @@ BWRAP_CMD+=(
   --bind "${ZED_DATA_DIR}" "${ZED_DATA_DIR}"
   --bind "${ACP_DIR}" "${ACP_DIR}"
 )
-if [[ -d "${STAGING_DIR}" ]]; then
+if [[ -d "${STAGING_DIR}" && ! -L "${STAGING_DIR}" ]]; then
   BWRAP_CMD+=(--bind "${STAGING_DIR}" "${STAGING_DIR}")
 fi
 
-# Phase 14D readiness: mount assistant-acp binary read-only when built.
-if [[ -e "${REPO_ROOT}/bin/assistant-acp" ]]; then
-  BWRAP_CMD+=(--ro-bind "${REPO_ROOT}/bin/assistant-acp" "${REPO_ROOT}/bin/assistant-acp")
+# Phase 14D readiness: mount bin/ read-only (keeping symlinks intact & tamper-proof)
+# and mount the resolved assistant-acp binary read-only when it lives outside bin/.
+if [[ -d "${REPO_ROOT}/bin" && ! -L "${REPO_ROOT}/bin" ]]; then
+  BWRAP_CMD+=(--ro-bind "${REPO_ROOT}/bin" "${REPO_ROOT}/bin")
 fi
-if [[ -e "${REPO_ROOT}/crates/target/release/assistant-acp" ]]; then
-  BWRAP_CMD+=(--ro-bind "${REPO_ROOT}/crates/target/release/assistant-acp" "${REPO_ROOT}/crates/target/release/assistant-acp")
+REAL_ACP=""
+if [[ -e "${REPO_ROOT}/bin/assistant-acp" ]]; then
+  REAL_ACP="$(readlink -f "${REPO_ROOT}/bin/assistant-acp")"
+  if [[ -f "${REAL_ACP}" && "${REAL_ACP}" != "${REPO_ROOT}/bin/"* ]]; then
+    BWRAP_CMD+=(--ro-bind "${REAL_ACP}" "${REAL_ACP}")
+  fi
+fi
+RELEASE_ACP="${REPO_ROOT}/crates/target/release/assistant-acp"
+if [[ -e "${RELEASE_ACP}" ]]; then
+  REAL_RELEASE_ACP="$(readlink -f "${RELEASE_ACP}")"
+  if [[ -f "${REAL_RELEASE_ACP}" && "${REAL_RELEASE_ACP}" != "${REAL_ACP}" && "${REAL_RELEASE_ACP}" != "${REPO_ROOT}/bin/"* ]]; then
+    BWRAP_CMD+=(--ro-bind "${REAL_RELEASE_ACP}" "${REAL_RELEASE_ACP}")
+  fi
 fi
 
 # 3. Overlay secret masks (dir=--tmpfs, file=--ro-bind /dev/null) and RO .git/hooks on top.
