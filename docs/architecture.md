@@ -129,7 +129,12 @@ Browser automation and Web-LLM access share a single local browser stack (`daemo
   - **Agent Loop & Action Guardrails:** Tune `step_checkpoint`, `max_identical_failures`, `idle_close_seconds`, and upload/download/auth-checkout confirmation toggles.
   - **Web-LLM Browser Fallback (Tier 3):** Relocated here from `APIs`, providing master enablement, default provider (`gemini` / `chatgpt`), idle auto-close, PII redaction, per-site health status, and 1-click **Open Sign-In Window**, **Test Web-LLM**, **Bring Window to Front**, and **Close Chrome** controls.
 
-### Key Daemon Route Groups (`daemon/src/assistant_agent/api/app.py`)
+### Key Daemon Route Groups (`daemon/src/assistant_agent/api/`)
+
+- **Modular Router Layout:** `api/app.py` keeps app wiring, lifespan, auth/security middleware, `/health`, `/sessions`, `/activity`, `/ws/sessions/{session_id}`, and SPA fallback routing. Shared dependencies live in `api/context.py` (`ApiContext`), and 3 domain routers register via `app.include_router(...)` before the SPA fallback route:
+  - `api/routers/coding.py`: `/coding/*`
+  - `api/routers/models.py`: `/models`, `/cloud/*`, `/web-llm/*`, `/orchestrator/*`
+  - `api/routers/connectors.py`: `/connectors`, `/mcps/*`, `/browser/*`
 
 - `/browser/*`: `GET /status`, `PATCH /settings`, `GET /policy`, `POST|DELETE /policy/allowlist`, `POST|DELETE /policy/blocklist`, `DELETE /history`, `DELETE /history/{domain}`, `POST /close`, `POST /doctor`, `POST /runs/{run_id}/continue`, `POST /runs/{run_id}/takeover`.
 - `/web-llm/*`: `GET /status`, `PATCH /settings`, `POST /open-signin`, `POST /focus`, `POST /close-browser`, `POST /test`, `POST /providers/{site}/resume`.
