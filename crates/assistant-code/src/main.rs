@@ -1,3 +1,4 @@
+mod mcp;
 mod sandbox;
 
 use std::fs;
@@ -74,6 +75,11 @@ enum Commands {
         sandbox: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         network: Option<bool>,
+    },
+    /// Run the JSON-RPC 2.0 stdio MCP server exposing coding tools.
+    Mcp {
+        #[arg(long)]
+        policy: PathBuf,
     },
     /// Emit JSON diagnostics for bwrap, Rust toolchain, and inotify limits.
     Doctor,
@@ -234,6 +240,14 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::from(1)
             }
+        }
+        Commands::Mcp { policy } => {
+            let repo_root = infer_repo_root(&policy);
+            if let Err(err) = mcp::run_stdio_mcp(policy, repo_root) {
+                eprintln!("assistant-code mcp failed: {err}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
         }
         Commands::Doctor => {
             let bwrap = probe_tool(BWRAP_BINARY, "--version");

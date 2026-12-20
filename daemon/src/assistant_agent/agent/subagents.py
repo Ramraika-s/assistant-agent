@@ -271,6 +271,114 @@ class SubagentExecutor:
                 enriched.append((provider, key, model, eff_headroom))
         return enriched
 
+    def _pool_entries(self) -> tuple[bool, list[str]]:
+        store = getattr(self._orch, "orchestrator_policy_store", None)
+        if store is None:
+            return False, []
+        cfg = store.get()
+        return bool(cfg.custom_subagent_models_enabled), list(cfg.subagent_model_pool)
+
+    def _resolve_custom_pool_assignments(
+        self,
+        pool: Sequence[str],
+        *,
+        require_vision: bool = False,
+        assigned_pair_counts: dict[tuple[str, str], int] | None = None,
+    ) -> list[WorkerAssignment]:
+        """Resolve all currently available worker assignments strictly within pool."""
+        if not pool:
+            raise ValueError(
+                "Custom sub-agent model pool is enabled but empty; "
+                "configure at least one model in subagent_model_pool."
+            )
+
+        cloud_candidates = self._eligible_cloud_candidates(require_vision=require_vision)
+        cloud_by_id: dict[
+            str, list[tuple[CloudProviderRecord, CloudApiKey, CloudModelRecord, float]]
+        ] = {}
+        for item in cloud_candidates:
+            cloud_by_id.setdefault(item[2].id, []).append(item)
+
+        web_driver = getattr(self._orch.cloud_router, "web_llm_driver", None)
+        web_llm_ready = web_driver is not None and web_driver.is_ready()[0]
+        cfg = self._orch.config
+        counts = assigned_pair_counts if assigned_pair_counts is not None else {}
+
+        resolved: list[WorkerAssignment] = []
+        for entry in pool:
+            token = entry.strip()
+            if not token:
+                continue
+            if token == "@web_llm" or token == "web_llm" or token.startswith("web_llm:"):
+                if not web_llm_ready or web_driver is None or require_vision:
+                    continue
+                web_cfg = web_driver.registry.get_config()
+                if ":" in token:
+                    raw_site = token.split(":", 1)[1].strip().lower()
+                    if raw_site not in {"gemini", "chatgpt"}:
+                        continue
+                    site: WebLlmSiteId = raw_site  # type: ignore[assignment]
+                else:
+                    site = web_cfg.default_provider
+                if not web_driver.registry.is_site_healthy(site):
+                    if ":" in token:
+                        continue
+                    other_site: WebLlmSiteId = "chatgpt" if site == "gemini" else "gemini"
+                    if not web_driver.registry.is_site_healthy(other_site):
+                        continue
+                    site = other_site
+                p_cfg = web_cfg.providers.get(site)
+                resolved.append(
+                    WorkerAssignment(
+                        is_cloud=False,
+                        is_web_llm=True,
+                        model_profile=f"web_llm:{site}",
+                        provider_id="web_llm",
+                        key_id=site,
+                        key_label=p_cfg.label if p_cfg is not None else site,
+                        web_llm_site=site,
+                    )
+                )
+                continue
+
+            if token in cloud_by_id:
+                items = list(cloud_by_id[token])
+                items.sort(
+                    key=lambda item: (
+                        counts.get((item[0].id, item[1].id), 0),
+                        -float(item[3]),
+                        item[0].id,
+                        item[1].id,
+                    )
+                )
+                provider, key, model, _ = items[0]
+                resolved.append(
+                    WorkerAssignment(
+                        is_cloud=True,
+                        model_profile=model.id,
+                        provider=provider,
+                        key=key,
+                        model_record=model,
+                        provider_id=provider.id,
+                        key_id=key.id,
+                        key_label=key.label,
+                    )
+                )
+                continue
+
+            if token in cfg.model_profiles:
+                profile = cfg.model_profiles[token]
+                if require_vision and not profile.supports_vision:
+                    continue
+                resolved.append(WorkerAssignment(is_cloud=False, model_profile=token))
+                continue
+
+        if not resolved:
+            raise ValueError(
+                f"No models in custom subagent_model_pool are currently available: {list(pool)}"
+            )
+        return resolved
+
     def _assign_workers(
         self,
         tasks: Sequence[SubagentTaskSpec],
@@ -280,7 +388,37 @@ class SubagentExecutor:
         preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> list[WorkerAssignment]:
         assigned_pair_counts: dict[tuple[str, str], int] = {}
+        assigned_model_counts: dict[str, int] = {}
         assignments: list[WorkerAssignment] = []
+        custom_enabled, custom_pool = self._pool_entries()
+        if custom_enabled:
+            for task in tasks:
+                pool_candidates = self._resolve_custom_pool_assignments(
+                    custom_pool,
+                    require_vision=task.require_vision,
+                    assigned_pair_counts=assigned_pair_counts,
+                )
+
+                # Dynamically pick from the strict custom pool balancing load & fit.
+                def _pool_score(
+                    cand: WorkerAssignment, _task: SubagentTaskSpec = task
+                ) -> tuple[int, int, str]:
+                    uses = assigned_model_counts.get(cand.model_profile, 0)
+                    # Avoid web_llm for connector/tool-heavy tasks when another pool entry exists.
+                    web_penalty = 1 if (cand.is_web_llm and _task.connectors) else 0
+                    return (web_penalty, uses, cand.model_profile)
+
+                pool_candidates.sort(key=_pool_score)
+                chosen = pool_candidates[0]
+                assigned_model_counts[chosen.model_profile] = (
+                    assigned_model_counts.get(chosen.model_profile, 0) + 1
+                )
+                if chosen.provider_id and chosen.key_id:
+                    pair = (chosen.provider_id, chosen.key_id)
+                    assigned_pair_counts[pair] = assigned_pair_counts.get(pair, 0) + 1
+                assignments.append(chosen)
+            return assignments
+
         web_driver = getattr(self._orch.cloud_router, "web_llm_driver", None)
         web_llm_ready = web_driver is not None and web_driver.is_ready()[0]
 
@@ -483,6 +621,9 @@ class SubagentExecutor:
         tools: list[dict[str, Any]] | None,
         session_id: str,
     ) -> tuple[LLMResponse, WorkerAssignment]:
+        custom_enabled, custom_pool = self._pool_entries()
+        allowed_pool_set = {p.strip() for p in custom_pool if p.strip()} if custom_enabled else None
+
         if (
             assignment.is_cloud
             and assignment.provider
@@ -495,6 +636,8 @@ class SubagentExecutor:
             ]
             seen_triples = {(assignment.provider.id, assignment.key.id, assignment.model_record.id)}
             for p, k, m, _ in candidates:
+                if allowed_pool_set is not None and m.id not in allowed_pool_set:
+                    continue
                 triple = (p.id, k.id, m.id)
                 if triple not in seen_triples:
                     seen_triples.add(triple)
@@ -537,11 +680,28 @@ class SubagentExecutor:
                         failed_models.add(model.id)
                     continue
 
-        # Sequential local fallback (strictly 1 local worker at a time, never colliding on GPU)
-        local_name, local_profile = self._resolve_local_fallback_profile(
-            coordinator_profile_name,
-            require_vision=require_vision,
-        )
+        if custom_enabled:
+            # Strict pool discipline: never fall back outside subagent_model_pool.
+            fallback_pool = self._resolve_custom_pool_assignments(
+                custom_pool, require_vision=require_vision
+            )
+            local_pool_entry = next(
+                (c for c in fallback_pool if not c.is_cloud and not c.is_web_llm),
+                None,
+            )
+            if local_pool_entry is None:
+                raise ValueError(
+                    "All cloud models in custom subagent_model_pool failed and no local "
+                    f"model in pool is available: {custom_pool}"
+                )
+            local_name = local_pool_entry.model_profile
+            local_profile = self._orch.config.model_profiles[local_name]
+        else:
+            # Sequential local fallback (strictly 1 local worker at a time, never colliding on GPU)
+            local_name, local_profile = self._resolve_local_fallback_profile(
+                coordinator_profile_name,
+                require_vision=require_vision,
+            )
         async with self._local_gpu_lock:
             resp = await self._orch._call_chat_completion(
                 local_profile,

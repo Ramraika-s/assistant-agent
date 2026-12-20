@@ -46,7 +46,11 @@ _MCP_DESCRIPTIONS: dict[str, str] = {
     ),
     "dev_ops": "Prioritize git and rootless Podman development tools.",
     "web_search": "Prioritize live SearXNG web search and page fetching.",
-    "files_rag": "Prioritize allowlisted local file search, reading, and FTS5/vector RAG.",
+    "files_rag": ("Personal documents & RAG (~/Documents, ~/Downloads, semantic search/indexing)."),
+    "coding": (
+        "Create project folders, scaffold/edit codebases, run build/test/dev commands, "
+        "and manage local dev servers inside the bwrap sandbox."
+    ),
     "browser": "Prioritize isolated agent-browser navigation, inspection, and web automation.",
     "kde_wayland": "Prioritize KDE Plasma Wayland audio, display, clipboard, and desktop tools.",
 }

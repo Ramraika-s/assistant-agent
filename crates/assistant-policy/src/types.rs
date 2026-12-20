@@ -29,6 +29,10 @@ fn default_zed_window_mode() -> String {
     "sidebar".to_string()
 }
 
+fn default_coding_mode() -> String {
+    "ask".to_string()
+}
+
 fn default_allowed_commands() -> Vec<String> {
     DEFAULT_ALLOWED_COMMANDS
         .iter()
@@ -64,6 +68,8 @@ pub struct CodingPolicy {
     pub sandbox_network_enabled: bool,
     #[serde(default = "default_zed_window_mode")]
     pub zed_window_mode: String,
+    #[serde(default = "default_coding_mode")]
+    pub default_coding_mode: String,
     #[serde(default)]
     pub active_workspace: Option<String>,
 }
@@ -79,6 +85,7 @@ impl Default for CodingPolicy {
             sandbox_enabled: true,
             sandbox_network_enabled: true,
             zed_window_mode: default_zed_window_mode(),
+            default_coding_mode: default_coding_mode(),
             active_workspace: None,
         }
     }

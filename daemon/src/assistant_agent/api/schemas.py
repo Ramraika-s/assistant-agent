@@ -76,6 +76,8 @@ class ModelProfileSummary(BaseModel):
 
 
 SessionMode = Literal["solo", "orchestrator"]
+CodingMode = Literal["plan", "ask", "code"]
+ExecutionMode = Literal["individual", "orchestrator"]
 
 
 class CreateSessionRequest(BaseModel):
@@ -84,6 +86,7 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     model_profile: str | None = None
     mode: SessionMode = "solo"
+    coding_mode: CodingMode | None = None
 
 
 class RenameSessionRequest(BaseModel):
@@ -91,6 +94,7 @@ class RenameSessionRequest(BaseModel):
 
     title: str | None = Field(default=None, min_length=1, max_length=120)
     mode: SessionMode | None = None
+    coding_mode: CodingMode | None = None
 
     @field_validator("title")
     @classmethod
@@ -104,8 +108,8 @@ class RenameSessionRequest(BaseModel):
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> RenameSessionRequest:
-        if self.title is None and self.mode is None:
-            raise ValueError("At least one of 'title' or 'mode' must be provided")
+        if self.title is None and self.mode is None and self.coding_mode is None:
+            raise ValueError("At least one of 'title', 'mode', or 'coding_mode' must be provided")
         return self
 
 
@@ -119,6 +123,7 @@ class SessionResponse(BaseModel):
     title: str
     model_profile: str
     mode: SessionMode = "solo"
+    coding_mode: CodingMode | None = None
     pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -379,6 +384,7 @@ class ResolveApprovalRequest(BaseModel):
         "request_changes",
         "allow_once",
         "always_allow",
+        "deny_once",
         "block",
     ]
     approved_by: str = Field(default="user", min_length=1, max_length=64)
@@ -1914,3 +1920,110 @@ class BrowserRunActionResponse(BaseModel):
     error: str | None = None
     repeated_failure: dict[str, Any] | None = None
     run_allowed_domains: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Phase 14B: Coding & Orchestrator Settings Schemas
+# ---------------------------------------------------------------------------
+
+
+class CodingPolicyResponse(BaseModel):
+    allowed_directories: list[str] = Field(default_factory=list)
+    protected_directories: list[str] = Field(default_factory=list)
+    block_git_hooks_write: bool = True
+    allowed_commands: list[str] = Field(default_factory=list)
+    blocked_commands: list[str] = Field(default_factory=list)
+    sandbox_enabled: bool = True
+    sandbox_network_enabled: bool = True
+    zed_window_mode: Literal["sidebar", "floating", "window"] = "sidebar"
+    default_coding_mode: CodingMode = "ask"
+    active_workspace: str | None = None
+
+
+class UpdateCodingPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_directories: list[str] | None = None
+    allowed_commands: list[str] | None = None
+    blocked_commands: list[str] | None = None
+    sandbox_enabled: bool | None = None
+    sandbox_network_enabled: bool | None = None
+    zed_window_mode: Literal["sidebar", "floating", "window"] | None = None
+    default_coding_mode: CodingMode | None = None
+    active_workspace: str | None = None
+
+
+class UpdateProtectedCodingPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_protected_override: bool
+    confirmation_text: str = Field(min_length=1, max_length=200)
+    protected_directories: list[str] | None = None
+    block_git_hooks_write: bool | None = None
+
+
+class CodingCommandHistoryItemResponse(BaseModel):
+    id: int
+    command: str
+    cwd: str
+    exit_code: int
+    duration_ms: int
+    decision: str
+    sandboxed: bool
+    created_at: str
+
+
+class CodingHistoryListResponse(BaseModel):
+    entries: list[CodingCommandHistoryItemResponse] = Field(default_factory=list)
+
+
+class CodingHistoryDeleteResponse(BaseModel):
+    ok: bool = True
+    deleted: int
+
+
+class CodingStagedChangeResponse(BaseModel):
+    change_id: str
+    run_id: str
+    session_id: str | None = None
+    path: str
+    operation: Literal["create", "edit", "write"]
+    existed_before: bool
+    sha256_before: str | None = None
+    sha256_after: str
+    unified_diff: str
+    created_at: str
+
+
+class CodingChangesListResponse(BaseModel):
+    changes: list[CodingStagedChangeResponse] = Field(default_factory=list)
+
+
+class CodingRevertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+
+
+class CodingCacheClearResponse(BaseModel):
+    ok: bool = True
+    removed_entries: int
+
+
+class CodingZedSyncResponse(BaseModel):
+    ok: bool = True
+    settings: dict[str, Any]
+
+
+class OrchestratorSettingsResponse(BaseModel):
+    default_execution_mode: ExecutionMode = "individual"
+    custom_subagent_models_enabled: bool = False
+    subagent_model_pool: list[str] = Field(default_factory=list)
+
+
+class UpdateOrchestratorSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_execution_mode: ExecutionMode | None = None
+    custom_subagent_models_enabled: bool | None = None
+    subagent_model_pool: list[str] | None = None

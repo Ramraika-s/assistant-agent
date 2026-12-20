@@ -84,6 +84,7 @@ class CodingDoctor:
         template_path: Path | str | None = None,
         version_runner: VersionRunner | None = None,
         inotify_path: Path | str = Path("/proc/sys/fs/inotify/max_user_watches"),
+        coding_mcp_status: dict[str, Any] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root)
         self.runtime_dir = (
@@ -96,6 +97,7 @@ class CodingDoctor:
         )
         self._version_runner = version_runner or _default_version_runner
         self._inotify_path = Path(inotify_path)
+        self._coding_mcp_status = coding_mcp_status
 
     def _probe_tool(self, tool_name: str, fallback_path: str | None = None) -> dict[str, Any]:
         resolved = shutil.which(tool_name)
@@ -177,4 +179,5 @@ class CodingDoctor:
             "runtime_acp_dir": acp_dir,
             "runtime_sandbox_cache_dir": sandbox_cache,
             "zed_settings_sync": zed_sync,
+            "coding_mcp": self._coding_mcp_status,
         }

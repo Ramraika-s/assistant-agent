@@ -111,6 +111,9 @@ def resolve_path(path: str | Path, *, home_dir: Path | None = None) -> Path:
         candidate = home_dir / rel if rel else home_dir
     else:
         candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            base = home_dir if home_dir is not None else default_home_dir()
+            candidate = base / candidate
 
     return candidate.resolve(strict=False)
 

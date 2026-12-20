@@ -266,6 +266,13 @@ def default_server_specs(
             cwd=root / "mcp_servers" / "files_rag",
         ),
         MCPServerSpec(
+            name="coding",
+            command=str(root / "bin" / "assistant-code"),
+            args=("mcp", "--policy", str(root / "runtime" / "coding_policy.json")),
+            cwd=root,
+            inherit_env=True,
+        ),
+        MCPServerSpec(
             name="kde_wayland",
             command=str(root / "mcp_servers" / "kde_wayland" / ".venv" / "bin" / "python"),
             args=("-m", "mcp_kde_wayland.server"),

@@ -13,14 +13,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from assistant_agent.agent.activity import (
-    classify_activity,
-    extract_target_resource,
-    sanitize_target_resource,
-)
-from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
-from assistant_agent.security.external_auth import compute_lockout_status
-
 
 class ApprovalStatus(StrEnum):
     """Lifecycle states for a Tier 1 or Tier 2 tool approval request."""
@@ -37,6 +29,7 @@ _TERMINAL_APPROVAL_STATUSES = frozenset(
 
 
 ALLOWED_SESSION_MODES: frozenset[str] = frozenset({"solo", "orchestrator"})
+ALLOWED_CODING_MODES: frozenset[str] = frozenset({"plan", "ask", "code"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +42,7 @@ class SessionRecord:
     created_at: str
     updated_at: str
     mode: str = "solo"
+    coding_mode: str | None = None
     pinned_skills_json: str | None = None
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
@@ -341,6 +335,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     title TEXT NOT NULL,
     model_profile TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'solo',
+    coding_mode TEXT,
     pinned_skills_json TEXT,
     last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
     last_completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -674,6 +669,8 @@ class Database:
         }
         if "mode" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'solo';")
+        if "coding_mode" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN coding_mode TEXT;")
         if "pinned_skills_json" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN pinned_skills_json TEXT;")
         if "last_prompt_tokens" not in session_cols:
@@ -799,6 +796,12 @@ class Database:
         keys = row.keys()
         raw_mode = row["mode"] if "mode" in keys else "solo"
         mode = raw_mode if raw_mode in ALLOWED_SESSION_MODES else "solo"
+        raw_coding_mode = row["coding_mode"] if "coding_mode" in keys else None
+        coding_mode = (
+            raw_coding_mode
+            if isinstance(raw_coding_mode, str) and raw_coding_mode in ALLOWED_CODING_MODES
+            else None
+        )
         return SessionRecord(
             id=row["id"],
             title=row["title"],
@@ -806,6 +809,7 @@ class Database:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             mode=mode,
+            coding_mode=coding_mode,
             pinned_skills_json=row["pinned_skills_json"] if "pinned_skills_json" in keys else None,
             last_prompt_tokens=(
                 int(row["last_prompt_tokens"] or 0) if "last_prompt_tokens" in keys else 0
@@ -915,19 +919,24 @@ class Database:
         *,
         session_id: str | None = None,
         mode: str = "solo",
+        coding_mode: str | None = None,
     ) -> SessionRecord:
         """Create and persist a new conversation session."""
         if mode not in ALLOWED_SESSION_MODES:
             raise ValueError(f"Unsupported session mode: {mode!r}")
+        if coding_mode is not None and coding_mode not in ALLOWED_CODING_MODES:
+            raise ValueError(f"Unsupported coding mode: {coding_mode!r}")
         sid = session_id or str(uuid.uuid4())
         now = _utc_now_iso()
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO sessions (id, title, model_profile, mode, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sessions (
+                    id, title, model_profile, mode, coding_mode, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, title, model_profile, mode, now, now),
+                (sid, title, model_profile, mode, coding_mode, now, now),
             )
         return SessionRecord(
             id=sid,
@@ -936,13 +945,14 @@ class Database:
             created_at=now,
             updated_at=now,
             mode=mode,
+            coding_mode=coding_mode,
         )
 
     def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
         """List sessions ordered by most recently updated first."""
         rows = self._conn.execute(
             """
-            SELECT id, title, model_profile, mode, pinned_skills_json,
+            SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
                    last_prompt_tokens, last_completion_tokens, last_context_window,
                    created_at, updated_at
             FROM sessions
@@ -957,7 +967,7 @@ class Database:
         """Fetch a single session by ID, or return None if missing."""
         row = self._conn.execute(
             """
-            SELECT id, title, model_profile, mode, pinned_skills_json,
+            SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
                    last_prompt_tokens, last_completion_tokens, last_context_window,
                    created_at, updated_at
             FROM sessions
@@ -1158,8 +1168,10 @@ class Database:
         *,
         title: str | None = None,
         mode: str | None = None,
+        coding_mode: str | None = None,
+        model_profile: str | None = None,
     ) -> SessionRecord | None:
-        """Update a session's title and/or execution mode, or return None if missing."""
+        """Update a session's title, execution mode, coding mode, and/or model profile."""
         updates: list[str] = []
         params: list[Any] = []
         if title is not None:
@@ -1170,6 +1182,14 @@ class Database:
                 raise ValueError(f"Unsupported session mode: {mode!r}")
             updates.append("mode = ?")
             params.append(mode)
+        if coding_mode is not None:
+            if coding_mode not in ALLOWED_CODING_MODES:
+                raise ValueError(f"Unsupported coding mode: {coding_mode!r}")
+            updates.append("coding_mode = ?")
+            params.append(coding_mode)
+        if model_profile is not None:
+            updates.append("model_profile = ?")
+            params.append(model_profile)
         if not updates:
             return self.get_session(session_id)
         now = _utc_now_iso()
@@ -1185,7 +1205,7 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, mode, pinned_skills_json,
+                SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
                        last_prompt_tokens, last_completion_tokens, last_context_window,
                        created_at, updated_at
                 FROM sessions
@@ -1539,6 +1559,8 @@ class Database:
         )
 
     def _backfill_legacy_activity_rows(self) -> None:
+        from assistant_agent.agent.activity import classify_activity, extract_target_resource
+
         rows = self._conn.execute(
             """
             SELECT id, session_id, tool_name, arguments_json, policy_tier,
@@ -1595,6 +1617,12 @@ class Database:
         event_type: str = "tool_call",
     ) -> AuditRecord:
         """Insert a tool policy evaluation and execution record into audit_log."""
+        from assistant_agent.agent.activity import (
+            classify_activity,
+            extract_target_resource,
+            sanitize_target_resource,
+        )
+
         aid = audit_id or str(uuid.uuid4())
         args_json = _serialize_json_arg(arguments)
         inferred_scope, inferred_action = classify_activity(
@@ -2632,6 +2660,8 @@ class Database:
 
     @staticmethod
     def _row_to_external_send_security(row: sqlite3.Row) -> ExternalSendSecurityState:
+        from assistant_agent.security.external_auth import compute_lockout_status
+
         is_locked, retry_after = compute_lockout_status(row["pin_locked_until"])
         pin_hash = row["send_pin_hash"]
         return ExternalSendSecurityState(
@@ -2699,6 +2729,8 @@ class Database:
     ) -> ExternalSendSecurityState:
         """Increment consecutive failed Send PIN attempts and enforce timed lockout."""
         row = self._ensure_security_settings_row()
+        from assistant_agent.security.external_auth import compute_lockout_status
+
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         currently_locked, _ = compute_lockout_status(row["pin_locked_until"], now=now_dt)
@@ -2782,6 +2814,8 @@ class Database:
 
     def get_prompt_sections(self) -> dict[str, str]:
         """Return effective prompt sections (stored overrides merged over defaults)."""
+        from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
+
         stored = self._get_setting_json("prompt_sections")
         result = dict(DEFAULT_PROMPT_SECTIONS)
         for key, spec in PROMPT_SECTION_SPECS.items():
@@ -2792,6 +2826,8 @@ class Database:
 
     def update_prompt_sections(self, updates: Mapping[str, str]) -> dict[str, str]:
         """Validate and persist prompt section overrides."""
+        from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
+
         if not updates:
             raise ValueError("At least one prompt section update is required")
         stored = self._get_setting_json("prompt_sections")
@@ -2814,6 +2850,8 @@ class Database:
 
     def reset_prompt_sections(self, section_key: str | None = None) -> dict[str, str]:
         """Reset a single prompt section or all sections back to defaults."""
+        from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
+
         if section_key is None:
             self._set_setting_json("prompt_sections", {})
             return self.get_prompt_sections()

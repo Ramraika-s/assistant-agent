@@ -23,6 +23,7 @@ from typing import Annotated, Any, Literal
 
 import httpx
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     File,
@@ -71,6 +72,14 @@ from assistant_agent.cloud import (
 )
 from assistant_agent.cloud.discovery import CloudCatalogSyncService
 from assistant_agent.cloud.registry import CloudApiKeyNotFoundError
+from assistant_agent.coding import (
+    CodingCommandHistoryStore,
+    CodingDoctor,
+    CodingPolicyStore,
+    CodingStagingManager,
+    OrchestratorPolicyStore,
+    ZedConfigSync,
+)
 from assistant_agent.config import DaemonConfig
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
@@ -223,6 +232,15 @@ from .schemas import (
     CloudTodayUsageResponse,
     CloudUsageEntryResponse,
     CloudUsageResponse,
+    CodingCacheClearResponse,
+    CodingChangesListResponse,
+    CodingCommandHistoryItemResponse,
+    CodingHistoryDeleteResponse,
+    CodingHistoryListResponse,
+    CodingPolicyResponse,
+    CodingRevertRequest,
+    CodingStagedChangeResponse,
+    CodingZedSyncResponse,
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
@@ -280,6 +298,7 @@ from .schemas import (
     ModelsDevCacheSummaryResponse,
     OpsDoctorResponse,
     OpsStatusResponse,
+    OrchestratorSettingsResponse,
     PolkitResetSendPinRequest,
     PromptSectionResponse,
     PromptSettingsResponse,
@@ -329,11 +348,14 @@ from .schemas import (
     UpdateCloudModelRequest,
     UpdateCloudProviderRequest,
     UpdateCloudSyncSettingsRequest,
+    UpdateCodingPolicyRequest,
     UpdateCustomMcpRequest,
     UpdateGitHubAccountRequest,
     UpdateGoogleAccountRequest,
     UpdateMemoryRequest,
+    UpdateOrchestratorSettingsRequest,
     UpdatePromptSettingsRequest,
+    UpdateProtectedCodingPolicyRequest,
     UpdateSessionSkillsRequest,
     UpdateSkillRequest,
     UpdateUserProfileRequest,
@@ -388,6 +410,10 @@ class AppState:
     web_llm_driver: WebLlmDriver
     browser_profile_manager: BrowserProfileManager
     browser_service: BrowserService
+    coding_policy_store: CodingPolicyStore
+    coding_staging: CodingStagingManager
+    coding_history_store: CodingCommandHistoryStore
+    orchestrator_policy_store: OrchestratorPolicyStore
     orchestrator: AgentOrchestrator
     run_manager: RunManager
     ops_service: OpsService
@@ -579,11 +605,14 @@ def _record_custom_mcp_audit(
 def _to_session_response(rec: SessionRecord) -> SessionResponse:
     raw_mode = getattr(rec, "mode", "solo")
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
+    raw_coding_mode = getattr(rec, "coding_mode", None)
+    coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
     return SessionResponse(
         id=rec.id,
         title=rec.title,
         model_profile=rec.model_profile,
         mode=mode,
+        coding_mode=coding_mode,  # type: ignore[arg-type]
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
@@ -1313,6 +1342,19 @@ def create_app(
             api_token=resolved_token,
         )
     )
+    ws_emitters: set[Callable[[str, dict[str, Any]], Awaitable[None]]] = set()
+
+    async def _broadcast_global_event(
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        exclude: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> None:
+        for emitter in list(ws_emitters):
+            if exclude is not None and emitter is exclude:
+                continue
+            with suppress(Exception):
+                await emitter(event_type, payload)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -1529,6 +1571,15 @@ def create_app(
         if github_auth_manager is not None and github_auth_manager._sync_callback is None:
             github_auth_manager._sync_callback = sync_github_mcp
 
+        coding_policy_store = CodingPolicyStore(
+            repo_root=resolved_root,
+            runtime_dir=resolved_db_path.parent,
+            home_dir=resolved_policy._home_dir,
+        )
+        coding_staging = CodingStagingManager(coding_policy_store.staging_dir, db=db)
+        coding_history_store = CodingCommandHistoryStore(db)
+        orchestrator_policy_store = OrchestratorPolicyStore(runtime_dir=resolved_db_path.parent)
+
         orchestrator = AgentOrchestrator(
             config=cfg,
             db=db,
@@ -1543,6 +1594,11 @@ def create_app(
             custom_mcp_registry=resolved_custom_registry,
             cloud_router=resolved_cloud_router,
             browser_service=resolved_browser_service,
+            coding_policy_store=coding_policy_store,
+            coding_staging=coding_staging,
+            coding_history_store=coding_history_store,
+            orchestrator_policy_store=orchestrator_policy_store,
+            global_event_callback=_broadcast_global_event,
         )
         run_manager = RunManager(db)
         app.state.sync_google_mcp = sync_google_mcp
@@ -1569,6 +1625,10 @@ def create_app(
             web_llm_driver=resolved_web_llm_driver,
             browser_profile_manager=resolved_browser_profiles,
             browser_service=resolved_browser_service,
+            coding_policy_store=coding_policy_store,
+            coding_staging=coding_staging,
+            coding_history_store=coding_history_store,
+            orchestrator_policy_store=orchestrator_policy_store,
             orchestrator=orchestrator,
             run_manager=run_manager,
             ops_service=resolved_ops,
@@ -1770,7 +1830,12 @@ def create_app(
             st.orchestrator.resolve_model_profile(profile_name)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        rec = st.db.create_session(title=req.title, model_profile=profile_name, mode=req.mode)
+        rec = st.db.create_session(
+            title=req.title,
+            model_profile=profile_name,
+            mode=req.mode,
+            coding_mode=req.coding_mode,
+        )
         return _to_session_response(rec)
 
     @app.get(
@@ -1789,7 +1854,12 @@ def create_app(
     )
     async def rename_session(session_id: str, req: RenameSessionRequest) -> SessionResponse:
         st = _state()
-        updated = st.db.update_session(session_id, title=req.title, mode=req.mode)
+        updated = st.db.update_session(
+            session_id,
+            title=req.title,
+            mode=req.mode,
+            coding_mode=req.coding_mode,
+        )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         return _to_session_response(updated)
@@ -5761,6 +5831,313 @@ def create_app(
     async def get_ops_audit_status() -> AuditJobResponse:
         return AuditJobResponse(**_state().ops_service.get_audit_status())
 
+    # ------------------------------------------------------------------
+    # Phase 14B: Coding Engine & Orchestrator Settings Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get(
+        "/coding/policy",
+        response_model=CodingPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_coding_policy() -> CodingPolicyResponse:
+        return CodingPolicyResponse(**_state().coding_policy_store.get().model_dump(mode="json"))
+
+    @app.patch(
+        "/coding/policy",
+        response_model=CodingPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def patch_coding_policy(req: UpdateCodingPolicyRequest) -> CodingPolicyResponse:
+        changes = req.model_dump(exclude_none=True)
+        try:
+            updated = _state().coding_policy_store.update(**changes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CodingPolicyResponse(**updated.model_dump(mode="json"))
+
+    @app.patch(
+        "/coding/policy/protected",
+        response_model=CodingPolicyResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def patch_protected_coding_policy(
+        req: UpdateProtectedCodingPolicyRequest,
+    ) -> CodingPolicyResponse:
+        if not req.confirm_protected_override:
+            raise HTTPException(
+                status_code=400,
+                detail="confirm_protected_override must be true to modify protected settings.",
+            )
+        if not req.confirmation_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="confirmation_text must be non-empty.",
+            )
+        changes: dict[str, Any] = {}
+        if req.protected_directories is not None:
+            changes["protected_directories"] = req.protected_directories
+        if req.block_git_hooks_write is not None:
+            changes["block_git_hooks_write"] = req.block_git_hooks_write
+        if not changes:
+            raise HTTPException(
+                status_code=400,
+                detail="Specify protected_directories and/or block_git_hooks_write.",
+            )
+        try:
+            updated = _state().coding_policy_store.update(
+                confirm_protected_override=True,
+                **changes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CodingPolicyResponse(**updated.model_dump(mode="json"))
+
+    @app.get(
+        "/coding/history",
+        response_model=CodingHistoryListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_coding_history(
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> CodingHistoryListResponse:
+        rows = _state().coding_history_store.list_recent(limit=limit)
+        return CodingHistoryListResponse(
+            entries=[
+                CodingCommandHistoryItemResponse(
+                    id=r.id,
+                    command=r.command,
+                    cwd=r.cwd,
+                    exit_code=r.exit_code,
+                    duration_ms=r.duration_ms,
+                    decision=r.decision,
+                    sandboxed=r.sandboxed,
+                    created_at=r.created_at,
+                )
+                for r in rows
+            ]
+        )
+
+    @app.delete(
+        "/coding/history",
+        response_model=CodingHistoryDeleteResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def clear_coding_history() -> CodingHistoryDeleteResponse:
+        deleted = _state().coding_history_store.clear()
+        return CodingHistoryDeleteResponse(ok=True, deleted=deleted)
+
+    @app.get(
+        "/coding/changes",
+        response_model=CodingChangesListResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def list_coding_changes(
+        session_id: str | None = Query(default=None),
+    ) -> CodingChangesListResponse:
+        changes = _state().coding_staging.list_changes(session_id=session_id)
+        return CodingChangesListResponse(
+            changes=[
+                CodingStagedChangeResponse(
+                    change_id=c.change_id,
+                    run_id=c.run_id,
+                    session_id=c.session_id,
+                    path=c.path,
+                    operation=c.operation,
+                    existed_before=c.existed_before,
+                    sha256_before=c.sha256_before,
+                    sha256_after=c.sha256_after,
+                    unified_diff=c.unified_diff,
+                    created_at=c.created_at,
+                )
+                for c in changes
+            ]
+        )
+
+    @app.post(
+        "/coding/changes/accept-all",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def accept_all_coding_changes(
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        st = _state()
+        res = st.coding_staging.accept_all(session_id=session_id)
+        await _broadcast_global_event(
+            "coding_pending_changes_updated",
+            {
+                "action": "accept_all",
+                "session_id": session_id,
+                "pending_count": len(st.coding_staging.list_changes()),
+            },
+        )
+        return res
+
+    @app.post(
+        "/coding/changes/revert-all",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def revert_all_coding_changes(
+        req: Annotated[CodingRevertRequest | None, Body()] = None,
+        session_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        st = _state()
+        force = bool(req.force) if req is not None else False
+        res = st.coding_staging.revert_all(session_id=session_id, force=force)
+        await _broadcast_global_event(
+            "coding_pending_changes_updated",
+            {
+                "action": "revert_all",
+                "session_id": session_id,
+                "pending_count": len(st.coding_staging.list_changes()),
+            },
+        )
+        return res
+
+    @app.post(
+        "/coding/changes/{change_id}/accept",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def accept_coding_change(change_id: str) -> dict[str, Any]:
+        st = _state()
+        res = st.coding_staging.accept(change_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res.get("error", "Change not found"))
+        await _broadcast_global_event(
+            "coding_pending_changes_updated",
+            {
+                "action": "accepted",
+                "change_id": change_id,
+                "pending_count": len(st.coding_staging.list_changes()),
+            },
+        )
+        return res
+
+    @app.post(
+        "/coding/changes/{change_id}/revert",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def revert_coding_change(
+        change_id: str,
+        req: Annotated[CodingRevertRequest | None, Body()] = None,
+    ) -> JSONResponse:
+        st = _state()
+        force = bool(req.force) if req is not None else False
+        res = st.coding_staging.revert(change_id, force=force)
+        if res.get("conflict"):
+            return JSONResponse(status_code=409, content=res)
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=404,
+                detail=str(res.get("error") or res.get("reason") or "Change not found"),
+            )
+        await _broadcast_global_event(
+            "coding_pending_changes_updated",
+            {
+                "action": "reverted",
+                "change_id": change_id,
+                "pending_count": len(st.coding_staging.list_changes()),
+            },
+        )
+        return JSONResponse(status_code=200, content=res)
+
+    @app.get(
+        "/coding/doctor",
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_coding_doctor() -> dict[str, Any]:
+        st = _state()
+        status_fn = getattr(st.mcp_hub, "get_server_runtime_status", None)
+        coding_rt = status_fn("coding") if callable(status_fn) else None
+        if coding_rt is not None:
+            mcp_info: dict[str, Any] = {
+                "connected": bool(coding_rt.connected),
+                "tool_count": int(coding_rt.tool_count),
+                "tools": list(coding_rt.tools),
+                "last_error": coding_rt.last_error,
+            }
+        else:
+            connected_map = st.mcp_hub.list_connected_servers()
+            mcp_info = {
+                "connected": "coding" in connected_map,
+                "tool_count": int(connected_map.get("coding", 0)),
+                "tools": [],
+                "last_error": None,
+            }
+        report = CodingDoctor(
+            repo_root=resolved_root,
+            runtime_dir=resolved_db_path.parent,
+            coding_mcp_status=mcp_info,
+        ).check()
+        return report
+
+    @app.post(
+        "/coding/cache/clear",
+        response_model=CodingCacheClearResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def clear_coding_sandbox_cache() -> CodingCacheClearResponse:
+        removed = _state().coding_policy_store.clear_sandbox_cache()
+        return CodingCacheClearResponse(ok=True, removed_entries=removed)
+
+    @app.post(
+        "/coding/zed/sync",
+        response_model=CodingZedSyncResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def sync_zed_settings() -> CodingZedSyncResponse:
+        st = _state()
+        try:
+            merged = ZedConfigSync(
+                template_path=resolved_root / "config" / "zed" / "settings.json",
+                target_path=st.coding_policy_store.zed_data_dir / "config" / "settings.json",
+            ).sync()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CodingZedSyncResponse(ok=True, settings=merged)
+
+    @app.post(
+        "/coding/zed/reset",
+        response_model=CodingZedSyncResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def reset_zed_settings() -> CodingZedSyncResponse:
+        st = _state()
+        try:
+            reset_cfg = ZedConfigSync(
+                template_path=resolved_root / "config" / "zed" / "settings.json",
+                target_path=st.coding_policy_store.zed_data_dir / "config" / "settings.json",
+            ).reset_to_template()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return CodingZedSyncResponse(ok=True, settings=reset_cfg)
+
+    @app.get(
+        "/orchestrator/settings",
+        response_model=OrchestratorSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_orchestrator_settings() -> OrchestratorSettingsResponse:
+        cfg_orch = _state().orchestrator_policy_store.get()
+        return OrchestratorSettingsResponse(**cfg_orch.model_dump(mode="json"))
+
+    @app.patch(
+        "/orchestrator/settings",
+        response_model=OrchestratorSettingsResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def patch_orchestrator_settings(
+        req: UpdateOrchestratorSettingsRequest,
+    ) -> OrchestratorSettingsResponse:
+        changes = req.model_dump(exclude_none=True)
+        try:
+            updated = _state().orchestrator_policy_store.update(**changes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        payload = updated.model_dump(mode="json")
+        await _broadcast_global_event("orchestrator_settings_updated", payload)
+        return OrchestratorSettingsResponse(**payload)
+
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
         if not is_allowed_host(
@@ -5789,6 +6166,8 @@ def create_app(
         async def _send_event(event_type: str, payload: dict[str, Any]) -> None:
             async with send_lock:
                 await websocket.send_json({"type": event_type, **payload})
+
+        ws_emitters.add(_send_event)
 
         async def _forward_queue(queue: asyncio.Queue[dict[str, Any] | None]) -> None:
             try:
@@ -5990,6 +6369,7 @@ def create_app(
         except WebSocketDisconnect:
             return
         finally:
+            ws_emitters.discard(_send_event)
             await _stop_forwarder()
 
     @app.get("/favicon.ico", include_in_schema=False)

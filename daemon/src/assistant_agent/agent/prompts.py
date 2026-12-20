@@ -115,9 +115,16 @@ JIT_SERVER_MICRO_RULES: dict[str, str] = {
         "overlapping searches. Call `web_search__fetch_page` on the top public URL when needed."
     ),
     "files_rag": (
-        "- **files_rag**: Prefer `rag_query` for indexed content and `search_files` or "
-        "`list_directory` before `read_file`. Use `write_or_edit_file` or `organize_directory` "
-        "to stage local edits for user approval."
+        "- **files_rag**: Personal documents and RAG (`~/Documents`, `~/Downloads`, semantic "
+        "indexing). Prefer `rag_query` for indexed content and `search_files` or "
+        "`list_directory` before `read_file`. Use `coding` instead for project scaffolding, "
+        "code edits, builds, and dev servers."
+    ),
+    "coding": (
+        "- **coding**: Use `code_mkdir`, `code_write`, `code_edit`, `code_read`, `code_glob`, "
+        "`code_grep`, `code_run`, `code_bg_start`, `code_bg_logs`, and `code_bg_stop` to create "
+        "project folders, edit codebases, run builds/tests, and manage local dev servers. "
+        "Relative paths resolve against `active_workspace` (or `$HOME` if unset); `~` expands."
     ),
     "browser": (
         "- **browser**: Call `browser__run_task(task=...)` for multi-step web tasks (uses the "

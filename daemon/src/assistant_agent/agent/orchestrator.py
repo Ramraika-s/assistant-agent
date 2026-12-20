@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from assistant_agent.browser import (
     BrowserDomainApprovalRequiredError,
@@ -33,6 +33,15 @@ from assistant_agent.cloud import (
     CloudUnavailableError,
 )
 from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
+
+if TYPE_CHECKING:
+    from assistant_agent.coding import (
+        CodingCommandHistoryStore,
+        CodingMode,
+        CodingPolicyStore,
+        CodingStagingManager,
+        OrchestratorPolicyStore,
+    )
 from assistant_agent.connectors import ConnectorRegistry
 from assistant_agent.data_vault import (
     DataVault,
@@ -814,6 +823,24 @@ _DISCOVERY_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "cloud": ("cloud",),
     "consult": ("cloud",),
     "reasoning": ("cloud",),
+    "code": ("coding",),
+    "coding": ("coding",),
+    "scaffold": ("coding",),
+    "build": ("coding",),
+    "compile": ("coding",),
+    "server": ("coding",),
+    "dev": ("coding", "dev_ops"),
+    "mkdir": ("coding",),
+    "grep": ("coding",),
+    "glob": ("coding",),
+    "edit": ("coding",),
+    "write": ("coding",),
+    "nextjs": ("coding",),
+    "vite": ("coding",),
+    "npm": ("coding",),
+    "npx": ("coding",),
+    "cargo": ("coding",),
+    "pytest": ("coding",),
 }
 
 
@@ -832,6 +859,7 @@ _BUILTIN_CONNECTOR_TOKENS: frozenset[str] = frozenset(
         "github",
         "dev_ops",
         "files_rag",
+        "coding",
         "browser",
         "fedora_sys",
         "kde_wayland",
@@ -1427,6 +1455,11 @@ class AgentOrchestrator:
         custom_mcp_registry: CustomMcpRegistry | None = None,
         cloud_router: CloudRouter | None = None,
         browser_service: BrowserService | None = None,
+        coding_policy_store: CodingPolicyStore | None = None,
+        coding_staging: CodingStagingManager | None = None,
+        coding_history_store: CodingCommandHistoryStore | None = None,
+        orchestrator_policy_store: OrchestratorPolicyStore | None = None,
+        global_event_callback: EventCallback | None = None,
         enable_auto_summarize: bool = True,
         max_steps: int = 8,
     ) -> None:
@@ -1435,6 +1468,37 @@ class AgentOrchestrator:
         self.policy = policy
         self.llm_client = llm_client
         self.mcp_hub = mcp_hub
+        runtime_dir = config.db_path.parent.resolve(strict=False)
+        from assistant_agent.coding.history import CodingCommandHistoryStore as _HistoryStore
+        from assistant_agent.coding.orchestrator_policy import (
+            OrchestratorPolicyStore as _OrchPolicyStore,
+        )
+        from assistant_agent.coding.policy_store import CodingPolicyStore as _CodingPolicyStore
+        from assistant_agent.coding.staging import CodingStagingManager as _CodingStaging
+
+        self.coding_policy_store = (
+            coding_policy_store
+            if coding_policy_store is not None
+            else _CodingPolicyStore(
+                repo_root=policy._repo_root,
+                runtime_dir=runtime_dir,
+                home_dir=policy._home_dir,
+            )
+        )
+        self.coding_staging = (
+            coding_staging
+            if coding_staging is not None
+            else _CodingStaging(self.coding_policy_store.staging_dir, db=db)
+        )
+        self.coding_history_store = (
+            coding_history_store if coding_history_store is not None else _HistoryStore(db)
+        )
+        self.orchestrator_policy_store = (
+            orchestrator_policy_store
+            if orchestrator_policy_store is not None
+            else _OrchPolicyStore(runtime_dir=runtime_dir)
+        )
+        self.global_event_callback = global_event_callback
         self.vision_inspector = (
             vision_inspector
             if vision_inspector is not None
@@ -2219,6 +2283,7 @@ class AgentOrchestrator:
         *,
         active_namespaces: set[str],
         by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
+        session_id: str | None = None,
     ) -> str:
         """Activate 1..3 toolset namespaces for the remainder of the current turn."""
         available = [ns for ns in by_namespace if ns not in {"tools", "subagent"}]
@@ -2351,7 +2416,399 @@ class AgentOrchestrator:
             payload["unknown_servers"] = unknown_servers
         if cap_note is not None:
             payload["note"] = cap_note
+        touched_fs_ns = set(activated) | set(already_active)
+        if touched_fs_ns & {"coding", "files_rag"}:
+            coding_cfg = self.coding_policy_store.get()
+            payload["environment"] = {
+                "home": str(self.policy._home_dir),
+                "active_workspace": coding_cfg.active_workspace,
+                "allowed_roots": list(coding_cfg.allowed_directories),
+                "coding_mode": self.get_effective_coding_mode(session_id),
+            }
         return json.dumps(payload)
+
+    async def _emit_with_global(
+        self,
+        on_event: EventCallback | None,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        await _emit(on_event, event_type, payload)
+        if self.global_event_callback is not None and self.global_event_callback is not on_event:
+            try:
+                sig = inspect.signature(self.global_event_callback)
+                if "exclude" in sig.parameters:
+                    res = self.global_event_callback(
+                        event_type, payload, exclude=on_event  # type: ignore[call-arg]
+                    )
+                    if inspect.isawaitable(res):
+                        await res
+                    return
+            except (TypeError, ValueError):
+                pass
+            await _emit(self.global_event_callback, event_type, payload)
+
+    def get_effective_coding_mode(self, session_id: str | None) -> CodingMode:
+        """Resolve effective coding mode for session_id, defaulting from CodingPolicyStore."""
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None and sess.coding_mode in {"plan", "ask", "code"}:
+                return sess.coding_mode  # type: ignore[return-value]
+        return self.coding_policy_store.get().default_coding_mode
+
+    def _assistant_code_binary(self) -> Path:
+        candidate = (self.policy._repo_root / "bin" / "assistant-code").resolve(strict=False)
+        if candidate.is_file():
+            return candidate
+        from assistant_agent.mcp.hub import find_repo_root
+
+        fallback = (find_repo_root() / "bin" / "assistant-code").resolve(strict=False)
+        return fallback
+
+    def _resolve_coding_path(self, raw_path: str) -> Path:
+        cleaned = raw_path.strip()
+        home = self.policy._home_dir.resolve(strict=False)
+        if cleaned == "~":
+            return home
+        if cleaned.startswith("~/"):
+            return (home / cleaned[2:]).resolve(strict=False)
+        p = Path(cleaned)
+        if p.is_absolute():
+            return p.resolve(strict=False)
+        ws = self.coding_policy_store.get().active_workspace
+        base = self._resolve_coding_path(ws) if (ws and ws.strip()) else home
+        return (base / p).resolve(strict=False)
+
+    def _is_inside_active_workspace(self, raw_path: str) -> bool:
+        ws = self.coding_policy_store.get().active_workspace
+        if not ws or not ws.strip():
+            return False
+        ws_resolved = self._resolve_coding_path(ws)
+        target_resolved = self._resolve_coding_path(raw_path)
+        return target_resolved == ws_resolved or target_resolved.is_relative_to(ws_resolved)
+
+    def _run_assistant_code_check(self, sub_args: list[str]) -> dict[str, Any]:
+        import subprocess
+
+        binary = self._assistant_code_binary()
+        if not binary.is_file():
+            return {"verdict": "blocked", "decision": "block", "reason": f"Missing {binary}"}
+        try:
+            proc = subprocess.run(
+                [str(binary), *sub_args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}
+            if isinstance(parsed, dict):
+                return parsed
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return {"verdict": "blocked", "decision": "block", "reason": str(exc)}
+        return {"verdict": "blocked", "decision": "block", "reason": "Empty policy response"}
+
+    def _check_coding_command_policy(self, command: str, cwd: Path) -> dict[str, Any]:
+        policy_path = self.coding_policy_store.path
+        return self._run_assistant_code_check(
+            [
+                "check-command",
+                "--policy",
+                str(policy_path),
+                "--command",
+                command,
+                "--cwd",
+                str(cwd),
+            ]
+        )
+
+    def _check_coding_path_policy(
+        self, raw_path: str, op: Literal["read", "write"]
+    ) -> dict[str, Any]:
+        policy_path = self.coding_policy_store.path
+        return self._run_assistant_code_check(
+            [
+                "check-path",
+                "--policy",
+                str(policy_path),
+                "--path",
+                raw_path,
+                "--op",
+                op,
+            ]
+        )
+
+    def _record_coding_history(
+        self,
+        *,
+        command: str,
+        cwd: str,
+        exit_code: int,
+        duration_ms: int,
+        decision: str,
+        sandboxed: bool,
+    ) -> None:
+        try:
+            self.coding_history_store.record(
+                command=command,
+                cwd=cwd,
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                decision=decision,
+                sandboxed=sandboxed,
+            )
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.warning("Failed to record coding command history: %s", exc)
+
+    def _evaluate_coding_gate(
+        self,
+        canonical_name: str,
+        args: Mapping[str, Any],
+        *,
+        session_id: str | None,
+    ) -> tuple[Literal["allow", "deny", "approve"], dict[str, Any] | None, str]:
+        """Apply Plan/Ask/Code mode + assistant-policy checks for coding.* tool calls."""
+        coding_mode = self.get_effective_coding_mode(session_id)
+        cfg = self.coding_policy_store.get()
+
+        if canonical_name in {
+            "coding.code_read",
+            "coding.code_glob",
+            "coding.code_grep",
+            "coding.code_bg_logs",
+            "coding.code_bg_stop",
+        }:
+            return "allow", None, ""
+
+        if canonical_name in {"coding.code_mkdir", "coding.code_edit", "coding.code_write"}:
+            raw_path = str(args.get("path") or "").strip()
+            if not raw_path:
+                return "deny", {"ok": False, "error": "Missing required 'path' argument"}, ""
+            path_verdict = self._check_coding_path_policy(raw_path, "write")
+            if path_verdict.get("verdict") == "blocked":
+                return (
+                    "deny",
+                    {
+                        "ok": False,
+                        "blocked": True,
+                        "error": str(path_verdict.get("reason") or "Path blocked by coding policy"),
+                    },
+                    "",
+                )
+            if coding_mode == "plan":
+                return (
+                    "deny",
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Blocked in Plan mode: {canonical_name} cannot modify disk. "
+                            "Switch to Ask or Code mode to apply changes."
+                        ),
+                    },
+                    "",
+                )
+            resolved_str = str(self._resolve_coding_path(raw_path))
+            inside_ws = self._is_inside_active_workspace(raw_path)
+            if coding_mode == "code" and inside_ws:
+                return "allow", None, ""
+            preview = {
+                "kind": "coding_write",
+                "tool_name": canonical_name,
+                "path": resolved_str,
+                "inside_workspace": inside_ws,
+                "coding_mode": coding_mode,
+                "suggested_pattern": str(Path(resolved_str).parent),
+                "choices": ["allow_once", "always_allow", "deny_once", "block"],
+            }
+            return (
+                "approve",
+                preview,
+                json.dumps(preview, indent=2),
+            )
+
+        if canonical_name in {"coding.code_run", "coding.code_bg_start"}:
+            command = str(args.get("command") or "").strip()
+            if not command:
+                return "deny", {"ok": False, "error": "Missing required 'command' argument"}, ""
+            raw_cwd = args.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                cwd_path = self._resolve_coding_path(raw_cwd)
+            elif cfg.active_workspace:
+                cwd_path = self._resolve_coding_path(cfg.active_workspace)
+            else:
+                cwd_path = self.policy._home_dir.resolve(strict=False)
+            cmd_dec = self._check_coding_command_policy(command, cwd_path)
+            dec_kind = cmd_dec.get("decision")
+            if dec_kind == "block":
+                reason = str(cmd_dec.get("reason") or "Command blocked by coding policy")
+                self._record_coding_history(
+                    command=command,
+                    cwd=str(cwd_path),
+                    exit_code=126,
+                    duration_ms=0,
+                    decision="blocked",
+                    sandboxed=cfg.sandbox_enabled,
+                )
+                return "deny", {"ok": False, "blocked": True, "error": reason}, ""
+            if dec_kind == "allow":
+                if canonical_name == "coding.code_bg_start" and coding_mode == "plan":
+                    return (
+                        "deny",
+                        {
+                            "ok": False,
+                            "error": (
+                                "Blocked in Plan mode: code_bg_start cannot launch processes. "
+                                "Switch to Ask or Code mode."
+                            ),
+                        },
+                        "",
+                    )
+                return "allow", None, ""
+            if coding_mode == "plan":
+                self._record_coding_history(
+                    command=command,
+                    cwd=str(cwd_path),
+                    exit_code=126,
+                    duration_ms=0,
+                    decision="plan_blocked",
+                    sandboxed=cfg.sandbox_enabled,
+                )
+                return (
+                    "deny",
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Blocked in Plan mode: non-read-only command '{command}' "
+                            "is not allowed."
+                        ),
+                    },
+                    "",
+                )
+            suggested = str(cmd_dec.get("suggested_pattern") or command)
+            preview = {
+                "kind": "coding_command",
+                "tool_name": canonical_name,
+                "command": command,
+                "cwd": str(cwd_path),
+                "matched_commands": list(cmd_dec.get("matched_commands") or [command]),
+                "suggested_pattern": suggested,
+                "sandboxed": cfg.sandbox_enabled,
+                "coding_mode": coding_mode,
+                "choices": ["allow_once", "always_allow", "deny_once", "block"],
+            }
+            return (
+                "approve",
+                preview,
+                json.dumps(preview, indent=2),
+            )
+
+        return "allow", None, ""
+
+    async def _execute_coding_tool_tracked(
+        self,
+        canonical_name: str,
+        arguments: dict[str, Any],
+        *,
+        session_id: str | None,
+        run_id: str,
+        decision_label: str,
+        on_event: EventCallback | None,
+    ) -> str:
+        """Execute a coding.* MCP tool while staging ephemeral diffs and logging command history."""
+        cfg = self.coding_policy_store.get()
+        pre_edit: tuple[bool, bytes | None, str | None] | None = None
+        target_path: Path | None = None
+        if canonical_name in {"coding.code_edit", "coding.code_write"}:
+            raw_path = str(arguments.get("path") or "").strip()
+            if raw_path:
+                target_path = self._resolve_coding_path(raw_path)
+                pre_edit = self.coding_staging.capture_pre_edit(target_path)
+
+        t0 = time.perf_counter()
+        raw_output = await self.mcp_hub.call_tool(canonical_name, arguments)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+        try:
+            parsed = json.loads(raw_output)
+        except ValueError:
+            parsed = None
+
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("ok") is True
+            and canonical_name in {"coding.code_edit", "coding.code_write"}
+            and target_path is not None
+            and pre_edit is not None
+        ):
+            existed_before, pre_bytes, sha_before = pre_edit
+            op_kind: Literal["create", "edit", "write"] = (
+                "edit"
+                if canonical_name == "coding.code_edit"
+                else ("create" if bool(parsed.get("created")) else "write")
+            )
+            sha_after = str(parsed.get("sha256_after") or "")
+            diff_text = str(parsed.get("diff") or "")
+            staged = self.coding_staging.stage_change(
+                run_id=run_id,
+                session_id=session_id,
+                path=parsed.get("path") or target_path,
+                operation=op_kind,
+                existed_before=existed_before,
+                pre_edit_bytes=pre_bytes,
+                sha256_before=sha_before,
+                sha256_after=sha_after,
+                unified_diff=diff_text,
+            )
+            await self._emit_with_global(
+                on_event,
+                "coding_pending_changes_updated",
+                {
+                    "action": "staged",
+                    "change_id": staged.change_id,
+                    "session_id": session_id,
+                    "path": staged.path,
+                    "pending_count": len(self.coding_staging.list_changes()),
+                },
+            )
+
+        if canonical_name in {"coding.code_run", "coding.code_bg_start"}:
+            cmd = str(arguments.get("command") or "")
+            raw_cwd = arguments.get("cwd")
+            cwd_str = (
+                str(parsed.get("cwd"))
+                if isinstance(parsed, dict) and parsed.get("cwd")
+                else (
+                    str(raw_cwd)
+                    if isinstance(raw_cwd, str) and raw_cwd.strip()
+                    else (cfg.active_workspace or str(self.policy._home_dir))
+                )
+            )
+            exit_code = (
+                int(parsed.get("exit_code"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("exit_code"), int)
+                else (0 if isinstance(parsed, dict) and parsed.get("ok") else 1)
+            )
+            dur = (
+                int(parsed.get("duration_ms"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("duration_ms"), int)
+                else elapsed_ms
+            )
+            sandboxed = (
+                bool(parsed.get("sandboxed"))
+                if isinstance(parsed, dict) and "sandboxed" in parsed
+                else cfg.sandbox_enabled
+            )
+            self._record_coding_history(
+                command=cmd,
+                cwd=cwd_str,
+                exit_code=exit_code,
+                duration_ms=dur,
+                decision=decision_label,
+                sandboxed=sandboxed,
+            )
+
+        return raw_output
 
     def _should_wrap_untrusted_mcp_output(self, canonical_name: str) -> bool:
         if "." not in canonical_name:
@@ -2855,15 +3312,17 @@ class AgentOrchestrator:
     ) -> TurnResult:
         """Run a policy-gated bounded ReAct turn for a user message."""
         session = self._get_session(session_id)
-        effective_mode: Literal["solo", "orchestrator"] = (
-            mode
-            if mode in {"solo", "orchestrator"}
-            else (
-                session.mode  # type: ignore[assignment]
-                if getattr(session, "mode", "solo") in {"solo", "orchestrator"}
-                else "solo"
-            )
-        )
+        effective_mode: Literal["solo", "orchestrator"]
+        raw_mode = mode
+        if raw_mode == "individual":  # type: ignore[comparison-overlap]
+            effective_mode = "solo"
+        elif raw_mode in {"solo", "orchestrator"}:
+            effective_mode = raw_mode
+        elif getattr(session, "mode", None) in {"solo", "orchestrator"}:
+            effective_mode = session.mode  # type: ignore[assignment]
+        else:
+            default_exec = self.orchestrator_policy_store.get().default_execution_mode
+            effective_mode = "orchestrator" if default_exec == "orchestrator" else "solo"
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
         user_default_effort = user_profile.get("default_reasoning_effort")
@@ -4404,6 +4863,255 @@ class AgentOrchestrator:
                 )
                 safe_args = _redact_audit_value(args, extra_secrets)
 
+                if (
+                    canonical_name.startswith("coding.")
+                    and evaluation.decision is not PolicyDecision.DENY
+                ):
+                    gate_action, gate_payload, gate_preview = self._evaluate_coding_gate(
+                        canonical_name,
+                        args,
+                        session_id=session_id,
+                    )
+                    if gate_action == "deny":
+                        safe_err = json.dumps(gate_payload or {"ok": False, "error": "Denied"})
+                        err_reason = str(
+                            (gate_payload or {}).get("error") or "Denied by coding mode/policy"
+                        )
+                        audit = self.db.record_audit_event(
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=safe_args,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.DENY.value,
+                            approval_status="denied",
+                            error_text=err_reason,
+                            event_scope="agent_chat",
+                            action_type=activity_action,
+                            target_resource=target_res,
+                            model_profile=profile_name,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=safe_err,
+                        )
+                        responded_call_ids.add(tc.id)
+                        event = ToolEvent(
+                            audit_id=audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.DENY.value,
+                            approval_status="denied",
+                            error_text=err_reason,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": err_reason,
+                            "tier": tier_label,
+                            "decision": PolicyDecision.DENY.value,
+                            "duration_ms": None,
+                            "status": "denied",
+                        }
+                        tool_events.append(event)
+                        tool_trace.append(trace_entry)
+                        await _emit(
+                            on_event,
+                            "tool_call_finished",
+                            {"session_id": session_id, **trace_entry},
+                        )
+                        await _emit(on_event, "tool_event", asdict(event))
+                        continue
+                    if gate_action == "approve" and gate_payload is not None:
+                        ap_audit = self.db.record_audit_event(
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=safe_args,
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                            dry_run_preview=gate_preview,
+                            approval_status=ApprovalStatus.PENDING.value,
+                            event_scope="agent_chat",
+                            action_type="local_write",
+                            target_resource=str(
+                                gate_payload.get("path")
+                                or gate_payload.get("command")
+                                or target_res
+                            ),
+                            model_profile=profile_name,
+                        )
+                        approval = self.db.create_approval(
+                            audit_id=ap_audit.id,
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=args,
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            dry_run_preview=gate_preview,
+                            payload_preview=gate_payload,
+                            requires_send_pin=False,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=json.dumps(
+                                {
+                                    "ok": True,
+                                    "status": "awaiting_approval",
+                                    "approval_id": approval.id,
+                                    **gate_payload,
+                                }
+                            ),
+                        )
+                        responded_call_ids.add(tc.id)
+                        pending_approvals.append(approval)
+                        preview_summary = _truncate_summary(gate_preview)
+                        event = ToolEvent(
+                            audit_id=ap_audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                            approval_status=ApprovalStatus.PENDING.value,
+                            result_summary=preview_summary,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": preview_summary,
+                            "tier": PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            "decision": PolicyDecision.REQUIRE_APPROVAL.value,
+                            "duration_ms": None,
+                            "status": "awaiting_approval",
+                        }
+                        tool_events.append(event)
+                        tool_trace.append(trace_entry)
+                        await _emit(
+                            on_event,
+                            "tool_call_finished",
+                            {"session_id": session_id, **trace_entry},
+                        )
+                        await _emit(on_event, "tool_event", asdict(event))
+                        await self._emit_with_global(
+                            on_event,
+                            "approval_required",
+                            {
+                                "approval_id": approval.id,
+                                "audit_id": approval.audit_id,
+                                "session_id": session_id,
+                                "tool_name": approval.tool_name,
+                                "policy_tier": approval.policy_tier,
+                                "dry_run_preview": approval.dry_run_preview,
+                                "payload_sha256": approval.payload_sha256,
+                                "payload_preview": gate_payload,
+                                "requires_send_pin": False,
+                            },
+                        )
+                        continue
+                    # gate_action == "allow": execute immediately with staging/history tracking.
+                    audit = self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name=canonical_name,
+                        arguments=safe_args,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.AUTO_ALLOW.value,
+                        approval_status="auto_allowed",
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
+                    )
+                    t0 = time.perf_counter()
+                    try:
+                        run_id = parent_turn_user_message_id or session_id
+                        raw_output = await self._execute_coding_tool_tracked(
+                            canonical_name,
+                            dict(args),
+                            session_id=session_id,
+                            run_id=run_id,
+                            decision_label="auto_allowed",
+                            on_event=on_event,
+                        )
+                        tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        summary = _truncate_summary(tool_output)
+                        self.db.update_audit_result(
+                            audit.id,
+                            result_summary=summary,
+                            duration_ms=elapsed_ms,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=tool_output,
+                        )
+                        responded_call_ids.add(tc.id)
+                        event = ToolEvent(
+                            audit_id=audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.AUTO_ALLOW.value,
+                            approval_status="auto_allowed",
+                            result_summary=summary,
+                            duration_ms=elapsed_ms,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": summary,
+                            "tier": tier_label,
+                            "decision": PolicyDecision.AUTO_ALLOW.value,
+                            "duration_ms": elapsed_ms,
+                            "status": "completed",
+                        }
+                    except Exception as exc:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                        self.db.update_audit_result(
+                            audit.id,
+                            error_text=err_text,
+                            duration_ms=elapsed_ms,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=json.dumps({"ok": False, "error": err_text}),
+                        )
+                        responded_call_ids.add(tc.id)
+                        event = ToolEvent(
+                            audit_id=audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.AUTO_ALLOW.value,
+                            approval_status="auto_allowed",
+                            error_text=err_text,
+                            duration_ms=elapsed_ms,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": _truncate_summary(err_text),
+                            "tier": tier_label,
+                            "decision": PolicyDecision.AUTO_ALLOW.value,
+                            "duration_ms": elapsed_ms,
+                            "status": "error",
+                        }
+                    tool_events.append(event)
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
+                    await _emit(on_event, "tool_event", asdict(event))
+                    continue
+
                 if evaluation.decision is PolicyDecision.DENY:
                     safe_reason = redact_secrets(evaluation.reason, extra_secrets=extra_secrets)
                     audit = self.db.record_audit_event(
@@ -4542,6 +5250,7 @@ class AgentOrchestrator:
                                 args,
                                 active_namespaces=active_namespaces,
                                 by_namespace=catalog_by_namespace,
+                                session_id=session_id,
                             )
                             tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                             elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -5266,7 +5975,7 @@ class AgentOrchestrator:
             )
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
-            await _emit(
+            await self._emit_with_global(
                 on_event,
                 "approval_resolved",
                 {
@@ -5468,7 +6177,7 @@ class AgentOrchestrator:
             self.db.update_audit_result(existing.audit_id, error_text=deny_msg)
             if resolved.session_id is not None:
                 self.db.add_message(resolved.session_id, "assistant", deny_msg)
-            await _emit(
+            await self._emit_with_global(
                 on_event,
                 "approval_resolved",
                 {
@@ -5517,7 +6226,7 @@ class AgentOrchestrator:
             error_text=error_text,
             duration_ms=elapsed_ms,
         )
-        await _emit(
+        await self._emit_with_global(
             on_event,
             "approval_resolved",
             {
@@ -5600,6 +6309,186 @@ class AgentOrchestrator:
             tool_trace=resume_trace,
         )
 
+    async def _resolve_coding_approval(
+        self,
+        *,
+        existing: ApprovalRecord,
+        payload_preview: dict[str, Any],
+        decision: str,
+        approved_by: str,
+        on_event: EventCallback | None,
+    ) -> ApprovalResolutionResult:
+        """Resolve a 4-choice coding approval (allow_once/always_allow/deny_once/block)."""
+        if not self.db.mark_approval_consumed(existing.id):
+            raise ApprovalAlreadyConsumedError(
+                f"Approval {existing.id!r} has already been consumed; replay rejected."
+            )
+
+        norm: Literal["allow_once", "always_allow", "deny_once", "block"]
+        if decision in {"allow_once", "approved", "approve"}:
+            norm = "allow_once"
+        elif decision == "always_allow":
+            norm = "always_allow"
+        elif decision == "block":
+            norm = "block"
+        else:
+            norm = "deny_once"
+
+        preview_kind = str(payload_preview.get("kind") or "coding_command")
+        args = json.loads(existing.arguments_json)
+        cfg = self.coding_policy_store.get()
+        suggested = str(payload_preview.get("suggested_pattern") or "").strip()
+        cmd_text = str(payload_preview.get("command") or args.get("command") or "")
+        cwd_text = str(
+            payload_preview.get("cwd")
+            or args.get("cwd")
+            or cfg.active_workspace
+            or self.policy._home_dir
+        )
+        path_text = str(payload_preview.get("path") or args.get("path") or "")
+        extra_secrets = self.memory_manager._extra_secrets()
+
+        if norm in {"deny_once", "block"}:
+            if norm == "block":
+                if preview_kind == "coding_command":
+                    pat = suggested or cmd_text
+                    if pat:
+                        self.coding_policy_store.block_command_pattern(pat)
+                elif preview_kind == "coding_write" and path_text:
+                    cur_prot = list(cfg.protected_directories)
+                    resolved_target = str(self._resolve_coding_path(path_text))
+                    if resolved_target not in cur_prot:
+                        cur_prot.append(resolved_target)
+                        self.coding_policy_store.update(
+                            confirm_protected_override=True,
+                            protected_directories=cur_prot,
+                        )
+            if preview_kind == "coding_command":
+                self._record_coding_history(
+                    command=cmd_text,
+                    cwd=cwd_text,
+                    exit_code=126,
+                    duration_ms=0,
+                    decision=norm,
+                    sandboxed=cfg.sandbox_enabled,
+                )
+            resolved = self.db.resolve_approval(
+                existing.id,
+                ApprovalStatus.DENIED,
+                resolved_by=f"{approved_by}:{norm}",
+            )
+            err_msg = (
+                f"Blocked by {approved_by} and added to persistent blocklist."
+                if norm == "block"
+                else f"Denied once by {approved_by}."
+            )
+            self.db.update_audit_result(existing.audit_id, error_text=err_msg)
+            await self._emit_with_global(
+                on_event,
+                "approval_resolved",
+                {
+                    "approval_id": resolved.id,
+                    "session_id": resolved.session_id,
+                    "status": resolved.status.value,
+                    "decision": norm,
+                    "tool_name": resolved.tool_name,
+                },
+            )
+            if resolved.session_id is not None:
+                try:
+                    wire_name = canonical_to_wire_name(resolved.tool_name)
+                except ValueError:
+                    wire_name = resolved.tool_name
+                self._append_tool_message(
+                    resolved.session_id,
+                    tool_call_id=f"approval_{resolved.id}",
+                    wire_name=wire_name,
+                    content=json.dumps({"ok": False, "decision": norm, "error": err_msg}),
+                )
+            return ApprovalResolutionResult(
+                approval=resolved,
+                assistant_message=None,
+                error_text=err_msg,
+            )
+
+        # allow_once / always_allow
+        if norm == "always_allow":
+            if preview_kind == "coding_command":
+                pat = suggested or cmd_text
+                if pat:
+                    self.coding_policy_store.allow_command_pattern(pat)
+            elif preview_kind == "coding_write" and path_text:
+                parent_dir = str(self._resolve_coding_path(path_text).parent)
+                self.coding_policy_store.add_allowed_directory(parent_dir)
+
+        exec_args = dict(args)
+        if norm == "allow_once":
+            exec_args["_approved_once"] = True
+
+        t0 = time.perf_counter()
+        result_summary: str | None = None
+        error_text: str | None = None
+        try:
+            raw_output = await self._execute_coding_tool_tracked(
+                existing.tool_name,
+                exec_args,
+                session_id=existing.session_id,
+                run_id=existing.id,
+                decision_label=norm,
+                on_event=on_event,
+            )
+            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            result_summary = _truncate_summary(tool_output)
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            error_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+            tool_output = json.dumps({"ok": False, "error": error_text})
+
+        resolved = self.db.resolve_approval(
+            existing.id,
+            ApprovalStatus.APPROVED,
+            resolved_by=f"{approved_by}:{norm}",
+        )
+        self.db.update_audit_result(
+            existing.audit_id,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=elapsed_ms,
+        )
+        await self._emit_with_global(
+            on_event,
+            "approval_resolved",
+            {
+                "approval_id": resolved.id,
+                "session_id": resolved.session_id,
+                "status": resolved.status.value,
+                "decision": norm,
+                "tool_name": resolved.tool_name,
+                "result_summary": result_summary,
+                "error_text": error_text,
+                "duration_ms": elapsed_ms,
+            },
+        )
+        if resolved.session_id is not None:
+            try:
+                wire_name = canonical_to_wire_name(resolved.tool_name)
+            except ValueError:
+                wire_name = resolved.tool_name
+            self._append_tool_message(
+                resolved.session_id,
+                tool_call_id=f"approval_{resolved.id}",
+                wire_name=wire_name,
+                content=tool_output,
+            )
+        return ApprovalResolutionResult(
+            approval=resolved,
+            assistant_message=None,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=elapsed_ms,
+        )
+
     async def resolve_approval(
         self,
         approval_id: str,
@@ -5611,6 +6500,7 @@ class AgentOrchestrator:
             "request_changes",
             "allow_once",
             "always_allow",
+            "deny_once",
             "block",
         ],
         *,
@@ -5629,6 +6519,7 @@ class AgentOrchestrator:
             "request_changes",
             "allow_once",
             "always_allow",
+            "deny_once",
             "block",
         }:
             raise ValueError(f"Unsupported approval decision: {decision!r}")
@@ -5649,8 +6540,21 @@ class AgentOrchestrator:
         except ValueError:
             payload_preview = {}
         preview_kind = payload_preview.get("kind") if isinstance(payload_preview, dict) else None
-        if decision in {"allow_once", "always_allow", "block"} and preview_kind != "browser_domain":
-            raise ValueError(f"Decision {decision!r} is only valid for browser_domain approvals")
+        if preview_kind in {"coding_command", "coding_write"}:
+            return await self._resolve_coding_approval(
+                existing=existing,
+                payload_preview=payload_preview,
+                decision=decision,
+                approved_by=approved_by,
+                on_event=on_event,
+            )
+        if (
+            decision in {"allow_once", "always_allow", "deny_once", "block"}
+            and preview_kind != "browser_domain"
+        ):
+            raise ValueError(
+                f"Decision {decision!r} is only valid for browser_domain or coding approvals"
+            )
         if preview_kind in {"browser_domain", "browser_action"}:
             return await self._resolve_browser_approval(
                 existing=existing,
@@ -5691,11 +6595,12 @@ class AgentOrchestrator:
                     "assistant",
                     f"Tool call `{resolved.tool_name}` was denied by {approved_by}.",
                 )
-            await _emit(
+            await self._emit_with_global(
                 on_event,
                 "approval_resolved",
                 {
                     "approval_id": resolved.id,
+                    "session_id": resolved.session_id,
                     "status": resolved.status.value,
                     "tool_name": resolved.tool_name,
                 },
@@ -5713,7 +6618,7 @@ class AgentOrchestrator:
                 existing.audit_id,
                 error_text=f"Changes requested by {approved_by}: {clean_fb}",
             )
-            await _emit(
+            await self._emit_with_global(
                 on_event,
                 "approval_resolved",
                 {
@@ -5870,11 +6775,12 @@ class AgentOrchestrator:
             duration_ms=elapsed_ms,
         )
 
-        await _emit(
+        await self._emit_with_global(
             on_event,
             "approval_resolved",
             {
                 "approval_id": resolved.id,
+                "session_id": resolved.session_id,
                 "status": resolved.status.value,
                 "tool_name": resolved.tool_name,
                 "result_summary": result_summary,
@@ -5986,7 +6892,7 @@ class AgentOrchestrator:
                     existing.audit_id,
                     error_text=f"Denied by {approved_by}.",
                 )
-                await _emit(
+                await self._emit_with_global(
                     on_event,
                     "approval_resolved",
                     {
@@ -6013,7 +6919,7 @@ class AgentOrchestrator:
                     existing.audit_id,
                     error_text=f"Changes requested by {approved_by}: {clean_fb}",
                 )
-                await _emit(
+                await self._emit_with_global(
                     on_event,
                     "approval_resolved",
                     {
@@ -6102,7 +7008,7 @@ class AgentOrchestrator:
                     error_text=error_text,
                     duration_ms=elapsed_ms,
                 )
-                await _emit(
+                await self._emit_with_global(
                     on_event,
                     "approval_resolved",
                     {

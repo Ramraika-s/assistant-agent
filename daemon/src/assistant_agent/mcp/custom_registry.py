@@ -37,6 +37,7 @@ RESERVED_SERVER_IDS: frozenset[str] = frozenset(
         "dev_ops",
         "web_search",
         "files_rag",
+        "coding",
         "browser",
         "kde_wayland",
         "google",

@@ -28,6 +28,7 @@ DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
 )
 
 ZedWindowMode = Literal["sidebar", "floating", "window"]
+CodingMode = Literal["plan", "ask", "code"]
 
 
 def _default_allowed_directories(home_dir: Path | None = None) -> list[str]:
@@ -63,6 +64,7 @@ class CodingPolicyConfig(BaseModel):
     sandbox_enabled: bool = True
     sandbox_network_enabled: bool = True
     zed_window_mode: ZedWindowMode = "sidebar"
+    default_coding_mode: CodingMode = "ask"
     active_workspace: str | None = None
 
 
@@ -190,6 +192,42 @@ class CodingPolicyStore:
             self._atomic_write(updated)
             self._config = updated
             return updated.model_copy(deep=True)
+
+    def allow_command_pattern(self, pattern: str) -> CodingPolicyConfig:
+        """Persist a normalized command pattern into allowed_commands (and remove from blocked)."""
+        clean = pattern.strip()
+        if not clean:
+            raise ValueError("Command pattern must not be empty")
+        with self._lock:
+            allowed = list(self._config.allowed_commands)
+            if clean not in allowed:
+                allowed.append(clean)
+            blocked = [p for p in self._config.blocked_commands if p != clean]
+            return self.update(allowed_commands=allowed, blocked_commands=blocked)
+
+    def block_command_pattern(self, pattern: str) -> CodingPolicyConfig:
+        """Persist a normalized command pattern into blocked_commands (and remove from allowed)."""
+        clean = pattern.strip()
+        if not clean:
+            raise ValueError("Command pattern must not be empty")
+        with self._lock:
+            blocked = list(self._config.blocked_commands)
+            if clean not in blocked:
+                blocked.append(clean)
+            allowed = [p for p in self._config.allowed_commands if p != clean]
+            return self.update(allowed_commands=allowed, blocked_commands=blocked)
+
+    def add_allowed_directory(self, directory: str) -> CodingPolicyConfig:
+        """Add a resolved directory to allowed_directories atomically."""
+        clean = directory.strip()
+        if not clean:
+            raise ValueError("Directory path must not be empty")
+        resolved = str(Path(clean).expanduser().resolve(strict=False))
+        with self._lock:
+            allowed = list(self._config.allowed_directories)
+            if resolved not in allowed:
+                allowed.append(resolved)
+            return self.update(allowed_directories=allowed)
 
     def clear_sandbox_cache(self) -> int:
         """Safely wipe only contents of runtime/sandbox-cache/, returning entries removed."""
