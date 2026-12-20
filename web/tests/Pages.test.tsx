@@ -604,26 +604,23 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       </MemoryRouter>,
     );
 
-    // Verify sidebar navigation includes Profile, Skills, MCPs, APIs, Browser, Workspace, Activity, System, Operations, Settings in order
-    const nav = await screen.findByRole("navigation", { name: "Workspace pages" });
-    const navButtons = Array.from(nav.querySelectorAll("button")).map((b) =>
-      b.textContent?.trim(),
-    );
-    expect(navButtons).toHaveLength(10);
-    expect(navButtons[0]).toContain("Profile");
-    expect(navButtons[1]).toContain("Skills");
-    expect(navButtons[2]).toContain("MCPs");
-    expect(navButtons[3]).toContain("APIs");
-    expect(navButtons[4]).toContain("Browser");
-    expect(navButtons[5]).toContain("Workspace");
-    expect(navButtons[6]).toContain("Activity");
-    expect(navButtons[7]).toContain("System");
-    expect(navButtons[8]).toContain("Operations");
-    expect(navButtons[9]).toContain("Settings");
+    // Verify Left Rail navigation exposes Activity and Settings, and Settings Hub exposes all 5 categories
+    const nav = await screen.findByRole("navigation", { name: "Workspace navigation" });
+    expect(nav.querySelector('a[href="/activity"]')).toBeInTheDocument();
+    expect(nav.querySelector('a[href="/settings"]')).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
-    // 1. Navigate to Profile page
-    await user.click(await screen.findByRole("button", { name: /Profile/i }));
+    // Open Settings Hub and verify all 5 cards
+    await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
+    expect(await screen.findByTestId("settings-card-models")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-card-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-card-connectors")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-card-browser")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-card-general")).toBeInTheDocument();
+
+    // 1. Navigate to General & Data -> Profile & Memory tab
+    await user.click(screen.getByTestId("settings-card-general"));
+    await user.click(await screen.findByRole("tab", { name: "Profile & Memory" }));
     expect(await screen.findByRole("heading", { name: /Profile & Local Memory/i })).toBeInTheDocument();
     expect(screen.getByText("Workstation runs Fedora 45 with KDE Plasma 6.")).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
@@ -656,8 +653,8 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
       ).not.toBeInTheDocument();
     });
 
-    // 2. Navigate to System page (focused on Local Models & Service Health)
-    await user.click(screen.getByRole("button", { name: /System/i }));
+    // 2. Navigate to System & Tools tab (focused on Local Models & Service Health)
+    await user.click(screen.getByRole("tab", { name: "System & Tools" }));
     expect(await screen.findByText("Local Model Profiles")).toBeInTheDocument();
     expect(screen.getAllByText("32K ctx").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("64K ctx")).toBeInTheDocument();
@@ -665,7 +662,7 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(screen.getAllByText("Thinking (Off / On)").length).toBe(2);
     expect(screen.queryByText("Registered Tools & Policy Tiers")).not.toBeInTheDocument();
 
-    // 2b. Jump to MCPs page & filter Registered Tools
+    // 2b. Jump to Connectors & MCPs page & filter Registered Tools
     await user.click(screen.getByRole("button", { name: "Manage MCPs & Tools" }));
     expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
     expect(screen.getByText("fedora_sys.get_current_time")).toBeInTheDocument();
@@ -675,8 +672,9 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(screen.queryByText("fedora_sys.get_current_time")).not.toBeInTheDocument();
     expect(screen.getByText("fedora_sys.systemd_user_action")).toBeInTheDocument();
 
-    // 3. Navigate to Settings page & verify 4 prompt boxes + Security Guardrails lock
-    await user.click(screen.getByRole("button", { name: /Settings/i }));
+    // 3. Navigate to Settings -> General & Data -> Prompts & Defaults & verify 4 prompt boxes + Security Guardrails lock
+    await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
+    await user.click(await screen.findByTestId("settings-card-general"));
     expect(await screen.findByLabelText("Persona & Style")).toBeInTheDocument();
     expect(screen.getByLabelText("Tool Usage & Live Truth")).toBeInTheDocument();
     expect(screen.getByLabelText("Custom Instructions")).toBeInTheDocument();
@@ -691,25 +689,26 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
     expect(await screen.findByText("System prompt sections saved.")).toBeInTheDocument();
 
-    // 4. Navigate to Activity page
-    await user.click(screen.getByRole("button", { name: /Activity/i }));
+    // 4. Navigate to Operations & Data tab
+    await user.click(screen.getByRole("tab", { name: "Operations & Data" }));
+    expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
+    assertUniqueFormIdsAndNames(container);
+
+    // 5. Navigate to Activity page
+    await user.click(nav.querySelector('a[href="/activity"]') as HTMLElement);
     expect(await screen.findByRole("heading", { name: /Activity Ledger/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
-    // 5. Navigate to APIs page
-    await user.click(screen.getByRole("button", { name: /APIs/i }));
+    // 6. Navigate to Models & Providers (APIs) page
+    await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
+    await user.click(await screen.findByTestId("settings-card-models"));
     expect(
       await screen.findByRole("heading", { name: /Cloud APIs & Model Control Plane/i }),
     ).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
-    // 6. Navigate to Operations page
-    await user.click(screen.getByRole("button", { name: /Operations/i }));
-    expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
-    assertUniqueFormIdsAndNames(container);
-
     // Clicking a session row returns to Console
     await user.click(screen.getByText("Active Work"));
-    expect(await screen.findByPlaceholderText(/Ask about systemd/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText("Message")).toBeInTheDocument();
   });
 });

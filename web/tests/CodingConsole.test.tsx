@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { App } from "../src/App";
 import { ApprovalDeck } from "../src/components/ApprovalDeck";
-import { ConsoleView } from "../src/components/ConsoleView";
+import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
 import { PendingChangesCard } from "../src/components/PendingChangesCard";
 import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
 import { DaemonApiClient } from "../src/lib/api";
@@ -171,7 +171,7 @@ describe("Phase 14C Console, Tool Failure Badge, 4-Choice Approvals & Pending Ch
     const onSelectWebLlmMain = vi.fn();
 
     render(
-      <ConsoleView
+      <ChatWorkspace
         activeSessionId="s1"
         sessionMode="orchestrator"
         onChangeSessionMode={onChangeSessionMode}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
-import { getWebLlmAlertFingerprint } from "./components/ConsoleView";
+import { getWebLlmAlertFingerprint } from "./components/chat/chatUtils";
 import { AppShell } from "./components/layout/AppShell";
 import { normalizeLiveSubagentBatches } from "./components/SubagentBatchPanel";
 import { getNeedsHumanLoginProviders } from "./components/WebLlmSection";
@@ -332,6 +332,13 @@ export function App({ client: injectedClient }: AppProps) {
   webLlmStatusRef.current = webLlmStatus;
   const liveToolTraceRef = useRef<ToolTraceItem[]>([]);
   liveToolTraceRef.current = liveToolTrace;
+  const selectedProfileRef = useRef<string>(selectedProfile);
+  selectedProfileRef.current = selectedProfile;
+  const reasoningEffortRef = useRef<ThinkingLevel>(reasoningEffort);
+  reasoningEffortRef.current = reasoningEffort;
+  const refreshGlobalsRef = useRef<(options?: { autoDismissWebLlm?: boolean }) => Promise<void>>(
+    async () => {},
+  );
   const optimisticMessagesBySessionRef = useRef<
     Record<string, Array<{ message: MessageResponse; baselineUserIds: Set<string> }>>
   >({});
@@ -635,9 +642,15 @@ export function App({ client: injectedClient }: AppProps) {
       }
       if (result.profile && !profileInitializedRef.current) {
         profileInitializedRef.current = true;
-        const prefModel = result.models.find((item) => item.name === result.profile?.preferred_model);
-        setSelectedProfile(result.profile.preferred_model);
-        setReasoningEffort(reconcileThinkingLevel(prefModel, result.profile.default_reasoning_effort));
+        if (activeSessionIdRef.current === null) {
+          const prefModel = result.models.find(
+            (item) => item.name === result.profile?.preferred_model,
+          );
+          setSelectedProfile(result.profile.preferred_model);
+          setReasoningEffort(
+            reconcileThinkingLevel(prefModel, result.profile.default_reasoning_effort),
+          );
+        }
       }
       if (result.error) {
         setDiagnosticError(result.error);
@@ -645,6 +658,8 @@ export function App({ client: injectedClient }: AppProps) {
     },
     [applyWebLlmStatus, client, markSessionInFlight, navigate],
   );
+
+  refreshGlobalsRef.current = refreshGlobals;
 
   const loadSessionContext = useCallback(
     async (sessionId: string, modelProfile?: string, effort?: ThinkingLevel) => {
@@ -786,9 +801,15 @@ export function App({ client: injectedClient }: AppProps) {
       if (!targetProfileId) {
         return;
       }
+      if (targetProfileId.startsWith("web_llm")) {
+        setWebLlmMainActive(true);
+        return;
+      }
+      setWebLlmMainActive(false);
+      // Always restore the chat's exact saved model ID (never silently swap when unavailable).
       const targetModel = currentModels.find((m) => m.name === targetProfileId);
-      if (targetModel || targetProfileId.startsWith("cloud:")) {
-        setSelectedProfile(targetProfileId);
+      setSelectedProfile(targetProfileId);
+      if (targetModel) {
         setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
       }
     },
@@ -813,7 +834,7 @@ export function App({ client: injectedClient }: AppProps) {
     [syncProfileForSession],
   );
 
-  // When sessions load after a hard-reload directly at /chat/:sessionId, sync profile once.
+  // When sessions load after a hard-reload directly at /chat/:sessionId, sync profile & context once.
   useEffect(() => {
     if (!activeSessionId || sessions.length === 0) return;
     if (profileSyncedSessionRef.current === activeSessionId) {
@@ -821,9 +842,17 @@ export function App({ client: injectedClient }: AppProps) {
       if (sess) {
         syncProfileForSession(activeSessionId);
         profileSyncedSessionRef.current = `done:${activeSessionId}`;
+        const restoredProfile = sess.last_model_id || sess.model_profile;
+        if (restoredProfile && !restoredProfile.startsWith("web_llm")) {
+          const targetModel = models.find((m) => m.name === restoredProfile);
+          const nextEffort = targetModel
+            ? reconcileThinkingLevel(targetModel, reasoningEffortRef.current)
+            : reasoningEffortRef.current;
+          void loadSessionContext(activeSessionId, restoredProfile, nextEffort);
+        }
       }
     }
-  }, [activeSessionId, sessions, syncProfileForSession]);
+  }, [activeSessionId, loadSessionContext, models, sessions, syncProfileForSession]);
 
   useEffect(() => {
     if (!activeSessionId) {
@@ -851,7 +880,11 @@ export function App({ client: injectedClient }: AppProps) {
     }
     void loadSessionMessages(activeSessionId);
     void loadSessionSubagents(activeSessionId);
-    void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
+    void loadSessionContext(
+      activeSessionId,
+      selectedProfileRef.current,
+      reasoningEffortRef.current,
+    );
     void loadSessionWorkspace(activeSessionId);
     void reattachSessionRun(activeSessionId);
     void syncActiveRuns();
@@ -1120,8 +1153,12 @@ export function App({ client: injectedClient }: AppProps) {
           }
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
-          void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
-          void refreshGlobals({ autoDismissWebLlm: consultSucceeded });
+          void loadSessionContext(
+            activeSessionId,
+            selectedProfileRef.current,
+            reasoningEffortRef.current,
+          );
+          void refreshGlobalsRef.current({ autoDismissWebLlm: consultSucceeded });
         } else if (event.type === "run_stopped") {
           clearSessionInFlight(event.session_id);
           setLiveContent("");
@@ -1143,8 +1180,12 @@ export function App({ client: injectedClient }: AppProps) {
           setActiveRuns((prev) => prev.filter((r) => r.session_id !== event.session_id));
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
-          void loadSessionContext(activeSessionId, selectedProfile, reasoningEffort);
-          void refreshGlobals();
+          void loadSessionContext(
+            activeSessionId,
+            selectedProfileRef.current,
+            reasoningEffortRef.current,
+          );
+          void refreshGlobalsRef.current();
         } else if (event.type === "context_compacted") {
           clearSessionInFlight(event.session_id);
           setContextUsage(event.context_usage);
@@ -1155,11 +1196,11 @@ export function App({ client: injectedClient }: AppProps) {
             );
           }
           setCompactionNotice(formatCompactionNotice(event));
-          void refreshGlobals();
+          void refreshGlobalsRef.current();
         } else if (event.type === "approval_resolved") {
           void loadSessionMessages(activeSessionId);
           void loadSessionSubagents(activeSessionId);
-          void refreshGlobals();
+          void refreshGlobalsRef.current();
         } else if (event.type === "coding_pending_changes_updated") {
           void refreshPendingChanges();
         } else if (event.type === "session_created" || event.type === "session_updated") {
@@ -1216,12 +1257,9 @@ export function App({ client: injectedClient }: AppProps) {
     loadSessionWorkspace,
     markSessionInFlight,
     reattachSessionRun,
-    reasoningEffort,
-    refreshGlobals,
     refreshPendingChanges,
     refreshWebLlmStatus,
     rollbackOptimisticUserMessages,
-    selectedProfile,
     setActiveRuns,
     syncActiveRuns,
   ]);
@@ -1532,9 +1570,32 @@ export function App({ client: injectedClient }: AppProps) {
     (profileName: string) => {
       setSelectedProfile(profileName);
       const nextModel = models.find((m) => m.name === profileName);
-      setReasoningEffort((prev) => reconcileThinkingLevel(nextModel, prev));
+      const nextEffort = reconcileThinkingLevel(nextModel, reasoningEffortRef.current);
+      setReasoningEffort(nextEffort);
+      const sid = activeSessionIdRef.current;
+      if (sid && !profileName.startsWith("web_llm")) {
+        void loadSessionContext(sid, profileName, nextEffort);
+        // Optimistically sync store so switching away/back restores the user's explicit pick immediately.
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  last_model_id: profileName,
+                  last_model_available: true,
+                }
+              : s,
+          ),
+        );
+        void useAppStore
+          .getState()
+          .updateSession(sid, { last_model_id: profileName })
+          .catch(() => {
+            /* ignore when PATCH /sessions/{id} is unavailable in minimal mocks */
+          });
+      }
     },
-    [models],
+    [loadSessionContext, models, setSessions],
   );
 
   const resolvePoolForProfile = useCallback(
@@ -1729,6 +1790,20 @@ export function App({ client: injectedClient }: AppProps) {
     attachments: string[] = [],
     options?: { activeSkills?: string[]; connectors?: string[] },
   ) => {
+    const currentSess = activeSessionId
+      ? sessions.find((s) => s.id === activeSessionId)
+      : undefined;
+    if (
+      currentSess?.last_model_id &&
+      currentSess.last_model_available === false &&
+      currentSess.last_model_id === selectedProfile &&
+      !webLlmMainActive
+    ) {
+      setDiagnosticError(
+        `Model "${currentSess.last_model_id}" is currently unavailable or disabled. Select an active model to continue.`,
+      );
+      return;
+    }
     setDiagnosticError(null);
     setConnectorWarnings([]);
     setLiveContent("");
@@ -1748,6 +1823,7 @@ export function App({ client: injectedClient }: AppProps) {
         const created = await useAppStore.getState().createSession({
           title: content.slice(0, 48),
           model_profile: selectedProfile,
+          last_model_id: selectedProfile,
           mode: activeSessionMode,
           coding_mode: activeCodingMode,
         });
@@ -2147,10 +2223,25 @@ export function App({ client: injectedClient }: AppProps) {
     };
   }, [activeRuns, activeSessionId, busyConflict, currentModelPool, inFlightSessions, sessions]);
 
+  const unavailableModelId = useMemo(() => {
+    if (
+      activeSession?.last_model_id &&
+      activeSession.last_model_available === false &&
+      !webLlmMainActive
+    ) {
+      return activeSession.last_model_id;
+    }
+    return null;
+  }, [activeSession, webLlmMainActive]);
+
   const chatPageElement = (
     <ChatPage
       onSyncRouteSessionId={handleSyncRouteSessionId}
       activeSessionId={activeSessionId}
+      activeSessionTitle={activeSession?.title ?? null}
+      activeSessionClientSource={activeSession?.client_source}
+      onRenameSession={handleRenameSession}
+      unavailableModelId={unavailableModelId}
       sessionMode={activeSessionMode}
       updatingMode={updatingMode}
       onChangeSessionMode={handleChangeSessionMode}

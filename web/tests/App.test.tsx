@@ -173,8 +173,9 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText(/Daemon 127\.0\.0\.1:8787/i)).toBeInTheDocument();
-    expect(screen.getByText(/LLM Router 127\.0\.0\.1:8080/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787 · LLM online/i }),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/fedora_sys \(8\)/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/dev_ops \(8\)/i)).not.toBeInTheDocument();
 
@@ -269,8 +270,8 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
-    await user.click(screen.getByRole("button", { name: "+ New Session" }));
+    await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
+    await user.click(screen.getByRole("button", { name: "New Chat" }));
 
     const input = screen.getByPlaceholderText(/Ask about systemd/i);
     await user.type(input, "Check disk usage{Enter}");
@@ -486,10 +487,10 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
+    await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Activity/i }));
+    await user.click(screen.getByRole("link", { name: /Activity/i }));
     expect(await screen.findByText("fedora_sys.disk_usage")).toBeInTheDocument();
     expect(screen.getByText("dev_ops.git_commit")).toBeInTheDocument();
 
@@ -609,7 +610,8 @@ describe("Operator Console App", () => {
     expect(screen.queryByLabelText("Rename session First Session")).not.toBeInTheDocument();
 
     // Open Vision panel and check form id/name uniqueness while rename input is also open
-    await user.click(screen.getByRole("button", { name: "Inspect Image" }));
+    await user.click(screen.getByRole("button", { name: "Add files, images, or GitHub repo" }));
+    await user.click(screen.getByRole("menuitem", { name: "Inspect Image Path" }));
     await user.click(screen.getByRole("button", { name: "Rename First Session" }));
 
     const controls = Array.from(container.querySelectorAll("input, select, textarea"));
@@ -622,17 +624,18 @@ describe("Operator Console App", () => {
     expect(new Set(ids).size).toBe(ids.length);
 
     // Save renamed title
-    await user.clear(screen.getByLabelText("Rename session First Session"));
-    await user.type(screen.getByLabelText("Rename session First Session"), "Renamed One{Enter}");
-    expect(await screen.findByText("Renamed One")).toBeInTheDocument();
+    const rail = screen.getByLabelText("Primary navigation");
+    await user.clear(within(rail).getByLabelText("Rename session First Session"));
+    await user.type(within(rail).getByLabelText("Rename session First Session"), "Renamed One{Enter}");
+    expect(await within(rail).findByText("Renamed One")).toBeInTheDocument();
 
     // 2-step delete active session -> switches cleanly to Second Session
-    await user.click(screen.getByRole("button", { name: "Delete Renamed One" }));
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await user.click(within(rail).getByRole("button", { name: "Delete Renamed One" }));
+    await user.click(within(rail).getByRole("button", { name: "Confirm" }));
     await waitFor(() => {
-      expect(screen.queryByText("Renamed One")).not.toBeInTheDocument();
+      expect(within(rail).queryByText("Renamed One")).not.toBeInTheDocument();
     });
-    expect(screen.getByText("Second Session")).toBeInTheDocument();
+    expect(within(rail).getByText("Second Session")).toBeInTheDocument();
 
     // Vision panel: completed, approval_required, 403, and Capture & Inspect Screen prefill
     await user.type(screen.getByLabelText("Local Image Path"), "runtime/screenshots/shot.png");
@@ -655,7 +658,7 @@ describe("Operator Console App", () => {
     );
 
     // Activity Ledger form controls also have unique id & name
-    await user.click(screen.getByRole("button", { name: /Activity/i }));
+    await user.click(screen.getByRole("link", { name: /Activity/i }));
     await screen.findByRole("heading", { name: /Activity Ledger/i });
     const activityControls = Array.from(container.querySelectorAll("input, select, textarea"));
     const activityIds = activityControls.map((el) => el.getAttribute("id"));
@@ -1186,8 +1189,9 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
-    await user.click(screen.getByRole("button", { name: /MCPs/i }));
+    await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
+    await user.click(screen.getByRole("link", { name: /Settings/i }));
+    await user.click(await screen.findByTestId("settings-card-connectors"));
 
     expect(
       await screen.findByRole("heading", { name: /MCP Connectors, Accounts & Tools/i }),
@@ -1402,8 +1406,9 @@ describe("Operator Console App", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/Daemon 127\.0\.0\.1:8787/i);
-    await user.click(screen.getByRole("button", { name: /APIs/i }));
+    await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
+    await user.click(screen.getByRole("link", { name: /Settings/i }));
+    await user.click(await screen.findByTestId("settings-card-models"));
     expect(await screen.findByText("NVIDIA NIM")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "+ Add Model" }));
@@ -1416,7 +1421,7 @@ describe("Operator Console App", () => {
     ).toBeInTheDocument();
 
     // Return to Console -> grouped searchable picker already includes the new Cloud Free model
-    await user.click(screen.getByRole("button", { name: "Console" }));
+    await user.click(screen.getByRole("button", { name: "New Chat" }));
     await user.click(await screen.findByRole("button", { name: "Active model selector" }));
     const listbox = await screen.findByRole("listbox", { name: "Available models" });
     expect(listbox.querySelector('[role="group"][aria-label="Local Models"]')).toBeInTheDocument();
@@ -1663,7 +1668,7 @@ describe("Operator Console App", () => {
     expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
 
     // Subsequent status poll with the SAME last_error_at keeps it hidden
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
     await waitFor(() => {
       const statusCalls = fetchMock.mock.calls.filter(([u]) =>
         String(u).endsWith("/web-llm/status"),
@@ -1683,7 +1688,7 @@ describe("Operator Console App", () => {
         },
       },
     };
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
     expect(
       await screen.findByText(/Action Needed: Solve CAPTCHA \/ Sign in/i),
     ).toBeInTheDocument();
@@ -1704,7 +1709,7 @@ describe("Operator Console App", () => {
         },
       },
     };
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
     await waitFor(() => {
       const statusCalls = fetchMock.mock.calls.filter(([u]) =>
         String(u).endsWith("/web-llm/status"),
@@ -1724,7 +1729,7 @@ describe("Operator Console App", () => {
         },
       },
     };
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
     expect(
       await screen.findByText(/Action Needed: Solve CAPTCHA \/ Sign in/i),
     ).toBeInTheDocument();
@@ -2006,8 +2011,9 @@ describe("Operator Console App", () => {
     expect(screen.queryByText(/Action Needed: Solve CAPTCHA \/ Sign in/i)).not.toBeInTheDocument();
 
     // Navigating to Browser shows ChatGPT's real needs_human_login status and Resume button
-    const sidebarNav = screen.getByRole("navigation", { name: "Workspace pages" });
-    await user.click(within(sidebarNav).getByRole("button", { name: /Browser/i }));
+    const sidebarNav = screen.getByRole("navigation", { name: "Workspace navigation" });
+    await user.click(within(sidebarNav).getByRole("link", { name: /Settings/i }));
+    await user.click(await screen.findByTestId("settings-card-browser"));
     const webLlmSection = await screen.findByRole("region", {
       name: "Web-LLM Browser Fallback (Tier 3)",
     });
@@ -2263,8 +2269,9 @@ describe("Operator Console App", () => {
     );
 
     // 1. Verify ApisView no longer renders WebLlmSection and links to Browser view
-    const sidebarNav = await screen.findByRole("navigation", { name: "Workspace pages" });
-    await user.click(within(sidebarNav).getByRole("button", { name: /APIs/i }));
+    const sidebarNav = await screen.findByRole("navigation", { name: "Workspace navigation" });
+    await user.click(within(sidebarNav).getByRole("link", { name: /Settings/i }));
+    await user.click(await screen.findByTestId("settings-card-models"));
     expect(
       await screen.findByText(/Web-LLM Browser Fallback & domain controls have moved to/i),
     ).toBeInTheDocument();
@@ -2565,7 +2572,7 @@ describe("Operator Console App", () => {
     });
 
     const titleEl = await screen.findByText("IDE: assistant-agent");
-    const row = titleEl.closest(".session-row");
+    const row = titleEl.closest(".rail-session-row");
     expect(row).not.toBeNull();
     expect(within(row as HTMLElement).getByText("IDE")).toBeInTheDocument();
   });

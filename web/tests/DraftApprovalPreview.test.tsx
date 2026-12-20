@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { ConsoleView } from "../src/components/ConsoleView";
+import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
 import { DraftApprovalPreview } from "../src/components/DraftApprovalPreview";
 import type { ApprovalResponse, ModelProfileSummary } from "../src/types";
 
@@ -283,7 +283,7 @@ describe("DraftApprovalPreview & Request Changes Flow (Task 10.2B)", () => {
     };
 
     const { container } = render(
-      <ConsoleView
+      <ChatWorkspace
         {...BASE_CONSOLE_PROPS}
         pendingApprovals={[tier3Draft, tier1Draft]}
         onResolveApproval={onResolve}

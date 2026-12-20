@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { ConsoleView } from "../src/components/ConsoleView";
+import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
 import { MarkdownContent } from "../src/components/MarkdownContent";
 import { ThinkingDropdown } from "../src/components/ThinkingDropdown";
 import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
@@ -254,7 +254,7 @@ describe("MarkdownContent (Task 10.2B)", () => {
     ];
 
     const { container } = render(
-      <ConsoleView
+      <ChatWorkspace
         activeSessionId="s-1"
         messages={messages}
         toolEvents={[]}

@@ -473,7 +473,8 @@ describe("MessageActions — Copy, Edit (2-step impact), Regenerate, Branch & St
 
     // Branch from first assistant message inserts & switches to "Branch: Main Thread"
     await user.click(earlierAssistant.getByRole("button", { name: "Branch" }));
-    expect(await screen.findByText("Branch: Main Thread")).toBeInTheDocument();
+    const rail = screen.getByLabelText("Primary navigation");
+    expect(await within(rail).findByText("Branch: Main Thread")).toBeInTheDocument();
     expect(branchCalls).toEqual(["m-a1"]);
     // In branched session, only the 2 messages up to m-a1 are present
     await waitFor(() => {

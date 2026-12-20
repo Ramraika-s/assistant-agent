@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { ConsoleView } from "../src/components/ConsoleView";
+import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
 import { SettingsView } from "../src/components/SettingsView";
 import { DaemonApiClient, DaemonApiError } from "../src/lib/api";
 import type {
@@ -315,7 +315,7 @@ describe("ConsoleView Tier 3 Multi-Layer Approval Card (Task 9.1B)", () => {
     const onResolve = vi.fn().mockResolvedValue(undefined);
 
     const { container } = render(
-      <ConsoleView
+      <ChatWorkspace
         {...baseConsoleProps}
         pendingApprovals={[tier3Approval, tier1Approval]}
         onResolveApproval={onResolve}
@@ -386,7 +386,7 @@ describe("ConsoleView Tier 3 Multi-Layer Approval Card (Task 9.1B)", () => {
       );
 
     render(
-      <ConsoleView
+      <ChatWorkspace
         {...baseConsoleProps}
         pendingApprovals={[tier3Approval]}
         onResolveApproval={onResolve}

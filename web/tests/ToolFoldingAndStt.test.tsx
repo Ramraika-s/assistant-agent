@@ -2,7 +2,8 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ConsoleView, extractConsultProviderBadge } from "../src/components/ConsoleView";
+import { ChatWorkspace } from "../src/components/chat/ChatWorkspace";
+import { extractConsultProviderBadge } from "../src/components/chat/chatUtils";
 import { ToolCallsDropdown } from "../src/components/ToolCallsDropdown";
 import type {
   ApprovalResponse,
@@ -140,7 +141,7 @@ describe("ToolCallsDropdown & Folded Intermediate Tool Bubbles", () => {
       },
     ];
 
-    render(<ConsoleView {...makeBaseConsoleProps()} messages={messages} />);
+    render(<ChatWorkspace {...makeBaseConsoleProps()} messages={messages} />);
 
     // Zero standalone "Requested tool calls" or "Tool Output" cards
     expect(screen.queryByText("Requested tool calls")).not.toBeInTheDocument();
@@ -199,7 +200,7 @@ describe("ToolCallsDropdown & Folded Intermediate Tool Bubbles", () => {
       },
     ];
 
-    render(<ConsoleView {...makeBaseConsoleProps()} messages={messages} />);
+    render(<ChatWorkspace {...makeBaseConsoleProps()} messages={messages} />);
 
     expect(screen.queryByText("Requested tool calls")).not.toBeInTheDocument();
     expect(screen.queryByText("Tool Output")).not.toBeInTheDocument();
@@ -259,7 +260,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
     delete (window as unknown as Record<string, unknown>).SpeechRecognition;
     delete (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
 
-    render(<ConsoleView {...makeBaseConsoleProps()} />);
+    render(<ChatWorkspace {...makeBaseConsoleProps()} />);
     const micBtn = screen.getByRole("button", { name: "Start live voice dictation" });
     expect(micBtn).toBeDisabled();
     expect(micBtn).toHaveAttribute("title", "Live dictation is not supported in this browser");
@@ -301,7 +302,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
     (window as unknown as Record<string, unknown>).SpeechRecognition = MockSpeechRecognition;
 
     const onSendMessage = vi.fn().mockResolvedValue(undefined);
-    render(<ConsoleView {...makeBaseConsoleProps()} onSendMessage={onSendMessage} />);
+    render(<ChatWorkspace {...makeBaseConsoleProps()} onSendMessage={onSendMessage} />);
 
     const composer = screen.getByLabelText("Message") as HTMLTextAreaElement;
     await user.type(composer, "Check logs");
@@ -384,7 +385,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
 
     (window as unknown as Record<string, unknown>).SpeechRecognition = MockSpeechRecognition;
 
-    render(<ConsoleView {...makeBaseConsoleProps()} />);
+    render(<ChatWorkspace {...makeBaseConsoleProps()} />);
     await user.click(screen.getByRole("button", { name: "Start live voice dictation" }));
 
     act(() => {
@@ -641,7 +642,7 @@ describe("extractConsultProviderBadge & ConsoleView cloud.consult provider badge
     ];
 
     render(
-      <ConsoleView
+      <ChatWorkspace
         {...makeBaseConsoleProps()}
         messages={messages}
         sending={true}
