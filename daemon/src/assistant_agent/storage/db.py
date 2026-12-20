@@ -30,6 +30,7 @@ _TERMINAL_APPROVAL_STATUSES = frozenset(
 
 ALLOWED_SESSION_MODES: frozenset[str] = frozenset({"solo", "orchestrator"})
 ALLOWED_CODING_MODES: frozenset[str] = frozenset({"plan", "ask", "code"})
+ALLOWED_CLIENT_SOURCES: frozenset[str] = frozenset({"web", "zed"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,7 @@ class SessionRecord:
     updated_at: str
     mode: str = "solo"
     coding_mode: str | None = None
+    client_source: str = "web"
     pinned_skills_json: str | None = None
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
@@ -336,6 +338,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     model_profile TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'solo',
     coding_mode TEXT,
+    client_source TEXT NOT NULL DEFAULT 'web',
     pinned_skills_json TEXT,
     last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
     last_completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -671,6 +674,10 @@ class Database:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'solo';")
         if "coding_mode" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN coding_mode TEXT;")
+        if "client_source" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN client_source TEXT NOT NULL DEFAULT 'web';"
+            )
         if "pinned_skills_json" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN pinned_skills_json TEXT;")
         if "last_prompt_tokens" not in session_cols:
@@ -802,6 +809,12 @@ class Database:
             if isinstance(raw_coding_mode, str) and raw_coding_mode in ALLOWED_CODING_MODES
             else None
         )
+        raw_client_source = row["client_source"] if "client_source" in keys else "web"
+        client_source = (
+            raw_client_source
+            if isinstance(raw_client_source, str) and raw_client_source in ALLOWED_CLIENT_SOURCES
+            else "web"
+        )
         return SessionRecord(
             id=row["id"],
             title=row["title"],
@@ -810,6 +823,7 @@ class Database:
             updated_at=row["updated_at"],
             mode=mode,
             coding_mode=coding_mode,
+            client_source=client_source,
             pinned_skills_json=row["pinned_skills_json"] if "pinned_skills_json" in keys else None,
             last_prompt_tokens=(
                 int(row["last_prompt_tokens"] or 0) if "last_prompt_tokens" in keys else 0
@@ -920,23 +934,27 @@ class Database:
         session_id: str | None = None,
         mode: str = "solo",
         coding_mode: str | None = None,
+        client_source: str = "web",
     ) -> SessionRecord:
         """Create and persist a new conversation session."""
         if mode not in ALLOWED_SESSION_MODES:
             raise ValueError(f"Unsupported session mode: {mode!r}")
         if coding_mode is not None and coding_mode not in ALLOWED_CODING_MODES:
             raise ValueError(f"Unsupported coding mode: {coding_mode!r}")
+        if client_source not in ALLOWED_CLIENT_SOURCES:
+            raise ValueError(f"Unsupported client_source: {client_source!r}")
         sid = session_id or str(uuid.uuid4())
         now = _utc_now_iso()
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO sessions (
-                    id, title, model_profile, mode, coding_mode, created_at, updated_at
+                    id, title, model_profile, mode, coding_mode, client_source,
+                    created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (sid, title, model_profile, mode, coding_mode, now, now),
+                (sid, title, model_profile, mode, coding_mode, client_source, now, now),
             )
         return SessionRecord(
             id=sid,
@@ -946,15 +964,16 @@ class Database:
             updated_at=now,
             mode=mode,
             coding_mode=coding_mode,
+            client_source=client_source,
         )
 
     def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
         """List sessions ordered by most recently updated first."""
         rows = self._conn.execute(
             """
-            SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
-                   last_prompt_tokens, last_completion_tokens, last_context_window,
-                   created_at, updated_at
+            SELECT id, title, model_profile, mode, coding_mode, client_source,
+                   pinned_skills_json, last_prompt_tokens, last_completion_tokens,
+                   last_context_window, created_at, updated_at
             FROM sessions
             ORDER BY updated_at DESC, rowid DESC
             LIMIT ?
@@ -967,9 +986,9 @@ class Database:
         """Fetch a single session by ID, or return None if missing."""
         row = self._conn.execute(
             """
-            SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
-                   last_prompt_tokens, last_completion_tokens, last_context_window,
-                   created_at, updated_at
+            SELECT id, title, model_profile, mode, coding_mode, client_source,
+                   pinned_skills_json, last_prompt_tokens, last_completion_tokens,
+                   last_context_window, created_at, updated_at
             FROM sessions
             WHERE id = ?
             """,
@@ -1148,9 +1167,9 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, mode, pinned_skills_json,
-                       last_prompt_tokens, last_completion_tokens, last_context_window,
-                       created_at, updated_at
+                SELECT id, title, model_profile, mode, coding_mode, client_source,
+                       pinned_skills_json, last_prompt_tokens, last_completion_tokens,
+                       last_context_window, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -1205,9 +1224,9 @@ class Database:
                 return None
             row = self._conn.execute(
                 """
-                SELECT id, title, model_profile, mode, coding_mode, pinned_skills_json,
-                       last_prompt_tokens, last_completion_tokens, last_context_window,
-                       created_at, updated_at
+                SELECT id, title, model_profile, mode, coding_mode, client_source,
+                       pinned_skills_json, last_prompt_tokens, last_completion_tokens,
+                       last_context_window, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,

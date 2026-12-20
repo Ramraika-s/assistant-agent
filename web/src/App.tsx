@@ -1146,6 +1146,17 @@ export function App({ client: injectedClient }: AppProps) {
           void refreshGlobals();
         } else if (event.type === "coding_pending_changes_updated") {
           void refreshPendingChanges();
+        } else if (event.type === "session_created" || event.type === "session_updated") {
+          const incoming = event.session;
+          if (incoming && typeof incoming.id === "string") {
+            setSessions((prev) => {
+              const filtered = prev.filter((s) => s.id !== incoming.id);
+              return [incoming, ...filtered];
+            });
+            if (activeSessionIdRef.current === incoming.id && incoming.model_profile) {
+              setSelectedProfile(incoming.model_profile);
+            }
+          }
         } else if (event.type === "orchestrator_settings_updated") {
           if (activeSessionIdRef.current === null) {
             setDraftSessionMode(

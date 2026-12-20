@@ -71,6 +71,7 @@ export interface ModelProfileSummary {
 export type SessionMode = "solo" | "orchestrator";
 export type CodingMode = "plan" | "ask" | "code";
 export type ExecutionMode = "individual" | "orchestrator";
+export type SessionClientSource = "web" | "zed";
 export type ZedWindowMode = "sidebar" | "replace" | "new";
 
 export interface CreateSessionRequest {
@@ -103,6 +104,7 @@ export interface SessionResponse {
   model_profile: string;
   mode?: SessionMode;
   coding_mode?: CodingMode | null;
+  client_source?: SessionClientSource;
   pinned_skills?: string[];
   created_at: string;
   updated_at: string;
@@ -682,6 +684,14 @@ export type SessionWsEvent =
       change_id?: string;
       session_id?: string | null;
       pending_count?: number;
+    }
+  | {
+      type: "session_created";
+      session: SessionResponse;
+    }
+  | {
+      type: "session_updated";
+      session: SessionResponse;
     }
   | {
       type: "orchestrator_settings_updated";

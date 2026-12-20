@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "assistant-policy",
     "assistant-code",
+    "assistant-acp",
 ]
 
 [workspace.package]

@@ -2352,4 +2352,153 @@ describe("Operator Console App", () => {
     expect(await screen.findByText("Human Takeover Active")).toBeInTheDocument();
     expect(runActionCalls).toEqual(["continue:brun-live", "takeover:brun-live"]);
   });
+
+  it("renders Zed badge and live-syncs session_created events from WebSocket", async () => {
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      close: () => void;
+      send: (data: string) => void;
+    }> = [];
+
+    class LocalMockWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readyState = 1;
+      close = vi.fn();
+      send = vi.fn();
+      constructor(_url: string) {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", LocalMockWebSocket as unknown as typeof WebSocket);
+
+    const sessions: SessionResponse[] = [
+      {
+        id: "s-web-init",
+        title: "Web Session",
+        model_profile: "primary",
+        client_source: "web",
+        created_at: "2026-12-20T04:00:00Z",
+        updated_at: "2026-12-20T04:00:00Z",
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const pathname = new URL(String(input)).pathname;
+        if (pathname === "/health") return jsonResponse(SAMPLE_HEALTH);
+        if (pathname === "/models") return jsonResponse(SAMPLE_MODELS);
+        if (pathname === "/profile") {
+          return jsonResponse({
+            display_name: "Operator",
+            preferred_model: "primary",
+            default_reasoning_effort: "medium",
+            auto_episodic_summary: false,
+            memory_enabled: true,
+          });
+        }
+        if (pathname === "/sessions") return jsonResponse(sessions);
+        if (pathname === "/sessions/s-web-init/messages") return jsonResponse([]);
+        if (pathname === "/sessions/s-web-init/run") {
+          return jsonResponse({
+            active: false,
+            run_id: null,
+            session_id: "s-web-init",
+            resource_pool: null,
+            status: "idle",
+            started_at: null,
+            finished_at: null,
+            partial_content: "",
+            partial_reasoning: "",
+            tool_trace: [],
+            events: [],
+          });
+        }
+        if (pathname === "/sessions/s-web-init/subagents") {
+          return jsonResponse({ session_id: "s-web-init", batches: [] });
+        }
+        if (pathname === "/sessions/s-web-init/context") {
+          return jsonResponse({
+            session_id: "s-web-init",
+            context_usage: {
+              prompt_tokens: 0,
+              context_window: 32768,
+              fill_ratio: 0,
+              auto_compact_threshold: 0.78,
+              compaction_count: 0,
+              last_compacted_at: null,
+            },
+            compactions: [],
+          });
+        }
+        if (pathname === "/approvals") return jsonResponse([]);
+        if (pathname === "/runs/active") return jsonResponse([]);
+        if (pathname === "/skills") return jsonResponse({ skills: [], total: 0, enabled_count: 0 });
+        if (pathname === "/connectors") return jsonResponse({ connectors: [] });
+        if (pathname === "/slash-commands") return jsonResponse({ commands: [] });
+        if (pathname === "/coding/policy") {
+          return jsonResponse({
+            allowed_directories: [],
+            protected_directories: [],
+            block_git_hooks_write: true,
+            allowed_commands: [],
+            blocked_commands: [],
+            sandbox_enabled: true,
+            sandbox_network_enabled: true,
+            zed_window_mode: "sidebar",
+            default_coding_mode: "ask",
+            active_workspace: null,
+          });
+        }
+        if (pathname === "/coding/changes") return jsonResponse({ changes: [], pending_count: 0 });
+        if (pathname === "/orchestrator/settings") {
+          return jsonResponse({
+            default_execution_mode: "individual",
+            custom_subagent_models_enabled: false,
+            subagent_model_pool: [],
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByText("Web Session"));
+    await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+
+    await act(async () => {
+      for (const s of sockets) {
+        s.onopen?.();
+        s.onmessage?.(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "session_created",
+              session: {
+                id: "zed-live-1",
+                title: "Zed: assistant-agent",
+                model_profile: "primary",
+                mode: "solo",
+                coding_mode: "code",
+                client_source: "zed",
+                pinned_skills: [],
+                created_at: "2026-12-20T05:00:00Z",
+                updated_at: "2026-12-20T05:00:00Z",
+              },
+            }),
+          }),
+        );
+      }
+    });
+
+    const titleEl = await screen.findByText("Zed: assistant-agent");
+    const row = titleEl.closest(".session-row");
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText("Zed")).toBeInTheDocument();
+  });
 });

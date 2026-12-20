@@ -342,13 +342,16 @@ def test_coding_doctor_reports_statuses_gracefully(tmp_path: Path) -> None:
         inotify_path=inotify_file,
     )
     report = doctor.check()
-    assert report["ok"] is True
+    # Phase 14D: assistant_acp and acp_socket are now required for overall ok=True.
+    assert report["ok"] is False
     assert report["bwrap"]["version"] == "bubblewrap 0.13.1"
     assert report["rustc"]["version"] == "rustc 1.96.0"
     assert report["cargo"]["version"] == "cargo 1.96.0"
     assert report["assistant_code"]["ok"] is True
     assert report["assistant_acp"]["ok"] is False
     assert report["assistant_acp"]["status"] == "not built yet"
+    assert report["acp_socket"]["ok"] is False
+    assert report["acp_socket"]["exists"] is False
     assert report["zed_launcher"]["ok"] is False
     assert report["zed_launcher"]["status"] == "missing launcher"
     assert report["zed_bin"]["ok"] is False

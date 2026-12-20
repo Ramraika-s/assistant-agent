@@ -57,10 +57,11 @@ Machine-readable JSON output:
 python3 scripts/doctor.py --json
 ```
 
-Coding & isolated Zed diagnostics (requires daemon bearer token):
+Coding & isolated Zed diagnostics (requires daemon bearer token; verifies `assistant_acp` + `acp_socket` `0600` connectable):
 ```bash
 TOKEN="$(cat runtime/daemon.token)"
 curl -sS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:8787/coding/doctor
+ls -la runtime/acp/ runtime/acp/assistant-acp.sock
 ```
 
 ### Isolated Zed Workflow & Launcher Verification
@@ -179,7 +180,7 @@ The daemon authenticates HTTP/WebSocket clients using `runtime/daemon.token` (`0
 Run lint, formatting, and unit tests for each component:
 
 ```bash
-# Rust Crates (assistant-policy, assistant-code)
+# Rust Crates (assistant-policy, assistant-code, assistant-acp)
 cd crates && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
 # Core Daemon

@@ -173,6 +173,14 @@ export function Sidebar({
                       >
                         <span className="session-title-row">
                           <span className="session-title">{session.title}</span>
+                          {session.client_source === "zed" && (
+                            <span
+                              className="pill pill-zed"
+                              title="Created in Zed IDE"
+                            >
+                              Zed
+                            </span>
+                          )}
                           {session.mode === "orchestrator" && (
                             <span
                               className="pill pill-orch"

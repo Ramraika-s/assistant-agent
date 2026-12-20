@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import stat
 import subprocess
 from collections.abc import Callable
@@ -73,8 +74,50 @@ def _check_dir_mode(path: Path, *, expected_mode: int | None = None) -> dict[str
     }
 
 
+def _check_unix_socket(path: Path, *, expected_mode: int = 0o600) -> dict[str, Any]:
+    if not path.exists():
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": False,
+            "is_socket": False,
+            "mode": None,
+            "expected_mode": oct(expected_mode),
+            "connectable": False,
+            "error": "socket missing",
+        }
+    st = path.lstat()
+    is_sock = stat.S_ISSOCK(st.st_mode)
+    mode = stat.S_IMODE(st.st_mode)
+    mode_ok = mode == expected_mode
+    connectable = False
+    error: str | None = None
+    if is_sock:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(1.0)
+        try:
+            probe.connect(str(path))
+            connectable = True
+        except OSError as exc:
+            error = str(exc)
+        finally:
+            probe.close()
+    else:
+        error = "path is not a Unix domain socket"
+    return {
+        "ok": is_sock and mode_ok and connectable,
+        "path": str(path),
+        "exists": True,
+        "is_socket": is_sock,
+        "mode": oct(mode),
+        "expected_mode": oct(expected_mode),
+        "connectable": connectable,
+        "error": error,
+    }
+
+
 class CodingDoctor:
-    """Runs non-destructive readiness checks for Phase 14A coding infrastructure."""
+    """Runs non-destructive readiness checks for Phase 14 coding infrastructure."""
 
     def __init__(
         self,
@@ -82,6 +125,7 @@ class CodingDoctor:
         *,
         runtime_dir: Path | str | None = None,
         template_path: Path | str | None = None,
+        acp_socket_path: Path | str | None = None,
         version_runner: VersionRunner | None = None,
         inotify_path: Path | str = Path("/proc/sys/fs/inotify/max_user_watches"),
         coding_mcp_status: dict[str, Any] | None = None,
@@ -94,6 +138,11 @@ class CodingDoctor:
             Path(template_path)
             if template_path is not None
             else (self.repo_root / "config" / "zed" / "settings.json")
+        )
+        self.acp_socket_path = (
+            Path(acp_socket_path)
+            if acp_socket_path is not None
+            else (self.runtime_dir / "acp" / "assistant-acp.sock")
         )
         self._version_runner = version_runner or _default_version_runner
         self._inotify_path = Path(inotify_path)
@@ -152,6 +201,7 @@ class CodingDoctor:
 
         inotify = self._read_inotify_watches()
         acp_dir = _check_dir_mode(self.runtime_dir / "acp", expected_mode=0o700)
+        acp_socket = _check_unix_socket(self.acp_socket_path, expected_mode=0o600)
         sandbox_cache = _check_dir_mode(self.runtime_dir / "sandbox-cache")
 
         zed_sync = ZedConfigSync(
@@ -164,8 +214,10 @@ class CodingDoctor:
             and rustc["ok"]
             and cargo["ok"]
             and assistant_code["ok"]
+            and assistant_acp["ok"]
             and inotify["ok"]
             and acp_dir["ok"]
+            and acp_socket["ok"]
             and sandbox_cache["ok"]
             and zed_sync["ok"]
         )
@@ -177,6 +229,7 @@ class CodingDoctor:
             "cargo": cargo,
             "assistant_code": assistant_code,
             "assistant_acp": assistant_acp,
+            "acp_socket": acp_socket,
             "zed_launcher": zed_launcher,
             "zed_bin": zed_bin,
             "zed_editor": zed_editor,

@@ -78,6 +78,7 @@ class ModelProfileSummary(BaseModel):
 SessionMode = Literal["solo", "orchestrator"]
 CodingMode = Literal["plan", "ask", "code"]
 ExecutionMode = Literal["individual", "orchestrator"]
+SessionClientSource = Literal["web", "zed"]
 
 
 class CreateSessionRequest(BaseModel):
@@ -85,8 +86,12 @@ class CreateSessionRequest(BaseModel):
 
     title: str = Field(min_length=1, max_length=200)
     model_profile: str | None = None
-    mode: SessionMode = "solo"
+    model: str | None = None
+    mode: SessionMode | None = None
+    execution_mode: ExecutionMode | None = None
     coding_mode: CodingMode | None = None
+    client_source: SessionClientSource = "web"
+    cwd: str | None = None
 
 
 class RenameSessionRequest(BaseModel):
@@ -94,7 +99,10 @@ class RenameSessionRequest(BaseModel):
 
     title: str | None = Field(default=None, min_length=1, max_length=120)
     mode: SessionMode | None = None
+    execution_mode: ExecutionMode | None = None
     coding_mode: CodingMode | None = None
+    model_profile: str | None = None
+    model: str | None = None
 
     @field_validator("title")
     @classmethod
@@ -108,8 +116,18 @@ class RenameSessionRequest(BaseModel):
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> RenameSessionRequest:
-        if self.title is None and self.mode is None and self.coding_mode is None:
-            raise ValueError("At least one of 'title', 'mode', or 'coding_mode' must be provided")
+        if (
+            self.title is None
+            and self.mode is None
+            and self.execution_mode is None
+            and self.coding_mode is None
+            and self.model_profile is None
+            and self.model is None
+        ):
+            raise ValueError(
+                "At least one of 'title', 'mode', 'execution_mode', 'coding_mode', "
+                "'model_profile', or 'model' must be provided"
+            )
         return self
 
 
@@ -124,6 +142,7 @@ class SessionResponse(BaseModel):
     model_profile: str
     mode: SessionMode = "solo"
     coding_mode: CodingMode | None = None
+    client_source: SessionClientSource = "web"
     pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str

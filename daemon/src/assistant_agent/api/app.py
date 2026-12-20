@@ -382,6 +382,7 @@ from .schemas import (
     WorkspaceRepoResponse,
     WorkspaceReposListResponse,
 )
+from .uds_auth import is_trusted_uds_scope, resolve_acp_socket_path
 
 
 class WebLlmCloseBrowserResponse(BaseModel):
@@ -610,16 +611,62 @@ def _to_session_response(rec: SessionRecord) -> SessionResponse:
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
     raw_coding_mode = getattr(rec, "coding_mode", None)
     coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
+    raw_source = getattr(rec, "client_source", "web")
+    client_source: Literal["web", "zed"] = "zed" if raw_source == "zed" else "web"
     return SessionResponse(
         id=rec.id,
         title=rec.title,
         model_profile=rec.model_profile,
         mode=mode,
         coding_mode=coding_mode,  # type: ignore[arg-type]
+        client_source=client_source,
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
     )
+
+
+def _normalize_session_mode(
+    mode: str | None,
+    execution_mode: str | None,
+    *,
+    default: Literal["solo", "orchestrator"] | None = None,
+) -> Literal["solo", "orchestrator"] | None:
+    if mode is not None:
+        return "orchestrator" if mode == "orchestrator" else "solo"
+    if execution_mode is not None:
+        return "orchestrator" if execution_mode == "orchestrator" else "solo"
+    return default
+
+
+def _maybe_update_active_workspace(st: AppState, cwd: str | None) -> None:
+    """Update coding_policy_store.active_workspace only when cwd is allowed and non-protected."""
+    if not cwd or not cwd.strip():
+        return
+    candidate = Path(cwd.strip()).expanduser().resolve(strict=False)
+    if not candidate.is_dir():
+        return
+    cfg_policy = st.coding_policy_store.get()
+    allowed_roots = [
+        Path(p).expanduser().resolve(strict=False) for p in cfg_policy.allowed_directories
+    ]
+    protected_roots = [
+        Path(p).expanduser().resolve(strict=False) for p in cfg_policy.protected_directories
+    ]
+
+    def _within(target: Path, parent: Path) -> bool:
+        try:
+            target.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    if not any(_within(candidate, root) for root in allowed_roots):
+        return
+    if any(_within(candidate, root) for root in protected_roots):
+        return
+    if cfg_policy.active_workspace != str(candidate):
+        st.coding_policy_store.update(active_workspace=str(candidate))
 
 
 def _to_workspace_attachment_response(
@@ -1676,7 +1723,8 @@ def create_app(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        if not is_allowed_host(request.headers.get("host"), cfg.daemon_port):
+        trusted_uds = is_trusted_uds_scope(request.scope)
+        if not trusted_uds and not is_allowed_host(request.headers.get("host"), cfg.daemon_port):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Forbidden Host header"},
@@ -1694,6 +1742,8 @@ def create_app(
         return response
 
     def require_bearer_auth(request: Request) -> None:
+        if is_trusted_uds_scope(request.scope):
+            return
         token = extract_bearer_token(request.headers.get("authorization"))
         if not verify_token(token, resolved_token):
             raise HTTPException(
@@ -1828,18 +1878,25 @@ def create_app(
     )
     async def create_session(req: CreateSessionRequest) -> SessionResponse:
         st = _state()
-        profile_name = req.model_profile or st.config.default_profile
+        profile_name = req.model_profile or req.model or st.config.default_profile
         try:
             st.orchestrator.resolve_model_profile(profile_name)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        resolved_mode = _normalize_session_mode(req.mode, req.execution_mode, default="solo")
+        assert resolved_mode is not None
+        if req.cwd is not None:
+            _maybe_update_active_workspace(st, req.cwd)
         rec = st.db.create_session(
             title=req.title,
             model_profile=profile_name,
-            mode=req.mode,
+            mode=resolved_mode,
             coding_mode=req.coding_mode,
+            client_source=req.client_source,
         )
-        return _to_session_response(rec)
+        resp = _to_session_response(rec)
+        await _broadcast_global_event("session_created", {"session": resp.model_dump(mode="json")})
+        return resp
 
     @app.get(
         "/sessions",
@@ -1857,15 +1914,25 @@ def create_app(
     )
     async def rename_session(session_id: str, req: RenameSessionRequest) -> SessionResponse:
         st = _state()
+        next_mode = _normalize_session_mode(req.mode, req.execution_mode, default=None)
+        next_profile = req.model_profile or req.model
+        if next_profile is not None:
+            try:
+                st.orchestrator.resolve_model_profile(next_profile)
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         updated = st.db.update_session(
             session_id,
             title=req.title,
-            mode=req.mode,
+            mode=next_mode,
             coding_mode=req.coding_mode,
+            model_profile=next_profile,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
-        return _to_session_response(updated)
+        resp = _to_session_response(updated)
+        await _broadcast_global_event("session_updated", {"session": resp.model_dump(mode="json")})
+        return resp
 
     @app.patch(
         "/sessions/{session_id}/skills",
@@ -1938,12 +2005,15 @@ def create_app(
         )
         raw_coding_mode = getattr(rec, "coding_mode", None)
         coding_mode = raw_coding_mode if raw_coding_mode in {"plan", "ask", "code"} else None
+        raw_source = getattr(rec, "client_source", "web")
+        client_source: Literal["web", "zed"] = "zed" if raw_source == "zed" else "web"
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
             model_profile=rec.model_profile,
             mode=mode,
             coding_mode=coding_mode,  # type: ignore[arg-type]
+            client_source=client_source,
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,
@@ -6073,6 +6143,9 @@ def create_app(
         report = CodingDoctor(
             repo_root=resolved_root,
             runtime_dir=resolved_db_path.parent,
+            acp_socket_path=resolve_acp_socket_path(
+                st.config.acp_socket_path, repo_root=resolved_root
+            ),
             coding_mcp_status=mcp_info,
         ).check()
         return report
@@ -6176,17 +6249,19 @@ def create_app(
 
     @app.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:
-        if not is_allowed_host(
-            websocket.headers.get("host"), cfg.daemon_port
+        trusted_uds = is_trusted_uds_scope(websocket.scope)
+        if (
+            not trusted_uds and not is_allowed_host(websocket.headers.get("host"), cfg.daemon_port)
         ) or not is_allowed_origin(websocket.headers.get("origin"), cfg.daemon_port):
             await websocket.close(code=4403, reason="Forbidden host or origin")
             return
-        candidate_token = websocket.query_params.get("token") or extract_bearer_token(
-            websocket.headers.get("authorization")
-        )
-        if not verify_token(candidate_token, resolved_token):
-            await websocket.close(code=4401, reason="Unauthorized")
-            return
+        if not trusted_uds:
+            candidate_token = websocket.query_params.get("token") or extract_bearer_token(
+                websocket.headers.get("authorization")
+            )
+            if not verify_token(candidate_token, resolved_token):
+                await websocket.close(code=4401, reason="Unauthorized")
+                return
 
         st = _state()
         sessions = {s.id for s in st.db.list_sessions(limit=1000)}

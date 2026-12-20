@@ -53,6 +53,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "assistant-acp"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "assistant-code"
 version = "0.1.0"
 dependencies = [

@@ -4365,6 +4365,14 @@ body,
   padding: 1px 6px;
 }
 
+.pill-zed {
+  background: #e8eef5;
+  color: #2b4c7e;
+  border-color: #c2d1e5;
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
 .mode-segmented-control {
   display: inline-flex;
   align-items: center;
