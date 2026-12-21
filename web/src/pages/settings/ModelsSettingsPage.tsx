@@ -760,71 +760,83 @@ export function ModelsSettingsPage({
               </div>
             </div>
 
-            <form
-              className="cloud-budget-form"
-              aria-label="Paid Pool Budget Settings"
-              onSubmit={(e) => void handleSaveBudgets(e)}
-            >
-              <div className="form-grid-2">
-                <div className="form-field">
-                  <label className="field-label" htmlFor="cloud-budget-daily-usd">
-                    Daily Paid USD Cap ($)
-                  </label>
-                  <input
-                    id="cloud-budget-daily-usd"
-                    name="cloud_budget_daily_usd"
-                    type="number"
-                    step="0.01"
-                    min={0}
-                    className="text-input"
-                    value={dailyUsdDraft}
-                    onChange={(e) => setDailyUsdDraft(e.target.value)}
-                    disabled={savingBudgets}
-                  />
-                </div>
+            <details className="settings-disclosure">
+              <summary className="settings-disclosure-summary">
+                <span>Paid Pool Budget Caps &amp; Spillover</span>
+                <span className="settings-row-desc">
+                  Cap: {formatUsd(budgets.daily_usd_cap)}/day ·{" "}
+                  {budgets.daily_token_cap.toLocaleString()} tok/day
+                  {autoSpilloverDraft ? " · Auto-spillover ON" : " · Free Pool first"}
+                </span>
+              </summary>
+              <div className="settings-disclosure-body">
+                <form
+                  className="cloud-budget-form"
+                  aria-label="Paid Pool Budget Settings"
+                  onSubmit={(e) => void handleSaveBudgets(e)}
+                >
+                  <div className="form-grid-2">
+                    <div className="form-field">
+                      <label className="field-label" htmlFor="cloud-budget-daily-usd">
+                        Daily Paid USD Cap ($)
+                      </label>
+                      <input
+                        id="cloud-budget-daily-usd"
+                        name="cloud_budget_daily_usd"
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        className="text-input"
+                        value={dailyUsdDraft}
+                        onChange={(e) => setDailyUsdDraft(e.target.value)}
+                        disabled={savingBudgets}
+                      />
+                    </div>
 
-                <div className="form-field">
-                  <label className="field-label" htmlFor="cloud-budget-daily-tokens">
-                    Daily Paid Token Cap
-                  </label>
-                  <input
-                    id="cloud-budget-daily-tokens"
-                    name="cloud_budget_daily_tokens"
-                    type="number"
-                    step="1000"
-                    min={0}
-                    className="text-input"
-                    value={dailyTokenDraft}
-                    onChange={(e) => setDailyTokenDraft(e.target.value)}
-                    disabled={savingBudgets}
-                  />
-                </div>
+                    <div className="form-field">
+                      <label className="field-label" htmlFor="cloud-budget-daily-tokens">
+                        Daily Paid Token Cap
+                      </label>
+                      <input
+                        id="cloud-budget-daily-tokens"
+                        name="cloud_budget_daily_tokens"
+                        type="number"
+                        step="1000"
+                        min={0}
+                        className="text-input"
+                        value={dailyTokenDraft}
+                        onChange={(e) => setDailyTokenDraft(e.target.value)}
+                        disabled={savingBudgets}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="cloud-budget-footer">
+                    <label className="cloud-checkbox-help" htmlFor="cloud-budget-auto-spillover">
+                      <input
+                        id="cloud-budget-auto-spillover"
+                        name="cloud_budget_auto_spillover"
+                        type="checkbox"
+                        checked={autoSpilloverDraft}
+                        onChange={(e) => setAutoSpilloverDraft(e.target.checked)}
+                        disabled={savingBudgets}
+                      />
+                      <span>
+                        <strong>Auto-spillover to Paid Pool</strong> —{" "}
+                        <span className="muted-note">
+                          Automatically spill over to Paid Pool when all Free Pool models are
+                          rate-limited or unusable
+                        </span>
+                      </span>
+                    </label>
+
+                    <button type="submit" className="btn-primary" disabled={savingBudgets}>
+                      {savingBudgets ? "Saving..." : "Save Budgets"}
+                    </button>
+                  </div>
+                </form>
               </div>
-
-              <div className="cloud-budget-footer">
-                <label className="cloud-checkbox-help" htmlFor="cloud-budget-auto-spillover">
-                  <input
-                    id="cloud-budget-auto-spillover"
-                    name="cloud_budget_auto_spillover"
-                    type="checkbox"
-                    checked={autoSpilloverDraft}
-                    onChange={(e) => setAutoSpilloverDraft(e.target.checked)}
-                    disabled={savingBudgets}
-                  />
-                  <span>
-                    <strong>Auto-spillover to Paid Pool</strong> —{" "}
-                    <span className="muted-note">
-                      Automatically spill over to Paid Pool when all Free Pool models are
-                      rate-limited or unusable
-                    </span>
-                  </span>
-                </label>
-
-                <button type="submit" className="btn-primary" disabled={savingBudgets}>
-                  {savingBudgets ? "Saving..." : "Save Budgets"}
-                </button>
-              </div>
-            </form>
+            </details>
           </SettingsGroup>
 
           {addFormOpen && (
@@ -1119,119 +1131,125 @@ export function ModelsSettingsPage({
             </div>
           </SettingsGroup>
 
-          <SettingsGroup
-            title="Recent Cloud Usage & Cost Log"
-            description={
-              <>
-                Audited outbound requests across direct chat, <code>cloud.consult</code>, and probes.
-              </>
-            }
-            ariaLabel="Recent Cloud Usage and Cost Log"
-            actions={
-              <div className="form-field">
-                <label className="sr-only" htmlFor="cloud-usage-days-select">
-                  Usage window
-                </label>
-                <select
-                  id="cloud-usage-days-select"
-                  name="cloud_usage_days"
-                  className="select-input"
-                  value={String(usageDays)}
-                  onChange={(e) => setUsageDays(Number.parseInt(e.target.value, 10) || 7)}
-                >
-                  <option value="1">Last 24 hours</option>
-                  <option value="7">Last 7 days</option>
-                  <option value="30">Last 30 days</option>
-                </select>
+          <details className="settings-disclosure">
+            <summary className="settings-disclosure-summary">
+              <span>Recent Cloud Usage &amp; Cost Log</span>
+              <span className="settings-row-desc">
+                {entries.length} request(s) in last {usageDays} day(s)
+              </span>
+            </summary>
+            <div className="settings-disclosure-body">
+              <div className="settings-group-header">
+                <span className="settings-group-desc">
+                  Audited outbound requests across direct chat, <code>cloud.consult</code>, and
+                  probes.
+                </span>
+                <div className="form-field">
+                  <label className="sr-only" htmlFor="cloud-usage-days-select">
+                    Usage window
+                  </label>
+                  <select
+                    id="cloud-usage-days-select"
+                    name="cloud_usage_days"
+                    className="select-input"
+                    value={String(usageDays)}
+                    onChange={(e) => setUsageDays(Number.parseInt(e.target.value, 10) || 7)}
+                  >
+                    <option value="1">Last 24 hours</option>
+                    <option value="7">Last 7 days</option>
+                    <option value="30">Last 30 days</option>
+                  </select>
+                </div>
               </div>
-            }
-          >
-            <div className="audit-table-wrap cloud-usage-table-wrap">
-              <table className="audit-table">
-                <thead>
-                  <tr>
-                    <th>Timestamp</th>
-                    <th>Caller</th>
-                    <th>Key</th>
-                    <th>Model</th>
-                    <th>Pool</th>
-                    <th>Tokens (In / Out)</th>
-                    <th>Est. Cost</th>
-                    <th>Latency</th>
-                    <th>Privacy</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {entries.length === 0 ? (
+              <div className="audit-table-wrap cloud-usage-table-wrap">
+                <table className="audit-table">
+                  <thead>
                     <tr>
-                      <td colSpan={10} className="empty-cell">
-                        No cloud API requests logged in the last {usageDays} day(s).
-                      </td>
+                      <th>Timestamp</th>
+                      <th>Caller</th>
+                      <th>Key</th>
+                      <th>Model</th>
+                      <th>Pool</th>
+                      <th>Tokens (In / Out)</th>
+                      <th>Est. Cost</th>
+                      <th>Latency</th>
+                      <th>Privacy</th>
+                      <th>Status</th>
                     </tr>
-                  ) : (
-                    entries.map((entry) => (
-                      <tr key={entry.id}>
-                        <td className="mono-cell">{entry.created_at}</td>
-                        <td>
-                          <code className="tool-name">{entry.caller}</code>
-                        </td>
-                        <td>
-                          <span className="pill pill-neutral">
-                            {entry.key_label || entry.key_id || "—"}
-                          </span>
-                        </td>
-                        <td>
-                          <div className="cloud-usage-model-cell">
-                            <code className="tool-name">{entry.model_slug}</code>
-                            <span className="muted-note">{entry.upstream_model_id}</span>
-                          </div>
-                        </td>
-                        <td>
-                          <span
-                            className={`pill ${entry.pool === "paid" ? "pill-mcp" : "pill-ok"}`}
-                          >
-                            {entry.pool === "paid" ? "Paid" : "Free"}
-                          </span>
-                        </td>
-                        <td className="mono-cell">
-                          {entry.prompt_tokens.toLocaleString()} /{" "}
-                          {entry.completion_tokens.toLocaleString()}
-                        </td>
-                        <td className="mono-cell">{formatCostDetailed(entry.estimated_cost_usd)}</td>
-                        <td className="mono-cell">
-                          {entry.latency_ms !== null ? `${entry.latency_ms} ms` : "—"}
-                        </td>
-                        <td>
-                          {entry.pii_redacted ? (
-                            <span className="pill pill-ok">PII Redacted</span>
-                          ) : (
-                            <span className="pill pill-neutral">Standard</span>
-                          )}
-                        </td>
-                        <td>
-                          <div className="cloud-usage-status-cell">
-                            <span
-                              className={`pill ${
-                                entry.status === "ok" || entry.status === "success"
-                                  ? "pill-ok"
-                                  : "pill-err"
-                              }`}
-                            >
-                              {entry.status}
-                            </span>
-                            {entry.error_summary && (
-                              <span className="tool-error-text">{entry.error_summary}</span>
-                            )}
-                          </div>
+                  </thead>
+                  <tbody>
+                    {entries.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="empty-cell">
+                          No cloud API requests logged in the last {usageDays} day(s).
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      entries.map((entry) => (
+                        <tr key={entry.id}>
+                          <td className="mono-cell">{entry.created_at}</td>
+                          <td>
+                            <code className="tool-name">{entry.caller}</code>
+                          </td>
+                          <td>
+                            <span className="pill pill-neutral">
+                              {entry.key_label || entry.key_id || "—"}
+                            </span>
+                          </td>
+                          <td>
+                            <div className="cloud-usage-model-cell">
+                              <code className="tool-name">{entry.model_slug}</code>
+                              <span className="muted-note">{entry.upstream_model_id}</span>
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className={`pill ${entry.pool === "paid" ? "pill-mcp" : "pill-ok"}`}
+                            >
+                              {entry.pool === "paid" ? "Paid" : "Free"}
+                            </span>
+                          </td>
+                          <td className="mono-cell">
+                            {entry.prompt_tokens.toLocaleString()} /{" "}
+                            {entry.completion_tokens.toLocaleString()}
+                          </td>
+                          <td className="mono-cell">
+                            {formatCostDetailed(entry.estimated_cost_usd)}
+                          </td>
+                          <td className="mono-cell">
+                            {entry.latency_ms !== null ? `${entry.latency_ms} ms` : "—"}
+                          </td>
+                          <td>
+                            {entry.pii_redacted ? (
+                              <span className="pill pill-ok">PII Redacted</span>
+                            ) : (
+                              <span className="pill pill-neutral">Standard</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="cloud-usage-status-cell">
+                              <span
+                                className={`pill ${
+                                  entry.status === "ok" || entry.status === "success"
+                                    ? "pill-ok"
+                                    : "pill-err"
+                                }`}
+                              >
+                                {entry.status}
+                              </span>
+                              {entry.error_summary && (
+                                <span className="tool-error-text">{entry.error_summary}</span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </SettingsGroup>
+          </details>
         </>
       )}
 

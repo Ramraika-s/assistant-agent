@@ -26,7 +26,7 @@ export interface SettingsLayoutProps<T extends string = string> {
 export function SettingsLayout<T extends string = string>({
   title,
   subtitle,
-  backTo = "/settings",
+  backTo = "/settings/models",
   backLabel = "Settings",
   actions,
   tabs,
@@ -34,11 +34,11 @@ export function SettingsLayout<T extends string = string>({
   onTabChange,
   tabsAriaLabel = "Settings sections",
   wide = false,
-  showBack = true,
+  showBack = false,
   children,
 }: SettingsLayoutProps<T>) {
   return (
-    <div className="settings-page-scroll">
+    <div className={wide ? "settings-page-scroll settings-page-scroll-wide" : "settings-page-scroll"}>
       <div className={wide ? "settings-page-container settings-page-wide" : "settings-page-container"}>
         {showBack && (
           <Link to={backTo} className="page-breadcrumb">

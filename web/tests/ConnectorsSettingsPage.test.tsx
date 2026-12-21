@@ -344,17 +344,21 @@ describe("ConnectorsSettingsPage (Task 15B.3)", () => {
     expect(screen.getByText("12 tools")).toBeInTheDocument();
     expect(screen.getByText("10 tools")).toBeInTheDocument();
 
-    // 2. Google Client Secret + OAuth flow
+    // 2. Google Client Secret (inside OAuth Settings modal) + OAuth flow
     const googleSection = screen.getByRole("region", { name: "Google Workspace Multi-Account" });
-    await user.click(within(googleSection).getByRole("button", { name: "Paste Raw JSON" }));
-    const secretBox = within(googleSection).getByLabelText("Paste google_client_secret.json") as HTMLTextAreaElement;
+    expect(within(googleSection).queryByRole("button", { name: "Paste Raw JSON" })).not.toBeInTheDocument();
+    await user.click(within(googleSection).getByRole("button", { name: "OAuth Settings" }));
+    const oauthModal = await screen.findByRole("dialog", { name: "Google OAuth Settings" });
+    await user.click(within(oauthModal).getByRole("button", { name: "Paste Raw JSON" }));
+    const secretBox = within(oauthModal).getByLabelText("Paste google_client_secret.json") as HTMLTextAreaElement;
     fireEvent.change(secretBox, {
       target: { value: '{"installed":{"client_id":"cid","client_secret":"super-csec"}}' },
     });
-    await user.click(within(googleSection).getByRole("button", { name: "Save Client Secret" }));
+    await user.click(within(oauthModal).getByRole("button", { name: "Save Client Secret" }));
     expect(
-      await within(googleSection).findByText(/Desktop OAuth Configured/i),
+      await within(oauthModal).findByText(/Desktop OAuth Configured/i),
     ).toBeInTheDocument();
+    await user.click(within(oauthModal).getByRole("button", { name: "Close" }));
 
     await user.click(within(googleSection).getByRole("button", { name: "+ Add Google Account" }));
     await user.type(within(googleSection).getByLabelText("Account Slug ID (optional)"), "personal");
@@ -365,7 +369,10 @@ describe("ConnectorsSettingsPage (Task 15B.3)", () => {
     expect(
       await within(googleSection).findByText("Connected Google account shivam@gmail.com.", {}, { timeout: 6000 }),
     ).toBeInTheDocument();
-    expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /View Registered Tools/i }));
+    const toolsDrawer = await screen.findByRole("dialog", { name: "Registered Tools Explorer" });
+    expect(await within(toolsDrawer).findByText("Total Tools: 3")).toBeInTheDocument();
+    await user.click(within(toolsDrawer).getByRole("button", { name: "Close drawer" }));
 
     assertUniqueFormIdsAndNames(container);
 

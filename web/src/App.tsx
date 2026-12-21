@@ -13,7 +13,7 @@ import { GeneralSettingsPage } from "./pages/settings/GeneralSettingsPage";
 import { ModelsSettingsPage } from "./pages/settings/ModelsSettingsPage";
 import { TelegramSettingsPage } from "./pages/settings/TelegramSettingsPage";
 import { WorkspaceSettingsPage } from "./pages/settings/WorkspaceSettingsPage";
-import { SettingsHubPage } from "./pages/SettingsHubPage";
+import { SettingsShell } from "./components/settings/SettingsShell";
 
 interface AppProps {
   client?: DaemonApiClient;
@@ -162,88 +162,90 @@ export function App({ client: injectedClient }: AppProps) {
               />
             }
           />
-          <Route path="/settings" element={<SettingsHubPage client={client} />} />
-          <Route
-            path="/settings/models"
-            element={
-              <ModelsSettingsPage
-                client={client}
-                models={chat.models}
-                health={chat.health}
-                userProfile={chat.userProfile}
-                webLlmStatus={chat.webLlmStatus}
-                onCloudChanged={() => void chat.refreshModels()}
-                onOpenBrowser={() => navigate("/settings/browser")}
-                onRefreshHealth={() => void chat.refreshGlobals()}
-                onWebLlmChanged={chat.applyWebLlmStatus}
-                onProfileUpdated={chat.applyProfileUpdated}
-                onOrchestratorSettingsChanged={chat.handleOrchestratorSettingsChanged}
-              />
-            }
-          />
-          <Route
-            path="/settings/workspace"
-            element={
-              <WorkspaceSettingsPage
-                client={client}
-                models={chat.models}
-                onCodingPolicyChanged={chat.handleCodingPolicyChanged}
-                onOpenModels={() => navigate("/settings/models")}
-              />
-            }
-          />
-          <Route
-            path="/settings/connectors"
-            element={
-              <ConnectorsSettingsPage
-                client={client}
-                health={chat.health}
-                onMcpsChanged={() => {
-                  void chat.refreshComposerCatalog();
-                  void chat.refreshGlobals();
-                }}
-              />
-            }
-          />
-          <Route
-            path="/settings/browser"
-            element={
-              <BrowserSettingsPage
-                client={client}
-                webLlmStatus={chat.webLlmStatus}
-                onWebLlmChanged={chat.applyWebLlmStatus}
-                onOpenModels={() => navigate("/settings/models")}
-              />
-            }
-          />
-          <Route
-            path="/settings/telegram"
-            element={
-              <TelegramSettingsPage
-                client={client}
-                models={chat.models}
-                webLlmStatus={chat.webLlmStatus}
-              />
-            }
-          />
-          <Route
-            path="/settings/general"
-            element={
-              <GeneralSettingsPage
-                client={client}
-                models={chat.models}
-                health={chat.health}
-                userProfile={chat.userProfile}
-                activeSessionId={chat.activeSessionId}
-                onProfileUpdated={chat.applyProfileUpdated}
-                onLocalProfileUpdated={(updated) => chat.setUserProfile(updated)}
-                onWebLlmReset={() => void chat.refreshWebLlmStatus()}
-                onOpenConnectors={() => navigate("/settings/connectors")}
-                onRefreshHealth={() => void chat.refreshGlobals()}
-              />
-            }
-          />
-          <Route path="/settings/*" element={<Navigate to="/settings" replace />} />
+          <Route path="/settings" element={<SettingsShell />}>
+            <Route index element={<Navigate to="/settings/models" replace />} />
+            <Route
+              path="models"
+              element={
+                <ModelsSettingsPage
+                  client={client}
+                  models={chat.models}
+                  health={chat.health}
+                  userProfile={chat.userProfile}
+                  webLlmStatus={chat.webLlmStatus}
+                  onCloudChanged={() => void chat.refreshModels()}
+                  onOpenBrowser={() => navigate("/settings/browser")}
+                  onRefreshHealth={() => void chat.refreshGlobals()}
+                  onWebLlmChanged={chat.applyWebLlmStatus}
+                  onProfileUpdated={chat.applyProfileUpdated}
+                  onOrchestratorSettingsChanged={chat.handleOrchestratorSettingsChanged}
+                />
+              }
+            />
+            <Route
+              path="workspace"
+              element={
+                <WorkspaceSettingsPage
+                  client={client}
+                  models={chat.models}
+                  onCodingPolicyChanged={chat.handleCodingPolicyChanged}
+                  onOpenModels={() => navigate("/settings/models")}
+                />
+              }
+            />
+            <Route
+              path="connectors"
+              element={
+                <ConnectorsSettingsPage
+                  client={client}
+                  health={chat.health}
+                  onMcpsChanged={() => {
+                    void chat.refreshComposerCatalog();
+                    void chat.refreshGlobals();
+                  }}
+                />
+              }
+            />
+            <Route
+              path="browser"
+              element={
+                <BrowserSettingsPage
+                  client={client}
+                  webLlmStatus={chat.webLlmStatus}
+                  onWebLlmChanged={chat.applyWebLlmStatus}
+                  onOpenModels={() => navigate("/settings/models")}
+                />
+              }
+            />
+            <Route
+              path="telegram"
+              element={
+                <TelegramSettingsPage
+                  client={client}
+                  models={chat.models}
+                  webLlmStatus={chat.webLlmStatus}
+                />
+              }
+            />
+            <Route
+              path="general"
+              element={
+                <GeneralSettingsPage
+                  client={client}
+                  models={chat.models}
+                  health={chat.health}
+                  userProfile={chat.userProfile}
+                  activeSessionId={chat.activeSessionId}
+                  onProfileUpdated={chat.applyProfileUpdated}
+                  onLocalProfileUpdated={(updated) => chat.setUserProfile(updated)}
+                  onWebLlmReset={() => void chat.refreshWebLlmStatus()}
+                  onOpenConnectors={() => navigate("/settings/connectors")}
+                  onRefreshHealth={() => void chat.refreshGlobals()}
+                />
+              }
+            />
+            <Route path="*" element={<Navigate to="/settings/models" replace />} />
+          </Route>
         </Route>
         <Route path="*" element={<Navigate to="/chat" replace />} />
       </Routes>

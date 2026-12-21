@@ -327,7 +327,7 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
     expect(window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY)).toBe("0");
   });
 
-  it("renders all 6 category cards on /settings and navigates to /settings/models and /settings/telegram", async () => {
+  it("redirects /settings to /settings/models inside the 2-pane split rail and switches categories in 1 click", async () => {
     const user = userEvent.setup();
     const fetchMock = createMockFetch();
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
@@ -339,38 +339,36 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-models")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-workspace")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-connectors")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-browser")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-telegram")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-general")).toBeInTheDocument();
-    expect(within(screen.getByTestId("settings-card-telegram")).getByText("Unconfigured")).toBeInTheDocument();
-
-    await user.click(screen.getByTestId("settings-card-telegram"));
-    await waitFor(() => {
-      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/telegram");
-    });
-    const tgHeading = await screen.findByRole("heading", { name: "Telegram Remote" });
-    const tgContainer = tgHeading.closest(".settings-page-container") as HTMLElement;
-    await user.click(within(tgContainer).getByRole("link", { name: "Settings" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings");
-    });
-
-    await user.click(screen.getByTestId("settings-card-models"));
     await waitFor(() => {
       expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/models");
     });
+    expect(screen.getByTestId("settings-nav-models")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-connectors")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-browser")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-telegram")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-general")).toBeInTheDocument();
+
     expect(screen.getByRole("heading", { name: "Models & Providers" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Cloud APIs/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Local Models/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "@web_llm" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Orchestrator" })).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("settings-nav-telegram"));
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/telegram");
+    });
+    expect(await screen.findByRole("heading", { name: "Telegram Remote" })).toBeInTheDocument();
+
+    // Persistent 1-click switching back to Models without a hub bounce
+    await user.click(screen.getByTestId("settings-nav-models"));
+    await waitFor(() => {
+      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/models");
+    });
   });
 
-  it("renders /activity and /settings/workspace cleanly with back-to-Settings navigation", async () => {
+  it("renders /settings/workspace inside the split rail and navigates cleanly to /activity", async () => {
     const user = userEvent.setup();
     const fetchMock = createMockFetch();
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
@@ -382,15 +380,8 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
       </MemoryRouter>,
     );
 
-    const heading = await screen.findByRole("heading", { name: "Workspace & Sandbox" });
-    const pageContainer = heading.closest(".settings-page-container") as HTMLElement;
-    const backLink = within(pageContainer).getByRole("link", { name: "Settings" });
-    expect(backLink).toHaveAttribute("href", "/settings");
-
-    await user.click(backLink);
-    await waitFor(() => {
-      expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings");
-    });
+    expect(await screen.findByRole("heading", { name: "Workspace & Sandbox" })).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-workspace")).toHaveClass("active");
 
     // Navigate to Activity via Left Rail
     await user.click(screen.getByRole("link", { name: /Activity/i }));

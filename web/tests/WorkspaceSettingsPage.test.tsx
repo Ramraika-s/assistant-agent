@@ -35,6 +35,8 @@ function makePolicy(overrides?: Partial<CodingPolicyResponse>): CodingPolicyResp
     sandbox_enabled: true,
     sandbox_network_enabled: true,
     default_coding_mode: "ask",
+    default_permission_mode: "request_review",
+    default_auto_apply_edits: false,
     active_workspace: "/home/shivam/Projects/demo",
     ...overrides,
   };
@@ -43,6 +45,7 @@ function makePolicy(overrides?: Partial<CodingPolicyResponse>): CodingPolicyResp
 function makeDoctor(): CodingDoctorResponse {
   return {
     ok: true,
+    ide_ok: true,
     bwrap: { ok: true, path: "/usr/bin/bwrap", version: "bubblewrap 0.13.1" },
     rustc: { ok: true, version: "rustc 1.96.0" },
     cargo: { ok: true, version: "cargo 1.96.0" },
@@ -61,6 +64,29 @@ function makeDoctor(): CodingDoctorResponse {
     runtime_ipc_dir: { ok: true, path: "runtime/ipc", exists: true, mode: "0o700", expected_mode: "0o700" },
     runtime_sandbox_cache_dir: { ok: true, path: "runtime/sandbox-cache", exists: true, mode: "0o700", expected_mode: null },
     coding_mcp: { connected: true, tool_count: 10 },
+    vscodium_binary: {
+      ok: true,
+      path: "vscode/bin/codium",
+      status: "ready",
+      executable: true,
+      portable_data_trap: false,
+    },
+    ide_launcher: { ok: true, path: "bin/assistant-ide", status: "ready", executable: true },
+    ide_proposed_api: {
+      ok: true,
+      path: "runtime/vscode-data/argv.json",
+      status: "enabled",
+      executable: false,
+      enabled: true,
+    },
+    ide_extension: {
+      ok: true,
+      path: "runtime/vscode-extensions",
+      status: "installed",
+      executable: false,
+      installed: true,
+      matches: ["assistant-agent.assistant-agent-ide-0.1.0"],
+    },
   };
 }
 
@@ -147,6 +173,25 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
       ),
     ).toBe(true);
 
+    // 1b. Task 16A.1 default_permission_mode & default_auto_apply_edits controls
+    await user.selectOptions(screen.getByLabelText("Default Permission Mode"), "auto");
+    expect(
+      recordedPatches.some(
+        (p) =>
+          p.url.endsWith("/coding/policy") &&
+          (p.body as Record<string, unknown>).default_permission_mode === "auto",
+      ),
+    ).toBe(true);
+
+    await user.click(screen.getByLabelText("Default Auto-Apply File Edits"));
+    expect(
+      recordedPatches.some(
+        (p) =>
+          p.url.endsWith("/coding/policy") &&
+          (p.body as Record<string, unknown>).default_auto_apply_edits === true,
+      ),
+    ).toBe(true);
+
     // 2. Sandbox network toggle & clear cache
     const netToggle = screen.getByLabelText("Sandbox Network Access");
     expect(netToggle).toBeChecked();
@@ -196,11 +241,17 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
     await user.click(within(historyRow).getByRole("button", { name: "Allow" }));
     expect(await screen.findByText('Allowed "cargo test".')).toBeInTheDocument();
 
-    // 5. CodingDoctor
+    // 5. CodingDoctor (9 Core Sandbox Runtime + 4 VSCodium IDE checks)
     await user.click(screen.getByRole("button", { name: "Run Doctor" }));
     expect(await screen.findByText("IPC socket (0600)")).toBeInTheDocument();
     expect(screen.getByText("runtime/ipc (0700)")).toBeInTheDocument();
     expect(screen.getByText("coding MCP Runtime")).toBeInTheDocument();
+    expect(screen.getByText("Core Sandbox Runtime (9)")).toBeInTheDocument();
+    expect(screen.getByText("VSCodium IDE (4)")).toBeInTheDocument();
+    expect(screen.getByText("VSCodium Binary")).toBeInTheDocument();
+    expect(screen.getByText("IDE Launcher")).toBeInTheDocument();
+    expect(screen.getByText("IDE Proposed API")).toBeInTheDocument();
+    expect(screen.getByText("IDE Agent Extension")).toBeInTheDocument();
   });
 
   it("fetches initial data only once even when parent passes inline callbacks and re-renders", async () => {

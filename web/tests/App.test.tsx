@@ -1228,7 +1228,7 @@ describe("Operator Console App", () => {
 
     await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
     await user.click(screen.getByRole("link", { name: /Settings/i }));
-    await user.click(await screen.findByTestId("settings-card-connectors"));
+    await user.click(await screen.findByTestId("settings-nav-connectors"));
 
     expect(
       await screen.findByRole("heading", { name: "Connectors & MCPs" }),
@@ -1445,7 +1445,7 @@ describe("Operator Console App", () => {
 
     await screen.findByRole("status", { name: /Daemon 127\.0\.0\.1:8787/i });
     await user.click(screen.getByRole("link", { name: /Settings/i }));
-    await user.click(await screen.findByTestId("settings-card-models"));
+    await user.click(await screen.findByTestId("settings-nav-models"));
     expect(await screen.findByText("NVIDIA NIM")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "+ Add Model" }));
@@ -2069,7 +2069,7 @@ describe("Operator Console App", () => {
     // Navigating to Browser shows ChatGPT's real needs_human_login status and Resume button
     const sidebarNav = screen.getByRole("navigation", { name: "Workspace navigation" });
     await user.click(within(sidebarNav).getByRole("link", { name: /Settings/i }));
-    await user.click(await screen.findByTestId("settings-card-browser"));
+    await user.click(await screen.findByTestId("settings-nav-browser"));
     const webLlmSection = await screen.findByRole("region", {
       name: "Web-LLM Browser Fallback (Tier 3)",
     });
@@ -2327,7 +2327,7 @@ describe("Operator Console App", () => {
     // 1. Verify ModelsSettingsPage Cloud APIs tab no longer renders WebLlmSection and links to Browser view
     const sidebarNav = await screen.findByRole("navigation", { name: "Workspace navigation" });
     await user.click(within(sidebarNav).getByRole("link", { name: /Settings/i }));
-    await user.click(await screen.findByTestId("settings-card-models"));
+    await user.click(await screen.findByTestId("settings-nav-models"));
     expect(
       await screen.findByText(/Web-LLM Browser Fallback & domain controls have moved to/i),
     ).toBeInTheDocument();

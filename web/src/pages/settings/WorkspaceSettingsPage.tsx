@@ -11,6 +11,7 @@ import type {
   CodingMode,
   CodingPolicyResponse,
   ModelProfileSummary,
+  PermissionMode,
 } from "../../types";
 
 const PROTECTED_CONFIRM_PHRASE = "CONFIRM PROTECTED";
@@ -147,6 +148,26 @@ export function WorkspaceSettingsPage({
       const next = await client.updateCodingPolicy({ default_coding_mode: mode });
       syncPolicy(next);
       setNotice(`Default coding mode set to ${mode}.`);
+    });
+
+  const handleDefaultPermissionModeChange = (mode: PermissionMode) =>
+    runAction("default_permission_mode", async () => {
+      const next = await client.updateCodingPolicy({ default_permission_mode: mode });
+      syncPolicy(next);
+      const label =
+        mode === "turbo" ? "Turbo" : mode === "auto" ? "Auto" : "Request Review";
+      setNotice(`Default permission mode set to ${label}.`);
+    });
+
+  const handleToggleDefaultAutoApplyEdits = (checked: boolean) =>
+    runAction("default_auto_apply_edits", async () => {
+      const next = await client.updateCodingPolicy({ default_auto_apply_edits: checked });
+      syncPolicy(next);
+      setNotice(
+        checked
+          ? "Default auto-apply file edits enabled."
+          : "Default auto-apply file edits disabled.",
+      );
     });
 
   const handleToggleSandbox = (checked: boolean) =>
@@ -413,7 +434,7 @@ export function WorkspaceSettingsPage({
   const canConfirmProtected =
     protectedModalAck && protectedModalPhrase.trim() === PROTECTED_CONFIRM_PHRASE;
 
-  const doctorChecks = useMemo(() => {
+  const coreDoctorChecks = useMemo(() => {
     if (!doctor) {
       return [];
     }
@@ -486,6 +507,49 @@ export function WorkspaceSettingsPage({
     ];
   }, [doctor]);
 
+  const ideDoctorChecks = useMemo(() => {
+    if (!doctor) {
+      return [];
+    }
+    const items: Array<{ key: string; label: string; ok: boolean; detail: string }> = [];
+    if (doctor.vscodium_binary) {
+      items.push({
+        key: "vscodium_binary",
+        label: "VSCodium Binary",
+        ok: doctor.vscodium_binary.ok,
+        detail: doctor.vscodium_binary.status || doctor.vscodium_binary.path,
+      });
+    }
+    if (doctor.ide_launcher) {
+      items.push({
+        key: "ide_launcher",
+        label: "IDE Launcher",
+        ok: doctor.ide_launcher.ok,
+        detail: doctor.ide_launcher.status || doctor.ide_launcher.path,
+      });
+    }
+    if (doctor.ide_proposed_api) {
+      items.push({
+        key: "ide_proposed_api",
+        label: "IDE Proposed API",
+        ok: doctor.ide_proposed_api.ok,
+        detail: doctor.ide_proposed_api.status || doctor.ide_proposed_api.path,
+      });
+    }
+    if (doctor.ide_extension) {
+      items.push({
+        key: "ide_extension",
+        label: "IDE Agent Extension",
+        ok: doctor.ide_extension.ok,
+        detail:
+          doctor.ide_extension.matches && doctor.ide_extension.matches.length > 0
+            ? doctor.ide_extension.matches.join(", ")
+            : doctor.ide_extension.status || doctor.ide_extension.path,
+      });
+    }
+    return items;
+  }, [doctor]);
+
   return (
     <SettingsLayout
       title="Workspace & Sandbox"
@@ -507,7 +571,7 @@ export function WorkspaceSettingsPage({
       {/* 1. Active Workspace & Allowed Directories */}
       <SettingsGroup
         title="Active Workspace & Allowed Directories"
-        description="Set the default repository root, coding mode, and directories the assistant can access."
+        description="IDE windows auto-bind per-session; Web and Telegram chats stay flexible unless pinned to an active workspace below."
         ariaLabel="Active Workspace and Allowed Directories"
       >
         <form
@@ -565,6 +629,43 @@ export function WorkspaceSettingsPage({
         )}
 
         <div className="settings-rows-list">
+          <SettingsRow
+            label="Default Permission Mode"
+            htmlFor="ws-default-permission-mode"
+            description="Controls how new coding sessions handle write and command approvals."
+          >
+            <select
+              id="ws-default-permission-mode"
+              name="ws_default_permission_mode"
+              className="select-input"
+              value={policy?.default_permission_mode ?? "request_review"}
+              disabled={isBusy || !policy}
+              onChange={(e) =>
+                void handleDefaultPermissionModeChange(e.target.value as PermissionMode)
+              }
+            >
+              <option value="request_review">Request Review</option>
+              <option value="auto">Auto</option>
+              <option value="turbo">Turbo</option>
+            </select>
+          </SettingsRow>
+
+          <SettingsRow
+            label="Default Auto-Apply File Edits"
+            htmlFor="ws-default-auto-apply-edits"
+            description="Automatically apply staged file edits inside the bound workspace without extra confirmation."
+          >
+            <input
+              id="ws-default-auto-apply-edits"
+              name="ws_default_auto_apply_edits"
+              type="checkbox"
+              className="settings-switch-input"
+              checked={policy?.default_auto_apply_edits ?? false}
+              disabled={isBusy || !policy}
+              onChange={(e) => void handleToggleDefaultAutoApplyEdits(e.target.checked)}
+            />
+          </SettingsRow>
+
           <SettingsRow
             label="Default Coding Mode"
             htmlFor="ws-default-coding-mode"
@@ -816,77 +917,87 @@ export function WorkspaceSettingsPage({
 
         <div className="settings-sub-divider" />
 
-        <div className="workspace-history-head">
-          <h3 className="workspace-subhead">Recent Command History ({history.length})</h3>
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            disabled={isBusy || history.length === 0}
-            onClick={() => void handleClearHistory()}
-          >
-            Clear History
-          </button>
-        </div>
+        <details className="settings-disclosure" open={history.length > 0 && history.length <= 5}>
+          <summary className="settings-disclosure-summary">
+            <span>Recent Command History ({history.length})</span>
+            <span className="settings-row-desc">
+              {history.length === 0 ? "No recorded commands" : "Expand to allow or block past commands"}
+            </span>
+          </summary>
+          <div className="settings-disclosure-body">
+            <div className="workspace-history-head">
+              <span className="muted-note">Commands executed inside the coding sandbox</span>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                disabled={isBusy || history.length === 0}
+                onClick={() => void handleClearHistory()}
+              >
+                Clear History
+              </button>
+            </div>
 
-        {history.length === 0 ? (
-          <p className="settings-empty-note">No coding commands recorded yet.</p>
-        ) : (
-          <div className="table-scroll">
-            <table className="audit-table">
-              <thead>
-                <tr>
-                  <th>Command</th>
-                  <th>Directory</th>
-                  <th>Exit</th>
-                  <th>Duration</th>
-                  <th>Decision</th>
-                  <th>Sandbox</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {history.map((row) => (
-                  <tr key={row.id}>
-                    <td>
-                      <code className="tool-name">{row.command}</code>
-                    </td>
-                    <td className="workspace-dir-cell" title={row.cwd}>
-                      <code className="tool-name">{shortenDir(row.cwd)}</code>
-                    </td>
-                    <td>
-                      <span className={row.exit_code === 0 ? "pill pill-ok" : "pill pill-err"}>
-                        {row.exit_code}
-                      </span>
-                    </td>
-                    <td>{row.duration_ms} ms</td>
-                    <td>{row.decision}</td>
-                    <td>{row.sandboxed ? "bwrap" : "host"}</td>
-                    <td>
-                      <div className="workspace-row-actions">
-                        <button
-                          type="button"
-                          className="btn-approve btn-xs"
-                          disabled={isBusy}
-                          onClick={() => handleAllowFromHistory(row.command)}
-                        >
-                          Allow
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-deny btn-xs"
-                          disabled={isBusy}
-                          onClick={() => handleBlockFromHistory(row.command)}
-                        >
-                          Block
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {history.length === 0 ? (
+              <p className="settings-empty-note">No coding commands recorded yet.</p>
+            ) : (
+              <div className="table-scroll">
+                <table className="audit-table">
+                  <thead>
+                    <tr>
+                      <th>Command</th>
+                      <th>Directory</th>
+                      <th>Exit</th>
+                      <th>Duration</th>
+                      <th>Decision</th>
+                      <th>Sandbox</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map((row) => (
+                      <tr key={row.id}>
+                        <td>
+                          <code className="tool-name">{row.command}</code>
+                        </td>
+                        <td className="workspace-dir-cell" title={row.cwd}>
+                          <code className="tool-name">{shortenDir(row.cwd)}</code>
+                        </td>
+                        <td>
+                          <span className={row.exit_code === 0 ? "pill pill-ok" : "pill pill-err"}>
+                            {row.exit_code}
+                          </span>
+                        </td>
+                        <td>{row.duration_ms} ms</td>
+                        <td>{row.decision}</td>
+                        <td>{row.sandboxed ? "bwrap" : "host"}</td>
+                        <td>
+                          <div className="workspace-row-actions">
+                            <button
+                              type="button"
+                              className="btn-approve btn-xs"
+                              disabled={isBusy}
+                              onClick={() => handleAllowFromHistory(row.command)}
+                            >
+                              Allow
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-deny btn-xs"
+                              disabled={isBusy}
+                              onClick={() => handleBlockFromHistory(row.command)}
+                            >
+                              Block
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        )}
+        </details>
       </SettingsGroup>
 
       {/* 4. Environment Diagnostics (Coding Doctor) */}
@@ -910,23 +1021,66 @@ export function WorkspaceSettingsPage({
           </button>
         }
       >
-        {doctorChecks.length === 0 ? (
+        {coreDoctorChecks.length === 0 ? (
           <p className="settings-empty-note">
-            Click <strong>Run Doctor</strong> to inspect coding sandbox and IPC readiness.
+            Click <strong>Run Doctor</strong> to inspect coding sandbox, IPC, and VSCodium IDE
+            readiness.
           </p>
         ) : (
-          <div className="settings-doctor-grid" role="list" aria-label="CodingDoctor checks">
-            {doctorChecks.map((check) => (
-              <div key={check.key} className="settings-doctor-item" role="listitem">
-                <div className="settings-doctor-top">
-                  <span className="settings-doctor-label">{check.label}</span>
-                  <span className={check.ok ? "pill pill-ok" : "pill pill-err"}>
-                    {check.ok ? "OK" : "Attention"}
+          <div className="settings-doctor-sections">
+            <div className="settings-doctor-section">
+              <div className="settings-doctor-section-head">
+                <h3 className="workspace-subhead">
+                  Core Sandbox Runtime ({coreDoctorChecks.length})
+                </h3>
+                <span className={doctor?.ok ? "pill pill-ok" : "pill pill-warn"}>
+                  {doctor?.ok ? "OK" : "Warn"}
+                </span>
+              </div>
+              <div className="settings-doctor-list" role="list" aria-label="Core Sandbox Runtime checks">
+                {coreDoctorChecks.map((check) => (
+                  <div key={check.key} className="settings-doctor-row" role="listitem">
+                    <div className="settings-doctor-row-main">
+                      <span className="settings-doctor-label">{check.label}</span>
+                      {check.detail && (
+                        <code className="settings-doctor-detail">{check.detail}</code>
+                      )}
+                    </div>
+                    <span className={check.ok ? "pill pill-ok" : "pill pill-warn"}>
+                      {check.ok ? "OK" : "Warn"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {ideDoctorChecks.length > 0 && (
+              <div className="settings-doctor-section">
+                <div className="settings-doctor-section-head">
+                  <h3 className="workspace-subhead">
+                    VSCodium IDE ({ideDoctorChecks.length})
+                  </h3>
+                  <span className={doctor?.ide_ok ? "pill pill-ok" : "pill pill-warn"}>
+                    {doctor?.ide_ok ? "OK" : "Warn"}
                   </span>
                 </div>
-                {check.detail && <code className="settings-doctor-detail">{check.detail}</code>}
+                <div className="settings-doctor-list" role="list" aria-label="VSCodium IDE checks">
+                  {ideDoctorChecks.map((check) => (
+                    <div key={check.key} className="settings-doctor-row" role="listitem">
+                      <div className="settings-doctor-row-main">
+                        <span className="settings-doctor-label">{check.label}</span>
+                        {check.detail && (
+                          <code className="settings-doctor-detail">{check.detail}</code>
+                        )}
+                      </div>
+                      <span className={check.ok ? "pill pill-ok" : "pill pill-warn"}>
+                        {check.ok ? "OK" : "Warn"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
-            ))}
+            )}
           </div>
         )}
 

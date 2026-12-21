@@ -53,6 +53,7 @@ export function GoogleAccountsCard({
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [oauthSettingsOpen, setOauthSettingsOpen] = useState(false);
   const [secretPasteOpen, setSecretPasteOpen] = useState(false);
   const [secretJsonDraft, setSecretJsonDraft] = useState("");
   const [secretBusy, setSecretBusy] = useState(false);
@@ -84,6 +85,19 @@ export function GoogleAccountsCard({
   }, []);
 
   useEffect(() => () => stopPolling(), [stopPolling]);
+
+  useEffect(() => {
+    if (!oauthSettingsOpen) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOauthSettingsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [oauthSettingsOpen]);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -131,9 +145,9 @@ export function GoogleAccountsCard({
           } else {
             setErrorMsg(
               snap.error ||
-                (snap.status === "expired"
-                  ? "Google OAuth session expired before consent completed."
-                  : "Google OAuth flow failed."),
+              (snap.status === "expired"
+                ? "Google OAuth session expired before consent completed."
+                : "Google OAuth flow failed."),
             );
           }
         } catch (err) {
@@ -381,6 +395,14 @@ export function GoogleAccountsCard({
           <button
             type="button"
             className="btn-ghost"
+            onClick={() => setOauthSettingsOpen(true)}
+            disabled={secretBusy}
+          >
+            OAuth Settings
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
             onClick={() => void loadStatus()}
             disabled={loading || secretBusy}
           >
@@ -412,123 +434,166 @@ export function GoogleAccountsCard({
         </div>
       )}
 
-      {/* Client Secret Panel */}
-      <div className="connector-subpanel">
-        <div className="connector-subpanel-top">
-          <div className="connector-title-line">
-            <strong>Desktop OAuth Client Secret</strong>
-            <code className="tool-name">google_client_secret.json</code>
-            <span className={`pill ${secretConfigured ? "pill-ok" : "pill-amber"}`}>
-              {secretConfigured
-                ? `Desktop OAuth Configured · ${status?.client_id_hint ?? "active"}`
-                : "Not Configured"}
-            </span>
-          </div>
-
-          <div className="connector-actions-row">
-            <label className="btn-ghost btn-xs file-upload-btn" htmlFor="google-client-secret-file">
-              {secretConfigured ? "Replace JSON File" : "Upload JSON File"}
-            </label>
-            <input
-              ref={fileInputRef}
-              id="google-client-secret-file"
-              name="google_client_secret_file"
-              type="file"
-              accept=".json,application/json"
-              className="sr-only"
-              disabled={secretBusy}
-              onChange={(e) => void handleFileUpload(e)}
-            />
-
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              onClick={() => setSecretPasteOpen((prev) => !prev)}
-              disabled={secretBusy}
-            >
-              {secretPasteOpen ? "Hide Paste JSON" : "Paste Raw JSON"}
-            </button>
-
-            {secretConfigured &&
-              (confirmRemoveSecret ? (
-                <span className="session-confirm-row">
-                  <button
-                    type="button"
-                    className="btn-deny btn-xs"
-                    disabled={secretBusy}
-                    onClick={() => void handleConfirmDeleteSecret()}
-                  >
-                    Confirm Remove
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={secretBusy}
-                    onClick={() => setConfirmRemoveSecret(false)}
-                  >
-                    Cancel
-                  </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn-deny btn-xs"
-                  disabled={secretBusy}
-                  onClick={() => setConfirmRemoveSecret(true)}
-                >
-                  Remove Secret
-                </button>
-              ))}
-          </div>
+      {!secretConfigured && (
+        <div className="status-banner status-warn" role="status">
+          Desktop OAuth client secret not configured yet. Click <strong>OAuth Settings</strong> to
+          upload or paste <code>google_client_secret.json</code>.
         </div>
+      )}
 
-        {!secretConfigured && (
-          <p className="muted-note">
-            Upload a Google Cloud Console <strong>Desktop app</strong> OAuth client JSON file (or
-            paste its JSON) to enable <strong>+ Add Google Account</strong>.
-          </p>
-        )}
-
-        {secretPasteOpen && (
-          <form
-            className="connector-inline-form"
-            aria-label="Paste Google Client Secret JSON"
-            onSubmit={(e) => void handlePasteSecretSubmit(e)}
+      {/* OAuth Settings Modal */}
+      {oauthSettingsOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setOauthSettingsOpen(false);
+            }
+          }}
+        >
+          <div
+            className="modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Google OAuth Settings"
           >
-            <div className="form-field">
-              <label className="field-label" htmlFor="google-client-secret-json">
-                Paste google_client_secret.json
-              </label>
-              <textarea
-                id="google-client-secret-json"
-                name="google_client_secret_json"
-                rows={4}
-                className="text-input custom-mcp-args-textarea"
-                placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'
-                value={secretJsonDraft}
-                onChange={(e) => setSecretJsonDraft(e.target.value)}
-                disabled={secretBusy}
-              />
-            </div>
-            <div className="form-actions">
-              <button type="submit" className="btn-primary btn-xs" disabled={secretBusy}>
-                {secretBusy ? "Saving..." : "Save Client Secret"}
-              </button>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">OAuth Settings</h3>
+                <p className="settings-row-desc">
+                  Manage your Desktop OAuth client secret (<code>google_client_secret.json</code>).
+                </p>
+              </div>
               <button
                 type="button"
                 className="btn-ghost btn-xs"
-                onClick={() => {
-                  setSecretJsonDraft("");
-                  setSecretPasteOpen(false);
-                }}
-                disabled={secretBusy}
+                onClick={() => setOauthSettingsOpen(false)}
               >
-                Cancel
+                Close
               </button>
             </div>
-          </form>
-        )}
-      </div>
+            <div className="modal-body">
+              <div className="connector-subpanel-top">
+                <div className="connector-title-line">
+                  <strong>Desktop OAuth Client Secret</strong>
+                  <span className={`pill ${secretConfigured ? "pill-ok" : "pill-amber"}`}>
+                    {secretConfigured
+                      ? `Desktop OAuth Configured · ${status?.client_id_hint ?? "active"}`
+                      : "Not Configured"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="connector-actions-row">
+                <label
+                  className="btn-ghost btn-xs file-upload-btn"
+                  htmlFor="google-client-secret-file"
+                >
+                  {secretConfigured ? "Replace JSON File" : "Upload JSON File"}
+                </label>
+                <input
+                  ref={fileInputRef}
+                  id="google-client-secret-file"
+                  name="google_client_secret_file"
+                  type="file"
+                  accept=".json,application/json"
+                  className="sr-only"
+                  disabled={secretBusy}
+                  onChange={(e) => void handleFileUpload(e)}
+                />
+
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => setSecretPasteOpen((prev) => !prev)}
+                  disabled={secretBusy}
+                >
+                  {secretPasteOpen ? "Hide Paste JSON" : "Paste Raw JSON"}
+                </button>
+
+                {secretConfigured &&
+                  (confirmRemoveSecret ? (
+                    <span className="session-confirm-row">
+                      <button
+                        type="button"
+                        className="btn-deny btn-xs"
+                        disabled={secretBusy}
+                        onClick={() => void handleConfirmDeleteSecret()}
+                      >
+                        Confirm Remove
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={secretBusy}
+                        onClick={() => setConfirmRemoveSecret(false)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-deny btn-xs"
+                      disabled={secretBusy}
+                      onClick={() => setConfirmRemoveSecret(true)}
+                    >
+                      Remove Secret
+                    </button>
+                  ))}
+              </div>
+
+              {!secretConfigured && (
+                <p className="muted-note">
+                  Upload a Google Cloud Console <strong>Desktop app</strong> OAuth client JSON file
+                  (or paste its JSON) to enable <strong>+ Add Google Account</strong>.
+                </p>
+              )}
+
+              {secretPasteOpen && (
+                <form
+                  className="connector-inline-form"
+                  aria-label="Paste Google Client Secret JSON"
+                  onSubmit={(e) => void handlePasteSecretSubmit(e)}
+                >
+                  <div className="form-field">
+                    <label className="field-label" htmlFor="google-client-secret-json">
+                      Paste google_client_secret.json
+                    </label>
+                    <textarea
+                      id="google-client-secret-json"
+                      name="google_client_secret_json"
+                      rows={4}
+                      className="text-input custom-mcp-args-textarea"
+                      placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'
+                      value={secretJsonDraft}
+                      onChange={(e) => setSecretJsonDraft(e.target.value)}
+                      disabled={secretBusy}
+                    />
+                  </div>
+                  <div className="form-actions">
+                    <button type="submit" className="btn-primary btn-xs" disabled={secretBusy}>
+                      {secretBusy ? "Saving..." : "Save Client Secret"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => {
+                        setSecretJsonDraft("");
+                        setSecretPasteOpen(false);
+                      }}
+                      disabled={secretBusy}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Active OAuth Waiting Banner */}
       {oauthSession && oauthStateText && (

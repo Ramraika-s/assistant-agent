@@ -610,16 +610,16 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(nav.querySelector('a[href="/settings"]')).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Audit Log" })).not.toBeInTheDocument();
 
-    // Open Settings Hub and verify all 5 cards
+    // Open Settings split rail and verify categories
     await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
-    expect(await screen.findByTestId("settings-card-models")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-workspace")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-connectors")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-browser")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-card-general")).toBeInTheDocument();
+    expect(await screen.findByTestId("settings-nav-models")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-connectors")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-browser")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-general")).toBeInTheDocument();
 
     // 1. Navigate to General & Data -> Profile & Memory tab
-    await user.click(screen.getByTestId("settings-card-general"));
+    await user.click(screen.getByTestId("settings-nav-general"));
     await user.click(await screen.findByRole("tab", { name: "Profile & Memory" }));
     expect(await screen.findByRole("heading", { name: /Profile & Local Memory/i })).toBeInTheDocument();
     expect(screen.getByText("Workstation runs Fedora 45 with KDE Plasma 6.")).toBeInTheDocument();
@@ -662,8 +662,10 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(screen.getAllByText("Thinking (Off / On)").length).toBe(2);
     expect(screen.queryByText("Registered Tools & Policy Tiers")).not.toBeInTheDocument();
 
-    // 2b. Jump to Connectors & MCPs page & filter Registered Tools
+    // 2b. Jump to Connectors & MCPs page & filter Registered Tools in slide-over drawer
     await user.click(screen.getByRole("button", { name: "Manage MCPs & Tools" }));
+    await user.click(await screen.findByRole("button", { name: /View Registered Tools/i }));
+    const toolsDrawer = await screen.findByRole("dialog", { name: "Registered Tools Explorer" });
     expect(await screen.findByText("Total Tools: 3")).toBeInTheDocument();
     expect(screen.getByText("fedora_sys.get_current_time")).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
@@ -671,23 +673,31 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     await user.selectOptions(screen.getByLabelText("Filter by tier"), "tier_1_local_write");
     expect(screen.queryByText("fedora_sys.get_current_time")).not.toBeInTheDocument();
     expect(screen.getByText("fedora_sys.systemd_user_action")).toBeInTheDocument();
+    await user.click(toolsDrawer.querySelector('button[aria-label="Close drawer"]') as HTMLElement);
 
-    // 3. Navigate to Settings -> General & Data -> Prompts & Defaults & verify 4 prompt boxes + Security Guardrails lock
-    await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
-    await user.click(await screen.findByTestId("settings-card-general"));
-    expect(await screen.findByLabelText("Persona & Style")).toBeInTheDocument();
-    expect(screen.getByLabelText("Tool Usage & Live Truth")).toBeInTheDocument();
-    expect(screen.getByLabelText("Custom Instructions")).toBeInTheDocument();
-    const secBox = screen.getByLabelText("Security & Policy Guardrails") as HTMLTextAreaElement;
-    expect(secBox).toBeDisabled();
+    // 3. Navigate to General & Data -> Prompts & Defaults & verify compact prompt rows + edit drawer
+    await user.click(await screen.findByTestId("settings-nav-general"));
+    expect(await screen.findByText("Persona & Style")).toBeInTheDocument();
+    expect(screen.getByText("Tool Usage & Live Truth")).toBeInTheDocument();
+    expect(screen.getByText("Custom Instructions")).toBeInTheDocument();
+    // Raw prompt textareas are NOT permanently expanded in the default view
+    expect(screen.queryByLabelText("Security & Policy Guardrails")).not.toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
-    // Unlock security guardrails, edit custom instructions, save
+    // Open Security Guardrails drawer -> verify locked -> unlock
+    await user.click(screen.getByRole("button", { name: "Edit Security & Policy Guardrails" }));
+    const secBox = (await screen.findByLabelText("Security & Policy Guardrails")) as HTMLTextAreaElement;
+    expect(secBox).toBeDisabled();
     await user.click(screen.getByRole("button", { name: /I understand — Unlock Security Guardrails/i }));
     expect(secBox).not.toBeDisabled();
-    await user.type(screen.getByLabelText("Custom Instructions"), "Be concise.");
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
+
+    // Open Custom Instructions drawer -> edit -> save
+    await user.click(screen.getByRole("button", { name: "Edit Custom Instructions" }));
+    await user.type(await screen.findByLabelText("Custom Instructions"), "Be concise.");
     await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
-    expect(await screen.findByText("System prompt sections saved.")).toBeInTheDocument();
+    expect(await screen.findAllByText("System prompt sections saved.")).not.toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
 
     // 4. Navigate to Operations & Data tab
     await user.click(screen.getByRole("tab", { name: "Operations & Data" }));
@@ -701,7 +711,6 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
 
     // 6. Navigate to Models & Providers page
     await user.click(nav.querySelector('a[href="/settings"]') as HTMLElement);
-    await user.click(await screen.findByTestId("settings-card-models"));
     expect(
       await screen.findByRole("heading", { name: "Models & Providers" }),
     ).toBeInTheDocument();

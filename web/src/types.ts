@@ -1448,8 +1448,18 @@ export interface CodingDoctorSocketCheck {
   error: string | null;
 }
 
+export interface CodingDoctorIdeCheck extends CodingDoctorBinaryCheck {
+  portable_data_trap?: boolean;
+  portable_data_path?: string;
+  extension_id?: string;
+  enabled?: boolean;
+  installed?: boolean;
+  matches?: string[];
+}
+
 export interface CodingDoctorResponse {
   ok: boolean;
+  ide_ok?: boolean;
   bwrap: CodingDoctorToolCheck;
   rustc: CodingDoctorToolCheck;
   cargo: CodingDoctorToolCheck;
@@ -1468,6 +1478,10 @@ export interface CodingDoctorResponse {
     tools?: string[];
     last_error?: string | null;
   } | null;
+  vscodium_binary?: CodingDoctorIdeCheck;
+  ide_launcher?: CodingDoctorBinaryCheck;
+  ide_proposed_api?: CodingDoctorIdeCheck;
+  ide_extension?: CodingDoctorIdeCheck;
 }
 
 export interface CodingCacheClearResponse {

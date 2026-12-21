@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronRight } from "lucide-react";
 
+import { PolicyBadge } from "@assistant-agent/ui";
 import { CustomMcpManagerCard } from "../../components/CustomMcpManagerCard";
 import { GitHubAccountsCard } from "../../components/GitHubAccountsCard";
 import { GoogleAccountsCard } from "../../components/GoogleAccountsCard";
 import { McpRunbooksCard } from "../../components/McpRunbooksCard";
-import { PolicyBadge } from "@assistant-agent/ui";
 import { SettingsBanner } from "../../components/settings/SettingsBanner";
 import { SettingsGroup } from "../../components/settings/SettingsGroup";
 import { SettingsLayout } from "../../components/settings/SettingsLayout";
+import { SlideDrawer } from "../../components/settings/SlideDrawer";
 import { DaemonApiClient } from "../../lib/api";
 import type {
   CustomMcpServerItem,
@@ -46,6 +48,7 @@ export function ConnectorsSettingsPage({
   const [githubStatus, setGithubStatus] = useState<GitHubMcpStatusResponse | null>(null);
   const [customServers, setCustomServers] = useState<CustomMcpServerItem[]>([]);
 
+  const [toolsDrawerOpen, setToolsDrawerOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [tierFilter, setTierFilter] = useState("all");
   const [serverFilter, setServerFilter] = useState("all");
@@ -71,6 +74,13 @@ export function ConnectorsSettingsPage({
     void loadTools();
     onMcpsChanged?.();
   }, [loadTools, onMcpsChanged]);
+
+  const openToolsDrawer = (serverId = "all") => {
+    setServerFilter(serverId);
+    setSearchText("");
+    setTierFilter("all");
+    setToolsDrawerOpen(true);
+  };
 
   const filteredServers = useMemo(() => {
     if (!catalog) {
@@ -104,6 +114,8 @@ export function ConnectorsSettingsPage({
   );
 
   const serverCounts = health?.mcp_servers ?? {};
+  const connectedMcpServerCount = Object.keys(serverCounts).length;
+  const connectedMcpToolCount = Object.values(serverCounts).reduce((sum, count) => sum + count, 0);
   const connectedCustomCount = customServers.filter((srv) => srv.connected).length;
 
   return (
@@ -111,20 +123,29 @@ export function ConnectorsSettingsPage({
       title="Connectors & MCPs"
       subtitle="Manage built-in MCP servers, Google & GitHub accounts, and custom stdio MCPs."
       actions={
-        <button
-          type="button"
-          className="btn-ghost"
-          onClick={() => void loadTools()}
-          disabled={loadingTools}
-        >
-          {loadingTools ? "Refreshing..." : "Refresh Tools"}
-        </button>
+        <>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => openToolsDrawer("all")}
+          >
+            View Registered Tools{catalog ? ` (${catalog.total_tools})` : ""}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => void loadTools()}
+            disabled={loadingTools}
+          >
+            {loadingTools ? "Refreshing..." : "Refresh Tools"}
+          </button>
+        </>
       }
     >
-      {/* 1. Built-in MCP Servers */}
+      {/* 1. Built-in MCP Servers (Compact Hairline List) */}
       <SettingsGroup
         title={`Built-in MCP Servers (${CORE_BUILTIN_MCPS.length})`}
-        description="Live connection status and tool counts from the daemon MCP hub."
+        description="Click any server row to inspect its registered tools and policy tiers."
         ariaLabel="Built-in MCP Servers"
         actions={
           <div className="settings-chip-row">
@@ -134,27 +155,44 @@ export function ConnectorsSettingsPage({
             <span className={`pill ${githubStatus?.connected ? "pill-ok" : "pill-neutral"}`}>
               @github: {githubStatus?.accounts.length ?? 0} account(s)
             </span>
-            <span className="pill pill-mcp">
-              Custom MCPs: {connectedCustomCount}/{customServers.length}
+            <span className="pill pill-neutral">
+              Custom: {connectedCustomCount}/{customServers.length}
             </span>
           </div>
         }
       >
-        <div className="settings-mcp-grid">
+        <div className="settings-rows-list settings-mcp-rows" role="list">
           {CORE_BUILTIN_MCPS.map((srv) => {
             const count = serverCounts[srv.id];
             const isConnected = typeof count === "number";
             return (
-              <article key={srv.id} className="settings-mcp-card">
-                <div className="settings-mcp-card-top">
-                  <code className="tool-name">@{srv.id}</code>
+              <button
+                key={srv.id}
+                type="button"
+                role="listitem"
+                className="settings-mcp-hairline-row"
+                onClick={() => openToolsDrawer(srv.id)}
+              >
+                <div className="settings-mcp-hairline-left">
+                  <span
+                    className={`status-dot ${isConnected ? "ok" : "warn"}`}
+                    aria-hidden="true"
+                  />
+                  <div className="settings-row-info">
+                    <div className="settings-row-label">
+                      <code className="tool-name">@{srv.id}</code>
+                      <span>{srv.label}</span>
+                    </div>
+                    <span className="settings-row-desc">{srv.description}</span>
+                  </div>
+                </div>
+                <div className="settings-mcp-hairline-right">
                   <span className={`pill ${isConnected ? "pill-ok" : "pill-neutral"}`}>
                     {isConnected ? `${count} tools` : "Offline"}
                   </span>
+                  <ChevronRight size={15} aria-hidden="true" className="settings-row-chevron" />
                 </div>
-                <div className="settings-mcp-card-title">{srv.label}</div>
-                <div className="settings-mcp-card-desc">{srv.description}</div>
-              </article>
+              </button>
             );
           })}
         </div>
@@ -181,25 +219,45 @@ export function ConnectorsSettingsPage({
         onServersLoaded={setCustomServers}
       />
 
-      {/* 5. Registered Tools & Policy Tiers Explorer */}
-      <SettingsGroup
+      {/* 5. Collapsible Setup & Troubleshooting Runbooks */}
+      <details className="settings-disclosure">
+        <summary className="settings-disclosure-summary">
+          <span>Setup &amp; Troubleshooting Runbooks</span>
+          <span className="settings-row-desc">Google OAuth, GitHub PAT scopes &amp; fixes</span>
+        </summary>
+        <div className="settings-disclosure-body">
+          <McpRunbooksCard />
+        </div>
+      </details>
+
+      {/* Slide-Over Registered Tools Explorer Drawer */}
+      <SlideDrawer
+        open={toolsDrawerOpen}
+        onClose={() => setToolsDrawerOpen(false)}
         title="Registered Tools & Policy Tiers"
+        subtitle={
+          catalog
+            ? connectedMcpServerCount > 0
+              ? `${catalog.total_tools} total registered tools across ${catalog.servers.length} groups (${connectedMcpServerCount} connected MCP servers · ${connectedMcpToolCount} MCP tools, plus built-in daemon groups).`
+              : `${catalog.total_tools} total registered tools across ${catalog.servers.length} groups (MCP servers + built-in daemon groups).`
+            : "Inspect registered MCP tools, built-in daemon groups, parameters, and deterministic policy tiers."
+        }
         ariaLabel="Registered Tools Explorer"
-        actions={
+        width="xl"
+        headerActions={
           <button
             type="button"
             className="btn-ghost btn-xs"
             onClick={() => void loadTools()}
             disabled={loadingTools}
           >
-            Refresh Catalog
+            {loadingTools ? "Refreshing..." : "Refresh Catalog"}
           </button>
         }
       >
         {catalog && (
           <div className="settings-chip-row">
             <span className="pill pill-mcp">Total Tools: {catalog.total_tools}</span>
-            <span className="pill pill-neutral">Groups: {catalog.servers.length}</span>
             <span className="pill pill-ok">
               Tier 0 Read-Only: {catalog.tier_counts.tier_0_read_only ?? 0}
             </span>
@@ -283,8 +341,8 @@ export function ConnectorsSettingsPage({
             {filteredServers.map((group) => (
               <div key={group.server} className="server-group-card">
                 <div className="server-group-header">
-                  <strong>{group.server}</strong>
-                  <span className="pill pill-mcp">{group.tools.length} tools</span>
+                  <strong>@{group.server}</strong>
+                  <span className="pill pill-neutral">{group.tools.length} tools</span>
                 </div>
                 <div className="server-tools-list">
                   {group.tools.map((tool) => (
@@ -310,10 +368,7 @@ export function ConnectorsSettingsPage({
             ))}
           </div>
         )}
-      </SettingsGroup>
-
-      {/* 6. Collapsible Setup & Troubleshooting Runbooks */}
-      <McpRunbooksCard />
+      </SlideDrawer>
     </SettingsLayout>
   );
 }

@@ -40,14 +40,14 @@ function getStatusBadge(status: TelegramStatusResponse | null): {
     return { label: "Loading", tone: "neutral" };
   }
   const map: Record<TelegramServiceState, { label: string; tone: "ok" | "warn" | "err" | "neutral" }> =
-    {
-      running: { label: "Running", tone: "ok" },
-      starting: { label: "Starting", tone: "warn" },
-      stopping: { label: "Stopping", tone: "warn" },
-      disabled: { label: status.configured ? "Stopped" : "Disabled", tone: "neutral" },
-      unconfigured: { label: "Unconfigured", tone: "neutral" },
-      error: { label: "Error", tone: "err" },
-    };
+  {
+    running: { label: "Running", tone: "ok" },
+    starting: { label: "Starting", tone: "warn" },
+    stopping: { label: "Stopping", tone: "warn" },
+    disabled: { label: status.configured ? "Stopped" : "Disabled", tone: "neutral" },
+    unconfigured: { label: "Unconfigured", tone: "neutral" },
+    error: { label: "Error", tone: "err" },
+  };
   return map[status.state] ?? { label: "Unconfigured", tone: "neutral" };
 }
 
@@ -217,11 +217,11 @@ export function TelegramSettingsPage({
     const payload: TelegramConfigUpdateRequest = options?.tokenOnly
       ? { bot_token: trimmedToken }
       : {
-          enabled: enabledDraft,
-          allowed_user_ids: allowedIdsDraft,
-          default_model_id: defaultModelDraft.trim() ? defaultModelDraft.trim() : null,
-          default_coding_mode: defaultModeDraft,
-        };
+        enabled: enabledDraft,
+        allowed_user_ids: allowedIdsDraft,
+        default_model_id: defaultModelDraft.trim() ? defaultModelDraft.trim() : null,
+        default_coding_mode: defaultModeDraft,
+      };
     if (!options?.tokenOnly && trimmedToken.length > 0) {
       payload.bot_token = trimmedToken;
     }
@@ -458,7 +458,24 @@ export function TelegramSettingsPage({
         }
         description="Stored strictly on disk at runtime/credentials/telegram.json (0600) and registered in the runtime DLP scrubber. Raw tokens are never returned by the API."
       >
-        <div className="settings-inline-form">
+        <form
+          className="settings-inline-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSaveConfig({ tokenOnly: true });
+          }}
+        >
+          <input
+            id="telegram-bot-username-hidden"
+            name="telegram_bot_username"
+            type="text"
+            autoComplete="username"
+            value={status?.bot_username ?? "telegram-bot"}
+            readOnly
+            className="sr-only"
+            aria-hidden="true"
+            tabIndex={-1}
+          />
           <label
             htmlFor="telegram-bot-token"
             className="settings-row-label"
@@ -470,7 +487,7 @@ export function TelegramSettingsPage({
             id="telegram-bot-token"
             name="telegram_bot_token"
             type="password"
-            autoComplete="off"
+            autoComplete="new-password"
             spellCheck={false}
             className="text-input settings-grow"
             placeholder={
@@ -483,14 +500,13 @@ export function TelegramSettingsPage({
             disabled={busyAction !== null}
           />
           <button
-            type="button"
+            type="submit"
             className="btn-primary"
-            onClick={() => void handleSaveConfig({ tokenOnly: true })}
             disabled={!tokenInput.trim() || busyAction !== null}
           >
             {busyAction === "save_token" ? "Saving…" : "Save Token"}
           </button>
-        </div>
+        </form>
 
         {hasSavedToken && (
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>

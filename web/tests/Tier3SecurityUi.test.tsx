@@ -150,16 +150,21 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
       />,
     );
 
-    expect(await screen.findByText("External Sends: DISABLED (Safe Default)")).toBeInTheDocument();
-    expect(screen.getByText("Send PIN: Not Set")).toBeInTheDocument();
-    expect(screen.getByText("OS Polkit Reset: Available")).toBeInTheDocument();
+    expect(await screen.findByText("PIN Not Set")).toBeInTheDocument();
+    // Tall raw PIN and Polkit forms are NOT permanently expanded in the default view
+    expect(screen.queryByLabelText("New Send PIN (6+ chars)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Optional Replacement PIN")).not.toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);
 
     // Toggle kill-switch ON
     const toggle = screen.getByLabelText(/Enable Tier 3 External Sends/i) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
     await user.click(toggle);
-    expect(await screen.findByText("External Sends: ENABLED")).toBeInTheDocument();
+    expect(await screen.findByText(/External sends enabled/i)).toBeInTheDocument();
+
+    // Open Set PIN modal
+    await user.click(screen.getByRole("button", { name: "Set PIN" }));
+    const pinModal = await screen.findByRole("dialog", { name: "Set Send PIN" });
 
     // Client-side validation: < 6 chars
     await user.type(screen.getByLabelText("New Send PIN (6+ chars)"), "12345");
@@ -188,7 +193,7 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
     // Password fields are cleared immediately after submit
     expect((screen.getByLabelText("New Send PIN (6+ chars)") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Confirm New Send PIN") as HTMLInputElement).value).toBe("");
-    assertUniqueFormIdsAndNames(container);
+    assertUniqueFormIdsAndNames(pinModal);
 
     // Change existing PIN requiring current_pin
     await user.type(screen.getByLabelText("Current Send PIN"), "secret1");
@@ -203,6 +208,11 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
       current_pin: "secret1",
     });
 
+    // Close Change PIN modal and open Reset via Polkit modal
+    await user.click(pinModal.querySelectorAll('button')[0] as HTMLElement);
+    await user.click(screen.getByRole("button", { name: "Reset via Polkit" }));
+    const polkitModal = await screen.findByRole("dialog", { name: "Reset Send PIN via OS Polkit" });
+
     // 2-step OS Polkit reset (with replacement PIN)
     await user.type(screen.getByLabelText("Optional Replacement PIN"), "polkit99");
     await user.type(screen.getByLabelText("Confirm Replacement PIN"), "polkit99");
@@ -213,6 +223,7 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
     expect(polkitCalls).toHaveLength(1);
     expect(polkitCalls[0]?.body).toEqual({ new_pin: "polkit99" });
     expect((screen.getByLabelText("Optional Replacement PIN") as HTMLInputElement).value).toBe("");
+    await user.click(polkitModal.querySelectorAll('button')[0] as HTMLElement);
   });
 
   it("renders lockout warning banner when is_locked is true and disables Polkit button when unavailable", async () => {
@@ -246,8 +257,7 @@ describe("SettingsView External Send & Write Security Card (Task 9.1B)", () => {
 
     expect(await screen.findByText(/Send PIN Locked:/i)).toBeInTheDocument();
     expect(screen.getByText(/Retry in 245s/i)).toBeInTheDocument();
-    expect(screen.getByText("OS Polkit Reset: Unavailable")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Reset PIN via OS Password/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reset via Polkit" })).toBeDisabled();
   });
 });
 

@@ -103,6 +103,10 @@
   --sans: "Inter", "IBM Plex Sans", system-ui, -apple-system, sans-serif;
 }
 
+* {
+  box-sizing: border-box;
+}
+
 html,
 body,
 #root {
