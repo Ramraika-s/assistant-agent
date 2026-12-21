@@ -10,10 +10,14 @@ import {
 } from "lucide-react";
 
 import {
+  appendReasoningDelta,
   buildTimelineEntries,
   ChatComposer,
+  getModelThinkingOptions,
   mergeBatchLists,
   MessageList,
+  normalizeLiveSubagentBatches,
+  reconcileThinkingLevel,
   type ApprovalDecision,
   type ApprovalResponse,
   type CheckpointRecord,
@@ -23,18 +27,23 @@ import {
   type CodingPolicyResponse,
   type CodingStagedChange,
   type CompactionRecord,
+  type ConnectorItem,
   type ExtraSlashCommand,
   type HealthResponse,
+  type LiveBrowserRunState,
   type MessageResponse,
   type ModelProfileSummary,
   type PermissionMode,
   type SessionMode,
   type SessionResponse,
   type SessionWsEvent,
+  type SkillSummaryResponse,
+  type SlashCommandItem,
   type SubagentBatchResponse,
   type ThinkingLevel,
   type ToolEventResponse,
   type ToolTraceItem,
+  type WebLlmStatusResponse,
 } from "@assistant-agent/ui";
 
 import type {
@@ -109,6 +118,17 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [codingPolicy, setCodingPolicy] = useState<CodingPolicyResponse | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalResponse[]>([]);
   const [pendingChanges, setPendingChanges] = useState<CodingStagedChange[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
+  const [availableSkills, setAvailableSkills] = useState<SkillSummaryResponse[]>([]);
+  const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
+  const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
+  const [liveBrowserRun, setLiveBrowserRun] = useState<LiveBrowserRunState | null>(null);
+  const [busyConflict, setBusyConflict] = useState<{
+    activeSessionId: string;
+    activeRunId: string;
+    resourcePool: string;
+  } | null>(null);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
@@ -147,6 +167,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const sessionMenuRef = useRef<HTMLDivElement | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const modelsRef = useRef<ModelProfileSummary[]>(models);
+  modelsRef.current = models;
+  const reasoningEffortRef = useRef<ThinkingLevel>(reasoningEffort);
+  reasoningEffortRef.current = reasoningEffort;
+  const lastReasoningStepRef = useRef<number | null>(null);
+  const reasoningStepClosedRef = useRef<boolean>(false);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -220,10 +246,15 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const applySessionSelection = useCallback(
     (session: SessionResponse | null) => {
+      lastReasoningStepRef.current = null;
+      reasoningStepClosedRef.current = false;
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
+      setLiveBrowserRun(null);
       setToolEvents([]);
+      setConnectorWarnings([]);
+      setBusyConflict(null);
       setSending(false);
       setActionError(null);
       setEditingMessageId(null);
@@ -241,6 +272,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       if (restoredModel) {
         setSelectedProfile(restoredModel);
         setWebLlmMainActive(restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"));
+        const modelObj = modelsRef.current.find((m) => m.name === restoredModel);
+        setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
       }
       setSessionMode(session.mode === "orchestrator" ? "orchestrator" : "solo");
       if (session.coding_mode) {
@@ -289,7 +322,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
       setPendingApprovals(data.pendingApprovals);
       setPendingChanges(data.pendingChanges);
+      setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
+      setSlashCommands(Array.isArray(data.slashCommands) ? data.slashCommands : []);
+      setAvailableSkills(Array.isArray(data.availableSkills) ? data.availableSkills : []);
+      setWebLlmStatus(data.webLlmStatus ?? null);
 
+      let chosenModelId = selectedProfile;
       if (!activeSessionIdRef.current && data.lastSessionId) {
         const restored = data.sessions.find((s) => s.id === data.lastSessionId) ?? null;
         if (restored) {
@@ -297,6 +335,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           activeSessionIdRef.current = restored.id;
           const restoredModel = restored.last_model_id ?? restored.model_profile;
           if (restoredModel) {
+            chosenModelId = restoredModel;
             setSelectedProfile(restoredModel);
             setWebLlmMainActive(
               restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"),
@@ -321,7 +360,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         const defaultModel =
           data.models.find((m) => !m.is_cloud && !m.hidden_in_selector)?.name ??
           data.models[0].name;
+        chosenModelId = defaultModel;
         setSelectedProfile(defaultModel);
+      }
+      if (data.models.length > 0) {
+        const modelObj = data.models.find((m) => m.name === chosenModelId);
+        setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
       }
     } catch (err) {
       setDaemonError(err instanceof Error ? err.message : String(err));
@@ -335,13 +379,41 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     bridge.notifyReady();
   }, [bridge, loadBootstrap]);
 
-  // Subscribe to active session WS via extension host.
+  // Subscribe to active session WS via extension host and reattach any active run.
   useEffect(() => {
     void bridge.rpc("subscribeSession", { sessionId: activeSessionId }).catch(() => {
       /* ignore */
     });
     if (activeSessionId) {
       void refreshSessionMessages(activeSessionId);
+      void bridge
+        .rpc("getSessionRun", { sessionId: activeSessionId })
+        .then((run) => {
+          if (activeSessionIdRef.current !== activeSessionId || !run) {
+            return;
+          }
+          const isRunning = Boolean(run.active || run.status === "running");
+          if (isRunning) {
+            setSending(true);
+            setLiveContent(typeof run.partial_content === "string" ? run.partial_content : "");
+            setLiveReasoning(
+              typeof run.partial_reasoning === "string" && run.partial_reasoning
+                ? run.partial_reasoning
+                : null,
+            );
+            setLiveToolTrace(Array.isArray(run.tool_trace) ? run.tool_trace : []);
+            if (Array.isArray(run.subagent_batches) && run.subagent_batches.length > 0) {
+              const normalized = normalizeLiveSubagentBatches(
+                activeSessionId,
+                run.subagent_batches,
+              );
+              setSubagentBatches((prev) => mergeBatchLists(prev, normalized));
+            }
+          }
+        })
+        .catch(() => {
+          /* ignore if getSessionRun is unavailable in minimal mocks */
+        });
     }
   }, [bridge, activeSessionId, refreshSessionMessages]);
 
@@ -357,7 +429,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         stagedCount: pendingChanges.length,
         approvalCount: pendingApprovals.length,
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [bridge, bootstrapping, daemonError, sending, pendingChanges.length, pendingApprovals.length]);
 
   // Keep per-window session memory & active model context synchronized with extension host.
@@ -371,7 +443,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         modelId: selectedProfile,
         modelAvailable: !selectedModelUnavailable,
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [bridge, bootstrapping, activeSessionId, selectedProfile, selectedModelUnavailable]);
 
   // Handle host push messages (WS events, workspace changes, sendSelection, prompt context, newChat).
@@ -425,7 +497,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         return;
       }
       if (msg.type === "ws_event") {
-        const ev = msg.event as SessionWsEvent & { type: string; [key: string]: unknown };
+        const ev = msg.event as SessionWsEvent & { type: string;[key: string]: unknown };
         switch (ev.type) {
           case "session_created": {
             const created = ev.session as SessionResponse | undefined;
@@ -442,7 +514,151 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               setSessions((prev) =>
                 prev.map((s) => (s.id === updated.id ? updated : s)),
               );
+              const nextModelId = updated.last_model_id || updated.model_profile;
+              if (activeSessionIdRef.current === updated.id && nextModelId) {
+                setSelectedProfile(nextModelId);
+                const modelObj = modelsRef.current.find((m) => m.name === nextModelId);
+                setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
+              }
             }
+            break;
+          }
+          case "orchestrator_settings_updated": {
+            if (!activeSessionIdRef.current) {
+              setSessionMode(ev.default_execution_mode === "orchestrator" ? "orchestrator" : "solo");
+            }
+            break;
+          }
+          case "connectors_resolved": {
+            const warnings = Array.isArray(ev.warnings)
+              ? ev.warnings.filter((w): w is string => typeof w === "string")
+              : [];
+            setConnectorWarnings(warnings);
+            break;
+          }
+          case "context_compacted": {
+            if (msg.sessionId === activeSessionIdRef.current) {
+              void refreshSessionMessages(msg.sessionId);
+            }
+            break;
+          }
+          case "browser_subagent_step": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const stepNum = typeof ev.step === "number" ? ev.step : 0;
+            const stepLimit = typeof ev.step_limit === "number" ? ev.step_limit : 25;
+            setLiveBrowserRun((prev) => ({
+              run_id: typeof ev.run_id === "string" ? ev.run_id : (prev?.run_id ?? ""),
+              session_id: msg.sessionId,
+              status: typeof ev.status === "string" ? ev.status : (prev?.status ?? "running"),
+              step: stepNum,
+              steps_completed: stepNum,
+              step_limit: stepLimit,
+              action: typeof ev.action === "string" ? ev.action : (prev?.action ?? ""),
+              target: typeof ev.target === "string" ? ev.target : (prev?.target ?? ""),
+              url: typeof ev.url === "string" ? ev.url : (prev?.url ?? ""),
+              summary: typeof ev.summary === "string" ? ev.summary : (prev?.summary ?? ""),
+              error: typeof ev.error === "string" ? ev.error : (typeof ev.reason === "string" ? ev.reason : (prev?.error ?? null)),
+            }));
+            break;
+          }
+          case "subagent_batch_started": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
+            if (!batchId) {
+              break;
+            }
+            const agents = Array.isArray(ev.agents) ? (ev.agents as Array<Record<string, unknown>>) : [];
+            const nowIso = new Date().toISOString();
+            const startedBatch: SubagentBatchResponse = {
+              id: batchId,
+              session_id: msg.sessionId,
+              parent_turn_user_message_id: null,
+              coordinator_tool_call_id: "",
+              coordinator_model_profile: "",
+              status: "running",
+              created_at: nowIso,
+              updated_at: nowIso,
+              runs: agents.map((ag, idx) => ({
+                id: String(ag.subagent_id ?? `${batchId}-${idx}`),
+                batch_id: batchId,
+                session_id: msg.sessionId,
+                slot_index: typeof ag.slot_index === "number" ? ag.slot_index : idx,
+                role: String(ag.role ?? ag.role_label ?? ag.agent_name ?? "Subagent"),
+                goal: String(ag.goal ?? ""),
+                connectors: Array.isArray(ag.connectors)
+                  ? ag.connectors.map((c) => String(c))
+                  : [],
+                model_profile: String(ag.model_profile ?? ag.model ?? ""),
+                provider_id: typeof ag.provider_id === "string" ? ag.provider_id : null,
+                key_id: typeof ag.key_id === "string" ? ag.key_id : null,
+                key_label: typeof ag.key_label === "string" ? ag.key_label : null,
+                status: "running",
+                pending_approval_id:
+                  typeof ag.pending_approval_id === "string" ? ag.pending_approval_id : null,
+                summary: null,
+                error: null,
+                duration_ms: null,
+                tool_trace: [],
+                created_at: nowIso,
+                updated_at: nowIso,
+              })),
+            };
+            setSubagentBatches((prev) => mergeBatchLists(prev, [startedBatch]));
+            break;
+          }
+          case "subagent_status": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
+            const subId = typeof ev.subagent_id === "string" ? ev.subagent_id : "";
+            if (!batchId || !subId) {
+              break;
+            }
+            setSubagentBatches((prev) =>
+              prev.map((batch) => {
+                if (batch.id !== batchId) {
+                  return batch;
+                }
+                const nextRuns = batch.runs.map((r) =>
+                  r.id === subId
+                    ? {
+                      ...r,
+                      status: typeof ev.status === "string" ? ev.status : r.status,
+                      summary: typeof ev.summary === "string" ? ev.summary : r.summary,
+                      error:
+                        typeof ev.error === "string"
+                          ? ev.error
+                          : typeof ev.error_text === "string"
+                            ? ev.error_text
+                            : r.error,
+                      duration_ms:
+                        typeof ev.duration_ms === "number" ? ev.duration_ms : r.duration_ms,
+                      updated_at: new Date().toISOString(),
+                    }
+                    : r,
+                );
+                return { ...batch, runs: nextRuns };
+              }),
+            );
+            break;
+          }
+          case "subagent_batch_completed": {
+            if (msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
+            const status = typeof ev.status === "string" ? ev.status : "completed";
+            if (batchId) {
+              setSubagentBatches((prev) =>
+                prev.map((b) => (b.id === batchId ? { ...b, status } : b)),
+              );
+            }
+            void refreshSessionMessages(msg.sessionId);
             break;
           }
           case "approval_required": {
@@ -472,7 +688,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             void bridge
               .rpc("getPendingChanges", {})
               .then((changes) => setPendingChanges(changes))
-              .catch(() => {});
+              .catch(() => { });
             break;
           }
           case "checkpoint_created":
@@ -481,7 +697,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               void bridge
                 .rpc("listCheckpoints", { sessionId: activeSessionIdRef.current })
                 .then((cps) => setCheckpoints(Array.isArray(cps) ? cps : []))
-                .catch(() => {});
+                .catch(() => { });
             }
             break;
           }
@@ -505,10 +721,14 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             if (msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
+            lastReasoningStepRef.current = null;
+            reasoningStepClosedRef.current = false;
+            setBusyConflict(null);
             setSending(true);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
+            setLiveBrowserRun(null);
             break;
           }
           case "content_chunk": {
@@ -527,7 +747,18 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             }
             const text = typeof ev.text === "string" ? ev.text : "";
             if (text) {
-              setLiveReasoning((prev) => (prev ?? "") + text);
+              const nextStep = typeof ev.step === "number" ? ev.step : null;
+              const prevStep = lastReasoningStepRef.current;
+              const afterDone = reasoningStepClosedRef.current;
+              lastReasoningStepRef.current = nextStep ?? prevStep;
+              reasoningStepClosedRef.current = false;
+              setLiveReasoning((prev) =>
+                appendReasoningDelta(prev, text, {
+                  step: nextStep,
+                  lastStep: prevStep,
+                  afterDone,
+                }),
+              );
             }
             break;
           }
@@ -535,6 +766,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             if (msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
+            reasoningStepClosedRef.current = true;
             if (typeof ev.reasoning_content === "string") {
               setLiveReasoning(ev.reasoning_content);
             }
@@ -604,6 +836,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             if (msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
+            lastReasoningStepRef.current = null;
+            reasoningStepClosedRef.current = false;
             setSending(false);
             setStopping(false);
             setLiveContent("");
@@ -617,15 +851,29 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             if (msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
-            const detail =
-              typeof ev.detail === "string"
-                ? ev.detail
-                : typeof ev.message === "string"
-                  ? ev.message
-                  : "Agent error";
-            setActionError(detail);
+            lastReasoningStepRef.current = null;
+            reasoningStepClosedRef.current = false;
+            if (ev.code === "local_model_busy" && typeof ev.active_session_id === "string") {
+              setBusyConflict({
+                activeSessionId: ev.active_session_id,
+                activeRunId: typeof ev.active_run_id === "string" ? ev.active_run_id : "",
+                resourcePool:
+                  typeof ev.resource_pool === "string" ? ev.resource_pool : "local_gpu",
+              });
+            } else {
+              const detail =
+                typeof ev.detail === "string"
+                  ? ev.detail
+                  : typeof ev.message === "string"
+                    ? ev.message
+                    : "Agent error";
+              setActionError(detail);
+            }
             setSending(false);
             setStopping(false);
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
             break;
           }
           default:
@@ -660,6 +908,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const handleSelectProfile = async (nextProfile: string) => {
     setSelectedProfile(nextProfile);
+    const nextModel = modelsRef.current.find((m) => m.name === nextProfile);
+    setReasoningEffort((prev) => reconcileThinkingLevel(nextModel, prev));
     if (!activeSessionId) {
       return;
     }
@@ -798,10 +1048,20 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     setSyncingWorkspace(true);
     setActionError(null);
     try {
-      const updated = await bridge.rpc("patchCodingPolicy", {
-        body: { active_workspace: workspaceFolder },
-      });
-      setCodingPolicy(updated);
+      const allowed = codingPolicy?.allowed_directories ?? [];
+      if (!allowed.includes(workspaceFolder)) {
+        const updated = await bridge.rpc("patchCodingPolicy", {
+          body: { allowed_directories: [...allowed, workspaceFolder] },
+        });
+        setCodingPolicy(updated);
+      }
+      if (activeSessionId) {
+        const patched = await bridge.rpc("patchSession", {
+          sessionId: activeSessionId,
+          body: { workspace_path: workspaceFolder },
+        });
+        setSessions((prev) => prev.map((s) => (s.id === patched.id ? patched : s)));
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -848,7 +1108,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         targetSessionId = created.id;
         setActiveSessionId(created.id);
         activeSessionIdRef.current = created.id;
-        await bridge.rpc("subscribeSession", { sessionId: created.id }).catch(() => {});
+        await bridge.rpc("subscribeSession", { sessionId: created.id }).catch(() => { });
       } catch (err) {
         setSelections(activeSelections);
         setPromptContexts(activePrompts);
@@ -869,10 +1129,19 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       created_at: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, optimisticMsg]);
+    lastReasoningStepRef.current = null;
+    reasoningStepClosedRef.current = false;
+    setBusyConflict(null);
     setSending(true);
     setLiveContent("");
     setLiveReasoning(null);
     setLiveToolTrace([]);
+
+    const thinkingOpts = getModelThinkingOptions(activeModelSummary);
+    const effectiveEffort =
+      thinkingOpts.length > 0
+        ? reconcileThinkingLevel(activeModelSummary, reasoningEffortRef.current)
+        : undefined;
 
     try {
       const res = await bridge.rpc("sendMessage", {
@@ -880,9 +1149,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         body: {
           content: outgoingContent,
           model_profile: webLlmMainActive ? undefined : selectedProfile,
-          reasoning_effort: reasoningEffort,
+          ...(effectiveEffort ? { reasoning_effort: effectiveEffort } : {}),
           mode: sessionMode,
-          coding_mode: codingMode,
           attachments,
           active_skills: options?.activeSkills ?? [],
           connectors: options?.connectors ?? [],
@@ -900,14 +1168,36 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
       await refreshSessionMessages(targetSessionId);
       await refreshPendingState();
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        (res.status === "completed" ||
+          res.status === "awaiting_approval" ||
+          res.status === "stopped")
+      ) {
+        setSending(false);
+        setStopping(false);
+        setLiveContent("");
+        setLiveReasoning(null);
+        setLiveToolTrace([]);
+      }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSending(false);
-      setStopping(false);
-      setLiveContent("");
-      setLiveReasoning(null);
-      setLiveToolTrace([]);
+      const rpcErr = err as RpcClientError;
+      if (rpcErr?.code === "local_model_busy" && rpcErr.active_session_id) {
+        setBusyConflict({
+          activeSessionId: rpcErr.active_session_id,
+          activeRunId: rpcErr.active_run_id ?? "",
+          resourcePool: rpcErr.resource_pool ?? "local_gpu",
+        });
+      } else {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+      if (activeSessionIdRef.current === targetSessionId) {
+        setSending(false);
+        setStopping(false);
+        setLiveContent("");
+        setLiveReasoning(null);
+        setLiveToolTrace([]);
+      }
     }
   };
 
@@ -1117,8 +1407,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const workspaceSynced = Boolean(
     workspaceFolder &&
-      codingPolicy?.active_workspace &&
-      codingPolicy.active_workspace === workspaceFolder,
+    activeSession?.workspace_path &&
+    activeSession.workspace_path === workspaceFolder,
   );
 
   const statusDotClass = daemonError
@@ -1162,8 +1452,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               disabled={syncingWorkspace || Boolean(daemonError)}
               title={
                 workspaceSynced
-                  ? `Active daemon workspace: ${workspaceFolder}`
-                  : `Click to set daemon active workspace to ${workspaceFolder}`
+                  ? `Session workspace bound: ${workspaceFolder}`
+                  : `Click to bind this session and allow ${workspaceFolder}`
               }
               onClick={() => void handleSyncWorkspace()}
             >
@@ -1256,72 +1546,111 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       </header>
 
       <main className="chat-workspace">
-        {(!workspaceTrusted || workspaceWarning || daemonError || unavailableSavedModelId || actionError) && (
-          <div className="chat-banners-stack">
-            <div className="chat-banners-inner">
-              {!workspaceTrusted && (
-                <div className="ide-trust-banner" role="region" aria-label="Workspace Restricted Mode">
-                  <div className="ide-trust-banner-copy">
-                    <ShieldAlert size={14} aria-hidden="true" />
+        {(!workspaceTrusted ||
+          workspaceWarning ||
+          daemonError ||
+          unavailableSavedModelId ||
+          busyConflict ||
+          connectorWarnings.length > 0 ||
+          actionError) && (
+            <div className="chat-banners-stack">
+              <div className="chat-banners-inner">
+                {!workspaceTrusted && (
+                  <div className="ide-trust-banner" role="region" aria-label="Workspace Restricted Mode">
+                    <div className="ide-trust-banner-copy">
+                      <ShieldAlert size={14} aria-hidden="true" />
+                      <span>
+                        Restricted Mode: read-only <strong>Ask</strong> / <strong>Plan</strong> active.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ide-trust-banner-btn"
+                      onClick={() => void bridge.rpc("manageWorkspaceTrust", {})}
+                    >
+                      Manage Trust
+                    </button>
+                  </div>
+                )}
+                {workspaceWarning && (
+                  <div className="ide-warn-banner" role="status">
+                    <span>{workspaceWarning}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-label="Dismiss workspace warning"
+                      onClick={() => setWorkspaceWarning(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+                {daemonError && (
+                  <div className="chat-unavailable-banner" role="alert">
+                    <AlertTriangle size={14} aria-hidden="true" />
                     <span>
-                      Restricted Mode: read-only <strong>Ask</strong> / <strong>Plan</strong> active.
+                      Daemon IPC unreachable{socketPath ? ` (${socketPath})` : ""}: {daemonError}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    className="ide-trust-banner-btn"
-                    onClick={() => void bridge.rpc("manageWorkspaceTrust", {})}
-                  >
-                    Manage Trust
-                  </button>
-                </div>
-              )}
-              {workspaceWarning && (
-                <div className="ide-warn-banner" role="status">
-                  <span>{workspaceWarning}</span>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    aria-label="Dismiss workspace warning"
-                    onClick={() => setWorkspaceWarning(null)}
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
-              {daemonError && (
-                <div className="chat-unavailable-banner" role="alert">
-                  <AlertTriangle size={14} aria-hidden="true" />
-                  <span>
-                    Daemon IPC unreachable{socketPath ? ` (${socketPath})` : ""}: {daemonError}
-                  </span>
-                </div>
-              )}
-              {unavailableSavedModelId && (
-                <div className="chat-unavailable-banner" role="alert">
-                  <AlertTriangle size={14} aria-hidden="true" />
-                  <span>
-                    Saved model <code>{unavailableSavedModelId}</code> is unavailable. Select
-                    another model below to continue.
-                  </span>
-                </div>
-              )}
-              {actionError && (
-                <div className="ide-error-banner" role="alert">
-                  <span>{actionError}</span>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    aria-label="Dismiss error"
-                    onClick={() => setActionError(null)}
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
+                )}
+                {unavailableSavedModelId && (
+                  <div className="chat-unavailable-banner" role="alert">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>
+                      Saved model <code>{unavailableSavedModelId}</code> is unavailable. Select
+                      another model below to continue.
+                    </span>
+                  </div>
+                )}
+                {busyConflict && (
+                  <div className="ide-warn-banner" role="status">
+                    <span>
+                      Local model is busy in another session ({busyConflict.resourcePool}).
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={() => {
+                        const target = sessions.find((s) => s.id === busyConflict.activeSessionId);
+                        if (target) {
+                          applySessionSelection(target);
+                        }
+                        setBusyConflict(null);
+                      }}
+                    >
+                      Open Active Chat
+                    </button>
+                  </div>
+                )}
+                {connectorWarnings.length > 0 && (
+                  <div className="ide-warn-banner" role="status">
+                    <span>{connectorWarnings.join(" · ")}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-label="Dismiss connector warning"
+                      onClick={() => setConnectorWarnings([])}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+                {actionError && (
+                  <div className="ide-error-banner" role="alert">
+                    <span>{actionError}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-label="Dismiss error"
+                      onClick={() => setActionError(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
         <MessageList
           activeSessionId={activeSessionId}
@@ -1335,7 +1664,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           liveContent={liveContent}
           liveReasoning={liveReasoning}
           liveToolTrace={liveToolTrace}
-          liveBrowserRun={null}
+          liveBrowserRun={liveBrowserRun}
           browserRunBusy={null}
           unattachedBatches={unattachedBatches}
           hasStructuredToolTrace={hasStructuredToolTrace}
@@ -1415,15 +1744,15 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           onUploadImage={(payload) => bridge.rpc("uploadImage", { body: payload })}
           workspaceAttachments={[]}
           workspaceRepos={[]}
-          onOpenCloneModal={() => {}}
-          availableSkills={[]}
-          connectors={[]}
-          slashCommands={[]}
+          onOpenCloneModal={() => { }}
+          availableSkills={availableSkills}
+          connectors={connectors}
+          slashCommands={slashCommands}
           extraSlashCommands={extraSlashCommands}
           pinnedSkills={[]}
-          webLlmStatus={null}
+          webLlmStatus={webLlmStatus}
           visionOpen={false}
-          onToggleVision={() => {}}
+          onToggleVision={() => { }}
           contextChips={contextChips}
           onRemoveContextChip={(id) => {
             if (id.startsWith("sel:")) {

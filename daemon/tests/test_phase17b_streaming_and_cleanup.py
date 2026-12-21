@@ -730,15 +730,22 @@ def test_api_models_thinking_policy_retirement_session_avail_and_delete_clears_b
         # BUG-14: unprobed model reports "unverified"
         assert cloud_entry["health_status"] == "unverified"
 
-        # BUG-09: GET /coding/policy omits active_workspace; legacy PATCH doesn't 422 or persist it
+        # BUG-09 (finalized in 17D): GET omits active_workspace; PATCH rejects retired key with 422
         get_pol = client.get("/coding/policy", headers=headers)
         assert get_pol.status_code == 200
         assert "active_workspace" not in get_pol.json()
 
-        patch_pol = client.patch(
+        patch_legacy = client.patch(
             "/coding/policy",
             headers=headers,
             json={"active_workspace": str(ws), "default_coding_mode": "ask"},
+        )
+        assert patch_legacy.status_code == 422
+
+        patch_pol = client.patch(
+            "/coding/policy",
+            headers=headers,
+            json={"default_coding_mode": "ask"},
         )
         assert patch_pol.status_code == 200
         assert "active_workspace" not in patch_pol.json()

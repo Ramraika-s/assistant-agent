@@ -1989,8 +1989,6 @@ class UpdateCodingPolicyRequest(BaseModel):
     default_coding_mode: CodingMode | None = None
     default_permission_mode: PermissionMode | None = None
     default_auto_apply_edits: bool | None = None
-    # Legacy transition no-op: ignored until Tasks 17C/17D remove remaining callers.
-    active_workspace: str | None = None
 
 
 class UpdateProtectedCodingPolicyRequest(BaseModel):

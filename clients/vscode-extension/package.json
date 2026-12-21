@@ -9,9 +9,12 @@
   "engines": {
     "vscode": "^1.95.0"
   },
-  "enabledApiProposals": [
-    "scmInputBox"
-  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Read-only Ask and Plan chat work in Restricted Mode; Code edits and workspace trust binding require trusting the folder."
+    }
+  },
   "categories": [
     "AI",
     "Chat",
@@ -34,13 +37,6 @@
       "secondarySidebar": [
         {
           "id": "assistantAgent",
-          "title": "Assistant Agent",
-          "icon": "media/icon.svg"
-        }
-      ],
-      "activitybar": [
-        {
-          "id": "assistantAgentActivity",
           "title": "Assistant Agent",
           "icon": "media/icon.svg"
         }
@@ -119,12 +115,6 @@
         {
           "command": "assistantAgent.sendTerminalOutput",
           "group": "assistantAgent@1"
-        }
-      ],
-      "scm/inputBox": [
-        {
-          "command": "assistantAgent.generateCommitMessage",
-          "when": "scmProvider == git"
         }
       ],
       "scm/title": [

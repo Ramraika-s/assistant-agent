@@ -208,7 +208,6 @@ def default_shell_profile() -> str:
 def build_default_argv_config() -> dict[str, Any]:
     return {
         "enable-crash-reporter": False,
-        "enable-proposed-api": [EXTENSION_ID],
     }
 
 

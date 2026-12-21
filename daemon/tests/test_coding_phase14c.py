@@ -45,7 +45,7 @@ class _FakeHub:
         return json.dumps({"ok": True})
 
 
-def test_patch_coding_policy_ignores_legacy_active_workspace(tmp_path: Path) -> None:
+def test_patch_coding_policy_rejects_retired_active_workspace(tmp_path: Path) -> None:
     cfg = DaemonConfig(
         db_path=tmp_path / "runtime" / "assistant.db",
         token_path=tmp_path / "runtime" / "daemon.token",
@@ -71,16 +71,22 @@ def test_patch_coding_policy_ignores_legacy_active_workspace(tmp_path: Path) -> 
             headers=headers,
             json={"active_workspace": str(ws_dir)},
         )
-        assert r_set.status_code == 200
-        assert "active_workspace" not in r_set.json()
+        assert r_set.status_code == 422
 
         r_clear = client.patch(
             "/coding/policy",
             headers=headers,
             json={"active_workspace": None},
         )
-        assert r_clear.status_code == 200
-        assert "active_workspace" not in r_clear.json()
+        assert r_clear.status_code == 422
+
+        r_valid = client.patch(
+            "/coding/policy",
+            headers=headers,
+            json={"default_coding_mode": "ask"},
+        )
+        assert r_valid.status_code == 200
+        assert "active_workspace" not in r_valid.json()
 
         on_disk = json.loads((tmp_path / "runtime" / "coding_policy.json").read_text("utf-8"))
         assert "active_workspace" not in on_disk

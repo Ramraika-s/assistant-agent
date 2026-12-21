@@ -10,6 +10,7 @@ import {
   buildActiveEditorDiagnosticsContext,
 } from "./diagnosticsFix";
 import { DaemonIpcClient } from "./ipcClient";
+import { AgentLogger } from "./logger";
 import {
   openStagedDiffEditor,
   STAGED_DIFF_SCHEME,
@@ -78,9 +79,15 @@ function getOrCreateClient(extensionPath: string): DaemonIpcClient {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  const logger = new AgentLogger();
   const stagedDiffProvider = new StagedDiffContentProvider();
   const trustController = new WorkspaceTrustController();
   const statusBar = new AgentStatusBar();
+  const socketPath = findCandidateSocketPath(context.extensionPath);
+  const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? "(none)";
+  logger.info(
+    `Activating assistant-ide-agent (workspace=${wsFolder}, trusted=${trustController.isTrusted}, socket=${socketPath})`,
+  );
   const provider = new AgentChatViewProvider(
     context.extensionUri,
     () => getOrCreateClient(context.extensionPath),
@@ -88,6 +95,7 @@ export function activate(context: vscode.ExtensionContext): void {
     context.workspaceState,
     trustController,
     statusBar,
+    logger,
   );
   activeProvider = provider;
 
@@ -118,6 +126,7 @@ export function activate(context: vscode.ExtensionContext): void {
   void refreshInitialStatus();
 
   context.subscriptions.push(
+    logger,
     stagedDiffProvider,
     trustController,
     statusBar,

@@ -7,10 +7,10 @@ import type {
   CheckpointRecord,
   CheckpointRestoreResponse,
   CodingChangeActionResponse,
-  CodingMode,
   CodingPolicyResponse,
   CodingStagedChange,
   CompactSessionResponse,
+  ConnectorItem,
   CreateSessionRequest,
   DeleteSessionResponse,
   GenerateCommitMessageRequest,
@@ -22,14 +22,18 @@ import type {
   SessionContextResponse,
   SessionMode,
   SessionResponse,
+  SessionRunResponse,
   SessionSubagentsResponse,
   SessionWsEvent,
+  SkillSummaryResponse,
+  SlashCommandItem,
   StopRunResponse,
   ThinkingLevel,
   UpdateCodingPolicyRequest,
   UpdateSessionRequest,
   UploadImageRequest,
   UploadImageResponse,
+  WebLlmStatusResponse,
 } from "@assistant-agent/ui/types";
 
 export interface EditorSelectionContext {
@@ -65,6 +69,10 @@ export interface HostBootstrapPayload {
   pendingApprovals: ApprovalResponse[];
   pendingChanges: CodingStagedChange[];
   activeRuns: ActiveRunResponse[];
+  connectors: ConnectorItem[];
+  slashCommands: SlashCommandItem[];
+  availableSkills: SkillSummaryResponse[];
+  webLlmStatus: WebLlmStatusResponse | null;
 }
 
 export interface RpcMethodMap {
@@ -99,6 +107,10 @@ export interface RpcMethodMap {
   getSessionSubagents: {
     params: { sessionId: string };
     result: SessionSubagentsResponse;
+  };
+  getSessionRun: {
+    params: { sessionId: string };
+    result: SessionRunResponse;
   };
   createSession: {
     params: Omit<CreateSessionRequest, "client_source"> & {
@@ -210,7 +222,6 @@ export interface RpcMethodMap {
         model_profile?: string;
         reasoning_effort?: ThinkingLevel;
         mode?: SessionMode;
-        coding_mode?: CodingMode;
       };
     };
     result: ChatResponse;
@@ -233,69 +244,72 @@ export type RpcMethod = keyof RpcMethodMap;
 
 export type WebviewToHostMessage =
   | {
-      type: "rpc_request";
-      id: string;
-      method: RpcMethod;
-      params: Record<string, unknown>;
-    }
+    type: "rpc_request";
+    id: string;
+    method: RpcMethod;
+    params: Record<string, unknown>;
+  }
   | {
-      type: "webview_ready";
-    };
+    type: "webview_ready";
+  };
 
 export type HostToWebviewMessage =
   | {
-      type: "rpc_response";
-      id: string;
-      ok: true;
-      result: unknown;
-    }
+    type: "rpc_response";
+    id: string;
+    ok: true;
+    result: unknown;
+  }
   | {
-      type: "rpc_response";
-      id: string;
-      ok: false;
-      error: {
-        message: string;
-        status?: number;
-        code?: string | null;
-        drifted_files?: string[];
-      };
-    }
-  | {
-      type: "ws_event";
-      sessionId: string;
-      event: SessionWsEvent | Record<string, unknown>;
-    }
-  | {
-      type: "ws_status";
-      sessionId: string | null;
-      state: "connected" | "reconnecting" | "disconnected";
-      attempt?: number;
-    }
-  | {
-      type: "workspace_folder";
-      path: string | null;
-      branch?: string | null;
-    }
-  | {
-      type: "workspace_trust";
-      trusted: boolean;
-    }
-  | {
-      type: "workspace_branch";
-      branch: string | null;
-    }
-  | {
-      type: "workspace_warning";
-      message: string | null;
-    }
-  | {
-      type: "selection_context";
-      selection: EditorSelectionContext;
-    }
-  | {
-      type: "prompt_context";
-      context: PromptContextPayload;
-    }
-  | {
-      type: "new_chat_command";
+    type: "rpc_response";
+    id: string;
+    ok: false;
+    error: {
+      message: string;
+      status?: number;
+      code?: string | null;
+      active_session_id?: string | null;
+      active_run_id?: string | null;
+      resource_pool?: string | null;
+      drifted_files?: string[];
     };
+  }
+  | {
+    type: "ws_event";
+    sessionId: string;
+    event: SessionWsEvent | Record<string, unknown>;
+  }
+  | {
+    type: "ws_status";
+    sessionId: string | null;
+    state: "connected" | "reconnecting" | "disconnected";
+    attempt?: number;
+  }
+  | {
+    type: "workspace_folder";
+    path: string | null;
+    branch?: string | null;
+  }
+  | {
+    type: "workspace_trust";
+    trusted: boolean;
+  }
+  | {
+    type: "workspace_branch";
+    branch: string | null;
+  }
+  | {
+    type: "workspace_warning";
+    message: string | null;
+  }
+  | {
+    type: "selection_context";
+    selection: EditorSelectionContext;
+  }
+  | {
+    type: "prompt_context";
+    context: PromptContextPayload;
+  }
+  | {
+    type: "new_chat_command";
+  };

@@ -13,9 +13,9 @@ import type {
   CheckpointsListResponse,
   CodingChangeActionResponse,
   CodingChangesListResponse,
-  CodingMode,
   CodingPolicyResponse,
   CompactSessionResponse,
+  ConnectorItem,
   CreateSessionRequest,
   DeleteSessionResponse,
   GenerateCommitMessageRequest,
@@ -27,14 +27,18 @@ import type {
   SessionContextResponse,
   SessionMode,
   SessionResponse,
+  SessionRunResponse,
   SessionSubagentsResponse,
   SessionWsEvent,
+  SkillSummaryResponse,
+  SlashCommandItem,
   StopRunResponse,
   ThinkingLevel,
   UpdateCodingPolicyRequest,
   UpdateSessionRequest,
   UploadImageRequest,
   UploadImageResponse,
+  WebLlmStatusResponse,
 } from "@assistant-agent/ui/types";
 
 export class DaemonIpcError extends Error {
@@ -99,7 +103,6 @@ export interface SendMessageParams extends ChatRequest {
   model_profile?: string;
   reasoning_effort?: ThinkingLevel;
   mode?: SessionMode;
-  coding_mode?: CodingMode;
 }
 
 /**
@@ -212,16 +215,34 @@ export class DaemonIpcClient {
         parsed.detail && typeof parsed.detail === "object" && !Array.isArray(parsed.detail)
           ? (parsed.detail as Record<string, unknown>)
           : null;
+      const formatValidationArray = (items: unknown[]): string =>
+        items
+          .map((item) => {
+            if (item && typeof item === "object") {
+              const obj = item as Record<string, unknown>;
+              const loc = Array.isArray(obj.loc) ? obj.loc.map(String).join(".") : "";
+              const msg = typeof obj.msg === "string" ? obj.msg : JSON.stringify(obj);
+              return loc ? `${loc}: ${msg}` : msg;
+            }
+            return String(item);
+          })
+          .filter(Boolean)
+          .join("; ");
+      const formattedArray = Array.isArray(parsed.detail)
+        ? formatValidationArray(parsed.detail)
+        : "";
       const message =
         typeof parsed.detail === "string"
           ? parsed.detail
-          : typeof detailObj?.message === "string"
-            ? detailObj.message
-            : typeof parsed.error === "string"
-              ? parsed.error
-              : typeof parsed.reason === "string"
-                ? parsed.reason
-                : raw;
+          : formattedArray
+            ? formattedArray
+            : typeof detailObj?.message === "string"
+              ? detailObj.message
+              : typeof parsed.error === "string"
+                ? parsed.error
+                : typeof parsed.reason === "string"
+                  ? parsed.reason
+                  : raw;
       const code =
         typeof parsed.code === "string"
           ? parsed.code
@@ -453,6 +474,26 @@ export class DaemonIpcClient {
 
   getActiveRuns(): Promise<ActiveRunResponse[]> {
     return this.requestJson<ActiveRunResponse[]>("/runs/active");
+  }
+
+  getSessionRun(sessionId: string): Promise<SessionRunResponse> {
+    return this.requestJson<SessionRunResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/run`,
+    );
+  }
+
+  getConnectors(): Promise<{ connectors: ConnectorItem[]; commands: SlashCommandItem[] }> {
+    return this.requestJson<{ connectors: ConnectorItem[]; commands: SlashCommandItem[] }>(
+      "/connectors",
+    );
+  }
+
+  listSkills(): Promise<{ skills: SkillSummaryResponse[] }> {
+    return this.requestJson<{ skills: SkillSummaryResponse[] }>("/skills");
+  }
+
+  getWebLlmStatus(): Promise<WebLlmStatusResponse> {
+    return this.requestJson<WebLlmStatusResponse>("/web-llm/status");
   }
 
   uploadImage(body: UploadImageRequest): Promise<UploadImageResponse> {

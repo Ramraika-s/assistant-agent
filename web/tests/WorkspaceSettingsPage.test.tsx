@@ -37,7 +37,6 @@ function makePolicy(overrides?: Partial<CodingPolicyResponse>): CodingPolicyResp
     default_coding_mode: "ask",
     default_permission_mode: "request_review",
     default_auto_apply_edits: false,
-    active_workspace: "/home/shivam/Projects/demo",
     ...overrides,
   };
 }
@@ -272,7 +271,7 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
       <MemoryRouter>
         <WorkspaceSettingsPage
           client={client}
-          onCodingPolicyChanged={() => {}}
+          onCodingPolicyChanged={() => { }}
         />
       </MemoryRouter>,
     );
@@ -281,7 +280,7 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
       <MemoryRouter>
         <WorkspaceSettingsPage
           client={client}
-          onCodingPolicyChanged={() => {}}
+          onCodingPolicyChanged={() => { }}
         />
       </MemoryRouter>,
     );
@@ -289,7 +288,7 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
       <MemoryRouter>
         <WorkspaceSettingsPage
           client={client}
-          onCodingPolicyChanged={() => {}}
+          onCodingPolicyChanged={() => { }}
         />
       </MemoryRouter>,
     );

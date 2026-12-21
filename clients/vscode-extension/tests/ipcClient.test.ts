@@ -103,7 +103,7 @@ async function createTempUdsServer() {
       }
       if (req.method === "GET" && req.url === "/coding/policy") {
         return send(200, {
-          allowed_directories: [],
+          allowed_directories: ["/tmp/ws"],
           protected_directories: [],
           block_git_hooks_write: true,
           allowed_commands: [],
@@ -111,12 +111,11 @@ async function createTempUdsServer() {
           sandbox_enabled: true,
           sandbox_network_enabled: false,
           default_coding_mode: "plan",
-          active_workspace: "/tmp/ws",
         });
       }
       if (req.method === "PATCH" && req.url === "/coding/policy") {
         return send(200, {
-          allowed_directories: [],
+          allowed_directories: (parsedBody as Record<string, unknown>).allowed_directories ?? [],
           protected_directories: [],
           block_git_hooks_write: true,
           allowed_commands: [],
@@ -124,7 +123,79 @@ async function createTempUdsServer() {
           sandbox_enabled: true,
           sandbox_network_enabled: false,
           default_coding_mode: "plan",
-          active_workspace: (parsedBody as Record<string, unknown>).active_workspace ?? null,
+        });
+      }
+      if (req.method === "GET" && req.url === "/sessions/sess-1/run") {
+        return send(200, {
+          active: true,
+          run_id: "run-99",
+          session_id: "sess-1",
+          status: "running",
+        });
+      }
+      if (req.method === "GET" && req.url === "/connectors") {
+        return send(200, {
+          connectors: [
+            {
+              id: "github",
+              mention: "@github",
+              label: "GitHub",
+              kind: "mcp",
+              description: "GitHub connector",
+              requires_argument: false,
+              argument_hint: "",
+              tool_count: 5,
+              available: true,
+            },
+          ],
+          commands: [
+            {
+              name: "plan",
+              command: "/plan",
+              argument_hint: "",
+              description: "Switch to Plan mode",
+            },
+          ],
+        });
+      }
+      if (req.method === "GET" && req.url === "/skills") {
+        return send(200, {
+          skills: [
+            {
+              slug: "review",
+              name: "review",
+              description: "Code review checklist",
+              tags: [],
+              enabled: true,
+              path: "/tmp/review/SKILL.md",
+              references: [],
+              updated_at: "2026-12-20T00:00:00Z",
+              line_count: 10,
+              char_count: 120,
+              argument_hint: "",
+              license: "",
+              compatibility: "",
+              parse_error: null,
+              revision: 1,
+            },
+          ],
+        });
+      }
+      if (req.method === "GET" && req.url === "/web-llm/status") {
+        return send(200, {
+          enabled: false,
+          providers: [],
+        });
+      }
+      if (req.method === "POST" && req.url === "/sessions/sess-422/chat") {
+        return send(422, {
+          detail: [
+            {
+              type: "extra_forbidden",
+              loc: ["body", "coding_mode"],
+              msg: "Extra inputs are not permitted",
+            },
+          ],
         });
       }
       if (req.method === "GET" && req.url === "/coding/changes") {
@@ -245,10 +316,24 @@ describe("DaemonIpcClient (SO_PEERCRED UDS transport)", () => {
     expect(patched.last_model_id).toBe("fast");
 
     const policy = await client.getCodingPolicy();
-    expect(policy.active_workspace).toBe("/tmp/ws");
+    expect(policy.allowed_directories).toEqual(["/tmp/ws"]);
 
-    const updatedPolicy = await client.patchCodingPolicy({ active_workspace: "/tmp/next" });
-    expect(updatedPolicy.active_workspace).toBe("/tmp/next");
+    const updatedPolicy = await client.patchCodingPolicy({ allowed_directories: ["/tmp/next"] });
+    expect(updatedPolicy.allowed_directories).toEqual(["/tmp/next"]);
+
+    const run = await client.getSessionRun("sess-1");
+    expect(run.active).toBe(true);
+    expect(run.run_id).toBe("run-99");
+
+    const connRes = await client.getConnectors();
+    expect(connRes.connectors[0].mention).toBe("@github");
+    expect(connRes.commands[0].command).toBe("/plan");
+
+    const skillsRes = await client.listSkills();
+    expect(skillsRes.skills[0].name).toBe("review");
+
+    const webLlm = await client.getWebLlmStatus();
+    expect(webLlm.enabled).toBe(false);
 
     const accepted = await client.acceptStagedChange("chg-1");
     expect(accepted.ok).toBe(true);
@@ -278,6 +363,11 @@ describe("DaemonIpcClient (SO_PEERCRED UDS transport)", () => {
 
     // Non-2xx returns structured DaemonIpcError.
     await expect(client.getSession("missing")).rejects.toBeInstanceOf(DaemonIpcError);
+
+    // BUG-06: FastAPI 422 validation detail arrays format cleanly as loc: msg.
+    await expect(client.sendMessage("sess-422", { content: "bad" })).rejects.toThrow(
+      /body\.coding_mode: Extra inputs are not permitted/,
+    );
   });
 
   it("streams WebSocket events over UDS, reconnects on transient drop, and disposes cleanly", async () => {

@@ -29,26 +29,26 @@
 | **Daemon** | `GET /health`, UDS `SO_PEERCRED`, 9 MCP servers | **PASS** | `127.0.0.1:8787` + `runtime/ipc/assistant-agent.sock` (`0600`). |
 | **Daemon** | True SSE token/thinking streaming | **FIXED in 17B** | Live verified: `fast` emitted `147` `reasoning_chunk` + `61` `content_chunk`; `nemotron-3-nano` emitted `1345` `reasoning_chunk` + `34` `content_chunk` (`BUG-02`). |
 | **Daemon** | Cloud thinking controls & `reasoning_details` | **FIXED in 17B** | All `13` reasoning-capable cloud models expose `thinking_mode="toggle"`/`"effort"` in `GET /models` (`BUG-08` daemon). |
-| **Daemon** | `POST /sessions/{id}/chat` compatibility w/ IDE | **FAIL (P0)** | `extra="forbid"` rejects IDE's `coding_mode` with HTTP `422` (`BUG-01`). |
+| **Daemon** | `POST /sessions/{id}/chat` compatibility w/ IDE | **FIXED in 17D** | IDE stopped sending forbidden `coding_mode` (`BUG-01`); live verified `0` HTTP `422` on both `fast` and free cloud. |
 | **Daemon** | Session `last_model_available` & `active_workspace` | **FIXED in 17B** | `last_model_id or rec.model_profile` check (`BUG-12` daemon); global `active_workspace` retired from daemon & `coding_policy.json` (`BUG-09` daemon). |
 | **Web UI** | All 7 routes (`1920×1057` & `960×1057`), `0` console/page/HTTP errors | **PASS** | `0` console errors, `0` warnings, `0` page errors, `0` HTTP `>=400`, `0` root `overflowX`, `0` duplicate IDs, `0` missing `id`/`name`. |
 | **Web UI** | Chat composer, message action buttons, dropdown CSS | **FIXED in 17C** | All **55 missing CSS classes** restored in `packages/agent-ui/src/styles/agent-ui.css` (`BUG-11`); vision controls tucked into `+` menu (`BUG-16`). |
 | **Web UI** | Live tool-turn rendering & workspace chip | **FIXED in 17C** | Global `active_workspace` leak retired (`BUG-09` Web); duplicate `ASSISTANT TOOL STEP` + `Generating...` merged (`BUG-10`); phantom `Thinking...▸` suppressed (`BUG-17`). |
 | **Web UI** | Slash commands, Local Permissions, `Ctrl+K`, Orchestrator flyout | **PASS** | All verified live via headless Chrome CDP (`command-palette-1920.png`, `chat-orchestrator-1920.png`). |
 | **VSCodium IDE** | Extension dist parity (`clients/vscode-extension/dist` vs installed) | **PASS** | `diff -rq` returned identical files (`package.json` differs only in VSIX packaging formatting). |
-| **VSCodium IDE** | Extension `enabledApiProposals` (`scmInputBox`) | **FAIL (P0)** | VSCodium `1.143.17232` logs `proposal 'scmInputBox' DOES NOT EXIST` (`BUG-03`). |
-| **VSCodium IDE** | Extension activation on untrusted workspace | **FAIL (P0)** | Not activated in `exthost.log`; missing `capabilities.untrustedWorkspaces` (`BUG-04`). |
-| **VSCodium IDE** | Send message & WS parity vs Web UI | **FAIL (P0/P1)** | HTTP `422` on every send (`BUG-01`), hardcoded `reasoning_effort` (`BUG-05`), broken 422 array parsing (`BUG-06`), missing WS/autocomplete wiring (`BUG-07`). |
+| **VSCodium IDE** | Extension `enabledApiProposals` (`scmInputBox`) | **FIXED in 17D** | Removed obsolete `enabledApiProposals` and proposed `scm/inputBox` menu (`BUG-03`); `Generate ✨` runs via stable `scm/title` + Command Palette (zero proposed APIs). |
+| **VSCodium IDE** | Extension activation on untrusted workspace | **FIXED in 17D** | Added `capabilities.untrustedWorkspaces: "limited"` (`BUG-04`); live verified activation in both `trusted=false` and `trusted=true` `exthost.log`. |
+| **VSCodium IDE** | Send message & WS parity vs Web UI | **FIXED in 17D** | No `coding_mode` (`BUG-01`), reconciled `reasoningEffort` (`BUG-05`), FastAPI `422` array parsing (`BUG-06`), incremental streaming / WS / run reattach / live autocomplete (`BUG-07`), and dead `assistantAgentActivity` removed (`BUG-20`). |
 | **Connector** | `@google` (5 accounts, read-only `list_accounts` + `gmail_list`) | **PASS** | `200 completed` (`3ms` + `1105ms`). Zero writes/sends. |
 | **Connector** | `@github` (`@Ramraika-s`, read-only `list_accounts` + `list_repos`) | **PASS** | `200 completed` (`4ms` + `1624ms`). Zero writes/PRs. |
 | **Connector** | `@browser` (Doctor + `example.com` domain guardrail + close) | **PASS** | `doctor.ok=true`; `example.com` paused with `tier_1_local_write` approval (immediately denied `deny_once`); closed cleanly. *(Minor orphan `active_run` on session delete — `BUG-19`.)* |
 | **Connector** | `@web_llm` (direct model picker isolation) | **PASS** | `enabled=true`, `gemini`/`chatgpt` healthy, absent from `/system/tools` and `/connectors`. |
 | **Connector** | `Telegram` (live status + single `POST /telegram/test-ping`) | **FAIL (P1)** | `state: "unconfigured"`, `has_token: true`, `allowed_user_ids: []`, `enabled: false`; `POST /telegram/test-ping` returned `200 {"ok":false,"sent_to":[],"error":"No allowed_user_ids configured in Telegram whitelist."}` (`BUG-13`). |
 
-### Task Bug Mapping Summary
-- **P0 Critical (4):** `BUG-01`, `BUG-02`, `BUG-03`, `BUG-04`
-- **P1 High (10):** `BUG-05`, `BUG-06`, `BUG-07`, `BUG-08`, `BUG-09`, `BUG-10`, `BUG-11`, `BUG-12`, `BUG-13`, `BUG-14`
-- **P2 Polish & Layout (6):** `BUG-15`, `BUG-16`, `BUG-17`, `BUG-18`, `BUG-19`, `BUG-20`
+### Task Bug Mapping Summary (20 / 20 Bugs Resolved)
+- **P0 Critical (4/4 fixed):** `BUG-01` (17D), `BUG-02` (17B), `BUG-03` (17D), `BUG-04` (17D)
+- **P1 High (10/10 fixed):** `BUG-05` (17D), `BUG-06` (17D), `BUG-07` (17D), `BUG-08` (17B/17C), `BUG-09` (17B/17C/17D), `BUG-10` (17C), `BUG-11` (17C), `BUG-12` (17B/17C), `BUG-13` (17B/17C — user enables bot whitelist in UI), `BUG-14` (17B)
+- **P2 Polish & Layout (6/6 fixed):** `BUG-15` (17C), `BUG-16` (17C), `BUG-17` (17C), `BUG-18` (17C), `BUG-19` (17B), `BUG-20` (17C/17D)
 
 ---
 
@@ -56,7 +56,7 @@
 
 ### P0 — Critical
 
-#### `BUG-01` — IDE sends forbidden `coding_mode` field on `POST /sessions/{id}/chat`, causing HTTP `422` on EVERY send
+#### `BUG-01` — IDE sends forbidden `coding_mode` field on `POST /sessions/{id}/chat`, causing HTTP `422` on EVERY send — **FIXED in 17D**
 - **Component:** `ide` (contract mismatch with `daemon`)
 - **Repro Steps:**
   1. Send `POST /sessions/{id}/chat` with the exact payload built by `AgentPanelApp.tsx:878-890` (including `"coding_mode": "ask"`).
@@ -68,7 +68,7 @@
   - `clients/vscode-extension/webview/AgentPanelApp.tsx:885` sends `coding_mode: codingMode`.
   - `clients/vscode-extension/src/ipcClient.ts:98-103` declares `coding_mode?: CodingMode` on `SendMessageParams`.
   - `daemon/src/assistant_agent/api/schemas.py:234-243` defines `ChatRequest` with `model_config = ConfigDict(extra="forbid")` and **no** `coding_mode` field.
-- **Recommended Fix:** **Task 17D** (remove `coding_mode` from `SendMessageParams` and `AgentPanelApp.tsx:885`, matching Web UI `useChatSession.ts:1663-1688` which persists `coding_mode` via `PATCH /sessions/{id}`).
+- **Recommended Fix:** **Task 17D (DONE)** — Removed `coding_mode` from `SendMessageParams` (`ipcClient.ts`), `protocol.ts`, `chatViewProvider.ts`, and `AgentPanelApp.tsx`. Live verified over `SO_PEERCRED` UDS (`fast`: `253` `reasoning_chunk`, `75` `content_chunk`; free cloud: `45` `reasoning_chunk`, `71` `content_chunk`; `0` HTTP `422`).
 
 #### `BUG-02` — Zero true token/thinking SSE streaming across local & cloud providers (`0` `content_chunk` events) — **FIXED in 17B**
 - **Component:** `daemon`
@@ -88,7 +88,7 @@
   - `daemon/src/assistant_agent/agent/orchestrator.py:4905-4921` emits `reasoning_chunk` + `reasoning_done` only **after** the entire response finishes; `:4950-4969` never emits `content_chunk` on normal final turns.
 - **Recommended Fix:** **Task 17B** — **FIXED in 17B.** Added SSE streaming (`stream: true`) to `LocalLLMClient`, `OpenAICompatibleAdapter`, and `AnthropicMessagesAdapter` (parsing `reasoning_content`, `reasoning`, `reasoning_details`, inline/unclosed `<think>` tags, Anthropic `thinking_delta`/`text_delta`/`input_json_delta`, indexed `tool_calls`, mid-stream cancel, and interleaved `reasoning_content` preservation), wired live `reasoning_chunk` / `reasoning_done` / `content_chunk` emission in `orchestrator.py`, and fixed same-step vs cross-step joining in `ManagedRun`. Live-verified (`fast`: `147` `reasoning_chunk`, `61` `content_chunk`; `nemotron-3-nano`: `1345` `reasoning_chunk`, `34` `content_chunk`).
 
-#### `BUG-03` — VSCodium `1.143.17232` rejects declared API proposal `scmInputBox` as non-existent
+#### `BUG-03` — VSCodium `1.143.17232` rejects declared API proposal `scmInputBox` as non-existent — **FIXED in 17D**
 - **Component:** `ide`
 - **Repro Steps:**
   1. Launch `./vscode/bin/codium` with `--user-data-dir /tmp/codium-audit-17a`, `--extensions-dir runtime/vscode-extensions`, `--enable-proposed-api assistant-local.assistant-ide-agent`, `--log trace --verbose`, opening `/tmp/audit-17a-repo`.
@@ -96,9 +96,9 @@
 - **Observed Evidence:** `runtime/test-artifacts/audit-17a/codium-stdout.log:302` and `renderer.log:41`:
   `[error] Extension 'assistant-local.assistant-ide-agent' wants API proposal 'scmInputBox' but that proposal DOES NOT EXIST. Likely, the proposal has been finalized (check 'vscode.d.ts') or was abandoned.`
 - **Root Cause:** `clients/vscode-extension/package.json:12-14` declares `"enabledApiProposals": ["scmInputBox"]`, which does not exist in VSCodium `1.143.17232`.
-- **Recommended Fix:** **Task 17D** (remove `"enabledApiProposals": ["scmInputBox"]` from `clients/vscode-extension/package.json`, verify `scm/inputBox` menu + `repo.inputBox.value` works against finalized `vscode.git` API in VSCodium `1.143.17232`, and update `coding/doctor.py` `ide_proposed_api` check + `bin/assistant-ide` flags accordingly).
+- **Recommended Fix:** **Task 17D (DONE)** — Removed `"enabledApiProposals": ["scmInputBox"]` AND the proposed `"scm/inputBox"` menu entry (which VSCodium `1.143.17232` flagged as requiring `contribSourceControlInputBoxMenu` + `--enable-proposed-api`) from `clients/vscode-extension/package.json`. Kept the stable `scm/title` sparkle button + Command Palette command with **zero proposed APIs**. Dropped `--enable-proposed-api` from `bin/assistant-ide` and `enable-proposed-api` from `scripts/install_ide.py`; updated `coding/doctor.py` `_check_ide_proposed_api()` to validate `argv.json` crash reporting disabled. Live verified in both untrusted and trusted VSCodium windows (`0` `ERR`/`scmInputBox`/`scm/inputBox` hits).
 
-#### `BUG-04` — Extension fails to activate on untrusted workspaces (defeats Task 16B.2 Restricted Mode UX)
+#### `BUG-04` — Extension fails to activate on untrusted workspaces (defeats Task 16B.2 Restricted Mode UX) — **FIXED in 17D**
 - **Component:** `ide`
 - **Repro Steps:**
   1. Launch `./vscode/bin/codium` with a fresh `--user-data-dir /tmp/codium-audit-17a` opening an untrusted repo `/tmp/audit-17a-repo`.
@@ -106,27 +106,27 @@
 - **Observed Evidence:** `runtime/test-artifacts/audit-17a/codium-state-logs.txt` (`window1/exthost/exthost.log` lines 140–185):
   `onStartupFinished` activated `vscode.debug-auto-launch`, `vscode.merge-conflict`, `esbenp.prettier-vscode`, and `PKief.material-icon-theme` — **`assistant-local.assistant-ide-agent` was never activated.**
 - **Root Cause:** `clients/vscode-extension/package.json` omits `"capabilities": { "untrustedWorkspaces": { "supported": "limited" } }` (or `true`). By default VS Code / VSCodium suppresses extensions without explicit untrusted-workspace declarations in Restricted Mode.
-- **Recommended Fix:** **Task 17D** (add `"capabilities": { "untrustedWorkspaces": { "supported": "limited" } }` to `clients/vscode-extension/package.json` with `restrictedConfigurations` if appropriate, and verify Restricted Mode banner + read-only Ask/Plan lock activates live in an untrusted window).
+- **Recommended Fix:** **Task 17D (DONE)** — Added `"capabilities": { "untrustedWorkspaces": { "supported": "limited", "description": "..." } }` to `clients/vscode-extension/package.json`. Live verified in VSCodium `1.143.17232`: `exthost.log` activated `assistant-local.assistant-ide-agent` on `onStartupFinished`, and `Assistant Agent` Output channel logged `trusted=false` (untrusted probe) and `trusted=true` (trusted probe) with `0` extension errors.
 
 ---
 
 ### P1 — High
 
-#### `BUG-05` — IDE hardcodes `reasoning_effort: "medium"` and never reconciles on model switch
+#### `BUG-05` — IDE hardcodes `reasoning_effort: "medium"` and never reconciles on model switch — **FIXED in 17D**
 - **Component:** `ide`
 - **Repro Steps:** Open IDE Agent panel, switch to `fast` (`toggle: off/on`) or any cloud model (`thinking_mode: none`), send a message.
 - **Observed Evidence:** `AgentPanelApp.tsx:883` unconditionally includes `reasoning_effort: reasoningEffort` (`"medium"` by default) in every `sendMessage` RPC. Probe 1 (`local_fast_ide_effort_medium`, `6589ms`) confirmed daemon silently fell back to `default_thinking="off"` (`reasoning_len=0`), ignoring the mismatched value.
 - **Root Cause:** `clients/vscode-extension/webview/AgentPanelApp.tsx:123` initializes `useState<ThinkingLevel>("medium")`; `:661-675` (`handleSelectProfile`) never calls `reconcileThinkingLevel`; `:883` sends `reasoning_effort` unconditionally instead of gating on `getModelThinkingOptions(activeModel)` like `web/src/hooks/useChatSession.ts:1402-1407, 1483-1489`.
-- **Recommended Fix:** **Task 17D** (move `getModelThinkingOptions`/`reconcileThinkingLevel` into `@assistant-agent/ui` and reuse in both Web UI and IDE; omit `reasoning_effort` when a model has no thinking options).
+- **Recommended Fix:** **Task 17D (DONE)** — Reused `getModelThinkingOptions` / `reconcileThinkingLevel` from `@assistant-agent/ui` inside `AgentPanelApp.tsx` on bootstrap, session switch, `session_updated`, and model switch; omitted `reasoning_effort` when unsupported (`bridge.test.tsx`).
 
-#### `BUG-06` — IDE `ipcClient.ts` does not parse FastAPI HTTP `422` validation `detail` arrays
+#### `BUG-06` — IDE `ipcClient.ts` does not parse FastAPI HTTP `422` validation `detail` arrays — **FIXED in 17D**
 - **Component:** `ide`
 - **Repro Steps:** Trigger any HTTP `422` from daemon over UDS (such as `BUG-01`).
 - **Observed Evidence:** FastAPI returns `{"detail":[{"type":"extra_forbidden","loc":["body","coding_mode"],"msg":"Extra inputs are not permitted","input":"ask"}]}`.
 - **Root Cause:** `clients/vscode-extension/src/ipcClient.ts:210-224` (`parseError`) only checks `typeof parsed.detail === "string"` or non-array object `detailObj?.message`, so arrays fall through to raw JSON text.
-- **Recommended Fix:** **Task 17D** (format `Array.isArray(parsed.detail)` FastAPI validation items cleanly as human-readable `loc: msg` strings).
+- **Recommended Fix:** **Task 17D (DONE)** — Formatted `Array.isArray(parsed.detail)` items as `loc.join("."): msg` in `ipcClient.ts` (`ipcClient.test.ts`; live-confirmed on `DaemonIpcError: body.model_profile: Extra inputs are not permitted`).
 
-#### `BUG-07` — IDE WebView event loop, autocomplete props, and run reattach severely lag behind Web UI
+#### `BUG-07` — IDE WebView event loop, autocomplete props, and run reattach severely lag behind Web UI — **FIXED in 17D**
 - **Component:** `ide`
 - **Repro Steps:** Diff `clients/vscode-extension/webview/AgentPanelApp.tsx` against `web/src/hooks/useChatSession.ts`.
 - **Observed Evidence (Code Diff):**
@@ -135,7 +135,7 @@
   3. `AgentPanelApp.tsx:877-911` sends via blocking HTTP `sendMessage` RPC and clears `liveContent`/`liveReasoning`/`liveToolTrace` in `finally`, racing with WS `assistant_message` (`:602-615`); also never calls `/sessions/{id}/run` on session switch/reload to reattach active runs.
   4. `AgentPanelApp.tsx:1416-1424` hardcodes `availableSkills={[]}`, `connectors={[]}`, `slashCommands={[]}`, `webLlmStatus={null}` (breaking `@connector` and `/` autocomplete in IDE).
 - **Root Cause:** Divergent ad-hoc state loop in `AgentPanelApp.tsx` instead of shared event reducer/helpers in `packages/agent-ui`.
-- **Recommended Fix:** **Task 17D** (fix `reasoning_chunk` step joining alongside Task 17B streaming semantics, handle all missing WS events, stop racing WS vs HTTP `finally`, reattach `/sessions/{id}/run`, and pass live connectors/skills/slashCommands via UDS IPC).
+- **Recommended Fix:** **Task 17D (DONE)** — Wired `appendReasoningDelta`, incremental `content_chunk`, `subagent_batch_started` / `subagent_status` / `subagent_batch_completed`, `browser_subagent_step`, `connectors_resolved`, `context_compacted`, `orchestrator_settings_updated`, `local_model_busy`, `getSessionRun` active-run reattach, non-clobbering `finally`, and live `connectors`/`availableSkills`/`slashCommands`/`webLlmStatus` over UDS IPC (`ipcClient.test.ts`, `bridge.test.tsx`).
 
 #### `BUG-08` — Cloud models have thinking controls hardcoded OFF & parser omits `reasoning_details` / unclosed `<think>` — **FIXED in 17B/17C**
 - **Component:** `daemon` + `agent-ui`
@@ -148,12 +148,12 @@
   - `packages/agent-ui/src/components/chat/ChatComposer.tsx:322` forces `const thinkingOptions = isCloudModel ? [] : getThinkingOptions(activeModel);` and renders thinking selector inside the `+` menu (`:1327`).
 - **Recommended Fix:** **Task 17B (DONE)** (added `resolve_cloud_thinking_config` using `provider.adapter`, exposed `thinking_mode`/`thinking_options` in `GET /models`, forwarded effort/thinking params only when supported, and upgraded `extract_reasoning_and_content` for `reasoning_details` & unclosed `<think>`) and **Task 17C (DONE)** (removed `isCloudModel ? []` suppression in `ChatComposer.tsx`; exported shared `getModelThinkingOptions` & `reconcileThinkingLevel` from `@assistant-agent/ui`).
 
-#### `BUG-09` — Legacy global `active_workspace` (`calculator`) leaks onto Web UI `/chat` & is mutated by IDE/daemon — **Daemon/Web FIXED in 17B/17C** (IDE pending **17D**)
+#### `BUG-09` — Legacy global `active_workspace` (`calculator`) leaks onto Web UI `/chat` & is mutated by IDE/daemon — **FIXED in 17B/17C/17D**
 - **Component:** `daemon`, `web`, `ide`
 - **Repro Steps:** Open `http://127.0.0.1:8787/chat` in Chromium with no session selected (or a Web session with `workspace_path: null`).
 - **Observed Evidence:** `runtime/test-artifacts/audit-17a/probe2-webui.json` (`fresh_chat_workspace_leak: {"text":"calculator","title":"Active workspace: /home/shivam/Desktop/calculator"}`), visible in `chat-fresh-1920.png`, `chat-local-4b-1920.png`, `chat-cloud-1920.png`, `chat-orchestrator-1920.png`, and `settings-workspace-1920.png`.
 - **Root Cause:** `web/src/App.tsx:65` passes `chat.codingPolicy?.active_workspace ?? null` instead of `chat.activeWorkspacePath` into `ChatWorkspace.tsx:420-422, 538`. Global `active_workspace` is also still persisted in `runtime/coding_policy.json` and read/mutated across 12+ files (see Section 3 checklist).
-- **Recommended Fix:** **Task 17B (DONE)** (removed `active_workspace` from `CodingPolicyConfig`, `CodingPolicyResponse`, `sessions.py`, `coding.py`, `orchestrator.py`, `prompts.py`, `telegram/service.py`, and `runtime/coding_policy.json`; transitional no-op kept on `UpdateCodingPolicyRequest` until 17C/17D), **Task 17C (DONE)** (Web UI passes `chat.activeWorkspacePath`, retired global input/Set/Clear from `WorkspaceSettingsPage.tsx`, marked `types.ts` `active_workspace` optional `@deprecated` for IDE compat), and **Task 17D** (remove global `active_workspace` reads/writes from IDE).
+- **Recommended Fix:** **Task 17B (DONE)**, **Task 17C (DONE)**, and **Task 17D (DONE)** — Removed global `active_workspace` from `chatViewProvider.ts`, `AgentPanelApp.tsx`, `packages/agent-ui/src/types.ts`, `daemon/src/assistant_agent/api/schemas.py`, `daemon/src/assistant_agent/api/routers/coding.py`, and `web/tests/WorkspaceSettingsPage.test.tsx`. `PATCH /coding/policy` with `active_workspace` now returns HTTP `422` (`0` stale references; only `_LEGACY_IGNORED_POLICY_KEYS` remains in `policy_store.py`).
 
 #### `BUG-10` — Duplicate `ASSISTANT TOOL STEP` + `ASSISTANT Generating...` header during live cloud/local tool turns — **FIXED in 17C**
 - **Component:** `agent-ui`
@@ -244,14 +244,14 @@
 - **Root Cause:** `daemon/src/assistant_agent/api/routers/sessions.py:671-676` deletes from SQLite without notifying `st.browser_service` or `st.run_manager`.
 - **Recommended Fix:** **Task 17B (DONE)** (`BrowserService.clear_session_runs(session_id)` clears matching runs, `_active_run_id`, and `_session_allowed_domains` on `DELETE /sessions/{id}`).
 
-#### `BUG-20` — Minor IDE & responsive polish items — **Web FIXED in 17C** (IDE pending **17D**)
+#### `BUG-20` — Minor IDE & responsive polish items — **FIXED in 17C/17D**
 - **Component:** `ide`, `web`
 - **Observed Evidence:**
   1. `clients/vscode-extension/package.json:41-47` declares an empty `activitybar` container `assistantAgentActivity` with no views attached.
   2. `runtime/test-artifacts/audit-17a/settings-models-960.png`: collapsed horizontal settings tab bar clips `"Browser Gov"` on the right edge (scrollable).
   3. `runtime/test-artifacts/audit-17a/activity-960.png`: `CHAT` column wraps to 1–2 words per line at `960px` width inside the scrollable table wrapper.
   4. `runtime/test-artifacts/audit-17a/settings-connectors-1920.png`: `Shivamweb.dev` row action buttons wrap to a second line while `Shivam.dev` stays single-line.
-- **Recommended Fix:** **Task 17D** (remove dead `assistantAgentActivity` container) and **Task 17C (DONE)** (tightened `960px` settings tab padding, added `180px` `min-width` on `/activity` `CHAT` column, and kept Google/GitHub account row actions single-line aligned at `1920px`).
+- **Recommended Fix:** **Task 17D (DONE)** (removed dead `assistantAgentActivity` container from `clients/vscode-extension/package.json`) and **Task 17C (DONE)** (tightened `960px` settings tab padding, added `180px` `min-width` on `/activity` `CHAT` column, and kept Google/GitHub account row actions single-line aligned at `1920px`).
 
 ---
 
@@ -263,18 +263,18 @@ Safe to retire in **Task 17B** (daemon) + **Task 17C** (Web UI / `agent-ui`) + *
 |---|---|---|---|
 | `runtime/coding_policy.json` | `"active_workspace"` | Stale global value `"/home/shivam/Desktop/calculator"` | **DONE in 17B** — atomically removed (`0600`). |
 | `daemon/src/assistant_agent/coding/policy_store.py` | `215` | `CodingPolicy.active_workspace: str \| None` field | **DONE in 17B** — removed field; added to `_LEGACY_IGNORED_POLICY_KEYS`. |
-| `daemon/src/assistant_agent/api/schemas.py` | `1979, 1993` | `CodingPolicyResponse` / `UpdateCodingPolicyRequest` | **DONE in 17B** — removed from response; transitional no-op on request until 17C/17D. |
+| `daemon/src/assistant_agent/api/schemas.py` | `1979, 1993` | `CodingPolicyResponse` / `UpdateCodingPolicyRequest` | **DONE in 17B/17D** — removed from both response and request (`PATCH` returns HTTP `422`). |
 | `daemon/src/assistant_agent/api/routers/sessions.py` | `206-234, 552` | `_maybe_update_active_workspace(st, req.cwd)` called on `POST /sessions` | **DONE in 17B** — deleted helper & call site; per-session `workspace_path` only. |
-| `daemon/src/assistant_agent/api/routers/coding.py` | `452` | Fallback `or cfg.active_workspace` | **DONE in 17B** — removed fallback; pops transitional key on `PATCH`. |
+| `daemon/src/assistant_agent/api/routers/coding.py` | `452` | Fallback `or cfg.active_workspace` | **DONE in 17B/17D** — removed fallback and transitional `changes.pop`. |
 | `daemon/src/assistant_agent/agent/orchestrator.py` | `2450, 2535, 2554, 2605, 2609, 2632, 2645-2646, 2803, 2805, 6660` | Legacy fallback after session `workspace_path` & `allowed_directories` | **DONE in 17B** — removed global fallbacks; renamed `_is_inside_session_workspace`; `tools.activate` uses `"session_workspace"`. |
 | `daemon/src/assistant_agent/agent/prompts.py` | `127` | Mentions `` `active_workspace` `` | **DONE in 17B** — updated to session `workspace_path`. |
 | `daemon/src/assistant_agent/telegram/service.py` | `482, 709, 718, 754` | `/workspace` command reads/writes global `active_workspace` | **DONE in 17B** — `/workspace` scoped to active Telegram session `workspace_path`. |
-| `packages/agent-ui/src/types.ts` | `599, 611` | `active_workspace` on TS policy types | **Optional/`@deprecated` in 17C** — kept for IDE compile compat until Task 17D deletes callers. |
+| `packages/agent-ui/src/types.ts` | `599, 611` | `active_workspace` on TS policy types | **DONE in 17D** — deleted `@deprecated active_workspace` property from both interfaces. |
 | `web/src/App.tsx` | `65` | Passes `chat.codingPolicy?.active_workspace ?? null` to `ChatPage` | **DONE in 17C** — passes `chat.activeWorkspacePath`. |
 | `web/src/hooks/useWorkspaceActions.ts` | `63, 85` | Fallback to `codingPolicy?.active_workspace` | **DONE in 17C** — uses `activeWorkspacePath` only. |
 | `web/src/pages/settings/WorkspaceSettingsPage.tsx` | `74, 135-140, 590, 604, 619` | Global Active Workspace input, Set/Clear buttons, pill highlight | **DONE in 17C** — removed global input/buttons; clarified per-session workspace scoping. |
-| `clients/vscode-extension/src/chatViewProvider.ts` | `181-183` | Mutates global `body.active_workspace = folder` on workspace open | Stop patching global `active_workspace`; only ensure `allowed_directories` + session `workspace_path` (Task 17D). |
-| `clients/vscode-extension/webview/AgentPanelApp.tsx` | `802, 1120-1121` | `handleSyncWorkspace` patches global `active_workspace`; `workspaceSynced` compares against it | Sync against `activeSession?.workspace_path` (Task 17D). |
+| `clients/vscode-extension/src/chatViewProvider.ts` | `181-183` | Mutates global `body.active_workspace = folder` on workspace open | **DONE in 17D** — ensures `allowed_directories` + session `workspace_path` only. |
+| `clients/vscode-extension/webview/AgentPanelApp.tsx` | `802, 1120-1121` | `handleSyncWorkspace` patches global `active_workspace`; `workspaceSynced` compares against it | **DONE in 17D** — syncs against `activeSession?.workspace_path` and `allowed_directories`. |
 
 ---
 

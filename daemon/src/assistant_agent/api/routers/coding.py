@@ -105,8 +105,6 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
     )
     async def patch_coding_policy(req: UpdateCodingPolicyRequest) -> CodingPolicyResponse:
         changes = req.model_dump(exclude_unset=True)
-        # Transition no-op until Tasks 17C/17D remove remaining callers.
-        changes.pop("active_workspace", None)
         try:
             updated = _state().coding_policy_store.update(**changes)
         except ValueError as exc:

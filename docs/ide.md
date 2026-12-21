@@ -130,7 +130,8 @@ python3 scripts/install_ide.py --update-ide --version <previous-tag>
 ## 5. Security, Trust & Permissions Model
 
 - **Kernel `SO_PEERCRED` UDS Auth:** The IDE extension connects to `runtime/ipc/assistant-agent.sock` (`0600` socket inside `0700` `runtime/ipc/`). The daemon authenticates the caller via kernel UID (`SO_PEERCRED`). The extension never reads `runtime/daemon.token` or any file in `runtime/credentials/`.
-- **Minimal Proposed API Scope:** `--enable-proposed-api assistant-local.assistant-ide-agent` (also recorded in `runtime/vscode-data/argv.json`) is scoped strictly to our local extension ID (enabling VS Code APIs such as `scm/inputBox` integration).
+- **Zero Proposed APIs:** `assistant-local.assistant-ide-agent` runs strictly on stable VS Code APIs (`enabledApiProposals` removed; no `--enable-proposed-api` flag required).
+- **Untrusted Workspaces:** Declares `capabilities.untrustedWorkspaces.supported: "limited"` so Restricted Mode activates cleanly with read-only Ask/Plan chat while locking out Code edits, `auto_apply_edits`, and automatic `allowed_directories` mutation.
 - **Telemetry Disabled:** Default `argv.json` sets `"enable-crash-reporter": false`, and default `settings.json` sets `"telemetry.telemetryLevel": "off"`, `"extensions.autoUpdate": false`, and `"extensions.autoCheckUpdates": false`.
 - **Workspace Scope & Permission Modes:** Sessions carry an explicit `workspace_path` (validated against the immutable Protected Blocklist, including symlink resolution), recursive folder+subfolders scope, and a `permission_mode` of:
   - `request_review` (default): previews and prompts before edits/commands.
@@ -163,7 +164,7 @@ python3 scripts/install_ide.py --update-ide --version <previous-tag>
 - Opening two IDE windows side-by-side (e.g., `assistant-agent` and `llmcmp`) keeps each window pinned to its own conversation thread without hijacking the other.
 
 ### Source Control `Generate ✨` Commit Message
-- Available via the sparkle (`$(sparkle)`) button inside the **Source Control commit input box** (`scm/inputBox`, powered by `"enabledApiProposals": ["scmInputBox"]`) and the SCM title bar (`scm/title`), when `scmProvider == git`.
+- Available via the sparkle (`$(sparkle)`) button in the **Source Control title bar** (`scm/title`, `group: "navigation"`, when `scmProvider == git`) and the **Command Palette** (`Assistant Agent: Generate Commit Message`). Uses strictly stable VS Code APIs (`vscode.git` `repo.inputBox.value`) — zero proposed APIs or `scm/inputBox` menu flags required.
 - Correctly targets the exact Git repository in multi-repo workspaces with nested repositories (e.g., `llama.cpp`) by matching the clicked `SourceControl.rootUri` or active editor path.
 - Calls `POST /coding/generate-commit-message` over `SO_PEERCRED` UDS IPC using the active session and its currently selected model (fail-closed — zero silent fallback). Displays a clean warning notification on empty staging (`400`) or unavailable model (`400`/`503`).
 
@@ -191,7 +192,7 @@ python3 scripts/install_ide.py --update-ide --version <previous-tag>
 `GET /coding/doctor` reports 4 non-blocking read-only IDE checks (plus aggregate `ide_ok`) alongside all 9 core coding checks:
 1. `vscodium_binary` — `./vscode/bin/codium` exists and is executable, AND `./vscode/data/` portable-mode trap does NOT exist.
 2. `ide_launcher` — `./bin/assistant-ide` exists and is executable.
-3. `ide_proposed_api` — `runtime/vscode-data/argv.json` enables `assistant-local.assistant-ide-agent`.
+3. `ide_proposed_api` — `runtime/vscode-data/argv.json` is valid JSON with `"enable-crash-reporter": false` (response key retained for Web UI compatibility; no `enable-proposed-api` entry required).
 4. `ide_extension` — `assistant-local.assistant-ide-agent` is installed under `runtime/vscode-extensions/`.
 
 ---
@@ -220,7 +221,6 @@ test ! -e vscode/data && test ! -L vscode/data && echo "OK: no portable data tra
 - `--enable-features=UseOzonePlatform,WaylandWindowDecorations`
 - `--user-data-dir <repo>/runtime/vscode-data`
 - `--extensions-dir <repo>/runtime/vscode-extensions`
-- `--enable-proposed-api assistant-local.assistant-ide-agent`
 
 Confirm directory permissions:
 
@@ -230,12 +230,20 @@ stat -c '%a %n' runtime/vscode-data runtime/vscode-extensions
 
 Expected: `700` for both.
 
-### Inspect Extension Host Logs
+### Inspect `Assistant Agent` Output Channel & Extension Host Logs
 
-Inside VSCodium: open **Command Palette** (`Ctrl+Shift+P`) → **Developer: Open Extension Logs Folder**, or inspect the latest session folder under:
+Inside VSCodium: open **View → Output** and select **`Assistant Agent`** (`clients/vscode-extension/src/logger.ts`), which logs activation, workspace trust transitions, UDS WebSocket status, and RPC errors (never secrets or message bodies).
+
+For raw Extension Host logs, open **Command Palette** (`Ctrl+Shift+P`) → **Developer: Open Extension Logs Folder**, or inspect the latest session folder under `~/.local/state/VSCodium/` (or `runtime/vscode-data/logs/`).
+
+### Unified Stack Verification (`scripts/verify_stack.py`)
+
+Run repeatable hermetic or live checks across all layers (stdlib-only Python 3):
 
 ```bash
-ls -lt runtime/vscode-data/logs/ | head -n 10
+python3 scripts/verify_stack.py --hermetic   # boundaries, creds perms, ruff, pytest, agent-ui, web, vscode-ext, bash -n
+python3 scripts/verify_stack.py --live       # live /health (9 MCPs), /coding/doctor (ok+ide_ok), UDS SO_PEERCRED smoke
+python3 scripts/verify_stack.py --live --live-models  # also runs sequential local 4B + free cloud SSE check
 ```
 
 ### Check Nested Git Repositories & `terminal.integrated.defaultProfile.linux`

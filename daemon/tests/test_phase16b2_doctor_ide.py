@@ -46,7 +46,6 @@ def _setup_ide_fixtures(repo: Path, runtime: Path) -> None:
         json.dumps(
             {
                 "enable-crash-reporter": False,
-                "enable-proposed-api": [IDE_EXTENSION_ID],
             }
         ),
         encoding="utf-8",
@@ -115,14 +114,14 @@ def test_coding_doctor_warns_when_ide_missing_without_breaking_core_ok(tmp_path:
         sock_path.unlink(missing_ok=True)
 
 
-def test_coding_doctor_flags_portable_mode_trap_and_missing_proposed_api(tmp_path: Path) -> None:
+def test_coding_doctor_flags_portable_mode_trap_and_crash_reporting_enabled(tmp_path: Path) -> None:
     repo, runtime, sock_path, inotify = _setup_core_fixtures(tmp_path)
     _setup_ide_fixtures(repo, runtime)
 
     # Introduce the portable-mode trap directory ./vscode/data/
     (repo / "vscode" / "data").mkdir(parents=True)
 
-    # Remove extension ID from argv.json
+    # Omit enable-crash-reporter: false from argv.json (no enable-proposed-api required in 17D)
     argv = runtime / "vscode-data" / "argv.json"
     argv.write_text(json.dumps({"enable-proposed-api": ["other.ext"]}), encoding="utf-8")
 

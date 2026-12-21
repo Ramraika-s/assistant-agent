@@ -246,7 +246,6 @@ def test_seed_config_preserves_existing_and_reset_creates_backup(
     argv = json.loads(paths.argv_path.read_text(encoding="utf-8"))
     assert argv == {
         "enable-crash-reporter": False,
-        "enable-proposed-api": ["assistant-local.assistant-ide-agent"],
     }
 
     settings = json.loads(paths.settings_path.read_text(encoding="utf-8"))

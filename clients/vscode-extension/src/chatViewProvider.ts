@@ -21,6 +21,7 @@ import {
   type SendMessageParams,
   type SessionWsHandle,
 } from "./ipcClient";
+import type { AgentLogger } from "./logger";
 import type {
   EditorSelectionContext,
   HostBootstrapPayload,
@@ -108,6 +109,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     private readonly workspaceState: MementoLike,
     private readonly trustController: WorkspaceTrustController,
     private readonly statusBar?: AgentStatusBar,
+    private readonly logger?: AgentLogger,
   ) {
     this.activeSessionId = getWorkspaceSessionId(
       this.workspaceState,
@@ -128,6 +130,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         }
       }),
       this.trustController.onDidChange((trusted) => {
+        this.logger?.info(`Workspace trust changed: trusted=${trusted}`);
         this.postMessage({ type: "workspace_trust", trusted });
         const folder = this.getActiveWorkspaceFolder();
         if (trusted && folder) {
@@ -177,9 +180,6 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       const body: UpdateCodingPolicyRequest = {};
       if (!isDirectoryCoveredByAllowlist(folder, allowed)) {
         body.allowed_directories = [...allowed, folder];
-      }
-      if (policy.active_workspace !== folder) {
-        body.active_workspace = folder;
       }
       if (Object.keys(body).length > 0) {
         policy = await client.patchCodingPolicy(body);
@@ -333,9 +333,15 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       },
       {
         onStatus: (state, attempt) => {
+          this.logger?.info(
+            `Session WS status (session=${sessionId}, state=${state}${attempt ? `, attempt=${attempt}` : ""})`,
+          );
           if (this.activeWsSessionId === sessionId || state === "disconnected") {
             this.postMessage({ type: "ws_status", sessionId, state, attempt });
           }
+        },
+        onError: (err) => {
+          this.logger?.warn(`Session WS error (session=${sessionId}): ${err.message}`);
         },
       },
     );
@@ -360,6 +366,9 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       this.postMessage({ type: "rpc_response", id: msg.id, ok: true, result });
     } catch (err) {
       if (err instanceof DaemonIpcError) {
+        this.logger?.error(
+          `RPC failed (method=${msg.method}, status=${err.status}, code=${err.code ?? "none"}): ${err.detail}`,
+        );
         this.postMessage({
           type: "rpc_response",
           id: msg.id,
@@ -368,17 +377,22 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
             message: err.detail,
             status: err.status,
             code: err.code,
+            ...(err.active_session_id ? { active_session_id: err.active_session_id } : {}),
+            ...(err.active_run_id ? { active_run_id: err.active_run_id } : {}),
+            ...(err.resource_pool ? { resource_pool: err.resource_pool } : {}),
             ...(err.drifted_files.length > 0 ? { drifted_files: err.drifted_files } : {}),
           },
         });
         return;
       }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger?.error(`RPC failed (method=${msg.method}): ${errMsg}`);
       this.postMessage({
         type: "rpc_response",
         id: msg.id,
         ok: false,
         error: {
-          message: err instanceof Error ? err.message : String(err),
+          message: errMsg,
         },
       });
     }
@@ -415,18 +429,34 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         pendingApprovals: [],
         pendingChanges: [],
         activeRuns: [],
+        connectors: [],
+        slashCommands: [],
+        availableSkills: [],
+        webLlmStatus: null,
       };
     }
 
-    const [models, sessions, fetchedPolicy, pendingApprovals, changesResp, activeRuns] =
-      await Promise.all([
-        client.listModels().catch(() => []),
-        client.listSessions(100).catch(() => []),
-        client.getCodingPolicy().catch(() => null),
-        client.listApprovals("pending").catch(() => []),
-        client.getPendingChanges().catch(() => ({ changes: [] })),
-        client.getActiveRuns().catch(() => []),
-      ]);
+    const [
+      models,
+      sessions,
+      fetchedPolicy,
+      pendingApprovals,
+      changesResp,
+      activeRuns,
+      connectorsResp,
+      skillsResp,
+      webLlmStatus,
+    ] = await Promise.all([
+      client.listModels().catch(() => []),
+      client.listSessions(100).catch(() => []),
+      client.getCodingPolicy().catch(() => null),
+      client.listApprovals("pending").catch(() => []),
+      client.getPendingChanges().catch(() => ({ changes: [] })),
+      client.getActiveRuns().catch(() => []),
+      client.getConnectors().catch(() => ({ connectors: [], commands: [] })),
+      client.listSkills().catch(() => ({ skills: [] })),
+      client.getWebLlmStatus().catch(() => null),
+    ]);
 
     const pendingChanges = changesResp.changes ?? [];
     const lastSession = savedSessionId
@@ -479,6 +509,10 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       pendingApprovals,
       pendingChanges,
       activeRuns,
+      connectors: connectorsResp.connectors ?? [],
+      slashCommands: connectorsResp.commands ?? [],
+      availableSkills: skillsResp.skills ?? [],
+      webLlmStatus,
     };
   }
 
@@ -516,6 +550,8 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         });
       case "getSessionSubagents":
         return client.getSessionSubagents(String(params.sessionId ?? ""));
+      case "getSessionRun":
+        return client.getSessionRun(String(params.sessionId ?? ""));
       case "createSession": {
         const req = params as unknown as CreateIdeSessionRequest;
         const trusted = this.trustController.isTrusted;
@@ -696,10 +732,10 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       }
       case "sendMessage": {
         const sessionId = String(params.sessionId ?? "");
-        const body = { ...((params.body ?? {}) as SendMessageParams) };
-        if (!this.trustController.isTrusted && body.coding_mode === "code") {
-          body.coding_mode = "plan";
-        }
+        const rawBody = { ...((params.body ?? {}) as Record<string, unknown>) };
+        // BUG-01: Daemon ChatRequest forbids coding_mode (persisted via PATCH /sessions/{id}).
+        delete rawBody.coding_mode;
+        const body = rawBody as unknown as SendMessageParams;
         if (typeof body.model_profile === "string" && body.model_profile.trim()) {
           this.activeModelId = body.model_profile.trim();
         }

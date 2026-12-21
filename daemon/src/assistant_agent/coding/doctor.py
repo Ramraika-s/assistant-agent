@@ -213,14 +213,17 @@ class CodingDoctor:
                 "extension_id": IDE_EXTENSION_ID,
                 "enabled": False,
             }
-        proposed = parsed.get("enable-proposed-api") if isinstance(parsed, dict) else None
-        enabled = isinstance(proposed, list) and IDE_EXTENSION_ID in proposed
+        crash_disabled = isinstance(parsed, dict) and parsed.get("enable-crash-reporter") is False
         return {
-            "ok": enabled,
+            "ok": crash_disabled,
             "path": str(argv_path),
-            "status": "enabled" if enabled else "extension ID missing from enable-proposed-api",
+            "status": (
+                "valid argv.json (crash reporting disabled)"
+                if crash_disabled
+                else "crash reporting not disabled in argv.json"
+            ),
             "extension_id": IDE_EXTENSION_ID,
-            "enabled": enabled,
+            "enabled": crash_disabled,
         }
 
     def _check_ide_extension(self) -> dict[str, Any]:

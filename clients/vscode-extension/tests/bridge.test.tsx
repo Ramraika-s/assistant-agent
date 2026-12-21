@@ -1,4 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -85,11 +87,14 @@ function createMockBridge(
       sandbox_enabled: true,
       sandbox_network_enabled: false,
       default_coding_mode: "plan",
-      active_workspace: "/other/ws",
     },
     pendingApprovals: [],
     pendingChanges: [],
     activeRuns: [],
+    connectors: [],
+    slashCommands: [],
+    availableSkills: [],
+    webLlmStatus: null,
     ...bootstrap,
   };
 
@@ -107,6 +112,20 @@ function createMockBridge(
           return defaultBootstrap as never;
         case "getMessages":
           return [] as never;
+        case "getSessionRun":
+          return {
+            active: false,
+            run_id: null,
+            session_id: "s1",
+            resource_pool: null,
+            status: "idle",
+            started_at: null,
+            finished_at: null,
+            partial_content: "",
+            partial_reasoning: "",
+            tool_trace: [],
+            events: [],
+          } as never;
         case "getSessionSubagents":
           return { session_id: "s1", batches: [] } as never;
         case "listApprovals":
@@ -189,12 +208,12 @@ describe("AgentPanelApp Webview bridge & UI", () => {
     expect(await screen.findByText("Where should we pick up?")).toBeInTheDocument();
     expect(bridge.notifyReady).toHaveBeenCalledTimes(1);
 
-    // One-click workspace sync chip calls patchCodingPolicy.
+    // One-click workspace sync chip ensures allowed_directories includes workspaceFolder (no active_workspace).
     await user.click(screen.getByRole("button", { name: "repo" }));
     await waitFor(() => {
       expect(calls).toContainEqual({
         method: "patchCodingPolicy",
-        params: { body: { active_workspace: "/home/user/repo" } },
+        params: { body: { allowed_directories: ["/home/user/repo"] } },
       });
     });
 
@@ -225,7 +244,10 @@ describe("AgentPanelApp Webview bridge & UI", () => {
 
       const sendCall = calls.find((c) => c.method === "sendMessage");
       expect(sendCall).toBeDefined();
-      const sentContent = ((sendCall!.params as { body: { content: string } }).body.content);
+      const sentBody = (sendCall!.params as { body: Record<string, unknown> }).body;
+      // BUG-01: never send coding_mode on POST /sessions/{id}/chat.
+      expect(sentBody).not.toHaveProperty("coding_mode");
+      const sentContent = sentBody.content as string;
       expect(sentContent).toContain("src/app.ts:L10-L15");
       expect(sentContent).toContain("const x = 42;");
       expect(sentContent).toContain("Explain this");
@@ -331,7 +353,6 @@ describe("AgentPanelApp Webview bridge & UI", () => {
         sandbox_network_enabled: false,
         default_coding_mode: "code",
         default_auto_apply_edits: true,
-        active_workspace: "/home/user/repo",
       },
     });
 
@@ -488,5 +509,234 @@ describe("AgentPanelApp Webview bridge & UI", () => {
       expect(restoreAttempts).toBe(2);
       expect(screen.getByText(/Restored checkpoint/i)).toBeInTheDocument();
     });
+  });
+
+  it("satisfies BUG-03, BUG-04, and BUG-20 package.json manifest invariants", () => {
+    const pkgPath = path.resolve(__dirname, "../package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      enabledApiProposals?: string[];
+      capabilities?: { untrustedWorkspaces?: { supported?: string } };
+      contributes?: {
+        viewsContainers?: { activitybar?: Array<{ id?: string }> };
+        menus?: Record<string, Array<{ command?: string }>>;
+      };
+    };
+    expect(pkg.enabledApiProposals).toBeUndefined();
+    expect(pkg.contributes?.menus?.["scm/inputBox"]).toBeUndefined();
+    const scmTitleCmds = (pkg.contributes?.menus?.["scm/title"] ?? []).map((m) => m.command);
+    expect(scmTitleCmds).toContain("assistantAgent.generateCommitMessage");
+    expect(pkg.capabilities?.untrustedWorkspaces?.supported).toBe("limited");
+    const activityIds = (pkg.contributes?.viewsContainers?.activitybar ?? []).map((c) => c.id);
+    expect(activityIds).not.toContain("assistantAgentActivity");
+  });
+
+  it("reconciles reasoningEffort on model switch and omits unsupported reasoning_effort on send (BUG-05)", async () => {
+    const user = userEvent.setup();
+    const noThinkModel: ModelProfileSummary = {
+      ...MOCK_MODELS[0],
+      name: "no-think-cloud",
+      model: "no-think-cloud",
+      display_name: "Plain Cloud",
+      short_label: "Plain Cloud",
+      supports_reasoning_effort: false,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+      thinking_mode: "none",
+      thinking_options: [],
+      default_thinking: null,
+      is_cloud: true,
+    };
+
+    const { bridge, calls } = createMockBridge({ models: [MOCK_MODELS[0], noThinkModel] });
+    render(<AgentPanelApp bridge={bridge} />);
+    await screen.findByText("Where should we pick up?");
+
+    await user.click(screen.getByRole("button", { name: /active model selector/i }));
+    await user.click(await screen.findByText("Plain Cloud"));
+
+    await user.type(screen.getByRole("textbox"), "Hello cloud");
+    await user.click(screen.getByRole("button", { name: /send/i }));
+
+    await waitFor(() => {
+      const sendCall = calls.find((c) => c.method === "sendMessage");
+      expect(sendCall).toBeDefined();
+      const body = (sendCall!.params as { body: Record<string, unknown> }).body;
+      expect(body.model_profile).toBe("no-think-cloud");
+      expect(body).not.toHaveProperty("reasoning_effort");
+      expect(body).not.toHaveProperty("coding_mode");
+    });
+  });
+
+  it("streams incremental reasoning/content chunks, handles subagent/connector/busy events, reattaches active runs, and binds session workspace_path (BUG-07, BUG-09)", async () => {
+    const user = userEvent.setup();
+    const activeSession: SessionResponse = {
+      id: "sess-stream-1",
+      title: "Streaming Chat",
+      model_profile: "primary",
+      last_model_id: "primary",
+      last_model_available: true,
+      mode: "solo",
+      coding_mode: "plan",
+      client_source: "ide",
+      workspace_path: "/other/repo",
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    };
+
+    const { bridge, calls, emit } = createMockBridge(
+      {
+        lastSessionId: "sess-stream-1",
+        sessions: [activeSession],
+        connectors: [
+          {
+            id: "github",
+            mention: "@github",
+            label: "GitHub",
+            kind: "mcp",
+            description: "GitHub tools",
+            requires_argument: false,
+            argument_hint: "",
+            tool_count: 5,
+            available: true,
+          },
+        ],
+        availableSkills: [
+          {
+            slug: "audit-skill",
+            name: "audit-skill",
+            description: "Audit helper",
+            tags: [],
+            enabled: true,
+            path: "/tmp/audit-skill/SKILL.md",
+            references: [],
+            updated_at: "2026-12-20T00:00:00Z",
+            line_count: 8,
+            char_count: 80,
+            argument_hint: "",
+            license: "",
+            compatibility: "",
+            parse_error: null,
+            revision: 1,
+          },
+        ],
+      },
+      {
+        getSessionRun: () => ({
+          active: true,
+          run_id: "run-live-1",
+          session_id: "sess-stream-1",
+          resource_pool: "local",
+          status: "running",
+          started_at: "2026-12-20T00:00:00Z",
+          finished_at: null,
+          partial_content: "",
+          partial_reasoning: "",
+          tool_trace: [],
+          events: [],
+        }),
+      },
+    );
+
+    render(<AgentPanelApp bridge={bridge} />);
+    expect(await screen.findByRole("button", { name: /Streaming Chat/i })).toBeInTheDocument();
+
+    // Active run reattach queried on session load.
+    await waitFor(() => {
+      expect(calls).toContainEqual({
+        method: "getSessionRun",
+        params: { sessionId: "sess-stream-1" },
+      });
+    });
+
+    // Incremental reasoning_chunk deltas concatenate smoothly without injecting \n\n per token.
+    act(() => {
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: { type: "reasoning_chunk", text: "Think", step: 1 } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: { type: "reasoning_chunk", text: "ing smoothly", step: 1 } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: { type: "content_chunk", text: "Hello " } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: { type: "content_chunk", text: "stream!" } as never,
+      });
+    });
+
+    expect(await screen.findByText(/Hello stream!/)).toBeInTheDocument();
+
+    // Expanding thinking dropdown confirms smooth incremental concatenation (no \n\n split).
+    await user.click(screen.getByRole("button", { name: /Thinking/i }));
+    expect(await screen.findByText("Thinking smoothly")).toBeInTheDocument();
+
+    // subagent_batch_started & connectors_resolved do not crash and render cleanly.
+    act(() => {
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: {
+          type: "subagent_batch_started",
+          batch_id: "batch-1",
+          agents: [{ subagent_id: "sub-1", role: "Researcher", goal: "Check logs" }],
+        } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: {
+          type: "connectors_resolved",
+          connectors: ["@github"],
+        } as never,
+      });
+    });
+    expect(await screen.findByText(/Researcher/i)).toBeInTheDocument();
+
+    // BUG-09: clicking workspace sync chip on active session binds allowed_directories + session workspace_path (never active_workspace).
+    await user.click(screen.getByRole("button", { name: "repo" }));
+    await waitFor(() => {
+      expect(calls).toContainEqual({
+        method: "patchCodingPolicy",
+        params: { body: { allowed_directories: ["/home/user/repo"] } },
+      });
+      expect(calls).toContainEqual({
+        method: "patchSession",
+        params: {
+          sessionId: "sess-stream-1",
+          body: { workspace_path: "/home/user/repo" },
+        },
+      });
+    });
+
+    // Complete the run so composer unlocks, then verify BUG-07 live connector autocomplete.
+    act(() => {
+      emit({
+        type: "ws_event",
+        sessionId: "sess-stream-1",
+        event: {
+          type: "assistant_message",
+          message: {
+            id: "msg-done-1",
+            session_id: "sess-stream-1",
+            role: "assistant",
+            content: "Hello stream!",
+            model_profile: "primary",
+            created_at: "2026-12-20T00:00:05Z",
+          },
+        } as never,
+      });
+    });
+    const textarea = screen.getByRole("textbox");
+    await waitFor(() => expect(textarea).not.toBeDisabled());
+    await user.type(textarea, "@git");
+    expect(await screen.findByText("@github")).toBeInTheDocument();
   });
 });
