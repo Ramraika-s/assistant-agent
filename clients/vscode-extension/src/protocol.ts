@@ -42,9 +42,21 @@ export interface EditorSelectionContext {
   text: string;
 }
 
+export interface PromptContextPayload {
+  id: string;
+  kind: "diagnostics" | "terminal";
+  label: string;
+  title: string;
+  text: string;
+}
+
 export interface HostBootstrapPayload {
   socketPath: string;
   workspaceFolder: string | null;
+  workspaceBranch: string | null;
+  workspaceTrusted: boolean;
+  workspaceWarning: string | null;
+  lastSessionId: string | null;
   health: HealthResponse | null;
   healthError: string | null;
   models: ModelProfileSummary[];
@@ -137,6 +149,31 @@ export interface RpcMethodMap {
   };
   openStagedDiff: {
     params: { change: CodingStagedChange };
+    result: { ok: boolean };
+  };
+  openCheckpointDiff: {
+    params: { filePath: string };
+    result: { ok: boolean };
+  };
+  getActiveDiagnostics: {
+    params: Record<string, never>;
+    result: PromptContextPayload | null;
+  };
+  manageWorkspaceTrust: {
+    params: Record<string, never>;
+    result: { ok: boolean };
+  };
+  setActiveSessionMemory: {
+    params: { sessionId: string | null; modelId?: string | null; modelAvailable?: boolean };
+    result: { ok: boolean };
+  };
+  reportStatus: {
+    params: {
+      offline: boolean;
+      running: boolean;
+      stagedCount: number;
+      approvalCount: number;
+    };
     result: { ok: boolean };
   };
   listCheckpoints: {
@@ -237,10 +274,27 @@ export type HostToWebviewMessage =
   | {
       type: "workspace_folder";
       path: string | null;
+      branch?: string | null;
+    }
+  | {
+      type: "workspace_trust";
+      trusted: boolean;
+    }
+  | {
+      type: "workspace_branch";
+      branch: string | null;
+    }
+  | {
+      type: "workspace_warning";
+      message: string | null;
     }
   | {
       type: "selection_context";
       selection: EditorSelectionContext;
+    }
+  | {
+      type: "prompt_context";
+      context: PromptContextPayload;
     }
   | {
       type: "new_chat_command";

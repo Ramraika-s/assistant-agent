@@ -121,6 +121,8 @@ export interface ChatComposerProps {
   onChangePermissionMode?: (mode: PermissionMode) => Promise<void> | void;
   autoApplyEdits?: boolean;
   onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
+  restrictCodeMode?: boolean;
+  restrictAutoApply?: boolean;
   workspacePath?: string | null;
   workspaceBranch?: string | null;
   onAttachFolder?: () => void;
@@ -182,6 +184,8 @@ export function ChatComposer({
   onChangePermissionMode,
   autoApplyEdits = false,
   onChangeAutoApplyEdits,
+  restrictCodeMode = false,
+  restrictAutoApply = false,
   workspacePath = null,
   workspaceBranch = null,
   onAttachFolder,
@@ -633,6 +637,9 @@ export function ChatComposer({
     }
 
     if (name === "plan" || name === "ask" || name === "code") {
+      if (name === "code" && restrictCodeMode) {
+        return rest ? rest : null;
+      }
       await onChangeCodingMode?.(name);
       return rest ? rest : null;
     }
@@ -1362,21 +1369,28 @@ export function ChatComposer({
                 <div className="agent-mode-menu" role="menu" aria-label="Coding mode">
                   {(["ask", "plan", "code"] as CodingMode[]).map((cm) => {
                     const isActive = codingMode === cm;
+                    const isLocked = cm === "code" && restrictCodeMode;
                     return (
                       <button
                         key={cm}
                         type="button"
                         role="menuitemradio"
                         aria-checked={isActive}
+                        disabled={isLocked}
                         className={`agent-mode-menu-item ${isActive ? "is-active" : ""}`}
                         onClick={() => {
+                          if (isLocked) {
+                            return;
+                          }
                           setModeMenuOpen(false);
                           void onChangeCodingMode?.(cm);
                         }}
                       >
                         <span className="agent-mode-menu-title">{CODING_MODE_META[cm].label}</span>
                         <span className="agent-mode-menu-desc">
-                          {CODING_MODE_META[cm].description}
+                          {isLocked
+                            ? "Trust workspace to enable Code mode"
+                            : CODING_MODE_META[cm].description}
                         </span>
                       </button>
                     );
@@ -1405,6 +1419,7 @@ export function ChatComposer({
               onChangePermissionMode={onChangePermissionMode}
               autoApplyEdits={autoApplyEdits}
               onChangeAutoApplyEdits={onChangeAutoApplyEdits}
+              restrictAutoApply={restrictAutoApply}
               disabled={sending}
               updating={updatingPermissionMode}
             />

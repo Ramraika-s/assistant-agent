@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 VersionRunner = Callable[[list[str]], tuple[bool, str | None, str | None]]
+IDE_EXTENSION_ID = "assistant-local.assistant-ide-agent"
 
 
 def _default_version_runner(argv: list[str]) -> tuple[bool, str | None, str | None]:
@@ -167,6 +169,86 @@ class CodingDoctor:
             return {"ok": False, "value": None, "error": str(exc)}
         return {"ok": value >= 65536, "value": value, "error": None}
 
+    def _check_vscodium_binary(self) -> dict[str, Any]:
+        codium_path = self.repo_root / "vscode" / "bin" / "codium"
+        portable_data = self.repo_root / "vscode" / "data"
+        has_portable_trap = portable_data.exists() or portable_data.is_symlink()
+        base = _check_binary(codium_path, not_built_message="not installed")
+        if has_portable_trap:
+            return {
+                **base,
+                "ok": False,
+                "status": "portable mode trap detected (./vscode/data/ must not exist)",
+                "portable_data_trap": True,
+                "portable_data_path": str(portable_data),
+            }
+        return {
+            **base,
+            "portable_data_trap": False,
+            "portable_data_path": str(portable_data),
+        }
+
+    def _check_ide_proposed_api(self) -> dict[str, Any]:
+        argv_path = self.runtime_dir / "vscode-data" / "argv.json"
+        if not argv_path.exists():
+            return {
+                "ok": False,
+                "path": str(argv_path),
+                "status": "missing",
+                "extension_id": IDE_EXTENSION_ID,
+                "enabled": False,
+            }
+        try:
+            raw = argv_path.read_text(encoding="utf-8")
+            # Strip simple JSONC line comments while keeping valid JSON intact.
+            cleaned = "\n".join(
+                line for line in raw.splitlines() if not line.lstrip().startswith("//")
+            )
+            parsed = json.loads(cleaned)
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "path": str(argv_path),
+                "status": f"invalid JSON: {exc}",
+                "extension_id": IDE_EXTENSION_ID,
+                "enabled": False,
+            }
+        proposed = parsed.get("enable-proposed-api") if isinstance(parsed, dict) else None
+        enabled = isinstance(proposed, list) and IDE_EXTENSION_ID in proposed
+        return {
+            "ok": enabled,
+            "path": str(argv_path),
+            "status": "enabled" if enabled else "extension ID missing from enable-proposed-api",
+            "extension_id": IDE_EXTENSION_ID,
+            "enabled": enabled,
+        }
+
+    def _check_ide_extension(self) -> dict[str, Any]:
+        ext_dir = self.runtime_dir / "vscode-extensions"
+        if not ext_dir.is_dir():
+            return {
+                "ok": False,
+                "path": str(ext_dir),
+                "status": "extensions directory missing",
+                "extension_id": IDE_EXTENSION_ID,
+                "installed": False,
+                "matches": [],
+            }
+        matches = sorted(
+            entry.name
+            for entry in ext_dir.iterdir()
+            if entry.is_dir() and entry.name.startswith(f"{IDE_EXTENSION_ID}-")
+        )
+        installed = len(matches) > 0
+        return {
+            "ok": installed,
+            "path": str(ext_dir),
+            "status": "installed" if installed else "not installed",
+            "extension_id": IDE_EXTENSION_ID,
+            "installed": installed,
+            "matches": matches,
+        }
+
     def check(self) -> dict[str, Any]:
         """Collect structured diagnostics across toolchain, sandbox, binaries, and IPC socket."""
         bwrap = self._probe_tool("bwrap", "/usr/bin/bwrap")
@@ -180,6 +262,14 @@ class CodingDoctor:
         ipc_socket = _check_unix_socket(self.ipc_socket_path, expected_mode=0o600)
         sandbox_cache = _check_dir_mode(self.runtime_dir / "sandbox-cache")
 
+        vscodium_binary = self._check_vscodium_binary()
+        ide_launcher = _check_binary(
+            self.repo_root / "bin" / "assistant-ide",
+            not_built_message="not installed",
+        )
+        ide_proposed_api = self._check_ide_proposed_api()
+        ide_extension = self._check_ide_extension()
+
         core_ok = bool(
             bwrap["ok"]
             and rustc["ok"]
@@ -190,9 +280,16 @@ class CodingDoctor:
             and ipc_socket["ok"]
             and sandbox_cache["ok"]
         )
+        ide_ok = bool(
+            vscodium_binary["ok"]
+            and ide_launcher["ok"]
+            and ide_proposed_api["ok"]
+            and ide_extension["ok"]
+        )
 
         return {
             "ok": core_ok,
+            "ide_ok": ide_ok,
             "bwrap": bwrap,
             "rustc": rustc,
             "cargo": cargo,
@@ -202,4 +299,8 @@ class CodingDoctor:
             "runtime_ipc_dir": ipc_dir,
             "runtime_sandbox_cache_dir": sandbox_cache,
             "coding_mcp": self._coding_mcp_status,
+            "vscodium_binary": vscodium_binary,
+            "ide_launcher": ide_launcher,
+            "ide_proposed_api": ide_proposed_api,
+            "ide_extension": ide_extension,
         }

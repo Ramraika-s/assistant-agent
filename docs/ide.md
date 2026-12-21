@@ -146,7 +146,57 @@ python3 scripts/install_ide.py --update-ide --version <previous-tag>
 
 ---
 
-## 6. Troubleshooting
+## 6. IDE Superpowers & Daily Workflows (Task 16B.2)
+
+### Workspace Trust & Restricted Mode
+- The Agent Panel reads `vscode.workspace.isTrusted` on startup and reacts live to `vscode.workspace.onDidGrantWorkspaceTrust`.
+- **Restricted Mode (untrusted workspace):**
+  - Displays a subtle **Restricted Mode** banner with a **Manage Trust** button (`workbench.action.manageTrust`).
+  - Clamps and locks the panel to read-only **Ask** / **Plan** mode (`Code` mode and `Auto-apply file edits` are disabled in the UI and enforced inside extension-host RPC guards).
+  - Never auto-adds the folder to `allowed_directories`.
+- **Trusted Mode:**
+  - Automatically binds the opened folder as the active IDE session's `workspace_path` (`PATCH /sessions/{id}`) and ensures it is covered by recursive `allowed_directories` containment (`GET`/`PATCH /coding/policy`), surfacing an inline warning if the daemon rejects a Protected Blocklist path.
+  - Displays `📁 <folder>  ⑂ <branch>` in the composer's top shelf (resolved via the `vscode.git` extension API with a lightweight `.git/HEAD` fallback).
+
+### Per-Window Last-Chat Memory
+- Each IDE window persists its last active `sessionId` in `context.workspaceState`, keyed by normalized workspace folder path (or `__no_workspace__` when no folder is open).
+- Opening two IDE windows side-by-side (e.g., `assistant-agent` and `llmcmp`) keeps each window pinned to its own conversation thread without hijacking the other.
+
+### Source Control `Generate ✨` Commit Message
+- Available via the sparkle (`$(sparkle)`) button inside the **Source Control commit input box** (`scm/inputBox`, powered by `"enabledApiProposals": ["scmInputBox"]`) and the SCM title bar (`scm/title`), when `scmProvider == git`.
+- Correctly targets the exact Git repository in multi-repo workspaces with nested repositories (e.g., `llama.cpp`) by matching the clicked `SourceControl.rootUri` or active editor path.
+- Calls `POST /coding/generate-commit-message` over `SO_PEERCRED` UDS IPC using the active session and its currently selected model (fail-closed — zero silent fallback). Displays a clean warning notification on empty staging (`400`) or unavailable model (`400`/`503`).
+
+### `Fix Problems` & `/fix` Slash Command
+- Right-click editor context menu: **Ask Agent to Fix Problems** (`assistantAgent.fixDiagnostics`).
+- Editor Quick Fix lightbulb (`CodeActionKind.QuickFix`): **Ask Assistant Agent to Fix** on any Error or Warning.
+- Composer slash command: **`/fix`** collects active editor Errors and Warnings (prioritizing diagnostics intersecting the current selection/cursor, capped at 20 with surrounding code lines and workspace-relative paths) and injects the structured fix context into the Agent composer.
+
+### `Terminal Error → Ask Agent to Fix` & Manual Fallback
+- Listens to VS Code terminal shell integration (`onDidStartTerminalShellExecution` / `onDidEndTerminalShellExecution`) and captures a bounded (~4 KB), ANSI-stripped UTF-8 tail.
+- Strictly ignores `exitCode === undefined`, `exitCode === 0`, and **`exitCode === 130` (`Ctrl+C`)** so normal exits and stopped dev servers never trigger nags.
+- On non-zero failures, displays a non-intrusive `"Command failed (exit N): <cmd>"` notification with **Ask Agent to Fix** and **Dismiss**.
+- **Manual fallback:** right-click terminal menu / Command Palette **Send Terminal Output to Agent** (`assistantAgent.sendTerminalOutput`) injects the last captured execution (or falls back to current terminal selection via `workbench.action.terminal.copySelection`). Empty shell-integration streams (e.g., Linux subshell / multi-line OSC-633 quirks) surface a clear fallback prompt instead of failing silently.
+
+### Auto-Apply Turn Checkpoint Undo & Status Bar Pill
+- **Turn Checkpoint Bar:** Wired live to `GET /coding/checkpoints?session_id=...` and `checkpoint_created` / `checkpoint_restored` WebSocket events. Supports 1-click **Undo Turn**, **`409 Conflict`** disk-drift prompt with **Overwrite with Checkpoint**, and **View Diff** opening native `vscode.diff` (`HEAD ↔ Disk` via `assistant-staged:/checkpoint/...`).
+- **Status Bar Pill (bottom-right):** Shows live agent state even when the right Agent Panel is collapsed (`assistantAgent.focus` on click):
+  - `$(debug-disconnect) Agent · Offline`
+  - `$(shield) Agent · Approval` (warning background)
+  - `$(sync~spin) Agent · Running`
+  - `$(diff) Agent · N Staged`
+  - `$(sparkle) Agent` (idle)
+
+### `CodingDoctor` IDE Health Checks
+`GET /coding/doctor` reports 4 non-blocking read-only IDE checks (plus aggregate `ide_ok`) alongside all 9 core coding checks:
+1. `vscodium_binary` — `./vscode/bin/codium` exists and is executable, AND `./vscode/data/` portable-mode trap does NOT exist.
+2. `ide_launcher` — `./bin/assistant-ide` exists and is executable.
+3. `ide_proposed_api` — `runtime/vscode-data/argv.json` enables `assistant-local.assistant-ide-agent`.
+4. `ide_extension` — `assistant-local.assistant-ide-agent` is installed under `runtime/vscode-extensions/`.
+
+---
+
+## 7. Troubleshooting
 
 ### Verify Daemon IPC Socket
 
@@ -195,7 +245,7 @@ ls -lt runtime/vscode-data/logs/ | head -n 10
 
 ---
 
-## 7. Verified Baseline (Task 16B.1)
+## 8. Verified Baseline (Tasks 16B.1–16B.2 · Stage B Complete)
 
 Verified on Fedora Linux `x86_64` (no `./vscode/data/` portable trap, `0700` dirs / `0600` configs):
 

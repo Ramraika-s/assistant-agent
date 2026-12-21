@@ -9,6 +9,9 @@
   "engines": {
     "vscode": "^1.95.0"
   },
+  "enabledApiProposals": [
+    "scmInputBox"
+  ],
   "categories": [
     "AI",
     "Chat",
@@ -16,11 +19,15 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
+    "onStartupFinished",
     "onView:assistantAgent.chatView",
     "onCommand:assistantAgent.focus",
     "onCommand:assistantAgent.newChat",
     "onCommand:assistantAgent.sendSelection",
-    "onCommand:assistantAgent.openStagedDiff"
+    "onCommand:assistantAgent.openStagedDiff",
+    "onCommand:assistantAgent.generateCommitMessage",
+    "onCommand:assistantAgent.fixDiagnostics",
+    "onCommand:assistantAgent.sendTerminalOutput"
   ],
   "contributes": {
     "viewsContainers": {
@@ -71,6 +78,22 @@
         "command": "assistantAgent.openStagedDiff",
         "title": "Review Staged Diff",
         "category": "Assistant Agent"
+      },
+      {
+        "command": "assistantAgent.generateCommitMessage",
+        "title": "Generate Commit Message",
+        "category": "Assistant Agent",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "assistantAgent.fixDiagnostics",
+        "title": "Ask Agent to Fix Problems",
+        "category": "Assistant Agent"
+      },
+      {
+        "command": "assistantAgent.sendTerminalOutput",
+        "title": "Send Terminal Output to Agent",
+        "category": "Assistant Agent"
       }
     ],
     "keybindings": [
@@ -86,6 +109,29 @@
           "command": "assistantAgent.sendSelection",
           "when": "editorHasSelection",
           "group": "assistantAgent@1"
+        },
+        {
+          "command": "assistantAgent.fixDiagnostics",
+          "group": "assistantAgent@2"
+        }
+      ],
+      "terminal/context": [
+        {
+          "command": "assistantAgent.sendTerminalOutput",
+          "group": "assistantAgent@1"
+        }
+      ],
+      "scm/inputBox": [
+        {
+          "command": "assistantAgent.generateCommitMessage",
+          "when": "scmProvider == git"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "assistantAgent.generateCommitMessage",
+          "when": "scmProvider == git",
+          "group": "navigation"
         }
       ],
       "view/title": [

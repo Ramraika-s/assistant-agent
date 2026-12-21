@@ -5,6 +5,7 @@ import {
   FolderGit2,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Trash2,
 } from "lucide-react";
 
@@ -22,6 +23,7 @@ import {
   type CodingPolicyResponse,
   type CodingStagedChange,
   type CompactionRecord,
+  type ExtraSlashCommand,
   type HealthResponse,
   type MessageResponse,
   type ModelProfileSummary,
@@ -35,7 +37,11 @@ import {
   type ToolTraceItem,
 } from "@assistant-agent/ui";
 
-import type { EditorSelectionContext, HostToWebviewMessage } from "../src/protocol";
+import type {
+  EditorSelectionContext,
+  HostToWebviewMessage,
+  PromptContextPayload,
+} from "../src/protocol";
 import {
   createVsCodeHostBridge,
   type AgentHostBridge,
@@ -51,17 +57,35 @@ function basename(fullPath: string): string {
   return parts[parts.length - 1] ?? fullPath;
 }
 
-function formatSelectionBlock(selections: EditorSelectionContext[], userPrompt: string): string {
-  if (selections.length === 0) {
+function formatPromptContexts(contexts: PromptContextPayload[], userPrompt: string): string {
+  if (contexts.length === 0) {
     return userPrompt;
   }
-  const blocks = selections.map((sel) => {
-    const lang = sel.languageId || "";
-    const rangeLabel =
-      sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
-    return `Context from \`${sel.displayPath}:${rangeLabel}\`:\n\`\`\`${lang}\n${sel.text}\n\`\`\``;
-  });
-  return `${blocks.join("\n\n")}\n\n${userPrompt}`;
+  const blocks = contexts.map((ctx) => ctx.text);
+  return userPrompt.trim() ? `${blocks.join("\n\n")}\n\n${userPrompt}` : blocks.join("\n\n");
+}
+
+function formatSelectionBlock(
+  selections: EditorSelectionContext[],
+  promptContexts: PromptContextPayload[],
+  userPrompt: string,
+): string {
+  const parts: string[] = [];
+  if (selections.length > 0) {
+    for (const sel of selections) {
+      const lang = sel.languageId || "";
+      const rangeLabel =
+        sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
+      parts.push(
+        `Context from \`${sel.displayPath}:${rangeLabel}\`:\n\`\`\`${lang}\n${sel.text}\n\`\`\``,
+      );
+    }
+  }
+  const withContexts = formatPromptContexts(promptContexts, userPrompt);
+  if (parts.length === 0) {
+    return withContexts;
+  }
+  return `${parts.join("\n\n")}\n\n${withContexts}`;
 }
 
 export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
@@ -70,6 +94,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [socketPath, setSocketPath] = useState("");
   const [workspaceFolder, setWorkspaceFolder] = useState<string | null>(null);
+  const [workspaceBranch, setWorkspaceBranch] = useState<string | null>(null);
+  const [workspaceTrusted, setWorkspaceTrusted] = useState(true);
+  const [workspaceWarning, setWorkspaceWarning] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -102,6 +129,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const [draft, setDraft] = useState("");
   const [selections, setSelections] = useState<EditorSelectionContext[]>([]);
+  const [promptContexts, setPromptContexts] = useState<PromptContextPayload[]>([]);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [liveContent, setLiveContent] = useState("");
@@ -216,16 +244,18 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
       setSessionMode(session.mode === "orchestrator" ? "orchestrator" : "solo");
       if (session.coding_mode) {
-        setCodingMode(session.coding_mode);
+        setCodingMode(
+          !workspaceTrusted && session.coding_mode === "code" ? "plan" : session.coding_mode,
+        );
       }
       if (session.permission_mode) {
         setPermissionMode(session.permission_mode);
       }
       if (typeof session.auto_apply_edits === "boolean") {
-        setAutoApplyEdits(session.auto_apply_edits);
+        setAutoApplyEdits(workspaceTrusted ? session.auto_apply_edits : false);
       }
     },
-    [],
+    [workspaceTrusted],
   );
 
   const loadBootstrap = useCallback(async () => {
@@ -233,24 +263,59 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     setActionError(null);
     try {
       const data = await bridge.rpc("bootstrap", {});
+      const trusted = data.workspaceTrusted !== false;
       setSocketPath(data.socketPath);
       setWorkspaceFolder(data.workspaceFolder);
+      setWorkspaceBranch(data.workspaceBranch ?? null);
+      setWorkspaceTrusted(trusted);
+      setWorkspaceWarning(data.workspaceWarning ?? null);
       setHealth(data.health);
       setDaemonError(data.healthError);
       setModels(data.models);
       setSessions(data.sessions);
       setCodingPolicy(data.codingPolicy);
       if (data.codingPolicy?.default_coding_mode) {
-        setCodingMode(data.codingPolicy.default_coding_mode);
+        setCodingMode(
+          !trusted && data.codingPolicy.default_coding_mode === "code"
+            ? "plan"
+            : data.codingPolicy.default_coding_mode,
+        );
       }
       if (data.codingPolicy?.default_permission_mode) {
         setPermissionMode(data.codingPolicy.default_permission_mode);
       }
       if (typeof data.codingPolicy?.default_auto_apply_edits === "boolean") {
-        setAutoApplyEdits(data.codingPolicy.default_auto_apply_edits);
+        setAutoApplyEdits(trusted ? data.codingPolicy.default_auto_apply_edits : false);
       }
       setPendingApprovals(data.pendingApprovals);
       setPendingChanges(data.pendingChanges);
+
+      if (!activeSessionIdRef.current && data.lastSessionId) {
+        const restored = data.sessions.find((s) => s.id === data.lastSessionId) ?? null;
+        if (restored) {
+          setActiveSessionId(restored.id);
+          activeSessionIdRef.current = restored.id;
+          const restoredModel = restored.last_model_id ?? restored.model_profile;
+          if (restoredModel) {
+            setSelectedProfile(restoredModel);
+            setWebLlmMainActive(
+              restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"),
+            );
+          }
+          setSessionMode(restored.mode === "orchestrator" ? "orchestrator" : "solo");
+          if (restored.coding_mode) {
+            setCodingMode(
+              !trusted && restored.coding_mode === "code" ? "plan" : restored.coding_mode,
+            );
+          }
+          if (restored.permission_mode) {
+            setPermissionMode(restored.permission_mode);
+          }
+          if (typeof restored.auto_apply_edits === "boolean") {
+            setAutoApplyEdits(trusted ? restored.auto_apply_edits : false);
+          }
+        }
+      }
 
       if (!activeSessionIdRef.current && data.models.length > 0) {
         const defaultModel =
@@ -280,15 +345,74 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     }
   }, [bridge, activeSessionId, refreshSessionMessages]);
 
-  // Handle host push messages (WS events, workspace changes, sendSelection, newChat).
+  // Report compact status back to extension host for collapsed-panel Status Bar pill.
+  useEffect(() => {
+    if (bootstrapping) {
+      return;
+    }
+    void bridge
+      .rpc("reportStatus", {
+        offline: Boolean(daemonError),
+        running: sending,
+        stagedCount: pendingChanges.length,
+        approvalCount: pendingApprovals.length,
+      })
+      .catch(() => {});
+  }, [bridge, bootstrapping, daemonError, sending, pendingChanges.length, pendingApprovals.length]);
+
+  // Keep per-window session memory & active model context synchronized with extension host.
+  useEffect(() => {
+    if (bootstrapping) {
+      return;
+    }
+    void bridge
+      .rpc("setActiveSessionMemory", {
+        sessionId: activeSessionId,
+        modelId: selectedProfile,
+        modelAvailable: !selectedModelUnavailable,
+      })
+      .catch(() => {});
+  }, [bridge, bootstrapping, activeSessionId, selectedProfile, selectedModelUnavailable]);
+
+  // Handle host push messages (WS events, workspace changes, sendSelection, prompt context, newChat).
   useEffect(() => {
     return bridge.onHostMessage((msg: HostToWebviewMessage) => {
       if (msg.type === "workspace_folder") {
         setWorkspaceFolder(msg.path);
+        if (msg.branch !== undefined) {
+          setWorkspaceBranch(msg.branch ?? null);
+        }
+        return;
+      }
+      if (msg.type === "workspace_branch") {
+        setWorkspaceBranch(msg.branch);
+        return;
+      }
+      if (msg.type === "workspace_trust") {
+        setWorkspaceTrusted(msg.trusted);
+        if (!msg.trusted) {
+          setCodingMode((prev) => (prev === "code" ? "plan" : prev));
+          setAutoApplyEdits(false);
+        }
+        return;
+      }
+      if (msg.type === "workspace_warning") {
+        setWorkspaceWarning(msg.message);
         return;
       }
       if (msg.type === "selection_context") {
         setSelections((prev) => [...prev, msg.selection]);
+        return;
+      }
+      if (msg.type === "prompt_context") {
+        setPromptContexts((prev) => [...prev, msg.context]);
+        setDraft((prev) =>
+          prev.trim()
+            ? prev
+            : msg.context.kind === "diagnostics"
+              ? "Please fix these diagnostics."
+              : "Please diagnose this terminal error and suggest a fix.",
+        );
         return;
       }
       if (msg.type === "new_chat_command") {
@@ -570,6 +694,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   };
 
   const handleChangeCodingMode = async (nextMode: CodingMode) => {
+    if (!workspaceTrusted && nextMode === "code") {
+      setActionError("Code mode is locked in Restricted Mode. Trust this workspace to enable edits.");
+      return;
+    }
     setCodingMode(nextMode);
     if (!activeSessionId) {
       return;
@@ -608,6 +736,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   };
 
   const handleChangeAutoApplyEdits = async (enabled: boolean) => {
+    if (!workspaceTrusted && enabled) {
+      setActionError("Auto-apply edits are locked in Restricted Mode. Trust this workspace first.");
+      return;
+    }
     setAutoApplyEdits(enabled);
     if (!activeSessionId) {
       return;
@@ -660,7 +792,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   };
 
   const handleSyncWorkspace = async () => {
-    if (!workspaceFolder || syncingWorkspace) {
+    if (!workspaceFolder || syncingWorkspace || !workspaceTrusted) {
       return;
     }
     setSyncingWorkspace(true);
@@ -690,7 +822,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     }
     setActionError(null);
     const activeSelections = [...selections];
+    const activePrompts = [...promptContexts];
     setSelections([]);
+    setPromptContexts([]);
 
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
@@ -701,9 +835,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           model_profile: webLlmMainActive ? undefined : selectedProfile,
           last_model_id: webLlmMainActive ? "web_llm" : selectedProfile,
           mode: sessionMode,
-          coding_mode: codingMode,
+          coding_mode: !workspaceTrusted && codingMode === "code" ? "plan" : codingMode,
           permission_mode: permissionMode,
-          auto_apply_edits: autoApplyEdits,
+          auto_apply_edits: workspaceTrusted ? autoApplyEdits : false,
           client_source: "ide",
           cwd: workspaceFolder ?? undefined,
           workspace_path: workspaceFolder ?? undefined,
@@ -717,12 +851,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         await bridge.rpc("subscribeSession", { sessionId: created.id }).catch(() => {});
       } catch (err) {
         setSelections(activeSelections);
+        setPromptContexts(activePrompts);
         setActionError(err instanceof Error ? err.message : String(err));
         return;
       }
     }
 
-    const outgoingContent = formatSelectionBlock(activeSelections, content);
+    const outgoingContent = formatSelectionBlock(activeSelections, activePrompts, content);
     const optimisticMsg: MessageResponse = {
       id: `temp_${Date.now()}`,
       session_id: targetSessionId,
@@ -931,13 +1066,53 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   }, [sessions, sessionQuery]);
 
   const contextChips = useMemo(
-    () =>
-      selections.map((sel) => ({
-        id: sel.id,
+    () => [
+      ...selections.map((sel) => ({
+        id: `sel:${sel.id}`,
         label: `@${sel.displayPath}:${sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`}`,
         title: sel.filePath,
       })),
-    [selections],
+      ...promptContexts.map((ctx) => ({
+        id: `ctx:${ctx.id}`,
+        label: ctx.label,
+        title: ctx.title,
+      })),
+    ],
+    [selections, promptContexts],
+  );
+
+  const extraSlashCommands = useMemo<ExtraSlashCommand[]>(
+    () => [
+      {
+        name: "fix",
+        command: "/fix",
+        argument_hint: "[instructions]",
+        description: "Collect active editor errors/warnings and ask the agent to fix them",
+        onExecute: async (args: string) => {
+          try {
+            const diagCtx = await bridge.rpc("getActiveDiagnostics", {});
+            if (!diagCtx) {
+              setActionError("No errors or warnings found in the active file.");
+              return;
+            }
+            setPromptContexts((prev) => [...prev, diagCtx]);
+            setDraft(args.trim() ? args.trim() : "Please fix these diagnostics.");
+          } catch (err) {
+            setActionError(err instanceof Error ? err.message : String(err));
+          }
+        },
+      },
+    ],
+    [bridge],
+  );
+
+  const handleViewCheckpointDiff = useCallback(
+    (filePath: string) => {
+      void bridge.rpc("openCheckpointDiff", { filePath }).catch((err) => {
+        setActionError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [bridge],
   );
 
   const workspaceSynced = Boolean(
@@ -1081,9 +1256,39 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       </header>
 
       <main className="chat-workspace">
-        {(daemonError || unavailableSavedModelId || actionError) && (
+        {(!workspaceTrusted || workspaceWarning || daemonError || unavailableSavedModelId || actionError) && (
           <div className="chat-banners-stack">
             <div className="chat-banners-inner">
+              {!workspaceTrusted && (
+                <div className="ide-trust-banner" role="region" aria-label="Workspace Restricted Mode">
+                  <div className="ide-trust-banner-copy">
+                    <ShieldAlert size={14} aria-hidden="true" />
+                    <span>
+                      Restricted Mode: read-only <strong>Ask</strong> / <strong>Plan</strong> active.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ide-trust-banner-btn"
+                    onClick={() => void bridge.rpc("manageWorkspaceTrust", {})}
+                  >
+                    Manage Trust
+                  </button>
+                </div>
+              )}
+              {workspaceWarning && (
+                <div className="ide-warn-banner" role="status">
+                  <span>{workspaceWarning}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    aria-label="Dismiss workspace warning"
+                    onClick={() => setWorkspaceWarning(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
               {daemonError && (
                 <div className="chat-unavailable-banner" role="alert">
                   <AlertTriangle size={14} aria-hidden="true" />
@@ -1143,6 +1348,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           onViewDiffChange={handleViewDiff}
           checkpoints={checkpoints}
           onRestoreCheckpoint={handleRestoreCheckpoint}
+          onViewCheckpointDiff={handleViewCheckpointDiff}
           pendingApprovals={sessionApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={handleResolveApproval}
@@ -1174,7 +1380,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           onChangePermissionMode={handleChangePermissionMode}
           autoApplyEdits={autoApplyEdits}
           onChangeAutoApplyEdits={handleChangeAutoApplyEdits}
+          restrictCodeMode={!workspaceTrusted}
+          restrictAutoApply={!workspaceTrusted}
           workspacePath={workspaceFolder}
+          workspaceBranch={workspaceBranch}
           onNewChat={() => {
             applySessionSelection(null);
             setSessionMenuOpen(false);
@@ -1210,12 +1419,21 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           availableSkills={[]}
           connectors={[]}
           slashCommands={[]}
+          extraSlashCommands={extraSlashCommands}
           pinnedSkills={[]}
           webLlmStatus={null}
           visionOpen={false}
           onToggleVision={() => {}}
           contextChips={contextChips}
-          onRemoveContextChip={(id) => setSelections((prev) => prev.filter((s) => s.id !== id))}
+          onRemoveContextChip={(id) => {
+            if (id.startsWith("sel:")) {
+              const rawId = id.slice(4);
+              setSelections((prev) => prev.filter((s) => s.id !== rawId));
+            } else if (id.startsWith("ctx:")) {
+              const rawId = id.slice(4);
+              setPromptContexts((prev) => prev.filter((c) => c.id !== rawId));
+            }
+          }}
         />
       </main>
     </div>

@@ -8,6 +8,7 @@ export interface LocalPermissionsPopoverProps {
   onChangePermissionMode?: (mode: PermissionMode) => Promise<void> | void;
   autoApplyEdits: boolean;
   onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
+  restrictAutoApply?: boolean;
   disabled?: boolean;
   updating?: boolean;
 }
@@ -54,6 +55,7 @@ export function LocalPermissionsPopover({
   onChangePermissionMode,
   autoApplyEdits,
   onChangeAutoApplyEdits,
+  restrictAutoApply = false,
   disabled = false,
   updating = false,
 }: LocalPermissionsPopoverProps) {
@@ -164,17 +166,24 @@ export function LocalPermissionsPopover({
                 Auto-apply file edits
               </span>
               <span className="agent-perms-toggle-desc">
-                Write edits directly with 1-click Turn Undo checkpoint
+                {restrictAutoApply
+                  ? "Trust this workspace to enable auto-applied edits"
+                  : "Write edits directly with 1-click Turn Undo checkpoint"}
               </span>
             </div>
             <button
               type="button"
               role="switch"
-              aria-checked={autoApplyEdits}
+              aria-checked={restrictAutoApply ? false : autoApplyEdits}
               aria-label="Auto-apply file edits"
-              className={`agent-switch ${autoApplyEdits ? "is-on" : ""}`}
-              disabled={updating || disabled}
-              onClick={() => void onChangeAutoApplyEdits?.(!autoApplyEdits)}
+              className={`agent-switch ${!restrictAutoApply && autoApplyEdits ? "is-on" : ""}`}
+              disabled={updating || disabled || restrictAutoApply}
+              onClick={() => {
+                if (restrictAutoApply) {
+                  return;
+                }
+                void onChangeAutoApplyEdits?.(!autoApplyEdits);
+              }}
             >
               <span className="agent-switch-thumb" aria-hidden="true" />
             </button>

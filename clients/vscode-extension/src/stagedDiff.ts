@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -7,6 +9,23 @@ import type { CodingStagedChange } from "@assistant-agent/ui/types";
 import { reverseApplyUnifiedDiff } from "./diffUtils";
 
 export { reverseApplyUnifiedDiff };
+
+function execGit(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      args,
+      { cwd, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 5000 },
+      (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
 
 export const STAGED_DIFF_SCHEME = "assistant-staged";
 
@@ -68,4 +87,53 @@ export async function openStagedDiffEditor(
   provider.setContent(patchUri, change.unified_diff || "(no diff recorded)");
   const doc = await vscode.workspace.openTextDocument(patchUri);
   await vscode.window.showTextDocument(doc, { preview: true });
+}
+
+export async function openCheckpointDiffEditor(
+  provider: StagedDiffContentProvider,
+  filePath: string,
+): Promise<void> {
+  const absPath = path.resolve(filePath);
+  const baseName = path.basename(absPath) || "file";
+  const hash = crypto.createHash("sha256").update(absPath).digest("hex").slice(0, 12);
+  const targetUri = vscode.Uri.file(absPath);
+  const existsOnDisk = fs.existsSync(absPath);
+  const cwd = existsOnDisk ? path.dirname(absPath) : path.dirname(absPath);
+
+  const topOut = await execGit(cwd, ["rev-parse", "--show-toplevel"]);
+  const repoRoot = topOut?.trim();
+  if (repoRoot) {
+    const relPath = path.relative(repoRoot, absPath).split(path.sep).join("/");
+    if (relPath && !relPath.startsWith("..") && !path.isAbsolute(relPath)) {
+      const headContent = await execGit(repoRoot, ["show", `HEAD:${relPath}`]);
+      const beforeUri = vscode.Uri.parse(
+        `${STAGED_DIFF_SCHEME}:/checkpoint/${hash}/${baseName}`,
+      );
+      provider.setContent(beforeUri, headContent ?? "");
+      if (existsOnDisk) {
+        const label = headContent !== null ? "HEAD ↔ Disk" : "New File ↔ Disk";
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          beforeUri,
+          targetUri,
+          `Checkpoint Diff: ${baseName} (${label})`,
+        );
+        return;
+      }
+      const doc = await vscode.workspace.openTextDocument(beforeUri);
+      await vscode.window.showTextDocument(doc, { preview: true });
+      return;
+    }
+  }
+
+  if (existsOnDisk) {
+    const doc = await vscode.workspace.openTextDocument(targetUri);
+    await vscode.window.showTextDocument(doc, { preview: true });
+    vscode.window.showInformationMessage(
+      `No Git baseline found for ${baseName}; opened current file on disk.`,
+    );
+    return;
+  }
+
+  vscode.window.showInformationMessage(`File no longer exists on disk: ${absPath}`);
 }

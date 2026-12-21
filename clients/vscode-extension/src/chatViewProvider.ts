@@ -4,12 +4,15 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 
 import type {
+  CodingPolicyResponse,
   CodingStagedChange,
   GenerateCommitMessageRequest,
   UpdateCodingPolicyRequest,
   UpdateSessionRequest,
 } from "@assistant-agent/ui/types";
 
+import type { ActiveCommitModelContext } from "./commitMessage";
+import { buildActiveEditorDiagnosticsContext } from "./diagnosticsFix";
 import {
   DaemonIpcClient,
   DaemonIpcError,
@@ -22,10 +25,24 @@ import type {
   EditorSelectionContext,
   HostBootstrapPayload,
   HostToWebviewMessage,
+  PromptContextPayload,
   RpcMethod,
   WebviewToHostMessage,
 } from "./protocol";
-import { openStagedDiffEditor, type StagedDiffContentProvider } from "./stagedDiff";
+import {
+  openCheckpointDiffEditor,
+  openStagedDiffEditor,
+  type StagedDiffContentProvider,
+} from "./stagedDiff";
+import type { AgentStatusBar } from "./statusBar";
+import {
+  getWorkspaceSessionId,
+  isDirectoryCoveredByAllowlist,
+  resolveGitBranch,
+  setWorkspaceSessionId,
+  type MementoLike,
+  type WorkspaceTrustController,
+} from "./workspaceTrust";
 
 export const CHAT_VIEW_ID = "assistantAgent.chatView";
 
@@ -76,26 +93,119 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
   private activeWsSessionId: string | null = null;
   private webviewReady = false;
   private pendingSelections: EditorSelectionContext[] = [];
+  private pendingPrompts: PromptContextPayload[] = [];
   private pendingNewChat = false;
+  private activeSessionId: string | null = null;
+  private activeModelId: string | null = null;
+  private activeModelAvailable = true;
+  private workspaceWarning: string | null = null;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly getIpcClient: () => DaemonIpcClient,
     private readonly stagedDiffProvider: StagedDiffContentProvider,
+    private readonly workspaceState: MementoLike,
+    private readonly trustController: WorkspaceTrustController,
+    private readonly statusBar?: AgentStatusBar,
   ) {
+    this.activeSessionId = getWorkspaceSessionId(
+      this.workspaceState,
+      this.getActiveWorkspaceFolder(),
+    );
     this.disposables.push(
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        const folder = this.getActiveWorkspaceFolder();
+        const branch = resolveGitBranch(folder);
+        this.activeSessionId = getWorkspaceSessionId(this.workspaceState, folder);
         this.postMessage({
           type: "workspace_folder",
-          path: this.getActiveWorkspaceFolder(),
+          path: folder,
+          branch,
         });
+        if (this.trustController.isTrusted && folder) {
+          void this.ensureTrustedWorkspaceBound(folder);
+        }
+      }),
+      this.trustController.onDidChange((trusted) => {
+        this.postMessage({ type: "workspace_trust", trusted });
+        const folder = this.getActiveWorkspaceFolder();
+        if (trusted && folder) {
+          void this.ensureTrustedWorkspaceBound(folder);
+        }
       }),
     );
   }
 
   getActiveWorkspaceFolder(): string | null {
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
+  }
+
+  getActiveWorkspaceBranch(): string | null {
+    return resolveGitBranch(this.getActiveWorkspaceFolder());
+  }
+
+  getActiveModelContext(): ActiveCommitModelContext {
+    return {
+      sessionId: this.activeSessionId,
+      modelId: this.activeModelId,
+      modelAvailable: this.activeModelAvailable,
+    };
+  }
+
+  isWorkspaceTrusted(): boolean {
+    return this.trustController.isTrusted;
+  }
+
+  private async ensureTrustedWorkspaceBound(
+    folder: string,
+    existingPolicy?: CodingPolicyResponse | null,
+    targetSessionId?: string | null,
+  ): Promise<{ policy: CodingPolicyResponse | null; warning: string | null }> {
+    if (!this.trustController.isTrusted) {
+      return { policy: existingPolicy ?? null, warning: null };
+    }
+    const client = this.getIpcClient();
+    let policy = existingPolicy ?? null;
+    let warning: string | null = null;
+
+    try {
+      if (!policy) {
+        policy = await client.getCodingPolicy();
+      }
+      const allowed = policy.allowed_directories ?? [];
+      const body: UpdateCodingPolicyRequest = {};
+      if (!isDirectoryCoveredByAllowlist(folder, allowed)) {
+        body.allowed_directories = [...allowed, folder];
+      }
+      if (policy.active_workspace !== folder) {
+        body.active_workspace = folder;
+      }
+      if (Object.keys(body).length > 0) {
+        policy = await client.patchCodingPolicy(body);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warning = `Workspace folder could not be auto-registered: ${msg}`;
+    }
+
+    const sessionId = targetSessionId ?? this.activeSessionId;
+    if (sessionId) {
+      try {
+        await client.patchSession(sessionId, { workspace_path: folder });
+      } catch (err) {
+        if (!warning) {
+          const msg = err instanceof Error ? err.message : String(err);
+          warning = `Could not bind workspace path to session: ${msg}`;
+        }
+      }
+    }
+
+    this.workspaceWarning = warning;
+    if (this.webviewReady && this.view) {
+      this.postMessage({ type: "workspace_warning", message: warning });
+    }
+    return { policy, warning };
   }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -141,6 +251,14 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     }
   }
 
+  sendPromptContextToWebview(context: PromptContextPayload): void {
+    if (this.webviewReady && this.view) {
+      this.postMessage({ type: "prompt_context", context });
+    } else {
+      this.pendingPrompts.push(context);
+    }
+  }
+
   triggerNewChat(): void {
     if (this.webviewReady && this.view) {
       this.postMessage({ type: "new_chat_command" });
@@ -150,10 +268,22 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
   }
 
   private flushPendingUiEvents(): void {
+    const folder = this.getActiveWorkspaceFolder();
     this.postMessage({
       type: "workspace_folder",
-      path: this.getActiveWorkspaceFolder(),
+      path: folder,
+      branch: resolveGitBranch(folder),
     });
+    this.postMessage({
+      type: "workspace_trust",
+      trusted: this.trustController.isTrusted,
+    });
+    if (this.workspaceWarning) {
+      this.postMessage({
+        type: "workspace_warning",
+        message: this.workspaceWarning,
+      });
+    }
     if (this.pendingNewChat) {
       this.pendingNewChat = false;
       this.postMessage({ type: "new_chat_command" });
@@ -163,6 +293,13 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       this.pendingSelections = [];
       for (const sel of queued) {
         this.postMessage({ type: "selection_context", selection: sel });
+      }
+    }
+    if (this.pendingPrompts.length > 0) {
+      const queued = [...this.pendingPrompts];
+      this.pendingPrompts = [];
+      for (const ctx of queued) {
+        this.postMessage({ type: "prompt_context", context: ctx });
       }
     }
   }
@@ -250,6 +387,9 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
   private async loadBootstrap(): Promise<HostBootstrapPayload> {
     const client = this.getIpcClient();
     const workspaceFolder = this.getActiveWorkspaceFolder();
+    const workspaceBranch = resolveGitBranch(workspaceFolder);
+    const workspaceTrusted = this.trustController.isTrusted;
+    const savedSessionId = getWorkspaceSessionId(this.workspaceState, workspaceFolder);
     let health = null;
     let healthError: string | null = null;
     try {
@@ -259,9 +399,14 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     }
 
     if (!health) {
+      this.statusBar?.update({ offline: true, running: false });
       return {
         socketPath: client.socketPath,
         workspaceFolder,
+        workspaceBranch,
+        workspaceTrusted,
+        workspaceWarning: null,
+        lastSessionId: savedSessionId,
         health: null,
         healthError,
         models: [],
@@ -273,7 +418,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       };
     }
 
-    const [models, sessions, codingPolicy, pendingApprovals, changesResp, activeRuns] =
+    const [models, sessions, fetchedPolicy, pendingApprovals, changesResp, activeRuns] =
       await Promise.all([
         client.listModels().catch(() => []),
         client.listSessions(100).catch(() => []),
@@ -283,16 +428,56 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         client.getActiveRuns().catch(() => []),
       ]);
 
+    const pendingChanges = changesResp.changes ?? [];
+    const lastSession = savedSessionId
+      ? sessions.find((s) => s.id === savedSessionId) ?? null
+      : null;
+    const resolvedLastSessionId = lastSession ? lastSession.id : null;
+    this.activeSessionId = resolvedLastSessionId;
+
+    if (lastSession) {
+      this.activeModelId = lastSession.last_model_id ?? lastSession.model_profile ?? null;
+      this.activeModelAvailable = lastSession.last_model_available !== false;
+    } else if (models.length > 0) {
+      const def =
+        models.find((m) => !m.is_cloud && !m.hidden_in_selector)?.name ?? models[0].name;
+      this.activeModelId = def;
+      this.activeModelAvailable = true;
+    }
+
+    let codingPolicy = fetchedPolicy;
+    let workspaceWarning: string | null = null;
+    if (workspaceTrusted && workspaceFolder) {
+      const bound = await this.ensureTrustedWorkspaceBound(
+        workspaceFolder,
+        fetchedPolicy,
+        resolvedLastSessionId,
+      );
+      codingPolicy = bound.policy;
+      workspaceWarning = bound.warning;
+    }
+
+    this.statusBar?.update({
+      offline: false,
+      running: activeRuns.length > 0,
+      stagedCount: pendingChanges.length,
+      approvalCount: pendingApprovals.length,
+    });
+
     return {
       socketPath: client.socketPath,
       workspaceFolder,
+      workspaceBranch,
+      workspaceTrusted,
+      workspaceWarning,
+      lastSessionId: resolvedLastSessionId,
       health,
       healthError: null,
       models,
       sessions,
       codingPolicy,
       pendingApprovals,
-      pendingChanges: changesResp.changes ?? [],
+      pendingChanges,
       activeRuns,
     };
   }
@@ -331,24 +516,79 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         });
       case "getSessionSubagents":
         return client.getSessionSubagents(String(params.sessionId ?? ""));
-      case "createSession":
-        return client.createSession({
-          ...(params as unknown as CreateIdeSessionRequest),
+      case "createSession": {
+        const req = params as unknown as CreateIdeSessionRequest;
+        const trusted = this.trustController.isTrusted;
+        const safeCodingMode = !trusted && req.coding_mode === "code" ? "plan" : req.coding_mode;
+        const safeAutoApply = !trusted ? false : req.auto_apply_edits;
+        const created = await client.createSession({
+          ...req,
+          coding_mode: safeCodingMode,
+          auto_apply_edits: safeAutoApply,
           client_source: "ide",
         });
-      case "patchSession":
-        return client.patchSession(
-          String(params.sessionId ?? ""),
-          (params.body ?? {}) as UpdateSessionRequest,
+        this.activeSessionId = created.id;
+        this.activeModelId = created.last_model_id ?? created.model_profile ?? this.activeModelId;
+        this.activeModelAvailable = created.last_model_available !== false;
+        await setWorkspaceSessionId(
+          this.workspaceState,
+          this.getActiveWorkspaceFolder(),
+          created.id,
         );
-      case "deleteSession":
-        return client.deleteSession(String(params.sessionId ?? ""));
+        return created;
+      }
+      case "patchSession": {
+        const sessionId = String(params.sessionId ?? "");
+        const body = { ...((params.body ?? {}) as UpdateSessionRequest) };
+        if (!this.trustController.isTrusted) {
+          if (body.coding_mode === "code") {
+            throw new DaemonIpcError(
+              403,
+              "Code mode is disabled in Restricted Mode. Trust this workspace to enable file edits.",
+              "workspace_untrusted",
+            );
+          }
+          if (body.auto_apply_edits === true) {
+            throw new DaemonIpcError(
+              403,
+              "Auto-apply edits are disabled in Restricted Mode. Trust this workspace first.",
+              "workspace_untrusted",
+            );
+          }
+        }
+        const updated = await client.patchSession(sessionId, body);
+        if (sessionId === this.activeSessionId) {
+          this.activeModelId = updated.last_model_id ?? updated.model_profile ?? this.activeModelId;
+          this.activeModelAvailable = updated.last_model_available !== false;
+        }
+        return updated;
+      }
+      case "deleteSession": {
+        const sessionId = String(params.sessionId ?? "");
+        const deleted = await client.deleteSession(sessionId);
+        if (sessionId === this.activeSessionId) {
+          this.activeSessionId = null;
+          await setWorkspaceSessionId(
+            this.workspaceState,
+            this.getActiveWorkspaceFolder(),
+            null,
+          );
+        }
+        return deleted;
+      }
       case "getCodingPolicy":
         return client.getCodingPolicy();
-      case "patchCodingPolicy":
-        return client.patchCodingPolicy(
-          (params.body ?? {}) as UpdateCodingPolicyRequest,
-        );
+      case "patchCodingPolicy": {
+        const body = (params.body ?? {}) as UpdateCodingPolicyRequest;
+        if (!this.trustController.isTrusted) {
+          throw new DaemonIpcError(
+            403,
+            "Coding policy changes are disabled in Restricted Mode. Trust this workspace first.",
+            "workspace_untrusted",
+          );
+        }
+        return client.patchCodingPolicy(body);
+      }
       case "getPendingChanges": {
         const res = await client.getPendingChanges(
           typeof params.sessionId === "string" ? params.sessionId : null,
@@ -376,6 +616,47 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
           throw new Error("Invalid staged change payload");
         }
         await openStagedDiffEditor(this.stagedDiffProvider, change);
+        return { ok: true };
+      }
+      case "openCheckpointDiff": {
+        const filePath = String(params.filePath ?? "");
+        if (!filePath) {
+          throw new Error("Missing checkpoint filePath");
+        }
+        await openCheckpointDiffEditor(this.stagedDiffProvider, filePath);
+        return { ok: true };
+      }
+      case "getActiveDiagnostics":
+        return buildActiveEditorDiagnosticsContext(this.getActiveWorkspaceFolder());
+      case "manageWorkspaceTrust":
+        await vscode.commands.executeCommand("workbench.action.manageTrust");
+        return { ok: true };
+      case "setActiveSessionMemory": {
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.trim()
+            ? params.sessionId.trim()
+            : null;
+        this.activeSessionId = sessionId;
+        if (typeof params.modelId === "string" && params.modelId.trim()) {
+          this.activeModelId = params.modelId.trim();
+        }
+        if (typeof params.modelAvailable === "boolean") {
+          this.activeModelAvailable = params.modelAvailable;
+        }
+        await setWorkspaceSessionId(
+          this.workspaceState,
+          this.getActiveWorkspaceFolder(),
+          sessionId,
+        );
+        return { ok: true };
+      }
+      case "reportStatus": {
+        this.statusBar?.update({
+          offline: Boolean(params.offline),
+          running: Boolean(params.running),
+          stagedCount: typeof params.stagedCount === "number" ? params.stagedCount : 0,
+          approvalCount: typeof params.approvalCount === "number" ? params.approvalCount : 0,
+        });
         return { ok: true };
       }
       case "listCheckpoints": {
@@ -413,11 +694,17 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         };
         return client.resolveApproval(String(params.approvalId ?? ""), body);
       }
-      case "sendMessage":
-        return client.sendMessage(
-          String(params.sessionId ?? ""),
-          (params.body ?? {}) as SendMessageParams,
-        );
+      case "sendMessage": {
+        const sessionId = String(params.sessionId ?? "");
+        const body = { ...((params.body ?? {}) as SendMessageParams) };
+        if (!this.trustController.isTrusted && body.coding_mode === "code") {
+          body.coding_mode = "plan";
+        }
+        if (typeof body.model_profile === "string" && body.model_profile.trim()) {
+          this.activeModelId = body.model_profile.trim();
+        }
+        return client.sendMessage(sessionId, body);
+      }
       case "cancelRun":
         return client.cancelRun(String(params.sessionId ?? ""));
       case "uploadImage":

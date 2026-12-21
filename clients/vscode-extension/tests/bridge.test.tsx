@@ -60,6 +60,10 @@ function createMockBridge(
   const defaultBootstrap: HostBootstrapPayload = {
     socketPath: "/tmp/test.sock",
     workspaceFolder: "/home/user/repo",
+    workspaceBranch: "main",
+    workspaceTrusted: true,
+    workspaceWarning: null,
+    lastSessionId: null,
     health: {
       status: "ok",
       daemon_host: "127.0.0.1",
@@ -310,6 +314,179 @@ describe("AgentPanelApp Webview bridge & UI", () => {
       expect(resolveCall).toBeDefined();
       expect((resolveCall!.params as Record<string, unknown>).approvalId).toBe("ap-coding-1");
       expect((resolveCall!.params as Record<string, unknown>).decision).toBe("always_allow");
+    });
+  });
+
+  it("shows Restricted Mode banner and locks Code mode & auto-apply when untrusted", async () => {
+    const user = userEvent.setup();
+    const { bridge, calls } = createMockBridge({
+      workspaceTrusted: false,
+      codingPolicy: {
+        allowed_directories: [],
+        protected_directories: [],
+        block_git_hooks_write: true,
+        allowed_commands: [],
+        blocked_commands: [],
+        sandbox_enabled: true,
+        sandbox_network_enabled: false,
+        default_coding_mode: "code",
+        default_auto_apply_edits: true,
+        active_workspace: "/home/user/repo",
+      },
+    });
+
+    render(<AgentPanelApp bridge={bridge} />);
+
+    expect(await screen.findByText(/Restricted Mode/i)).toBeInTheDocument();
+    // Code mode must be clamped to Plan when untrusted.
+    expect(screen.getByRole("button", { name: /Coding mode: Plan/i })).toBeInTheDocument();
+
+    // Opening coding mode dropdown shows Code disabled.
+    await user.click(screen.getByRole("button", { name: /Coding mode: Plan/i }));
+    const codeItem = await screen.findByRole("menuitemradio", { name: /^Code/i });
+    expect(codeItem).toBeDisabled();
+
+    // Opening permissions popover shows Auto-apply file edits switch disabled & off.
+    await user.click(screen.getByRole("button", { name: /Local Permissions/i }));
+    const autoSwitch = await screen.findByRole("switch", { name: /Auto-apply file edits/i });
+    expect(autoSwitch).toBeDisabled();
+    expect(autoSwitch).toHaveAttribute("aria-checked", "false");
+
+    // Manage Trust button invokes manageWorkspaceTrust RPC.
+    await user.click(screen.getByRole("button", { name: "Manage Trust" }));
+    await waitFor(() => {
+      expect(calls).toContainEqual({ method: "manageWorkspaceTrust", params: {} });
+    });
+  });
+
+  it("restores per-window lastSessionId, renders workspaceBranch, and supports /fix command", async () => {
+    const user = userEvent.setup();
+    const savedSession: SessionResponse = {
+      id: "sess-win-a",
+      title: "Repo A Thread",
+      model_profile: "primary",
+      last_model_id: "primary",
+      last_model_available: true,
+      mode: "solo",
+      coding_mode: "ask",
+      client_source: "ide",
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    };
+
+    const { bridge, calls } = createMockBridge(
+      {
+        workspaceBranch: "feat/ide-superpowers",
+        lastSessionId: "sess-win-a",
+        sessions: [savedSession],
+      },
+      {
+        getActiveDiagnostics: () => ({
+          id: "diag-1",
+          kind: "diagnostics",
+          label: "Problems: app.ts (1)",
+          title: "src/app.ts — 1 error",
+          text: "Fix the following diagnostic in `src/app.ts`:\n- Line 5:1 [error] Cannot find name 'foo'",
+        }),
+      },
+    );
+
+    render(<AgentPanelApp bridge={bridge} />);
+
+    // Restores pinned session title and displays Git branch pill.
+    expect(await screen.findByRole("button", { name: /Repo A Thread/i })).toBeInTheDocument();
+    expect(screen.getByText("feat/ide-superpowers")).toBeInTheDocument();
+
+    // Typing /fix opens slash autocomplete; first Enter selects /fix, second Enter executes it.
+    const textarea = screen.getByRole("textbox");
+    await user.type(textarea, "/fix");
+    await user.keyboard("{Enter}{Enter}");
+
+    await waitFor(() => {
+      expect(calls).toContainEqual({ method: "getActiveDiagnostics", params: {} });
+    });
+    expect(await screen.findByText("Problems: app.ts (1)")).toBeInTheDocument();
+  });
+
+  it("handles TurnCheckpointBar 409 drift conflict and native openCheckpointDiff RPC", async () => {
+    const user = userEvent.setup();
+    let restoreAttempts = 0;
+    const { bridge, calls } = createMockBridge(
+      {
+        lastSessionId: "sess-cp-1",
+        sessions: [
+          {
+            id: "sess-cp-1",
+            title: "Checkpoint Chat",
+            model_profile: "primary",
+            last_model_id: "primary",
+            last_model_available: true,
+            mode: "solo",
+            coding_mode: "code",
+            client_source: "ide",
+            created_at: "2026-12-20T00:00:00Z",
+            updated_at: "2026-12-20T00:00:00Z",
+          },
+        ],
+      },
+      {
+        listCheckpoints: () => [
+          {
+            turn_id: "turn-42",
+            session_id: "sess-cp-1",
+            created_at: "2026-12-20T00:01:00Z",
+            restored_at: null,
+            files: [
+              {
+                path: "/home/user/repo/src/lib.ts",
+                existed: true,
+                pre_sha256: "111",
+                post_sha256: "222",
+              },
+            ],
+          },
+        ],
+        restoreCheckpoint: (params) => {
+          restoreAttempts += 1;
+          if (!params.force) {
+            const err = new Error("File modified on disk since checkpoint.") as Error & {
+              status: number;
+              drifted_files: string[];
+            };
+            err.status = 409;
+            err.drifted_files = ["/home/user/repo/src/lib.ts"];
+            throw err;
+          }
+          return {
+            ok: true,
+            turn_id: params.turnId,
+            restored_files: ["/home/user/repo/src/lib.ts"],
+            removed_files: [],
+          };
+        },
+      },
+    );
+
+    render(<AgentPanelApp bridge={bridge} />);
+
+    // First click triggers 409 conflict drift prompt.
+    await user.click(await screen.findByRole("button", { name: "Undo Turn" }));
+    expect(await screen.findByText(/File modified on disk since checkpoint/i)).toBeInTheDocument();
+
+    // Clicking View Diff inside drift prompt opens native vscode.diff via RPC.
+    await user.click(screen.getByRole("button", { name: "View Diff" }));
+    await waitFor(() => {
+      expect(calls).toContainEqual({
+        method: "openCheckpointDiff",
+        params: { filePath: "/home/user/repo/src/lib.ts" },
+      });
+    });
+
+    // Clicking Overwrite with Checkpoint forces restore.
+    await user.click(screen.getByRole("button", { name: "Overwrite with Checkpoint" }));
+    await waitFor(() => {
+      expect(restoreAttempts).toBe(2);
+      expect(screen.getByText(/Restored checkpoint/i)).toBeInTheDocument();
     });
   });
 });

@@ -4,12 +4,20 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { AgentChatViewProvider, CHAT_VIEW_ID } from "./chatViewProvider";
+import { runGenerateCommitMessageCommand } from "./commitMessage";
+import {
+  AssistantDiagnosticsCodeActionProvider,
+  buildActiveEditorDiagnosticsContext,
+} from "./diagnosticsFix";
 import { DaemonIpcClient } from "./ipcClient";
 import {
   openStagedDiffEditor,
   STAGED_DIFF_SCHEME,
   StagedDiffContentProvider,
 } from "./stagedDiff";
+import { AgentStatusBar } from "./statusBar";
+import { TerminalFixController } from "./terminalFix";
+import { WorkspaceTrustController } from "./workspaceTrust";
 
 let activeClient: DaemonIpcClient | null = null;
 let activeProvider: AgentChatViewProvider | null = null;
@@ -71,17 +79,56 @@ function getOrCreateClient(extensionPath: string): DaemonIpcClient {
 
 export function activate(context: vscode.ExtensionContext): void {
   const stagedDiffProvider = new StagedDiffContentProvider();
+  const trustController = new WorkspaceTrustController();
+  const statusBar = new AgentStatusBar();
   const provider = new AgentChatViewProvider(
     context.extensionUri,
     () => getOrCreateClient(context.extensionPath),
     stagedDiffProvider,
+    context.workspaceState,
+    trustController,
+    statusBar,
   );
   activeProvider = provider;
 
+  const terminalFix = new TerminalFixController(async (promptCtx) => {
+    await vscode.commands.executeCommand(`${CHAT_VIEW_ID}.focus`);
+    provider.sendPromptContextToWebview(promptCtx);
+  });
+
+  const refreshInitialStatus = async () => {
+    try {
+      const client = getOrCreateClient(context.extensionPath);
+      await client.getHealth();
+      const [approvals, changes, activeRuns] = await Promise.all([
+        client.listApprovals("pending").catch(() => []),
+        client.getPendingChanges().catch(() => ({ changes: [] })),
+        client.getActiveRuns().catch(() => []),
+      ]);
+      statusBar.update({
+        offline: false,
+        running: activeRuns.length > 0,
+        stagedCount: (changes.changes ?? []).length,
+        approvalCount: approvals.length,
+      });
+    } catch {
+      statusBar.update({ offline: true, running: false });
+    }
+  };
+  void refreshInitialStatus();
+
   context.subscriptions.push(
     stagedDiffProvider,
+    trustController,
+    statusBar,
+    terminalFix,
     provider,
     vscode.workspace.registerTextDocumentContentProvider(STAGED_DIFF_SCHEME, stagedDiffProvider),
+    vscode.languages.registerCodeActionsProvider(
+      { scheme: "file" },
+      new AssistantDiagnosticsCodeActionProvider(),
+      { providedCodeActionKinds: AssistantDiagnosticsCodeActionProvider.providedCodeActionKinds },
+    ),
     vscode.window.registerWebviewViewProvider(CHAT_VIEW_ID, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
@@ -91,6 +138,25 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("assistantAgent.newChat", async () => {
       await vscode.commands.executeCommand(`${CHAT_VIEW_ID}.focus`);
       provider.triggerNewChat();
+    }),
+    vscode.commands.registerCommand("assistantAgent.generateCommitMessage", async (arg?: unknown) => {
+      await runGenerateCommitMessageCommand({
+        getClient: () => getOrCreateClient(context.extensionPath),
+        getModelContext: () => provider.getActiveModelContext(),
+        arg,
+      });
+    }),
+    vscode.commands.registerCommand("assistantAgent.fixDiagnostics", async () => {
+      const promptCtx = buildActiveEditorDiagnosticsContext(provider.getActiveWorkspaceFolder());
+      if (!promptCtx) {
+        vscode.window.showInformationMessage("No errors or warnings found in the active file.");
+        return;
+      }
+      await vscode.commands.executeCommand(`${CHAT_VIEW_ID}.focus`);
+      provider.sendPromptContextToWebview(promptCtx);
+    }),
+    vscode.commands.registerCommand("assistantAgent.sendTerminalOutput", async () => {
+      await terminalFix.sendManualTerminalOutput();
     }),
     vscode.commands.registerCommand("assistantAgent.sendSelection", async () => {
       const editor = vscode.window.activeTextEditor;
