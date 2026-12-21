@@ -16,12 +16,65 @@ from assistant_agent.cloud.registry import (
     CloudModelRecord,
     CloudProviderRecord,
 )
-from assistant_agent.llm.client import LLMResponse, LLMToolCall, extract_reasoning_and_content
+from assistant_agent.llm.client import (
+    LLMResponse,
+    LLMToolCall,
+    StreamDeltaCallback,
+    extract_reasoning_and_content,
+    parse_openai_sse_stream,
+)
 from assistant_agent.memory.dlp import redact_secrets
 
 DEFAULT_CLOUD_TIMEOUT_SECONDS = 90.0
 DEFAULT_PROBE_TIMEOUT_SECONDS = 20.0
 _HARD_ERROR_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422})
+_EFFORT_CLOUD_PRESETS = frozenset({"openai", "openrouter", "gemini", "anthropic"})
+_EFFORT_MODEL_MARKERS = ("gpt-5", "gpt-oss", "/o1", "/o3", "/o4", "o1-", "o3-", "o4-", "claude")
+_ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
+    "low": 2048,
+    "medium": 4096,
+    "on": 4096,
+    "high": 8192,
+}
+
+
+def resolve_cloud_thinking_config(
+    provider: CloudProviderRecord,
+    model: CloudModelRecord,
+) -> dict[str, Any]:
+    """Return provider/model-aware thinking UI & payload config for a cloud model."""
+    if not model.supports_reasoning:
+        return {
+            "thinking_mode": "none",
+            "thinking_options": [],
+            "default_thinking": None,
+            "supports_reasoning_effort": False,
+            "reasoning_efforts": [],
+            "default_reasoning_effort": None,
+        }
+    model_lower = (model.model_id or "").lower()
+    is_effort = (
+        provider.adapter == "anthropic"
+        or provider.preset in _EFFORT_CLOUD_PRESETS
+        or any(marker in model_lower for marker in _EFFORT_MODEL_MARKERS)
+    )
+    if is_effort:
+        return {
+            "thinking_mode": "effort",
+            "thinking_options": ["low", "medium", "high"],
+            "default_thinking": "medium",
+            "supports_reasoning_effort": True,
+            "reasoning_efforts": ["low", "medium", "high"],
+            "default_reasoning_effort": "medium",
+        }
+    return {
+        "thinking_mode": "toggle",
+        "thinking_options": ["off", "on"],
+        "default_thinking": "on",
+        "supports_reasoning_effort": False,
+        "reasoning_efforts": [],
+        "default_reasoning_effort": None,
+    }
 
 
 def _sanitize_error_text(
@@ -175,10 +228,14 @@ class OpenAICompatibleAdapter:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+        provider: CloudProviderRecord | None = None,
     ) -> dict[str, Any]:
         """Build a clean OpenAI-compatible chat completions request payload.
 
         Omits temperature, top_p, and top_k unless explicitly configured on the model.
+        Forwards reasoning_effort / chat_template_kwargs.enable_thinking only when
+        supported by the model and provider.
         """
         resolved_max = (
             min(max_tokens, model.max_output_tokens)
@@ -198,69 +255,23 @@ class OpenAICompatibleAdapter:
             payload["top_k"] = int(model.top_k)
         if tools and model.supports_tools:
             payload["tools"] = tools
+        if model.supports_reasoning and reasoning_effort is not None:
+            if reasoning_effort in {"off", "on"}:
+                payload["chat_template_kwargs"] = {"enable_thinking": reasoning_effort == "on"}
+            elif reasoning_effort in {"low", "medium", "high"}:
+                thinking_cfg = (
+                    resolve_cloud_thinking_config(provider, model) if provider is not None else None
+                )
+                if thinking_cfg is None or thinking_cfg["thinking_mode"] == "effort":
+                    payload["reasoning_effort"] = reasoning_effort
         return payload
 
-    async def chat_completion(
-        self,
-        provider: CloudProviderRecord,
+    @staticmethod
+    def _parse_nonstream_response(
+        data: Mapping[str, Any],
+        msg: Mapping[str, Any],
         model: CloudModelRecord,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        max_tokens: int | None = None,
-        api_key: str | None = None,
     ) -> LLMResponse:
-        """Send chat completion request to {base_url}/chat/completions and parse response."""
-        url = f"{provider.base_url.rstrip('/')}/chat/completions"
-        headers = self._build_headers(provider, api_key=api_key)
-        payload = self.build_payload(model, messages, tools=tools, max_tokens=max_tokens)
-
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout),
-            transport=self.transport,
-        ) as client:
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) timed out: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) network error: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-
-        if resp.status_code != 200:
-            raise _classify_http_error(
-                resp.status_code,
-                resp.text,
-                resp.headers,
-                provider=provider,
-                model=model,
-                api_key=api_key,
-            )
-
-        try:
-            data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                raise ValueError("Missing choices in OpenAI-compatible response")
-            msg = choices[0].get("message") or {}
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise CloudAdapterError(
-                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
-                provider_id=provider.id,
-                model_slug=model.id,
-                status_code=resp.status_code,
-                retryable=True,
-            ) from exc
-
         parsed_calls: list[LLMToolCall] = []
         for idx, tc in enumerate(msg.get("tool_calls") or []):
             fn = tc.get("function") or {}
@@ -291,6 +302,138 @@ class OpenAICompatibleAdapter:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
         )
+
+    async def chat_completion(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LLMResponse:
+        """Send chat completion request to {base_url}/chat/completions and parse response."""
+        url = f"{provider.base_url.rstrip('/')}/chat/completions"
+        headers = self._build_headers(provider, api_key=api_key)
+        payload = self.build_payload(
+            model,
+            messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            provider=provider,
+        )
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout),
+            transport=self.transport,
+        ) as client:
+            if on_delta is not None:
+                payload["stream"] = True
+                try:
+                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                        if resp.status_code != 200:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                            raise _classify_http_error(
+                                resp.status_code,
+                                raw_err,
+                                resp.headers,
+                                provider=provider,
+                                model=model,
+                                api_key=api_key,
+                            )
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype:
+                            raw_body = await resp.aread()
+                            try:
+                                data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                choices = data.get("choices") or []
+                                if not choices:
+                                    raise ValueError(
+                                        "Missing choices in OpenAI-compatible response"
+                                    )
+                                msg = choices[0].get("message") or {}
+                            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                                raise CloudAdapterError(
+                                    f"Invalid JSON response from {provider.name} "
+                                    f"({model.model_id}): {exc}",
+                                    provider_id=provider.id,
+                                    model_slug=model.id,
+                                    status_code=resp.status_code,
+                                    retryable=True,
+                                ) from exc
+                            parsed = self._parse_nonstream_response(data, msg, model)
+                            if parsed.reasoning_content:
+                                await on_delta("reasoning", parsed.reasoning_content)
+                            if parsed.content:
+                                await on_delta("content", parsed.content)
+                            return parsed
+                        return await parse_openai_sse_stream(
+                            resp,
+                            on_delta=on_delta,
+                            default_model=model.model_id,
+                        )
+                except httpx.TimeoutException as exc:
+                    raise CloudAdapterError(
+                        f"{provider.name} ({model.model_id}) timed out: {exc}",
+                        provider_id=provider.id,
+                        model_slug=model.id,
+                        retryable=True,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise CloudAdapterError(
+                        f"{provider.name} ({model.model_id}) network error: {exc}",
+                        provider_id=provider.id,
+                        model_slug=model.id,
+                        retryable=True,
+                    ) from exc
+
+            try:
+                resp_ns = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) timed out: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) network error: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+
+        if resp_ns.status_code != 200:
+            raise _classify_http_error(
+                resp_ns.status_code,
+                resp_ns.text,
+                resp_ns.headers,
+                provider=provider,
+                model=model,
+                api_key=api_key,
+            )
+
+        try:
+            data = resp_ns.json()
+            choices = data.get("choices") or []
+            if not choices:
+                raise ValueError("Missing choices in OpenAI-compatible response")
+            msg = choices[0].get("message") or {}
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise CloudAdapterError(
+                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=resp_ns.status_code,
+                retryable=True,
+            ) from exc
+
+        return self._parse_nonstream_response(data, msg, model)
 
     async def test_model(
         self,
@@ -457,6 +600,7 @@ class AnthropicMessagesAdapter:
         *,
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         """Translate OpenAI-style messages & tools into a native Anthropic Messages payload.
 
@@ -530,16 +674,28 @@ class AnthropicMessagesAdapter:
                     ],
                 )
 
-        resolved_max = (
-            min(max_tokens, model.max_output_tokens)
-            if max_tokens is not None
-            else model.max_output_tokens
+        resolved_max = max(
+            1,
+            int(
+                min(max_tokens, model.max_output_tokens)
+                if max_tokens is not None
+                else model.max_output_tokens
+            ),
         )
         payload: dict[str, Any] = {
             "model": model.model_id,
-            "max_tokens": max(1, int(resolved_max)),
+            "max_tokens": resolved_max,
             "messages": anth_messages,
         }
+        if model.supports_reasoning and reasoning_effort in _ANTHROPIC_THINKING_BUDGETS:
+            budget = _ANTHROPIC_THINKING_BUDGETS[reasoning_effort]
+            max_cap = max(2048, int(model.max_output_tokens))
+            if resolved_max <= budget:
+                resolved_max = min(max_cap, budget + 1024)
+                payload["max_tokens"] = resolved_max
+            effective_budget = min(budget, max(1024, resolved_max - 512))
+            if effective_budget < resolved_max:
+                payload["thinking"] = {"type": "enabled", "budget_tokens": effective_budget}
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
 
@@ -573,72 +729,12 @@ class AnthropicMessagesAdapter:
 
         return payload
 
-    async def chat_completion(
-        self,
-        provider: CloudProviderRecord,
+    @staticmethod
+    def _parse_nonstream_response(
+        data: Mapping[str, Any],
+        blocks: Sequence[Any],
         model: CloudModelRecord,
-        messages: list[dict[str, Any]],
-        *,
-        tools: list[dict[str, Any]] | None = None,
-        max_tokens: int | None = None,
-        api_key: str | None = None,
     ) -> LLMResponse:
-        """Send request to Anthropic /v1/messages and translate back to LLMResponse."""
-        url = self._resolve_endpoint(provider)
-        headers = self._build_headers(provider, api_key=api_key)
-        payload = self.build_payload(
-            provider,
-            model,
-            messages,
-            tools=tools,
-            max_tokens=max_tokens,
-        )
-
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout),
-            transport=self.transport,
-        ) as client:
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) timed out: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) network error: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-
-        if resp.status_code != 200:
-            raise _classify_http_error(
-                resp.status_code,
-                resp.text,
-                resp.headers,
-                provider=provider,
-                model=model,
-                api_key=api_key,
-            )
-
-        try:
-            data = resp.json()
-            blocks = data.get("content")
-            if not isinstance(blocks, list):
-                raise ValueError("Missing content blocks in Anthropic response")
-        except (ValueError, KeyError, TypeError) as exc:
-            raise CloudAdapterError(
-                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
-                provider_id=provider.id,
-                model_slug=model.id,
-                status_code=resp.status_code,
-                retryable=True,
-            ) from exc
-
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         parsed_calls: list[LLMToolCall] = []
@@ -685,6 +781,256 @@ class AnthropicMessagesAdapter:
             completion_tokens=output_tokens,
             total_tokens=total_tokens,
         )
+
+    @staticmethod
+    async def _parse_sse_stream(
+        resp: httpx.Response,
+        *,
+        on_delta: StreamDeltaCallback | None,
+        default_model: str,
+    ) -> LLMResponse:
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_blocks: dict[int, dict[str, str]] = {}
+        model_name = default_model
+        input_tokens = 0
+        output_tokens = 0
+
+        async for raw_line in resp.aiter_lines():
+            line = raw_line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                ev = json.loads(data_str)
+            except ValueError:
+                continue
+            if not isinstance(ev, Mapping):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "message_start":
+                msg = ev.get("message")
+                if isinstance(msg, Mapping):
+                    if isinstance(msg.get("model"), str) and msg["model"]:
+                        model_name = msg["model"]
+                    u = msg.get("usage")
+                    if isinstance(u, Mapping):
+                        input_tokens = int(u.get("input_tokens") or input_tokens)
+                        output_tokens = int(u.get("output_tokens") or output_tokens)
+            elif ev_type == "message_delta":
+                u = ev.get("usage")
+                if isinstance(u, Mapping):
+                    output_tokens = int(u.get("output_tokens") or output_tokens)
+            elif ev_type == "content_block_start":
+                idx = ev.get("index")
+                block = ev.get("content_block")
+                if isinstance(idx, int) and isinstance(block, Mapping):
+                    btype = block.get("type")
+                    if btype == "tool_use":
+                        tool_blocks[idx] = {
+                            "id": str(block.get("id") or f"toolu_{idx}"),
+                            "name": str(block.get("name") or ""),
+                            "input": "",
+                        }
+                    elif btype == "thinking":
+                        initial = block.get("thinking")
+                        if isinstance(initial, str) and initial:
+                            thinking_parts.append(initial)
+                            if on_delta is not None:
+                                await on_delta("reasoning", initial)
+                    elif btype == "text":
+                        initial = block.get("text")
+                        if isinstance(initial, str) and initial:
+                            text_parts.append(initial)
+                            if on_delta is not None:
+                                await on_delta("content", initial)
+            elif ev_type == "content_block_delta":
+                idx = ev.get("index")
+                delta = ev.get("delta")
+                if not isinstance(delta, Mapping):
+                    continue
+                dtype = delta.get("type")
+                if dtype == "thinking_delta":
+                    piece = delta.get("thinking")
+                    if isinstance(piece, str) and piece:
+                        thinking_parts.append(piece)
+                        if on_delta is not None:
+                            await on_delta("reasoning", piece)
+                elif dtype == "text_delta":
+                    piece = delta.get("text")
+                    if isinstance(piece, str) and piece:
+                        text_parts.append(piece)
+                        if on_delta is not None:
+                            await on_delta("content", piece)
+                elif dtype == "input_json_delta" and isinstance(idx, int):
+                    partial = delta.get("partial_json")
+                    if isinstance(partial, str):
+                        slot = tool_blocks.setdefault(
+                            idx,
+                            {"id": f"toolu_{idx}", "name": "", "input": ""},
+                        )
+                        slot["input"] += partial
+
+        parsed_calls: list[LLMToolCall] = []
+        for idx in sorted(tool_blocks):
+            slot = tool_blocks[idx]
+            if not slot["name"]:
+                continue
+            raw_in = slot["input"].strip() or "{}"
+            parsed_calls.append(
+                LLMToolCall(
+                    id=slot["id"] or f"toolu_{idx}",
+                    name=slot["name"],
+                    arguments_raw=raw_in,
+                )
+            )
+        total_tokens = input_tokens + output_tokens
+        return LLMResponse(
+            content="".join(text_parts),
+            reasoning_content="".join(thinking_parts).strip() or None,
+            tool_calls=tuple(parsed_calls),
+            model=model_name,
+            usage={
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            },
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=total_tokens,
+        )
+
+    async def chat_completion(
+        self,
+        provider: CloudProviderRecord,
+        model: CloudModelRecord,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
+        on_delta: StreamDeltaCallback | None = None,
+    ) -> LLMResponse:
+        """Send request to Anthropic /v1/messages and translate back to LLMResponse."""
+        url = self._resolve_endpoint(provider)
+        headers = self._build_headers(provider, api_key=api_key)
+        payload = self.build_payload(
+            provider,
+            model,
+            messages,
+            tools=tools,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout),
+            transport=self.transport,
+        ) as client:
+            if on_delta is not None:
+                payload["stream"] = True
+                try:
+                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                        if resp.status_code != 200:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                            raise _classify_http_error(
+                                resp.status_code,
+                                raw_err,
+                                resp.headers,
+                                provider=provider,
+                                model=model,
+                                api_key=api_key,
+                            )
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype:
+                            raw_body = await resp.aread()
+                            try:
+                                data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                blocks = data.get("content")
+                                if not isinstance(blocks, list):
+                                    raise ValueError("Missing content blocks in Anthropic response")
+                            except (ValueError, KeyError, TypeError) as exc:
+                                raise CloudAdapterError(
+                                    f"Invalid JSON response from {provider.name} "
+                                    f"({model.model_id}): {exc}",
+                                    provider_id=provider.id,
+                                    model_slug=model.id,
+                                    status_code=resp.status_code,
+                                    retryable=True,
+                                ) from exc
+                            parsed = self._parse_nonstream_response(data, blocks, model)
+                            if parsed.reasoning_content:
+                                await on_delta("reasoning", parsed.reasoning_content)
+                            if parsed.content:
+                                await on_delta("content", parsed.content)
+                            return parsed
+                        return await self._parse_sse_stream(
+                            resp,
+                            on_delta=on_delta,
+                            default_model=model.model_id,
+                        )
+                except httpx.TimeoutException as exc:
+                    raise CloudAdapterError(
+                        f"{provider.name} ({model.model_id}) timed out: {exc}",
+                        provider_id=provider.id,
+                        model_slug=model.id,
+                        retryable=True,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise CloudAdapterError(
+                        f"{provider.name} ({model.model_id}) network error: {exc}",
+                        provider_id=provider.id,
+                        model_slug=model.id,
+                        retryable=True,
+                    ) from exc
+
+            try:
+                resp_ns = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) timed out: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise CloudAdapterError(
+                    f"{provider.name} ({model.model_id}) network error: {exc}",
+                    provider_id=provider.id,
+                    model_slug=model.id,
+                    retryable=True,
+                ) from exc
+
+        if resp_ns.status_code != 200:
+            raise _classify_http_error(
+                resp_ns.status_code,
+                resp_ns.text,
+                resp_ns.headers,
+                provider=provider,
+                model=model,
+                api_key=api_key,
+            )
+
+        try:
+            data = resp_ns.json()
+            blocks = data.get("content")
+            if not isinstance(blocks, list):
+                raise ValueError("Missing content blocks in Anthropic response")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise CloudAdapterError(
+                f"Invalid JSON response from {provider.name} ({model.model_id}): {exc}",
+                provider_id=provider.id,
+                model_slug=model.id,
+                status_code=resp_ns.status_code,
+                retryable=True,
+            ) from exc
+
+        return self._parse_nonstream_response(data, blocks, model)
 
     async def test_model(
         self,

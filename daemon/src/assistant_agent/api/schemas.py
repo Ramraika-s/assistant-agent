@@ -1976,7 +1976,6 @@ class CodingPolicyResponse(BaseModel):
     default_coding_mode: CodingMode = "ask"
     default_permission_mode: PermissionMode = "request_review"
     default_auto_apply_edits: bool = False
-    active_workspace: str | None = None
 
 
 class UpdateCodingPolicyRequest(BaseModel):
@@ -1990,6 +1989,7 @@ class UpdateCodingPolicyRequest(BaseModel):
     default_coding_mode: CodingMode | None = None
     default_permission_mode: PermissionMode | None = None
     default_auto_apply_edits: bool | None = None
+    # Legacy transition no-op: ignored until Tasks 17C/17D remove remaining callers.
     active_workspace: str | None = None
 
 

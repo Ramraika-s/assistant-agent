@@ -188,7 +188,7 @@ def test_cloud_control_plane_crud_patch_test_reset_budgets_and_models(tmp_path: 
         assert cloud_entries[slug]["provider_id"] == "nvidia_nim"
         assert cloud_entries[slug]["pool"] == "free"
         assert cloud_entries[slug]["resource_pool"] == "cloud:nvidia_nim"
-        assert cloud_entries[slug]["health_status"] == "healthy"
+        assert cloud_entries[slug]["health_status"] == "unverified"
 
         # Test probe failing with 404 -> marks model deprecated & removes from /models
         t_fail = client.post(f"/cloud/models/{slug}/test", headers=AUTH_HEADERS)

@@ -218,7 +218,6 @@ def _make_orch(
     coding_store = CodingPolicyStore(repo_root=repo, runtime_dir=runtime, home_dir=home)
     coding_store.update(
         confirm_protected_override=True,
-        active_workspace=None,
         default_coding_mode=coding_mode,
         allowed_directories=[str(home / "Desktop")],
         protected_directories=[str(home / ".ssh"), str(runtime / "credentials")],

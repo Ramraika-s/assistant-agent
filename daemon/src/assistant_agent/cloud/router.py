@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import math
 import threading
 import time
@@ -29,14 +30,20 @@ from assistant_agent.cloud.registry import (
     CloudProviderRecord,
     CloudProviderRegistry,
 )
-from assistant_agent.llm.client import LLMResponse, LocalLLMUnavailableError
+from assistant_agent.llm.client import (
+    LLMResponse,
+    LocalLLMUnavailableError,
+    StreamDeltaCallback,
+)
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.storage.db import Database
 from assistant_agent.utils import utc_now_iso as _utc_now_iso
 from assistant_agent.web_llm.driver import WebLlmDriver, WebLlmDriverError
 from assistant_agent.web_llm.registry import WebLlmSiteId
 
-HealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable", "deprecated"]
+HealthStatus = Literal[
+    "unverified", "healthy", "cooling_down", "rate_limited", "unusable", "deprecated"
+]
 KeyHealthStatus = Literal["healthy", "cooling_down", "rate_limited", "unusable"]
 
 RECOVERY_BACKOFF_SECONDS: tuple[float, ...] = (120.0, 600.0, 1800.0)
@@ -59,7 +66,7 @@ class CloudBudgetExceededError(CloudUnavailableError):
 class CloudModelHealth:
     """Live runtime circuit-breaker state for a single cloud model slug."""
 
-    status: HealthStatus = "healthy"
+    status: HealthStatus = "unverified"
     cooldown_until: float | None = None
     consecutive_failures: int = 0
     probe_attempts: int = 0
@@ -294,7 +301,7 @@ class CloudRouter:
                 last_status_code=404,
             )
         mhealth = self._get_model_health_locked(model.id)
-        if mhealth.status != "healthy":
+        if mhealth.status not in {"healthy", "unverified"}:
             return CloudModelHealth(
                 status=mhealth.status,
                 cooldown_until=mhealth.cooldown_until,
@@ -317,7 +324,7 @@ class CloudRouter:
             and (k.daily_quota_remaining is None or k.daily_quota_remaining > 0)
             for k, kh in zip(enabled_keys, key_states, strict=True)
         ):
-            return CloudModelHealth(status="healthy")
+            return CloudModelHealth(status=mhealth.status)
         rate_limited_keys = [kh for kh in key_states if kh.status == "rate_limited"]
         if rate_limited_keys:
             earliest = min(
@@ -393,7 +400,7 @@ class CloudRouter:
         with self._lock:
             slug = model.id
             self._cancel_probe_task_locked(f"model:{slug}")
-            self._health[slug] = CloudModelHealth()
+            self._health[slug] = CloudModelHealth(status="healthy")
             return self._health[slug].to_dict(self._clock())
 
     def reset_key_health(self, provider_id: str, key_id: str) -> dict[str, Any]:
@@ -868,6 +875,8 @@ class CloudRouter:
         max_tokens: int | None,
         caller: str,
         session_id: str | None,
+        reasoning_effort: str | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> tuple[LLMResponse, bool, float]:
         """Execute outbound sanitization, per-key RPM/RPD check, 1 retry on 5xx, and usage log."""
         extra_secrets = self._collect_extra_secrets(provider)
@@ -906,6 +915,16 @@ class CloudRouter:
             self._key_in_flight[pair] = self._key_in_flight.get(pair, 0) + 1
 
         last_err: CloudAdapterError | None = None
+        adapter_params = inspect.signature(adapter.chat_completion).parameters
+        call_kwargs: dict[str, Any] = {
+            "tools": tools,
+            "max_tokens": max_tokens,
+            "api_key": key.api_key,
+        }
+        if "reasoning_effort" in adapter_params:
+            call_kwargs["reasoning_effort"] = reasoning_effort
+        if "on_delta" in adapter_params and on_delta is not None:
+            call_kwargs["on_delta"] = on_delta
         try:
             for attempt in (1, 2):
                 try:
@@ -913,9 +932,7 @@ class CloudRouter:
                         provider,
                         model,
                         sanitized.messages,
-                        tools=tools,
-                        max_tokens=max_tokens,
-                        api_key=key.api_key,
+                        **call_kwargs,
                     )
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
                     cost_usd = estimate_cost_usd(
@@ -990,23 +1007,31 @@ class CloudRouter:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
         session_id: str | None = None,
+        reasoning_effort: str | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> LLMResponse:
         """Execute a direct cloud chat turn using headroom-first key pool spreading."""
         model = self.registry.get_model(model_slug)
         provider = self.registry.get_provider(model.provider_id)
         if not provider.enabled:
             raise CloudUnavailableError(f"Cloud provider {provider.name!r} is disabled.")
-        if model.deprecated or not model.enabled or not model.allow_in_chat:
+        if model.deprecated:
             raise CloudUnavailableError(
-                f"Cloud model {model.id!r} is disabled, deprecated, or not allowed in chat."
+                f"Cloud model {model.id!r} is deprecated (upstream 404): "
+                f"{model.last_error or 'model not found upstream'}."
             )
+        if not model.enabled:
+            raise CloudUnavailableError(f"Cloud model {model.id!r} is disabled.")
+        if not model.allow_in_chat:
+            raise CloudUnavailableError(f"Cloud model {model.id!r} is not allowed in chat.")
 
         with self._lock:
             now = self._clock()
             eff = self._derive_effective_model_health_locked(model, now)
             if eff.status == "deprecated":
                 raise CloudUnavailableError(
-                    f"Cloud model {model.id!r} is deprecated: {eff.last_error or 'HTTP 404'}."
+                    f"Cloud model {model.id!r} is deprecated (upstream 404): "
+                    f"{eff.last_error or 'model not found upstream'}."
                 )
             if eff.status == "unusable":
                 raise CloudUnavailableError(
@@ -1043,6 +1068,8 @@ class CloudRouter:
                     max_tokens=max_tokens,
                     caller="chat",
                     session_id=session_id,
+                    reasoning_effort=reasoning_effort,
+                    on_delta=on_delta,
                 )
                 return resp
             except CloudAdapterError as exc:
@@ -1180,7 +1207,7 @@ class CloudRouter:
                     continue
                 mh = self._get_model_health_locked(model.id)
                 mstatus = mh.refresh(now)
-                if mstatus != "healthy":
+                if mstatus not in {"healthy", "unverified"}:
                     skipped.append(f"{model.id}: {mstatus}")
                     continue
 

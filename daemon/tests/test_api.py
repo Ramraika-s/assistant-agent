@@ -305,6 +305,11 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
             assert r1["type"] == "approval_resolved"
             assert r1["status"] == "approved"
             r2 = ws.receive_json()
+            streamed_chunks: list[str] = []
+            while r2["type"] == "content_chunk":
+                streamed_chunks.append(r2["text"])
+                r2 = ws.receive_json()
+            assert streamed_chunks
             assert r2["type"] == "assistant_message"
             assert "WS commit done." in r2["content"]
 

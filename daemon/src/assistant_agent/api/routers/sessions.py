@@ -10,8 +10,8 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import asdict
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
@@ -171,7 +171,10 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
     )
     client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
     last_model_id = getattr(rec, "last_model_id", None)
-    last_model_available = _is_model_id_available(st, last_model_id) if st is not None else False
+    effective_model_id = last_model_id or rec.model_profile
+    last_model_available = (
+        _is_model_id_available(st, effective_model_id) if st is not None else False
+    )
     return SessionResponse(
         id=rec.id,
         title=rec.title,
@@ -201,36 +204,6 @@ def _normalize_session_mode(
     if execution_mode is not None:
         return "orchestrator" if execution_mode == "orchestrator" else "solo"
     return default
-
-
-def _maybe_update_active_workspace(st: AppState, cwd: str | None) -> None:
-    """Update coding_policy_store.active_workspace only when cwd is allowed and non-protected."""
-    if not cwd or not cwd.strip():
-        return
-    candidate = Path(cwd.strip()).expanduser().resolve(strict=False)
-    if not candidate.is_dir():
-        return
-    cfg_policy = st.coding_policy_store.get()
-    allowed_roots = [
-        Path(p).expanduser().resolve(strict=False) for p in cfg_policy.allowed_directories
-    ]
-    protected_roots = [
-        Path(p).expanduser().resolve(strict=False) for p in cfg_policy.protected_directories
-    ]
-
-    def _within(target: Path, parent: Path) -> bool:
-        try:
-            target.relative_to(parent)
-            return True
-        except ValueError:
-            return False
-
-    if not any(_within(candidate, root) for root in allowed_roots):
-        return
-    if any(_within(candidate, root) for root in protected_roots):
-        return
-    if cfg_policy.active_workspace != str(candidate):
-        st.coding_policy_store.update(active_workspace=str(candidate))
 
 
 def _to_workspace_attachment_response(
@@ -548,8 +521,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         validated_workspace: str | None = None
         if req.workspace_path is not None:
             validated_workspace = _validate_session_workspace(st, req.workspace_path)
-        if req.cwd is not None:
-            _maybe_update_active_workspace(st, req.cwd)
+        elif req.cwd is not None and req.cwd.strip():
+            with suppress(HTTPException):
+                validated_workspace = _validate_session_workspace(st, req.cwd)
         rec = st.db.create_session(
             title=req.title,
             model_profile=profile_name,
@@ -673,6 +647,8 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         deleted = st.db.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        if hasattr(st.browser_service, "clear_session_runs"):
+            st.browser_service.clear_session_runs(session_id)
         return DeleteSessionResponse(deleted=True, session_id=session_id)
 
     @router.get(

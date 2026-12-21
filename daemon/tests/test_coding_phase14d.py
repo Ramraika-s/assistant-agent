@@ -519,7 +519,6 @@ def test_coding_approval_resolution_updates_original_tool_message_in_place(
                 repo_root=tmp_path, runtime_dir=runtime, home_dir=tmp_path
             )
             coding_store.update(
-                active_workspace=str(ws),
                 allowed_directories=[str(ws)],
                 default_coding_mode="code",
             )

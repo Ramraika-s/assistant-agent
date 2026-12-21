@@ -160,6 +160,18 @@ class BrowserService:
     def get_run(self, run_id: str) -> BrowserSubagentRunState | None:
         return self._runs.get(run_id)
 
+    def clear_session_runs(self, session_id: str) -> int:
+        """Remove tracked browser runs and session-scoped domain grants for a deleted session."""
+        if not session_id:
+            return 0
+        self._session_allowed_domains.pop(session_id, None)
+        removed_ids = [rid for rid, state in self._runs.items() if state.session_id == session_id]
+        for rid in removed_ids:
+            self._runs.pop(rid, None)
+        if self._active_run_id in removed_ids:
+            self._active_run_id = None
+        return len(removed_ids)
+
     def get_status(self) -> dict[str, Any]:
         cfg = self.policy_store.get()
         cli = self._try_init_client()

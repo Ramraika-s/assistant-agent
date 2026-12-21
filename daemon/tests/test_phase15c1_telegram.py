@@ -624,9 +624,9 @@ async def test_remote_commands_flow(tmp_path: Path) -> None:
         await service.handle_workspace(_make_update(ALLOWED_UID), _make_context([str(outside_dir)]))
         assert "outside allowed_directories" in bot.sent_messages[-1]["text"].lower()
         await service.handle_workspace(_make_update(ALLOWED_UID), _make_context([str(ws_dir)]))
-        assert st.coding_policy_store.get().active_workspace == str(ws_dir.resolve())
+        assert st.db.get_session(web_sess.id).workspace_path == str(ws_dir.resolve())  # type: ignore[union-attr]
         await service.handle_workspace(_make_update(ALLOWED_UID), _make_context(["clear"]))
-        assert st.coding_policy_store.get().active_workspace is None
+        assert st.db.get_session(web_sess.id).workspace_path is None  # type: ignore[union-attr]
 
         # /stop handles idle gracefully and stops an active run.
         bot.sent_messages.clear()

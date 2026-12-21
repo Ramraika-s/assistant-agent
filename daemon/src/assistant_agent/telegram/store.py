@@ -126,8 +126,23 @@ class TelegramConfigStore:
         self.path = Path(path).resolve(strict=False)
         self._lock = threading.RLock()
         self._registered_token: str | None = None
+        self._loaded_mtime_ns: int | None = None
         self._config = self._load_without_creating()
         self._sync_dlp_token(self._config.bot_token)
+
+    def _current_mtime_ns(self) -> int | None:
+        try:
+            return self.path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _reload_if_changed_locked(self) -> None:
+        current_mtime = self._current_mtime_ns()
+        if current_mtime == self._loaded_mtime_ns:
+            return
+        reloaded = self._load_without_creating()
+        self._config = reloaded
+        self._sync_dlp_token(reloaded.bot_token)
 
     def _sync_dlp_token(self, next_token: str | None) -> None:
         old = self._registered_token
@@ -140,7 +155,9 @@ class TelegramConfigStore:
     def _load_without_creating(self) -> TelegramConfig:
         with self._lock:
             if not self.path.exists():
+                self._loaded_mtime_ns = None
                 return TelegramConfig()
+            self._loaded_mtime_ns = self._current_mtime_ns()
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
@@ -202,14 +219,16 @@ class TelegramConfigStore:
         # Ensure directory stays 0700 and file stays 0600 even on existing files.
         os.chmod(self.path.parent, 0o700)
         os.chmod(self.path, 0o600)
+        self._loaded_mtime_ns = self._current_mtime_ns()
 
     def exists(self) -> bool:
         """Return True if the credentials JSON file exists on disk."""
         return self.path.exists()
 
     def get(self) -> TelegramConfig:
-        """Return a deep copy of the current Telegram configuration."""
+        """Return a deep copy of the current Telegram configuration (reloading on mtime change)."""
         with self._lock:
+            self._reload_if_changed_locked()
             return self._config.model_copy(deep=True)
 
     def update(
@@ -223,6 +242,7 @@ class TelegramConfigStore:
     ) -> TelegramConfig:
         """Validate and atomically persist updated Telegram configuration."""
         with self._lock:
+            self._reload_if_changed_locked()
             current = self._config
             next_token = (
                 current.bot_token if bot_token is _UNSET else normalize_bot_token(bot_token)

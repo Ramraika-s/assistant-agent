@@ -70,6 +70,7 @@ class ManagedRun:
     error_detail: str | None = None
     error_status_code: int | None = None
     _error_exc: BaseException | None = None
+    _last_reasoning_step: int | None = None
     _subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
 
     def snapshot(self, *, include_events: bool = False) -> dict[str, Any]:
@@ -111,9 +112,24 @@ class ManagedRun:
         elif event_type == "reasoning_chunk":
             txt = payload.get("text")
             if isinstance(txt, str) and txt:
-                self.partial_reasoning = (
-                    f"{self.partial_reasoning}\n\n{txt}".strip() if self.partial_reasoning else txt
+                raw_step = payload.get("step")
+                step = (
+                    raw_step
+                    if isinstance(raw_step, int) and not isinstance(raw_step, bool)
+                    else None
                 )
+                if not self.partial_reasoning:
+                    self.partial_reasoning = txt
+                elif (
+                    step is not None
+                    and self._last_reasoning_step is not None
+                    and step != self._last_reasoning_step
+                ):
+                    self.partial_reasoning = f"{self.partial_reasoning}\n\n{txt}"
+                else:
+                    self.partial_reasoning += txt
+                if step is not None:
+                    self._last_reasoning_step = step
         elif event_type == "content_chunk":
             txt = payload.get("text")
             if isinstance(txt, str):

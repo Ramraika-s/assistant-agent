@@ -48,7 +48,7 @@ def test_policy_store_provisions_dirs_and_defaults(tmp_path: Path) -> None:
     assert cfg.blocked_commands == []
     assert cfg.sandbox_enabled is True
     assert cfg.sandbox_network_enabled is True
-    assert cfg.active_workspace is None
+    assert not hasattr(cfg, "active_workspace")
 
 
 def test_policy_store_omits_projects_when_absent(tmp_path: Path) -> None:
@@ -66,16 +66,17 @@ def test_policy_store_atomic_update_and_protected_override_guard(tmp_path: Path)
     home = tmp_path / "home"
     store = CodingPolicyStore(repo_root=repo, home_dir=home)
 
-    # Normal field updates work without override flag.
+    # Normal field updates work without override flag; legacy active_workspace is ignored.
     updated = store.update(
         sandbox_network_enabled=False,
         active_workspace=str(home / "Desktop" / "proj"),
     )
     assert updated.sandbox_network_enabled is False
 
-    # Re-reading from disk confirms atomic persistence.
+    # Re-reading from disk confirms atomic persistence and legacy key omission.
     reloaded = json.loads(store.path.read_text(encoding="utf-8"))
     assert reloaded["sandbox_network_enabled"] is False
+    assert "active_workspace" not in reloaded
 
     # Protected directory modification rejected without explicit confirmation.
     with pytest.raises(ValueError, match="confirm_protected_override"):

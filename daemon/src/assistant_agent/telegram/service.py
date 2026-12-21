@@ -479,7 +479,7 @@ class TelegramBotService:
         model_id = session.last_model_id or session.model_profile
         avail = "available" if self._is_model_available(st, model_id) else "UNAVAILABLE"
         coding_mode = session.coding_mode or st.coding_policy_store.get().default_coding_mode
-        ws = st.coding_policy_store.get().active_workspace or "(none)"
+        ws = session.workspace_path or "(none)"
         return (
             f"Session: {session.title} (`{session.id[:8]}`)\n"
             f"Model: `{model_id}` ({avail})\n"
@@ -702,21 +702,23 @@ class TelegramBotService:
         if chat_id is None:
             return
         st = self._get_state()
-        policy_store = st.coding_policy_store
-        cfg_policy = policy_store.get()
+        session = self._get_or_create_active_session(chat_id)
+        cfg_policy = st.coding_policy_store.get()
         args = getattr(context, "args", None) or []
         if not args:
-            ws = cfg_policy.active_workspace or "(none)"
+            ws = session.workspace_path or "(none)"
             await self._send_chunked(
                 chat_id,
-                f"Active workspace: `{ws}`\nUsage: /workspace <path> | /workspace clear",
+                f"Session workspace: `{ws}`\nUsage: /workspace <path> | /workspace clear",
             )
             return
 
         raw_arg = " ".join(args).strip()
         if raw_arg.lower() == "clear":
-            policy_store.update(active_workspace=None)
-            await self._send_chunked(chat_id, "Cleared active workspace.")
+            updated = st.db.update_session(session.id, workspace_path=None)
+            if updated is not None:
+                self._emit_session_updated(st, updated)
+            await self._send_chunked(chat_id, "Cleared session workspace.")
             return
 
         candidate = Path(raw_arg).expanduser().resolve(strict=False)
@@ -751,8 +753,10 @@ class TelegramBotService:
             )
             return
 
-        policy_store.update(active_workspace=str(candidate))
-        await self._send_chunked(chat_id, f"Active workspace set to `{candidate}`.")
+        updated = st.db.update_session(session.id, workspace_path=str(candidate))
+        if updated is not None:
+            self._emit_session_updated(st, updated)
+        await self._send_chunked(chat_id, f"Session workspace set to `{candidate}`.")
 
     async def handle_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized_user(update):

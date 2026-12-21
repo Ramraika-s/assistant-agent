@@ -124,7 +124,8 @@ JIT_SERVER_MICRO_RULES: dict[str, str] = {
         "- **coding**: Use `code_mkdir`, `code_write`, `code_edit`, `code_read`, `code_glob`, "
         "`code_grep`, `code_run`, `code_bg_start`, `code_bg_logs`, and `code_bg_stop` to create "
         "project folders, edit codebases, run builds/tests, and manage local dev servers. "
-        "Relative paths resolve against `active_workspace` (or `$HOME` if unset); `~` expands."
+        "Relative paths resolve against the session `workspace_path` "
+        "(or `$HOME` if unset); `~` expands."
     ),
     "browser": (
         "- **browser**: Call `browser__run_task(task=...)` for multi-step web tasks (uses the "

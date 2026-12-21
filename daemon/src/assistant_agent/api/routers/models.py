@@ -21,6 +21,7 @@ from assistant_agent.cloud import (
     CloudRouter,
     CloudValidationError,
 )
+from assistant_agent.cloud.adapters import resolve_cloud_thinking_config
 from assistant_agent.cloud.registry import CloudApiKeyNotFoundError
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.web_llm import WebLlmUnavailableError
@@ -208,6 +209,8 @@ def build_models_router(ctx: ApiContext) -> APIRouter:
                 cmodel.quality_score,
                 stats_by_slug=reliability_stats,
             )
+            cprovider = st.cloud_registry.get_provider(cmodel.provider_id)
+            thinking_cfg = resolve_cloud_thinking_config(cprovider, cmodel)
             items.append(
                 ModelProfileSummary(
                     name=cmodel.id,
@@ -221,10 +224,12 @@ def build_models_router(ctx: ApiContext) -> APIRouter:
                     display_name=cmodel.display_name,
                     parameter_size=cmodel.pool.upper(),
                     short_label=cmodel.display_name,
-                    supports_reasoning_effort=False,
-                    reasoning_efforts=[],
-                    thinking_mode="none",
-                    thinking_options=[],
+                    supports_reasoning_effort=thinking_cfg["supports_reasoning_effort"],
+                    reasoning_efforts=list(thinking_cfg["reasoning_efforts"]),
+                    default_reasoning_effort=thinking_cfg["default_reasoning_effort"],
+                    thinking_mode=thinking_cfg["thinking_mode"],
+                    thinking_options=list(thinking_cfg["thinking_options"]),
+                    default_thinking=thinking_cfg["default_thinking"],
                     context_window=cmodel.context_window,
                     supports_vision=cmodel.supports_vision,
                     supports_tools=cmodel.supports_tools,

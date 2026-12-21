@@ -32,7 +32,7 @@ DEFAULT_ALLOWED_COMMANDS: tuple[str, ...] = (
 CodingMode = Literal["plan", "ask", "code"]
 PermissionMode = Literal["request_review", "auto", "turbo"]
 ALLOWED_PERMISSION_MODES: frozenset[str] = frozenset({"request_review", "auto", "turbo"})
-_LEGACY_IGNORED_POLICY_KEYS: frozenset[str] = frozenset({"zed_window_mode"})
+_LEGACY_IGNORED_POLICY_KEYS: frozenset[str] = frozenset({"zed_window_mode", "active_workspace"})
 
 _IMMUTABLE_SYSTEM_PROTECTED_DIRS: tuple[Path, ...] = (
     Path("/etc"),
@@ -212,7 +212,6 @@ class CodingPolicyConfig(BaseModel):
     default_coding_mode: CodingMode = "ask"
     default_permission_mode: PermissionMode = "request_review"
     default_auto_apply_edits: bool = False
-    active_workspace: str | None = None
 
 
 def _ensure_dir_0700(path: Path) -> None:
@@ -304,6 +303,10 @@ class CodingPolicyStore:
         ``confirm_protected_override=True``.
         """
         with self._lock:
+            changes = {k: v for k, v in changes.items() if k not in _LEGACY_IGNORED_POLICY_KEYS}
+            changes = {
+                k: v for k, v in changes.items() if k not in _LEGACY_IGNORED_POLICY_KEYS
+            }
             current = self._config.model_dump(mode="python")
 
             modifies_protected = (

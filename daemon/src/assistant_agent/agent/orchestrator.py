@@ -1728,10 +1728,22 @@ class AgentOrchestrator:
         """Resolve a local or cloud:* model profile and effective thinking level."""
         key = self.config.default_profile if profile_name is None else profile_name
         if is_cloud_model_id(key):
+            from assistant_agent.cloud.adapters import resolve_cloud_thinking_config
+
             cloud_model = self.cloud_router.registry.get_model(key)
             provider = self.cloud_router.registry.get_provider(cloud_model.provider_id)
-            if not provider.enabled or not cloud_model.enabled or not cloud_model.allow_in_chat:
-                raise ValueError(f"Cloud model {key!r} is disabled or not allowed for direct chat.")
+            if cloud_model.deprecated:
+                raise ValueError(
+                    f"Cloud model {key!r} is deprecated (upstream 404): "
+                    f"{cloud_model.last_error or 'model not found upstream'}."
+                )
+            if not provider.enabled:
+                raise ValueError(f"Cloud provider {provider.name!r} is disabled.")
+            if not cloud_model.enabled:
+                raise ValueError(f"Cloud model {key!r} is disabled.")
+            if not cloud_model.allow_in_chat:
+                raise ValueError(f"Cloud model {key!r} is not allowed for direct chat.")
+            thinking_cfg = resolve_cloud_thinking_config(provider, cloud_model)
             profile = ModelProfile(
                 model=cloud_model.id,
                 display_name=cloud_model.display_name,
@@ -1741,9 +1753,24 @@ class AgentOrchestrator:
                 supports_tools=cloud_model.supports_tools,
                 supports_parallel_tool_calls=True,
                 resource_pool=f"cloud:{cloud_model.provider_id}",
-                thinking_mode="none",
+                thinking_mode=thinking_cfg["thinking_mode"],
+                thinking_options=tuple(thinking_cfg["thinking_options"]),
+                default_thinking=thinking_cfg["default_thinking"],
+                supports_reasoning_effort=thinking_cfg["supports_reasoning_effort"],
+                reasoning_efforts=tuple(thinking_cfg["reasoning_efforts"]),
+                default_reasoning_effort=thinking_cfg["default_reasoning_effort"],
             )
-            return (profile, None)
+            valid_opts = set(thinking_cfg["thinking_options"])
+            if reasoning_effort is not None and reasoning_effort in valid_opts:
+                resolved_cloud_effort: str | None = reasoning_effort
+            elif (
+                user_default_reasoning_effort is not None
+                and user_default_reasoning_effort in valid_opts
+            ):
+                resolved_cloud_effort = user_default_reasoning_effort
+            else:
+                resolved_cloud_effort = thinking_cfg["default_thinking"]
+            return (profile, resolved_cloud_effort)
         return self.config.resolve_profile_and_effort(
             key,
             reasoning_effort,
@@ -2447,7 +2474,7 @@ class AgentOrchestrator:
             effective_ws = self.get_effective_workspace(session_id)
             payload["environment"] = {
                 "home": str(self.policy._home_dir),
-                "active_workspace": str(effective_ws) if effective_ws is not None else None,
+                "session_workspace": str(effective_ws) if effective_ws is not None else None,
                 "allowed_roots": list(coding_cfg.allowed_directories),
                 "coding_mode": self.get_effective_coding_mode(session_id),
             }
@@ -2532,7 +2559,7 @@ class AgentOrchestrator:
         """Resolve effective workspace in priority order.
 
         Priority: explicit session ``workspace_path`` -> validated ``target_path`` inside
-        recursive ``allowed_directories`` -> legacy global ``active_workspace``.
+        recursive ``allowed_directories``.
         """
         from assistant_agent.coding.policy_store import is_path_within_allowed_dirs
 
@@ -2551,9 +2578,6 @@ class AgentOrchestrator:
                 repo_root=self.policy._repo_root,
             ):
                 return candidate if candidate.is_dir() else candidate.parent
-        ws = cfg.active_workspace
-        if ws and ws.strip():
-            return self._resolve_coding_path(ws, session_id=None)
         return None
 
     @staticmethod
@@ -2602,11 +2626,10 @@ class AgentOrchestrator:
             if sess is not None and sess.workspace_path and sess.workspace_path.strip():
                 base = self._resolve_coding_path(sess.workspace_path, session_id=None)
         if base is None:
-            ws = self.coding_policy_store.get().active_workspace
-            base = self._resolve_coding_path(ws, session_id=None) if (ws and ws.strip()) else home
+            base = home
         return (base / p).resolve(strict=False)
 
-    def _is_inside_active_workspace(
+    def _is_inside_session_workspace(
         self,
         raw_path: str,
         *,
@@ -2628,8 +2651,6 @@ class AgentOrchestrator:
             sess = self.db.get_session(session_id)
             if sess is not None and sess.workspace_path and sess.workspace_path.strip():
                 ws_candidate = sess.workspace_path
-        if ws_candidate is None:
-            ws_candidate = cfg.active_workspace
         if not ws_candidate or not ws_candidate.strip():
             return False
         ws_resolved = self._resolve_coding_path(ws_candidate, session_id=None)
@@ -2642,8 +2663,6 @@ class AgentOrchestrator:
             sess = self.db.get_session(session_id)
             if sess is not None and sess.workspace_path and sess.workspace_path.strip():
                 roots.append(sess.workspace_path)
-        if cfg.active_workspace and cfg.active_workspace.strip():
-            roots.append(cfg.active_workspace)
         roots.extend(cfg.allowed_directories)
         return roots
 
@@ -2800,9 +2819,9 @@ class AgentOrchestrator:
                     },
                     "",
                 )
-            inside_ws = self._is_inside_active_workspace(raw_path, session_id=session_id)
+            inside_ws = self._is_inside_session_workspace(raw_path, session_id=session_id)
             # When an explicit session workspace_path is pinned, restrict auto/turbo scope to it;
-            # otherwise recursive allowed_directories (plus legacy active_workspace) apply.
+            # otherwise recursive allowed_directories apply.
             sess = self.db.get_session(session_id) if session_id is not None else None
             has_session_ws = bool(
                 sess is not None and sess.workspace_path and sess.workspace_path.strip()
@@ -3515,26 +3534,33 @@ class AgentOrchestrator:
         tools: list[dict[str, Any]] | None,
         reasoning_effort: str | None,
         session_id: str | None = None,
+        on_delta: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         if is_cloud_model_id(profile.model):
+            cloud_params = inspect.signature(self.cloud_router.chat_completion).parameters
+            cloud_kwargs: dict[str, Any] = {
+                "tools": tools,
+                "session_id": session_id,
+            }
+            if "reasoning_effort" in cloud_params:
+                cloud_kwargs["reasoning_effort"] = reasoning_effort
+            if "on_delta" in cloud_params and on_delta is not None:
+                cloud_kwargs["on_delta"] = on_delta
             return await self.cloud_router.chat_completion(
                 profile.model,
                 messages,
-                tools=tools,
-                session_id=session_id,
+                **cloud_kwargs,
             )
         sig = inspect.signature(self.llm_client.chat_completion)
+        local_kwargs: dict[str, Any] = {"tools": tools}
         if "reasoning_effort" in sig.parameters:
-            return await self.llm_client.chat_completion(
-                profile,
-                messages,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-            )
+            local_kwargs["reasoning_effort"] = reasoning_effort
+        if "on_delta" in sig.parameters and on_delta is not None:
+            local_kwargs["on_delta"] = on_delta
         return await self.llm_client.chat_completion(
             profile,
             messages,
-            tools=tools,
+            **local_kwargs,
         )
 
     def _resolve_and_encode_vision_attachment(self, raw_path: str) -> str:
@@ -4881,12 +4907,59 @@ class AgentOrchestrator:
                                 "Use vision__inspect_image if you need to inspect them.]"
                             )
                         break
+            step_reasoning_parts: list[str] = []
+            step_content_emitted = False
+            step_reasoning_emitted = False
+            step_reasoning_done_emitted = False
+
+            async def _on_stream_delta(
+                kind: str,
+                text: str,
+                *,
+                _cur_step: int = _step,
+                _step_reasoning_parts: list[str] = step_reasoning_parts,
+            ) -> None:
+                nonlocal step_content_emitted, step_reasoning_emitted, step_reasoning_done_emitted
+                if not text:
+                    return
+                if kind == "reasoning":
+                    step_reasoning_emitted = True
+                    _step_reasoning_parts.append(text)
+                    await _emit(
+                        on_event,
+                        "reasoning_chunk",
+                        {"session_id": session_id, "step": _cur_step, "text": text},
+                    )
+                elif kind == "content":
+                    if step_reasoning_emitted and not step_reasoning_done_emitted:
+                        step_reasoning_done_emitted = True
+                        live_step_reasoning = "".join(_step_reasoning_parts).strip()
+                        combined_live = "\n\n".join(
+                            p for p in (*accumulated_reasoning, live_step_reasoning) if p
+                        )
+                        await _emit(
+                            on_event,
+                            "reasoning_done",
+                            {
+                                "session_id": session_id,
+                                "step": _cur_step,
+                                "reasoning_content": combined_live,
+                            },
+                        )
+                    step_content_emitted = True
+                    await _emit(
+                        on_event,
+                        "content_chunk",
+                        {"session_id": session_id, "step": _cur_step, "text": text},
+                    )
+
             response: LLMResponse = await self._call_chat_completion(
                 profile,
                 messages,
                 tools=tools_schema or None,
                 reasoning_effort=resolved_effort,
                 session_id=session_id,
+                on_delta=_on_stream_delta if on_event is not None else None,
             )
             raw_prompt_toks = getattr(response, "prompt_tokens", 0) or int(
                 (response.usage or {}).get("prompt_tokens") or 0
@@ -4905,20 +4978,37 @@ class AgentOrchestrator:
             if response.reasoning_content and response.reasoning_content.strip():
                 chunk_text = response.reasoning_content.strip()
                 accumulated_reasoning.append(chunk_text)
-                await _emit(
-                    on_event,
-                    "reasoning_chunk",
-                    {"session_id": session_id, "step": _step, "text": chunk_text},
-                )
-                await _emit(
-                    on_event,
-                    "reasoning_done",
-                    {
-                        "session_id": session_id,
-                        "step": _step,
-                        "reasoning_content": "\n\n".join(accumulated_reasoning),
-                    },
-                )
+                if not step_reasoning_emitted:
+                    await _emit(
+                        on_event,
+                        "reasoning_chunk",
+                        {"session_id": session_id, "step": _step, "text": chunk_text},
+                    )
+                if not step_reasoning_done_emitted:
+                    step_reasoning_done_emitted = True
+                    await _emit(
+                        on_event,
+                        "reasoning_done",
+                        {
+                            "session_id": session_id,
+                            "step": _step,
+                            "reasoning_content": "\n\n".join(accumulated_reasoning),
+                        },
+                    )
+            elif step_reasoning_emitted and not step_reasoning_done_emitted:
+                live_step_reasoning = "".join(step_reasoning_parts).strip()
+                if live_step_reasoning:
+                    accumulated_reasoning.append(live_step_reasoning)
+                    step_reasoning_done_emitted = True
+                    await _emit(
+                        on_event,
+                        "reasoning_done",
+                        {
+                            "session_id": session_id,
+                            "step": _step,
+                            "reasoning_content": "\n\n".join(accumulated_reasoning),
+                        },
+                    )
 
             effective_tool_calls = response.tool_calls
             effective_content = response.content
@@ -4948,6 +5038,12 @@ class AgentOrchestrator:
                     )
 
             if not effective_tool_calls:
+                if not step_content_emitted and effective_content:
+                    await _emit(
+                        on_event,
+                        "content_chunk",
+                        {"session_id": session_id, "step": _step, "text": effective_content},
+                    )
                 combined_reasoning = "\n\n".join(accumulated_reasoning) or None
                 assistant_msg = self.db.add_message(
                     session_id,
@@ -6654,11 +6750,14 @@ class AgentOrchestrator:
         cfg = self.coding_policy_store.get()
         suggested = str(payload_preview.get("suggested_pattern") or "").strip()
         cmd_text = str(payload_preview.get("command") or args.get("command") or "")
+        approval_sess = self.db.get_session(existing.session_id) if existing.session_id else None
+        approval_ws = (
+            approval_sess.workspace_path
+            if approval_sess is not None and approval_sess.workspace_path
+            else None
+        )
         cwd_text = str(
-            payload_preview.get("cwd")
-            or args.get("cwd")
-            or cfg.active_workspace
-            or self.policy._home_dir
+            payload_preview.get("cwd") or args.get("cwd") or approval_ws or self.policy._home_dir
         )
         path_text = str(payload_preview.get("path") or args.get("path") or "")
         extra_secrets = self.memory_manager._extra_secrets()

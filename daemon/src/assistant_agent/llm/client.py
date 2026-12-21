@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from assistant_agent.config import ModelProfile, default_model_profiles
 
 logger = logging.getLogger(__name__)
+
+StreamDeltaKind = Literal["reasoning", "content"]
+StreamDeltaCallback = Callable[[StreamDeltaKind, str], Awaitable[None]]
 
 VISION_TIMEOUT_SECONDS = 180.0
 EMBED_TIMEOUT_SECONDS = 60.0
@@ -25,6 +29,9 @@ _EFFORT_DEFAULT_MAX_TOKENS: dict[str, int] = {
     "high": 8192,
 }
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>(.*)$", re.IGNORECASE | re.DOTALL)
+_OPEN_THINK_TAG = "<think>"
+_CLOSE_THINK_TAG = "</think>"
 
 
 def _sanitize_error_preview(raw_text: str, limit: int = 500) -> str:
@@ -33,6 +40,25 @@ def _sanitize_error_preview(raw_text: str, limit: int = 500) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[:limit]
+
+
+def extract_reasoning_details_text(details: Any) -> str:
+    """Extract text from OpenRouter / NVIDIA NIM ``reasoning_details`` arrays."""
+    if isinstance(details, str):
+        return details
+    if not isinstance(details, list):
+        return ""
+    parts: list[str] = []
+    for item in details:
+        if isinstance(item, str) and item:
+            parts.append(item)
+        elif isinstance(item, Mapping):
+            for key in ("text", "summary", "content"):
+                val = item.get(key)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+                    break
+    return "".join(parts)
 
 
 def extract_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -44,19 +70,209 @@ def extract_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str 
     if not isinstance(raw_reasoning, str) or not raw_reasoning.strip():
         alt_reasoning = message.get("reasoning")
         raw_reasoning = alt_reasoning if isinstance(alt_reasoning, str) else ""
+    if not raw_reasoning.strip():
+        raw_reasoning = extract_reasoning_details_text(message.get("reasoning_details"))
 
     think_blocks = [
         match.group(1).strip()
         for match in _THINK_BLOCK_RE.finditer(raw_content)
         if match.group(1).strip()
     ]
-    cleaned_content = _THINK_BLOCK_RE.sub("", raw_content).strip() if think_blocks else raw_content
+    cleaned_content = _THINK_BLOCK_RE.sub("", raw_content) if think_blocks else raw_content
+
+    unclosed_match = _UNCLOSED_THINK_RE.search(cleaned_content)
+    if unclosed_match is not None:
+        tail = unclosed_match.group(1).strip()
+        if tail:
+            think_blocks.append(tail)
+        cleaned_content = cleaned_content[: unclosed_match.start()]
+
+    if think_blocks or unclosed_match is not None:
+        cleaned_content = cleaned_content.strip()
 
     resolved_reasoning = raw_reasoning.strip()
     if not resolved_reasoning and think_blocks:
         resolved_reasoning = "\n\n".join(think_blocks)
 
     return cleaned_content, (resolved_reasoning or None)
+
+
+def _trailing_tag_prefix_len(text: str, tag: str) -> int:
+    """Return length of longest trailing suffix of ``text`` matching a prefix of ``tag``."""
+    lower = text.lower()
+    max_len = min(len(lower), len(tag) - 1)
+    for length in range(max_len, 0, -1):
+        if lower.endswith(tag[:length]):
+            return length
+    return 0
+
+
+class StreamReasoningSplitter:
+    """Incrementally separates inline ``<think>...</think>`` (incl. unclosed) from content."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    def feed(self, chunk: str) -> list[tuple[StreamDeltaKind, str]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        out: list[tuple[StreamDeltaKind, str]] = []
+        while self._buf:
+            tag = _CLOSE_THINK_TAG if self._in_think else _OPEN_THINK_TAG
+            lower = self._buf.lower()
+            idx = lower.find(tag)
+            if idx != -1:
+                if idx > 0:
+                    kind: StreamDeltaKind = "reasoning" if self._in_think else "content"
+                    out.append((kind, self._buf[:idx]))
+                self._buf = self._buf[idx + len(tag) :]
+                self._in_think = not self._in_think
+                continue
+            hold = _trailing_tag_prefix_len(self._buf, tag)
+            emit_len = len(self._buf) - hold
+            if emit_len > 0:
+                kind = "reasoning" if self._in_think else "content"
+                out.append((kind, self._buf[:emit_len]))
+                self._buf = self._buf[emit_len:]
+            break
+        return out
+
+    def flush(self) -> list[tuple[StreamDeltaKind, str]]:
+        if not self._buf:
+            return []
+        kind: StreamDeltaKind = "reasoning" if self._in_think else "content"
+        text = self._buf
+        self._buf = ""
+        return [(kind, text)]
+
+
+async def parse_openai_sse_stream(
+    resp: httpx.Response,
+    *,
+    on_delta: StreamDeltaCallback | None = None,
+    default_model: str | None = None,
+) -> LLMResponse:
+    """Consume an OpenAI-compatible SSE chat completions stream into an LLMResponse."""
+    splitter = StreamReasoningSplitter()
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_by_index: dict[int, dict[str, str]] = {}
+    usage: dict[str, Any] = {}
+    model_name: str | None = default_model
+
+    async def _emit_piece(kind: StreamDeltaKind, text: str) -> None:
+        if not text:
+            return
+        if kind == "reasoning":
+            reasoning_parts.append(text)
+        else:
+            content_parts.append(text)
+        if on_delta is not None:
+            await on_delta(kind, text)
+
+    async for raw_line in resp.aiter_lines():
+        line = raw_line.strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str:
+            continue
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except ValueError:
+            continue
+        if not isinstance(chunk, Mapping):
+            continue
+        if isinstance(chunk.get("model"), str) and chunk["model"]:
+            model_name = chunk["model"]
+        raw_usage = chunk.get("usage")
+        if isinstance(raw_usage, dict) and raw_usage:
+            usage = dict(raw_usage)
+        choices = chunk.get("choices") or []
+        if not isinstance(choices, list) or not choices:
+            continue
+        delta = (choices[0] or {}).get("delta") if isinstance(choices[0], Mapping) else None
+        if not isinstance(delta, Mapping):
+            continue
+
+        rc = delta.get("reasoning_content")
+        if isinstance(rc, str) and rc:
+            await _emit_piece("reasoning", rc)
+        else:
+            alt_r = delta.get("reasoning")
+            if isinstance(alt_r, str) and alt_r:
+                await _emit_piece("reasoning", alt_r)
+            else:
+                details_text = extract_reasoning_details_text(delta.get("reasoning_details"))
+                if details_text:
+                    await _emit_piece("reasoning", details_text)
+
+        delta_content = delta.get("content")
+        if isinstance(delta_content, str) and delta_content:
+            for kind, piece in splitter.feed(delta_content):
+                await _emit_piece(kind, piece)
+
+        raw_tcs = delta.get("tool_calls")
+        if isinstance(raw_tcs, list):
+            for list_pos, tc in enumerate(raw_tcs):
+                if not isinstance(tc, Mapping):
+                    continue
+                raw_idx = tc.get("index")
+                tc_idx = (
+                    raw_idx
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                    else list_pos
+                )
+                slot = tool_calls_by_index.setdefault(
+                    tc_idx,
+                    {"id": "", "name": "", "arguments": ""},
+                )
+                tc_id = tc.get("id")
+                if isinstance(tc_id, str) and tc_id and not slot["id"]:
+                    slot["id"] = tc_id
+                fn = tc.get("function")
+                if isinstance(fn, Mapping):
+                    fn_name = fn.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        slot["name"] += fn_name
+                    fn_args = fn.get("arguments")
+                    if isinstance(fn_args, str):
+                        slot["arguments"] += fn_args
+                    elif isinstance(fn_args, Mapping):
+                        slot["arguments"] += json.dumps(fn_args)
+
+    for kind, piece in splitter.flush():
+        await _emit_piece(kind, piece)
+
+    parsed_calls: list[LLMToolCall] = []
+    for idx in sorted(tool_calls_by_index):
+        slot = tool_calls_by_index[idx]
+        name = slot["name"]
+        if not name:
+            continue
+        call_id = slot["id"] or f"call_{idx}"
+        raw_args = slot["arguments"] if slot["arguments"] else "{}"
+        parsed_calls.append(LLMToolCall(id=call_id, name=name, arguments_raw=raw_args))
+
+    content = "".join(content_parts)
+    reasoning_joined = "".join(reasoning_parts).strip() or None
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    return LLMResponse(
+        content=content,
+        reasoning_content=reasoning_joined,
+        tool_calls=tuple(parsed_calls),
+        model=model_name,
+        usage=usage,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
 
 
 def build_multimodal_user_content(
@@ -241,6 +457,7 @@ class LocalLLMClient:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        on_delta: StreamDeltaCallback | None = None,
     ) -> LLMResponse:
         """Execute a chat completion against local inference with zero cloud fallback."""
         payload = self.build_payload(
@@ -255,10 +472,71 @@ class LocalLLMClient:
             if profile.supports_vision
             else httpx.Timeout(self.timeout)
         )
-        resp: httpx.Response | None = None
+        if on_delta is not None:
+            payload["stream"] = True
+            for attempt in (1, 2):
+                try:
+                    async with self._client.stream(
+                        "POST",
+                        "/chat/completions",
+                        json=payload,
+                        timeout=req_timeout,
+                    ) as resp:
+                        if resp.status_code != 200:
+                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                            body_preview = _sanitize_error_preview(raw_err, limit=500)
+                            if resp.status_code >= 500:
+                                logger.warning(
+                                    "Local LLM returned HTTP %d from %s/chat/completions "
+                                    "(attempt %d/2): %s",
+                                    resp.status_code,
+                                    self.base_url,
+                                    attempt,
+                                    body_preview,
+                                )
+                                if resp.status_code == 500 and attempt == 1:
+                                    continue
+                            raise LocalLLMUnavailableError(
+                                f"Local LLM returned HTTP {resp.status_code} from "
+                                f"{self.base_url}/chat/completions: {body_preview[:400]}"
+                            )
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype:
+                            raw_body = await resp.aread()
+                            try:
+                                data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                choices = data.get("choices") or []
+                                if not choices:
+                                    raise ValueError("Missing choices in LLM response")
+                                msg = choices[0].get("message") or {}
+                            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                                raise LocalLLMUnavailableError(
+                                    f"Invalid JSON response from local LLM: {exc}"
+                                ) from exc
+                            parsed = self._parse_nonstream_response(data, msg)
+                            if parsed.reasoning_content:
+                                await on_delta("reasoning", parsed.reasoning_content)
+                            if parsed.content:
+                                await on_delta("content", parsed.content)
+                            return parsed
+                        return await parse_openai_sse_stream(
+                            resp,
+                            on_delta=on_delta,
+                            default_model=profile.model,
+                        )
+                except httpx.TimeoutException as exc:
+                    raise LocalLLMUnavailableError(
+                        f"Local LLM request timed out at {self.base_url}/chat/completions: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise LocalLLMUnavailableError(
+                        f"Local LLM unreachable at {self.base_url}/chat/completions: {exc}"
+                    ) from exc
+
+        resp_nonstream: httpx.Response | None = None
         for attempt in (1, 2):
             try:
-                resp = await self._client.post(
+                resp_nonstream = await self._client.post(
                     "/chat/completions", json=payload, timeout=req_timeout
                 )
             except httpx.TimeoutException as exc:
@@ -270,30 +548,30 @@ class LocalLLMClient:
                     f"Local LLM unreachable at {self.base_url}/chat/completions: {exc}"
                 ) from exc
 
-            if resp.status_code == 200:
+            if resp_nonstream.status_code == 200:
                 break
 
-            body_preview = _sanitize_error_preview(resp.text, limit=500)
-            if resp.status_code >= 500:
+            body_preview = _sanitize_error_preview(resp_nonstream.text, limit=500)
+            if resp_nonstream.status_code >= 500:
                 logger.warning(
                     "Local LLM returned HTTP %d from %s/chat/completions (attempt %d/2): %s",
-                    resp.status_code,
+                    resp_nonstream.status_code,
                     self.base_url,
                     attempt,
                     body_preview,
                 )
-                if resp.status_code == 500 and attempt == 1:
+                if resp_nonstream.status_code == 500 and attempt == 1:
                     continue
 
             raise LocalLLMUnavailableError(
-                f"Local LLM returned HTTP {resp.status_code} from "
+                f"Local LLM returned HTTP {resp_nonstream.status_code} from "
                 f"{self.base_url}/chat/completions: {body_preview[:400]}"
             )
 
-        assert resp is not None
+        assert resp_nonstream is not None
 
         try:
-            data = resp.json()
+            data = resp_nonstream.json()
             choices = data.get("choices") or []
             if not choices:
                 raise ValueError("Missing choices in LLM response")
@@ -301,6 +579,10 @@ class LocalLLMClient:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LocalLLMUnavailableError(f"Invalid JSON response from local LLM: {exc}") from exc
 
+        return self._parse_nonstream_response(data, msg)
+
+    @staticmethod
+    def _parse_nonstream_response(data: Mapping[str, Any], msg: Mapping[str, Any]) -> LLMResponse:
         parsed_calls: list[LLMToolCall] = []
         for idx, tc in enumerate(msg.get("tool_calls") or []):
             fn = tc.get("function") or {}

@@ -278,7 +278,6 @@ def _make_orch(
     coding_store = CodingPolicyStore(repo_root=repo, runtime_dir=runtime, home_dir=home)
     coding_store.update(
         confirm_protected_override=True,
-        active_workspace=str(ws),
         default_coding_mode=coding_mode,
         allowed_directories=[str(home / "Desktop")],
         protected_directories=[str(home / ".ssh"), str(runtime / "credentials")],
@@ -346,7 +345,7 @@ def test_coding_mcp_registration_and_policy_rules(tmp_path: Path) -> None:
 def test_tools_activate_environment_payload_is_zero_bloat(tmp_path: Path) -> None:
     orch, db, coding_store, *_rest, ws = _make_orch(tmp_path)
     try:
-        sess = db.create_session("env test", coding_mode="plan")
+        sess = db.create_session("env test", coding_mode="plan", workspace_path=str(ws))
         _, by_ns = orch._discover_catalog_tools(allow_subagent_delegate=False)
 
         # Unrelated toolset -> NO environment payload.
@@ -373,7 +372,7 @@ def test_tools_activate_environment_payload_is_zero_bloat(tmp_path: Path) -> Non
         assert out_code["ok"] is True
         assert out_code["environment"] == {
             "home": str(orch.policy._home_dir),
-            "active_workspace": str(ws),
+            "session_workspace": str(ws),
             "allowed_roots": list(coding_store.get().allowed_directories),
             "coding_mode": "plan",
         }
@@ -414,13 +413,13 @@ def test_plan_ask_code_modes_and_auto_staging(tmp_path: Path) -> None:
             ],
         )
         try:
-            sess = db.create_session("plan", coding_mode="plan")
+            sess = db.create_session("plan", coding_mode="plan", workspace_path=str(ws))
             res = await orch.run_turn(sess.id, "write a.txt")
             assert res.status == "completed"
             assert not (ws / "a.txt").exists()
             assert len(hub.calls) == 0
 
-            # Ask mode pauses for approval even inside active_workspace.
+            # Ask mode pauses for approval even inside session workspace.
             db.update_session(sess.id, coding_mode="ask")
             orch.llm_client = _ScriptedLLM(  # type: ignore[assignment]
                 [
@@ -443,7 +442,7 @@ def test_plan_ask_code_modes_and_auto_staging(tmp_path: Path) -> None:
             assert len(res_ask.pending_approvals) == 1
             assert not (ws / "a.txt").exists()
 
-            # Code mode auto-applies inside active_workspace and records pending diff backup.
+            # Code mode auto-applies inside session workspace and records pending diff backup.
             db.update_session(sess.id, coding_mode="code")
             orch.llm_client = _ScriptedLLM(  # type: ignore[assignment]
                 [
@@ -470,7 +469,7 @@ def test_plan_ask_code_modes_and_auto_staging(tmp_path: Path) -> None:
             assert staged[0].path == str((ws / "inside.txt").resolve())
             assert any(ev[0] == "coding_pending_changes_updated" for ev in events)
 
-            # Code mode pauses for writes OUTSIDE active_workspace.
+            # Code mode pauses for writes OUTSIDE session workspace.
             outside_path = tmp_path / "home" / "Desktop" / "outside.txt"
             orch.llm_client = _ScriptedLLM(  # type: ignore[assignment]
                 [

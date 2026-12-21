@@ -5,6 +5,7 @@ from .adapters import (
     CloudAdapterError,
     CloudProbeResult,
     OpenAICompatibleAdapter,
+    resolve_cloud_thinking_config,
 )
 from .privacy import (
     REDACTED_EMAIL_PLACEHOLDER,
@@ -58,6 +59,7 @@ __all__ = [
     "REDACTED_USER_PLACEHOLDER",
     "contains_outbound_secret",
     "mask_api_key",
+    "resolve_cloud_thinking_config",
     "redact_pii_text",
     "sanitize_outbound_messages",
 ]

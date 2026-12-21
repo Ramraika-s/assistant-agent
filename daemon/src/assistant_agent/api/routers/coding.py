@@ -105,6 +105,8 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
     )
     async def patch_coding_policy(req: UpdateCodingPolicyRequest) -> CodingPolicyResponse:
         changes = req.model_dump(exclude_unset=True)
+        # Transition no-op until Tasks 17C/17D remove remaining callers.
+        changes.pop("active_workspace", None)
         try:
             updated = _state().coding_policy_store.update(**changes)
         except ValueError as exc:
@@ -446,15 +448,11 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
         cfg = st.coding_policy_store.get()
 
         session = st.db.get_session(req.session_id) if req.session_id else None
-        raw_repo = (
-            req.repo_path
-            or (session.workspace_path if session is not None else None)
-            or cfg.active_workspace
-        )
+        raw_repo = req.repo_path or (session.workspace_path if session is not None else None)
         if not raw_repo or not raw_repo.strip():
             raise HTTPException(
                 status_code=400,
-                detail="No repository path provided and no session/active workspace is set.",
+                detail="No repository path provided and no session workspace is set.",
             )
         try:
             validated_repo = validate_workspace_path(

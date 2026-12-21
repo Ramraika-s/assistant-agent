@@ -561,6 +561,7 @@ def test_websocket_emits_reasoning_and_tool_trace_events(tmp_path: Path) -> None
             "tool_call_started",
             "tool_call_finished",
             "tool_event",
+            "content_chunk",
             "assistant_message",
         ]
         assert events[0]["reasoning_effort"] == "low"
