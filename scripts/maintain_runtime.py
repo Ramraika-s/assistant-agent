@@ -28,6 +28,8 @@ PROTECTED_NAMES: frozenset[str] = frozenset(
         "browser-profile",
         "playwright-browsers",
         "checkpoints",
+        "vscode-data",
+        "vscode-extensions",
     }
 )
 SAFE_CLEANUP_WORKSPACE_STATUSES: frozenset[str] = frozenset({"discarded", "restored"})

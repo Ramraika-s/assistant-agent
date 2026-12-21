@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+BIN_DIR="$(dirname -- "$SCRIPT_PATH")"
+REPO_ROOT="$(dirname -- "$BIN_DIR")"
+
+CODIUM_BIN="$REPO_ROOT/vscode/bin/codium"
+USER_DATA_DIR="$REPO_ROOT/runtime/vscode-data"
+EXTENSIONS_DIR="$REPO_ROOT/runtime/vscode-extensions"
+IPC_SOCK="$REPO_ROOT/runtime/ipc/assistant-agent.sock"
+
+if [[ ! -x "$CODIUM_BIN" ]]; then
+  echo "ERROR: VSCodium binary not found at $CODIUM_BIN" >&2
+  echo "Run: python3 scripts/install_ide.py" >&2
+  exit 1
+fi
+
+if [[ -e "$REPO_ROOT/vscode/data" || -L "$REPO_ROOT/vscode/data" ]]; then
+  echo "ERROR: Portable-mode trap detected at $REPO_ROOT/vscode/data" >&2
+  echo "Remove it before launching so --user-data-dir and --extensions-dir remain honored." >&2
+  exit 1
+fi
+
+mkdir -p -m 0700 "$USER_DATA_DIR" "$EXTENSIONS_DIR"
+chmod 0700 "$USER_DATA_DIR" "$EXTENSIONS_DIR"
+
+python3 "$REPO_ROOT/scripts/install_ide.py" --seed-config >/dev/null
+
+export ASSISTANT_IPC_SOCK="$IPC_SOCK"
+
+exec "$CODIUM_BIN" \
+  --user-data-dir "$USER_DATA_DIR" \
+  --extensions-dir "$EXTENSIONS_DIR" \
+  --enable-proposed-api assistant-local.assistant-ide-agent \
+  --ozone-platform-hint=auto \
+  --enable-features=UseOzonePlatform,WaylandWindowDecorations \
+  "$@"

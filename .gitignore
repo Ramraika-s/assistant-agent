@@ -1,7 +1,8 @@
 # Self-contained local runtime & build directories at repo root
 /llama.cpp/
 /models/
-/bin/
+/bin/*
+!/bin/assistant-ide
 /runtime/
 /skills/
 /vscode/
