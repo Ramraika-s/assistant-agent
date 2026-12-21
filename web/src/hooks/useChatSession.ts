@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 import {
+  appendReasoningDelta,
   getWebLlmAlertFingerprint,
   normalizeLiveSubagentBatches,
   type CheckpointRestoreResult,
@@ -164,6 +165,8 @@ export function useChatSession(client: DaemonApiClient) {
   const optimisticMessagesBySessionRef = useRef<Record<string, OptimisticEntry[]>>({});
   const localHttpSendCountRef = useRef<Record<string, number>>({});
   const profileSyncedSessionRef = useRef<string | null>(null);
+  const lastReasoningStepRef = useRef<number | null>(null);
+  const reasoningStepClosedRef = useRef<boolean>(false);
 
   const isOnChatRoute = location.pathname === "/" || location.pathname.startsWith("/chat");
 
@@ -436,29 +439,11 @@ export function useChatSession(client: DaemonApiClient) {
             : "solo",
         );
       }
-      if (Array.isArray(result.runs)) {
-        if (!initialActiveRunAttachedRef.current) {
-          initialActiveRunAttachedRef.current = true;
-          const running = result.runs.find((r) => r.status === "running");
-          const onBareChat =
-            locationPathRef.current === "/" || locationPathRef.current === "/chat";
-          if (running && activeSessionIdRef.current === null && onBareChat) {
-            const matchedSess = result.sessions.find((item) => item.id === running.session_id);
-            if (matchedSess?.mode) {
-              setDraftSessionMode(matchedSess.mode);
-            }
-            setActiveSessionId(running.session_id);
-            profileSyncedSessionRef.current = running.session_id;
-            markSessionInFlight(running.session_id, running.resource_pool || "local_gpu");
-            setLiveContent(running.partial_content ?? "");
-            setLiveReasoning(running.partial_reasoning || null);
-            setLiveToolTrace(running.tool_trace ?? []);
-            navigate(`/chat/${encodeURIComponent(running.session_id)}`, { replace: true });
-          }
-        }
-      } else {
-        initialActiveRunAttachedRef.current = true;
-      }
+      // BUG-15: Do not hijack a fresh /chat (or /) navigation into an unrelated
+      // running session on mount. Users reattach automatically when opening
+      // /chat/:sessionId directly, clicking a running sidebar session, or using
+      // the busy-model banner.
+      initialActiveRunAttachedRef.current = true;
       if (result.profile && !profileInitializedRef.current) {
         profileInitializedRef.current = true;
         if (activeSessionIdRef.current === null) {
@@ -778,6 +763,8 @@ export function useChatSession(client: DaemonApiClient) {
           event.session_id,
           event.model_profile.startsWith("cloud:") ? "cloud_api" : "local_gpu",
         );
+        lastReasoningStepRef.current = null;
+        reasoningStepClosedRef.current = false;
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -901,8 +888,20 @@ export function useChatSession(client: DaemonApiClient) {
       } else if (event.type === "content_chunk") {
         setLiveContent((prev) => `${prev}${event.text}`);
       } else if (event.type === "reasoning_chunk") {
-        setLiveReasoning((prev) => (prev ? `${prev}\n\n${event.text}` : event.text));
+        const nextStep = typeof event.step === "number" ? event.step : null;
+        const prevStep = lastReasoningStepRef.current;
+        const afterDone = reasoningStepClosedRef.current;
+        lastReasoningStepRef.current = nextStep ?? prevStep;
+        reasoningStepClosedRef.current = false;
+        setLiveReasoning((prev) =>
+          appendReasoningDelta(prev, event.text, {
+            step: nextStep,
+            lastStep: prevStep,
+            afterDone,
+          }),
+        );
       } else if (event.type === "reasoning_done") {
+        reasoningStepClosedRef.current = true;
         setLiveReasoning(event.reasoning_content);
       } else if (event.type === "tool_call_started") {
         setLiveToolTrace((prev) => [
@@ -960,6 +959,8 @@ export function useChatSession(client: DaemonApiClient) {
           dismissWebLlmAlertsForStatus(webLlmStatusRef.current);
         }
         clearSessionInFlight(event.session_id);
+        lastReasoningStepRef.current = null;
+        reasoningStepClosedRef.current = false;
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -990,6 +991,8 @@ export function useChatSession(client: DaemonApiClient) {
         void refreshGlobalsRef.current({ autoDismissWebLlm: consultSucceeded });
       } else if (event.type === "run_stopped") {
         clearSessionInFlight(event.session_id);
+        lastReasoningStepRef.current = null;
+        reasoningStepClosedRef.current = false;
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1036,8 +1039,9 @@ export function useChatSession(client: DaemonApiClient) {
         }
       } else if (event.type === "session_created" || event.type === "session_updated") {
         const incoming = event.session;
-        if (incoming && activeSessionIdRef.current === incoming.id && incoming.model_profile) {
-          setSelectedProfile(incoming.model_profile);
+        const nextModelId = incoming?.last_model_id || incoming?.model_profile;
+        if (incoming && activeSessionIdRef.current === incoming.id && nextModelId) {
+          setSelectedProfile(nextModelId);
         }
       } else if (event.type === "orchestrator_settings_updated") {
         if (activeSessionIdRef.current === null) {
@@ -1048,6 +1052,8 @@ export function useChatSession(client: DaemonApiClient) {
       } else if (event.type === "error") {
         clearSessionInFlight(sessionId);
         rollbackOptimisticUserMessages(sessionId);
+        lastReasoningStepRef.current = null;
+        reasoningStepClosedRef.current = false;
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1348,6 +1354,8 @@ export function useChatSession(client: DaemonApiClient) {
     setDiagnosticError(null);
     setActiveSessionId(null);
     profileSyncedSessionRef.current = null;
+    lastReasoningStepRef.current = null;
+    reasoningStepClosedRef.current = false;
     setMessages([]);
     setToolEvents([]);
     setLiveContent("");

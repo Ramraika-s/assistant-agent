@@ -53,14 +53,13 @@ export function useWorkspaceActions({
   setPersistedSubagentBatches,
   setLiveSubagentBatches,
 }: UseWorkspaceActionsOptions) {
-  const codingPolicy = useAppStore((s) => s.codingPolicy);
   const setSessions = useAppStore((s) => s.setSessions);
   const setPendingApprovals = useAppStore((s) => s.setPendingApprovals);
 
   const handleAttachWorkspaceFolder = useCallback(async () => {
     const raw = window.prompt(
       "Enter an allowed local workspace folder path to pin to this chat:",
-      activeWorkspacePath ?? codingPolicy?.active_workspace ?? "",
+      activeWorkspacePath ?? "",
     );
     if (raw === null) {
       return;
@@ -82,7 +81,6 @@ export function useWorkspaceActions({
   }, [
     activeSessionId,
     activeWorkspacePath,
-    codingPolicy?.active_workspace,
     setDiagnosticError,
     setDraftWorkspacePath,
   ]);

@@ -62,7 +62,7 @@ export function App({ client: injectedClient }: AppProps) {
       onNewChat={chat.handleNewChat}
       checkpoints={chat.checkpoints}
       onRestoreCheckpoint={chat.handleRestoreCheckpoint}
-      activeWorkspace={chat.codingPolicy?.active_workspace ?? null}
+      activeWorkspace={chat.activeWorkspacePath}
       onOpenWorkspace={() => navigate("/settings/workspace")}
       webLlmMainActive={chat.webLlmMainActive}
       onSelectWebLlmMain={chat.setWebLlmMainActive}

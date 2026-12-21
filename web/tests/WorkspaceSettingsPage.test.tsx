@@ -162,16 +162,9 @@ describe("WorkspaceSettingsPage (Task 15B.3)", () => {
     expect(container.querySelectorAll("main")).toHaveLength(0);
     assertUniqueFormIdsAndNames(container);
 
-    // 1. Clear active workspace -> sends { active_workspace: null }
-    await user.click(screen.getByRole("button", { name: "Clear" }));
-    expect(await screen.findByText("Active workspace cleared.")).toBeInTheDocument();
-    expect(
-      recordedPatches.some(
-        (p) =>
-          p.url.endsWith("/coding/policy") &&
-          (p.body as Record<string, unknown>).active_workspace === null,
-      ),
-    ).toBe(true);
+    // 1. Legacy global active_workspace input is retired in Task 17C.
+    expect(screen.queryByPlaceholderText("/home/user/Projects/my-app")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Set Workspace" })).not.toBeInTheDocument();
 
     // 1b. Task 16A.1 default_permission_mode & default_auto_apply_edits controls
     await user.selectOptions(screen.getByLabelText("Default Permission Mode"), "auto");

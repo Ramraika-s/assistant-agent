@@ -318,8 +318,7 @@ export function ChatComposer({
   }, [modeMenuOpen]);
 
   const activeModel = models.find((m) => m.name === selectedProfile);
-  const isCloudModel = Boolean(activeModel?.is_cloud || selectedProfile.startsWith("cloud:"));
-  const thinkingOptions = isCloudModel ? [] : getThinkingOptions(activeModel);
+  const thinkingOptions = getThinkingOptions(activeModel);
   const resolvedThinkingValue = thinkingOptions.includes(reasoningEffort)
     ? reasoningEffort
     : (activeModel?.default_thinking ?? thinkingOptions[0] ?? reasoningEffort);
@@ -989,85 +988,43 @@ export function ChatComposer({
           </div>
         )}
 
-        {!supportsVision && uploadError && (
+        <label className="sr-only" htmlFor="composer-image-upload">
+          Upload image
+        </label>
+        <input
+          ref={fileInputRef}
+          id="composer-image-upload"
+          name="composer_image_upload"
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          className="sr-only"
+          onChange={(e) => void handleFileChange(e)}
+          disabled={sending || uploadingImage}
+        />
+
+        {uploadError && (
           <div className="upload-error-text" role="status">
             {uploadError}
           </div>
         )}
 
-        {supportsVision && (
-          <div className="vision-attachment-bar" aria-label="Vision image attachments">
-            <div className="vision-attachment-controls">
-              <label className="sr-only" htmlFor="composer-image-upload">
-                Upload image
-              </label>
-              <input
-                ref={fileInputRef}
-                id="composer-image-upload"
-                name="composer_image_upload"
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                className="sr-only"
-                onChange={(e) => void handleFileChange(e)}
-                disabled={sending || uploadingImage}
-              />
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={sending || uploadingImage}
-              >
-                {uploadingImage ? "Uploading..." : "Upload Image"}
-              </button>
-
-              <label className="sr-only" htmlFor="composer-attach-path">
-                Attach local image path
-              </label>
-              <input
-                id="composer-attach-path"
-                name="composer_attach_path"
-                type="text"
-                className="text-input text-input-compact"
-                placeholder="Attach local path (e.g. runtime/screenshots/shot.png)"
-                value={localPathDraft}
-                onChange={(e) => setLocalPathDraft(e.target.value)}
-                disabled={sending || uploadingImage}
-              />
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={handleAddLocalPath}
-                disabled={sending || uploadingImage || !localPathDraft.trim()}
-              >
-                Attach Path
-              </button>
-            </div>
-
-            {uploadError && (
-              <div className="upload-error-text" role="status">
-                {uploadError}
-              </div>
-            )}
-
-            {attachments.length > 0 && (
-              <div className="attachment-chips">
-                {attachments.map((att) => (
-                  <span key={att} className="attachment-chip">
-                    <span className="attachment-chip-label">{att}</span>
-                    <button
-                      type="button"
-                      className="attachment-chip-remove"
-                      aria-label={`Remove attachment ${att}`}
-                      onClick={() =>
-                        setAttachments((prev) => prev.filter((item) => item !== att))
-                      }
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+        {attachments.length > 0 && (
+          <div className="attachment-chips" aria-label="Attached images">
+            {attachments.map((att) => (
+              <span key={att} className="attachment-chip">
+                <span className="attachment-chip-label">{att}</span>
+                <button
+                  type="button"
+                  className="attachment-chip-remove"
+                  aria-label={`Remove attachment ${att}`}
+                  onClick={() =>
+                    setAttachments((prev) => prev.filter((item) => item !== att))
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
           </div>
         )}
 
@@ -1279,11 +1236,48 @@ export function ChatComposer({
                     className="composer-plus-item"
                     onClick={() => {
                       setPlusMenuOpen(false);
-                      plusImageInputRef.current?.click();
+                      (supportsVision ? fileInputRef.current : plusImageInputRef.current)?.click();
                     }}
                   >
-                    Attach Image
+                    {uploadingImage ? "Uploading Image..." : "Attach Image"}
                   </button>
+                  {supportsVision && (
+                    <div className="composer-plus-section vision-attachment-bar">
+                      <label className="composer-plus-section-label" htmlFor="composer-attach-path">
+                        Attach Local Image Path
+                      </label>
+                      <div className="vision-attachment-controls composer-plus-attach-row">
+                        <input
+                          id="composer-attach-path"
+                          name="composer_attach_path"
+                          type="text"
+                          className="text-input text-input-compact"
+                          placeholder="runtime/screenshots/shot.png"
+                          value={localPathDraft}
+                          onChange={(e) => setLocalPathDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && localPathDraft.trim()) {
+                              e.preventDefault();
+                              handleAddLocalPath();
+                              setPlusMenuOpen(false);
+                            }
+                          }}
+                          disabled={sending || uploadingImage}
+                        />
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => {
+                            handleAddLocalPath();
+                            setPlusMenuOpen(false);
+                          }}
+                          disabled={sending || uploadingImage || !localPathDraft.trim()}
+                        >
+                          Attach Path
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {onAttachFolder && (
                     <button
                       type="button"

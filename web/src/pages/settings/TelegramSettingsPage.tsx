@@ -173,6 +173,25 @@ export function TelegramSettingsPage({
   const canTestPing = Boolean(status?.configured && status.allowed_user_ids.length > 0);
   const badge = getStatusBadge(status);
 
+  const savedIds = status?.allowed_user_ids ?? [];
+  const whitelistDirty =
+    allowedIdsDraft.length !== savedIds.length ||
+    allowedIdsDraft.some((id, idx) => id !== savedIds[idx]);
+  const enabledDirty = status !== null && enabledDraft !== status.enabled;
+  const defaultsDirty =
+    status !== null &&
+    ((defaultModelDraft.trim() || null) !== (status.default_model_id ?? null) ||
+      defaultModeDraft !== (status.default_coding_mode ?? "ask"));
+  const tokenDirty = tokenInput.trim().length > 0;
+  const hasUnsavedChanges = Boolean(
+    status && (whitelistDirty || enabledDirty || defaultsDirty || tokenDirty),
+  );
+  const unsavedParts: string[] = [];
+  if (tokenDirty) unsavedParts.push("bot token");
+  if (whitelistDirty) unsavedParts.push("allowed user IDs");
+  if (enabledDirty) unsavedParts.push("enable toggle");
+  if (defaultsDirty) unsavedParts.push("session defaults");
+
   const handleAddUserId = () => {
     setUserIdError(null);
     const { value, error } = parsePositiveUserId(userIdInput);
@@ -348,6 +367,33 @@ export function TelegramSettingsPage({
     >
       {errorMsg && <SettingsBanner tone="err">{errorMsg}</SettingsBanner>}
       {noticeMsg && <SettingsBanner tone="ok">{noticeMsg}</SettingsBanner>}
+      {hasUnsavedChanges && (
+        <SettingsBanner tone="warn">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+            data-testid="telegram-unsaved-banner"
+          >
+            <span>
+              Unsaved changes ({unsavedParts.join(", ")}). Save to apply them to{" "}
+              <code>runtime/credentials/telegram.json</code>.
+            </span>
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              onClick={() => void handleSaveConfig()}
+              disabled={busyAction !== null}
+            >
+              {busyAction === "save_config" ? "Saving…" : "Save Now"}
+            </button>
+          </div>
+        </SettingsBanner>
+      )}
       {status?.last_error && (
         <SettingsBanner tone="warn">Last Telegram error: {status.last_error}</SettingsBanner>
       )}
@@ -544,7 +590,12 @@ export function TelegramSettingsPage({
 
       {/* Group 3: Allowed Telegram User IDs (Strict Numeric Whitelist) */}
       <SettingsGroup
-        title="Allowed Telegram User IDs"
+        title={
+          <>
+            <span>Allowed Telegram User IDs</span>
+            {whitelistDirty && <span className="settings-badge warn">Unsaved</span>}
+          </>
+        }
         description="Strict numeric whitelist. Messages, commands, and button taps from any unlisted user ID are silently dropped with zero reply. Find your numeric ID via @userinfobot."
       >
         <div className="settings-inline-form">

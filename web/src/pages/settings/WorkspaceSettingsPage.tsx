@@ -51,7 +51,6 @@ export function WorkspaceSettingsPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [activeWorkspaceDraft, setActiveWorkspaceDraft] = useState("");
   const [allowedDirDraft, setAllowedDirDraft] = useState("");
   const [protectedDirDraft, setProtectedDirDraft] = useState("");
   const [allowedCmdDraft, setAllowedCmdDraft] = useState("");
@@ -71,7 +70,6 @@ export function WorkspaceSettingsPage({
 
   const syncPolicy = useCallback((next: CodingPolicyResponse) => {
     setPolicy(next);
-    setActiveWorkspaceDraft(next.active_workspace ?? "");
     onCodingPolicyChangedRef.current?.(next);
   }, []);
 
@@ -129,18 +127,6 @@ export function WorkspaceSettingsPage({
     setProtectedModalAck(false);
     setProtectedModalPhrase("");
     setProtectedModalPathDraft("");
-  };
-
-  const handleSaveActiveWorkspace = async (value: string | null) => {
-    await runAction("active_workspace", async () => {
-      const next = await client.updateCodingPolicy({ active_workspace: value });
-      syncPolicy(next);
-      setNotice(
-        next.active_workspace
-          ? `Active workspace set to ${next.active_workspace}.`
-          : "Active workspace cleared.",
-      );
-    });
   };
 
   const handleDefaultCodingModeChange = (mode: CodingMode) =>
@@ -568,66 +554,12 @@ export function WorkspaceSettingsPage({
       {notice && <SettingsBanner tone="ok">{notice}</SettingsBanner>}
       {errorMsg && <SettingsBanner tone="err">{errorMsg}</SettingsBanner>}
 
-      {/* 1. Active Workspace & Allowed Directories */}
+      {/* 1. Workspace Scope & Default Session Modes */}
       <SettingsGroup
-        title="Active Workspace & Allowed Directories"
-        description="IDE windows auto-bind per-session; Web and Telegram chats stay flexible unless pinned to an active workspace below."
-        ariaLabel="Active Workspace and Allowed Directories"
+        title="Workspace Scope & Default Session Modes"
+        description="Workspaces are now scoped strictly per session: use + Attach Folder inside /chat, /workspace in Telegram, or open a trusted project window in VSCodium IDE. Unbound chats rely on Allowed Directories below."
+        ariaLabel="Workspace Scope and Default Session Modes"
       >
-        <form
-          className="settings-inline-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const trimmed = activeWorkspaceDraft.trim();
-            void handleSaveActiveWorkspace(trimmed ? trimmed : null);
-          }}
-        >
-          <label className="sr-only" htmlFor="ws-active-workspace-input">
-            Active Workspace Path
-          </label>
-          <input
-            id="ws-active-workspace-input"
-            name="ws_active_workspace"
-            type="text"
-            className="text-input settings-grow"
-            placeholder="/home/user/Projects/my-app"
-            value={activeWorkspaceDraft}
-            onChange={(e) => setActiveWorkspaceDraft(e.target.value)}
-            disabled={isBusy || !policy}
-          />
-          <button type="submit" className="btn-primary btn-xs" disabled={isBusy || !policy}>
-            Set Workspace
-          </button>
-          <button
-            type="button"
-            className="btn-ghost btn-xs"
-            disabled={isBusy || !policy || policy.active_workspace === null}
-            onClick={() => void handleSaveActiveWorkspace(null)}
-          >
-            Clear
-          </button>
-        </form>
-
-        {policy && policy.allowed_directories.length > 0 && (
-          <div className="settings-chip-row" aria-label="Quick pick workspace roots">
-            <span className="muted-note">Quick pick:</span>
-            {policy.allowed_directories.map((dir) => (
-              <button
-                key={dir}
-                type="button"
-                className={`pill workspace-pick-chip ${
-                  policy.active_workspace === dir ? "pill-ok" : "pill-neutral"
-                }`}
-                disabled={isBusy}
-                onClick={() => void handleSaveActiveWorkspace(dir)}
-                title={dir}
-              >
-                {shortenDir(dir)}
-              </button>
-            ))}
-          </div>
-        )}
-
         <div className="settings-rows-list">
           <SettingsRow
             label="Default Permission Mode"

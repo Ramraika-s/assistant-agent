@@ -829,7 +829,7 @@ describe("Operator Console App", () => {
       "Thinking: On",
     ]);
     expect(fastThinkingSelect.value).toBe("off");
-    expect(screen.getByLabelText("Attach local image path")).toBeInTheDocument();
+    expect(screen.getByLabelText("Attach Local Image Path")).toBeInTheDocument();
     await user.selectOptions(fastThinkingSelect, "on");
     expect(fastThinkingSelect.value).toBe("on");
     await user.keyboard("{Escape}");
@@ -845,7 +845,9 @@ describe("Operator Console App", () => {
     await user.selectOptions(visionThinkingSelect, "off");
     await user.keyboard("{Escape}");
 
-    const attachInput = screen.getByLabelText("Attach local image path");
+    // BUG-16: Attach local image path lives inside the + menu instead of cluttering the composer.
+    await user.click(screen.getByRole("button", { name: /Add files, images/i }));
+    const attachInput = screen.getByLabelText("Attach Local Image Path");
     await user.type(attachInput, "runtime/screenshots/shot.png");
     await user.click(screen.getByRole("button", { name: "Attach Path" }));
     expect(screen.getByText("runtime/screenshots/shot.png")).toBeInTheDocument();

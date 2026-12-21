@@ -134,28 +134,28 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
       if (url.endsWith("/runs/active")) {
         const active: ActiveRunResponse[] = isRunning
           ? [
-              {
-                run_id: "run-live-1",
-                session_id: "s-run",
-                resource_pool: "local_gpu",
-                status: "running",
-                started_at: "2026-12-17T09:00:02Z",
-                partial_content: "Buffered partial answer so far.",
-                partial_reasoning: "Buffered thinking trace.",
-                tool_trace: [
-                  {
-                    call_id: "c-live",
-                    tool_name: "fedora_sys.system_info",
-                    arguments: {},
-                    output: '{"ok": true}',
-                    tier: "tier_0_read_only",
-                    decision: "auto_allow",
-                    duration_ms: 9,
-                    status: "completed",
-                  },
-                ],
-              },
-            ]
+            {
+              run_id: "run-live-1",
+              session_id: "s-run",
+              resource_pool: "local_gpu",
+              status: "running",
+              started_at: "2026-12-17T09:00:02Z",
+              partial_content: "Buffered partial answer so far.",
+              partial_reasoning: "Buffered thinking trace.",
+              tool_trace: [
+                {
+                  call_id: "c-live",
+                  tool_name: "fedora_sys.system_info",
+                  arguments: {},
+                  output: '{"ok": true}',
+                  tier: "tier_0_read_only",
+                  decision: "auto_allow",
+                  duration_ms: 9,
+                  status: "completed",
+                },
+              ],
+            },
+          ]
           : [];
         return jsonResponse(active);
       }
@@ -172,17 +172,17 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
           partial_reasoning: isRunning ? "Buffered thinking trace." : "",
           tool_trace: isRunning
             ? [
-                {
-                  call_id: "c-live",
-                  tool_name: "fedora_sys.system_info",
-                  arguments: {},
-                  output: '{"ok": true}',
-                  tier: "tier_0_read_only",
-                  decision: "auto_allow",
-                  duration_ms: 9,
-                  status: "completed",
-                },
-              ]
+              {
+                call_id: "c-live",
+                tool_name: "fedora_sys.system_info",
+                arguments: {},
+                output: '{"ok": true}',
+                tier: "tier_0_read_only",
+                decision: "auto_allow",
+                duration_ms: 9,
+                status: "completed",
+              },
+            ]
             : [],
           events: [],
         });
@@ -244,12 +244,12 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/chat/s-run"]}>
         <App client={client} />
       </MemoryRouter>,
     );
 
-    // Reattached automatically to s-run on mount/refresh
+    // Reattached automatically when opening /chat/s-run directly
     expect(await screen.findByText("Buffered partial answer so far.")).toBeInTheDocument();
     expect(await screen.findByText("Long analysis prompt")).toBeInTheDocument();
     expect(screen.getByLabelText("Generating")).toBeInTheDocument();
@@ -329,17 +329,17 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
         return jsonResponse(
           ownerRunning
             ? [
-                {
-                  run_id: "r-owner",
-                  session_id: "s-busy-owner",
-                  resource_pool: "local_gpu",
-                  status: "running",
-                  started_at: "2026-12-17T09:05:00Z",
-                  partial_content: "",
-                  partial_reasoning: "",
-                  tool_trace: [],
-                },
-              ]
+              {
+                run_id: "r-owner",
+                session_id: "s-busy-owner",
+                resource_pool: "local_gpu",
+                status: "running",
+                started_at: "2026-12-17T09:05:00Z",
+                partial_content: "",
+                partial_reasoning: "",
+                tool_trace: [],
+              },
+            ]
             : [],
         );
       }
@@ -692,12 +692,12 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
 
     const client = new DaemonApiClient("http://127.0.0.1:8787", fetchMock);
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/chat/s-local-run"]}>
         <App client={client} />
       </MemoryRouter>,
     );
 
-    // Initially attached to Local GPU Run
+    // Initially attached to Local GPU Run via direct route
     expect(await screen.findByText("Local GPU still streaming...")).toBeInTheDocument();
 
     // Switch to Cloud Parallel Chat -> auto-selects cloud:* model, hides local_gpu busy banner, keeps Send enabled
@@ -960,7 +960,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
         return jsonResponse(priorMessages);
       }
       if (url.endsWith("/sessions/s-opt-existing/chat") && method === "POST") {
-        return new Promise<Response>(() => {});
+        return new Promise<Response>(() => { });
       }
       if (url.includes("/run")) {
         return jsonResponse({
@@ -1006,10 +1006,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     await user.type(input, "@web_llm what is 2 x 6 ?{Enter}");
 
     const timeline = screen.getByLabelText("Conversation timeline");
-    // Immediately after sending on a new session, Operator message AND Generating/Thinking appear
+    // Immediately after sending on a new session, Operator message AND Generating appear;
+    // BUG-17: no phantom Thinking... flashes before any reasoning_chunk arrives.
     expect(await within(timeline).findByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
     expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
-    expect(within(timeline).getByText("Thinking...")).toBeInTheDocument();
+    expect(within(timeline).queryByText("Thinking...")).not.toBeInTheDocument();
 
     // Delayed getMessages() resolves with [] while stream is still active — Operator message MUST NOT disappear!
     await waitFor(() => expect(resolveDelayedMessages).toBeTypeOf("function"));
@@ -1019,7 +1020,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
 
     expect(within(timeline).getByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
     expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
-    expect(within(timeline).getByText("Thinking...")).toBeInTheDocument();
+    expect(within(timeline).queryByText("Thinking...")).not.toBeInTheDocument();
 
     // Now /chat completes and server returns persisted messages -> reconciled cleanly with no duplicate
     newSessionChatFinished = true;

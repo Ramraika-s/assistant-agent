@@ -2,7 +2,6 @@ import type {
   BrowserSubagentStepEvent,
   LiveBrowserRunState,
   ModelProfileSummary,
-  ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
 } from "../types";
@@ -32,35 +31,7 @@ export function formatCompactionNotice(res: {
   );
 }
 
-export function getModelThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[] {
-  if (!model) {
-    return [];
-  }
-  if (model.thinking_options && model.thinking_options.length > 0) {
-    return model.thinking_options;
-  }
-  if (model.supports_reasoning_effort) {
-    return model.reasoning_efforts && model.reasoning_efforts.length > 0
-      ? model.reasoning_efforts
-      : ["low", "medium", "high"];
-  }
-  return [];
-}
-
-export function reconcileThinkingLevel(
-  model: ModelProfileSummary | undefined,
-  current: ThinkingLevel,
-): ThinkingLevel {
-  const options = getModelThinkingOptions(model);
-  if (options.length === 0) {
-    return current;
-  }
-  if (options.includes(current)) {
-    return current;
-  }
-  const fallback = model?.default_thinking ?? model?.default_reasoning_effort ?? options[0];
-  return fallback && options.includes(fallback) ? fallback : options[0];
-}
+export { getModelThinkingOptions, reconcileThinkingLevel } from "@assistant-agent/ui";
 
 export function resolvePoolForProfile(
   models: ModelProfileSummary[],

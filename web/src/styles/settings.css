@@ -1379,10 +1379,32 @@
 .connector-account-top,
 .custom-mcp-card-top {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+}
+
+.connector-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.connector-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.activity-chat-col {
+  min-width: 180px;
+  max-width: 280px;
 }
 
 .connector-account-services {
@@ -2184,6 +2206,15 @@
 /* ---------- Responsive Split Settings (<1120px) ---------- */
 
 @media (max-width: 1120px) {
+  .connector-account-top,
+  .custom-mcp-card-top {
+    flex-wrap: wrap;
+  }
+
+  .connector-actions-row {
+    flex-wrap: wrap;
+  }
+
   .settings-split-shell {
     flex-direction: column;
   }
@@ -2193,7 +2224,7 @@
     min-width: 0;
     max-width: none;
     height: auto;
-    padding: 12px 18px 10px;
+    padding: 10px 14px 8px;
     border-right: none;
     border-bottom: 1px solid var(--obs-border);
     gap: 8px;
@@ -2206,13 +2237,16 @@
   .settings-split-nav {
     flex-direction: row;
     overflow-x: auto;
-    gap: 4px;
-    padding-bottom: 2px;
+    gap: 2px;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
   }
 
   .settings-split-link {
-    padding: 7px 11px;
-    font-size: 13px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .settings-split-link.active::before {

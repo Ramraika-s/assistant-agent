@@ -135,6 +135,39 @@ export function MessageList({
 }: MessageListProps) {
   const showWelcome = !activeSessionId && timelineEntries.length === 0 && !sending;
 
+  // BUG-10: When a turn is actively streaming, merge/suppress a trailing
+  // intermediate-only tool-step entry so we never stack two Assistant headers
+  // ("ASSISTANT TOOL STEP" directly above "ASSISTANT Generating...").
+  const lastEntry =
+    timelineEntries.length > 0 ? timelineEntries[timelineEntries.length - 1] : null;
+  const hasActiveLiveTurnState =
+    liveToolTrace.length > 0 ||
+    Boolean(liveReasoning && liveReasoning.trim()) ||
+    Boolean(liveContent && liveContent.trim()) ||
+    unattachedBatches.length > 0;
+  const suppressedIntermediateEntry =
+    sending && lastEntry?.isIntermediateOnly && hasActiveLiveTurnState ? lastEntry : null;
+  const visibleTimelineEntries = suppressedIntermediateEntry
+    ? timelineEntries.slice(0, -1)
+    : timelineEntries;
+
+  const mergedLiveToolTrace: ToolTraceItem[] = (() => {
+    if (!suppressedIntermediateEntry || suppressedIntermediateEntry.toolTrace.length === 0) {
+      return liveToolTrace;
+    }
+    const existingIds = new Set(liveToolTrace.map((item) => item.call_id));
+    const prior = suppressedIntermediateEntry.toolTrace.filter(
+      (item) => !existingIds.has(item.call_id),
+    );
+    return prior.length > 0 ? [...prior, ...liveToolTrace] : liveToolTrace;
+  })();
+
+  const mergedLiveReasoning =
+    liveReasoning && liveReasoning.trim()
+      ? liveReasoning
+      : (suppressedIntermediateEntry?.reasoningContent ?? null);
+  const showStreamingThinking = Boolean(mergedLiveReasoning && mergedLiveReasoning.trim());
+
   return (
     <div className="chat-timeline-scroll" aria-label="Conversation timeline">
       <div className="chat-timeline-column">
@@ -147,7 +180,7 @@ export function MessageList({
             compact={welcomeCompact}
           />
         ) : (
-          timelineEntries.map((entry, idx) => {
+          visibleTimelineEntries.map((entry, idx) => {
             const msgCompactions = entry.foldedMessageIds.flatMap(
               (fid) => compactionsByMessageId.get(fid) ?? [],
             );
@@ -155,7 +188,7 @@ export function MessageList({
               entry.kind === "user" &&
               editingMessageId === entry.message.id &&
               Boolean(onFetchEditImpact && onEditMessage);
-            const hasLaterMessages = timelineEntries
+            const hasLaterMessages = visibleTimelineEntries
               .slice(idx + 1)
               .some((later) => later.kind === "user" || !later.isIntermediateOnly);
             const hasLaterTurns = hasLaterMessages || pendingApprovals.length > 0;
@@ -188,7 +221,9 @@ export function MessageList({
               <span className="msg-role">Assistant</span>
               <span className="chat-streaming-indicator">Generating...</span>
             </div>
-            <ThinkingDropdown reasoningContent={liveReasoning} isStreaming={true} />
+            {showStreamingThinking && (
+              <ThinkingDropdown reasoningContent={mergedLiveReasoning} isStreaming={true} />
+            )}
             {liveBrowserRun &&
               liveBrowserRun.status !== "checkpoint_reached" &&
               liveBrowserRun.status !== "takeover_requested" && (
@@ -219,7 +254,7 @@ export function MessageList({
                   )}
                 </div>
               )}
-            {liveToolTrace.length > 0 && <ToolStepGroup toolTrace={liveToolTrace} />}
+            {mergedLiveToolTrace.length > 0 && <ToolStepGroup toolTrace={mergedLiveToolTrace} />}
             {unattachedBatches.length > 0 && (
               <SubagentBatchPanel
                 batches={unattachedBatches}

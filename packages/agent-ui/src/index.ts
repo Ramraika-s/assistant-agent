@@ -43,17 +43,20 @@ export type { ApprovalCardProps } from "./components/chat/ApprovalCard";
 export { ChatComposer } from "./components/chat/ChatComposer";
 export type { ChatComposerProps, ExtraSlashCommand } from "./components/chat/ChatComposer";
 export {
+  appendReasoningDelta,
   buildTimelineEntries,
   detectWebLlmMention,
   extractConsultProviderBadge,
   formatSizeShort,
   formatTokenShort,
+  getModelThinkingOptions,
   getThinkingOptions,
   getWebLlmAlertFingerprint,
   mergeBatchLists,
   normalizeToolName,
   parseJsonSafe,
   readBlobAsBase64,
+  reconcileThinkingLevel,
   THINKING_OPTION_LABELS,
   WEB_LLM_AUTOCOMPLETE_CONNECTORS,
 } from "./components/chat/chatUtils";

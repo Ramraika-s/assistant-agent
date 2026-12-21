@@ -119,6 +119,50 @@ export function getThinkingOptions(model?: ModelProfileSummary): ThinkingLevel[]
   return [];
 }
 
+/** Canonical alias shared by Web UI and VSCodium IDE (BUG-05 / BUG-08). */
+export const getModelThinkingOptions = getThinkingOptions;
+
+export function reconcileThinkingLevel(
+  model: ModelProfileSummary | undefined,
+  current: ThinkingLevel,
+): ThinkingLevel {
+  const options = getThinkingOptions(model);
+  if (options.length === 0) {
+    return current;
+  }
+  if (options.includes(current)) {
+    return current;
+  }
+  const fallback = model?.default_thinking ?? model?.default_reasoning_effort ?? options[0];
+  return fallback && options.includes(fallback) ? fallback : options[0];
+}
+
+/**
+ * Incrementally append a live `reasoning_chunk` delta without injecting `\n\n`
+ * between tokens of the same reasoning step. Starts a new paragraph only when
+ * `step` advances or a new chunk arrives after `reasoning_done`.
+ */
+export function appendReasoningDelta(
+  prev: string | null,
+  text: string,
+  opts?: { step?: number | null; lastStep?: number | null; afterDone?: boolean },
+): string {
+  if (!text) {
+    return prev ?? "";
+  }
+  if (!prev) {
+    return text;
+  }
+  const stepChanged =
+    typeof opts?.step === "number" &&
+    typeof opts?.lastStep === "number" &&
+    opts.step !== opts.lastStep;
+  if (opts?.afterDone || stepChanged) {
+    return `${prev}\n\n${text}`;
+  }
+  return `${prev}${text}`;
+}
+
 export function formatTokenShort(tokens: number): string {
   if (tokens >= 1000) {
     const k = tokens / 1000;

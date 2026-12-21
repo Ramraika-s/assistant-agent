@@ -568,7 +568,7 @@ export function ChatWorkspace({
           <div className="chat-banners-inner">
             {diagnosticError && (
               <div className="diagnostic-banner" role="alert">
-                <strong>Local Inference / Daemon Diagnostic:</strong> {diagnosticError}
+                <strong>Inference / Daemon Error:</strong> {diagnosticError}
               </div>
             )}
 

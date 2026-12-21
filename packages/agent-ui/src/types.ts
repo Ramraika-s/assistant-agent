@@ -596,7 +596,8 @@ export interface CodingPolicyResponse {
   default_coding_mode: CodingMode;
   default_permission_mode?: PermissionMode;
   default_auto_apply_edits?: boolean;
-  active_workspace: string | null;
+  /** @deprecated Retired in Task 17B; kept optional until Task 17D removes IDE callers. */
+  active_workspace?: string | null;
 }
 
 export interface UpdateCodingPolicyRequest {
@@ -608,6 +609,7 @@ export interface UpdateCodingPolicyRequest {
   default_coding_mode?: CodingMode;
   default_permission_mode?: PermissionMode;
   default_auto_apply_edits?: boolean;
+  /** @deprecated Retired in Task 17B; kept optional until Task 17D removes IDE callers. */
   active_workspace?: string | null;
 }
 

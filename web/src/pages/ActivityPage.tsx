@@ -604,7 +604,7 @@ export function ActivityPage({ client, onOpenSession }: ActivityPageProps) {
                       Time{sortIndicator("created_at")}
                     </button>
                   </th>
-                  <th>
+                  <th className="activity-chat-col">
                     <button
                       type="button"
                       className="table-sort-btn"
@@ -674,7 +674,7 @@ export function ActivityPage({ client, onOpenSession }: ActivityPageProps) {
                           <td className="mono-cell" title={entry.created_at}>
                             {formatTimestamp(entry.created_at)}
                           </td>
-                          <td>
+                          <td className="activity-chat-col">
                             {entry.session_id ? (
                               <button
                                 type="button"
