@@ -23,6 +23,7 @@ export interface LeftRailProps {
   onRenameSession: (sessionId: string, title: string) => Promise<void>;
   onDeleteSession: (sessionId: string) => Promise<void>;
   onRefresh: () => void;
+  onOpenCommandPalette?: () => void;
   activeRunSessionIds: Set<string>;
 }
 
@@ -67,6 +68,7 @@ export function LeftRail({
   onRenameSession,
   onDeleteSession,
   onRefresh,
+  onOpenCommandPalette,
   activeRunSessionIds,
 }: LeftRailProps) {
   const location = useLocation();
@@ -198,6 +200,21 @@ export function LeftRail({
           <Plus size={18} strokeWidth={2.2} aria-hidden="true" />
           {!sidebarCollapsed && <span>New Chat</span>}
         </button>
+        {onOpenCommandPalette && !sidebarCollapsed && (
+          <button
+            type="button"
+            className="left-rail-cmdk-btn"
+            aria-label="Open command palette"
+            title="Command palette (Ctrl+K)"
+            onClick={onOpenCommandPalette}
+          >
+            <span className="left-rail-cmdk-left">
+              <Search size={13} aria-hidden="true" />
+              <span>Commands</span>
+            </span>
+            <kbd className="left-rail-cmdk-kbd">Ctrl+K</kbd>
+          </button>
+        )}
       </div>
 
       {!sidebarCollapsed && (

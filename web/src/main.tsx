@@ -5,6 +5,7 @@ import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
 import "./styles.css";
 import "./styles/tokens.css";
+import "./styles/primitives.css";
 import "./styles/shell.css";
 import "./styles/settings.css";
 import "./styles/chat.css";

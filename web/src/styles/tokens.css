@@ -1,5 +1,6 @@
-/* Claude Dark warm charcoal + terracotta tokens.
-   Maps both legacy --obs-* and shared @assistant-agent/ui --agent-* semantic tokens. */
+/* Claude Dark warm charcoal + terracotta design tokens (Task 16C.1).
+   Maps --agent-* (shared @assistant-agent/ui), --obs-* (web shell/views),
+   and legacy --bg-* / --ink-* variables to a single cohesive dark palette. */
 
 :root {
   color-scheme: dark;
@@ -9,50 +10,51 @@
   --agent-surface: #232220;
   --agent-surface-elevated: #2a2826;
   --agent-border: #33312e;
-  --agent-border-strong: #45423d;
+  --agent-border-strong: #423f3b;
   --agent-text: #eceae4;
-  --agent-text-secondary: #c9c5bc;
-  --agent-text-muted: #9a958b;
+  --agent-text-secondary: #b8b4ac;
+  --agent-text-muted: #8f8a82;
   --agent-accent: #d97757;
-  --agent-accent-hover: #e28668;
+  --agent-accent-hover: #c96442;
   --agent-accent-soft: rgba(217, 119, 87, 0.14);
-  --agent-accent-border: rgba(217, 119, 87, 0.38);
+  --agent-accent-border: rgba(217, 119, 87, 0.34);
 
-  /* Core Obsidian surfaces mapped to Claude Dark warm charcoal */
+  /* Core shell & workspace surfaces */
   --obs-canvas: #1b1a19;
   --obs-surface: #232220;
   --obs-surface-raised: #2a2826;
   --obs-surface-hover: #33312e;
   --obs-border: #33312e;
-  --obs-border-strong: #45423d;
+  --obs-border-strong: #423f3b;
 
   /* Typography & contrast */
   --obs-text: #eceae4;
-  --obs-text-secondary: #c9c5bc;
-  --obs-text-muted: #9a958b;
+  --obs-text-secondary: #b8b4ac;
+  --obs-text-muted: #8f8a82;
 
   /* Terracotta accent */
   --obs-accent: #d97757;
   --obs-accent-strong: #d97757;
+  --obs-accent-hover: #c96442;
   --obs-accent-soft: rgba(217, 119, 87, 0.14);
-  --obs-accent-border: rgba(217, 119, 87, 0.38);
+  --obs-accent-border: rgba(217, 119, 87, 0.34);
 
-  /* Status tokens */
-  --obs-ok: #81c995;
-  --obs-ok-bg: rgba(129, 201, 149, 0.14);
-  --obs-ok-border: rgba(129, 201, 149, 0.32);
+  /* Muted semantic status tokens */
+  --obs-ok: #7db88d;
+  --obs-ok-bg: rgba(125, 184, 141, 0.14);
+  --obs-ok-border: rgba(125, 184, 141, 0.32);
 
-  --obs-warn: #f0b865;
-  --obs-warn-bg: rgba(240, 184, 101, 0.14);
-  --obs-warn-border: rgba(240, 184, 101, 0.34);
+  --obs-warn: #e0aa5c;
+  --obs-warn-bg: rgba(224, 170, 92, 0.14);
+  --obs-warn-border: rgba(224, 170, 92, 0.34);
 
-  --obs-err: #e9837a;
-  --obs-err-bg: rgba(233, 131, 122, 0.14);
-  --obs-err-border: rgba(233, 131, 122, 0.34);
+  --obs-err: #db7c72;
+  --obs-err-bg: rgba(219, 124, 114, 0.14);
+  --obs-err-border: rgba(219, 124, 114, 0.34);
 
-  --obs-purple: #c58af9;
-  --obs-purple-bg: rgba(197, 138, 249, 0.14);
-  --obs-purple-border: rgba(197, 138, 249, 0.32);
+  --obs-purple: #b894d6;
+  --obs-purple-bg: rgba(184, 148, 214, 0.14);
+  --obs-purple-border: rgba(184, 148, 214, 0.32);
 
   /* Spacing scale */
   --space-1: 4px;
@@ -94,8 +96,8 @@
   --tier1-ink: var(--obs-warn);
   --tier2-bg: var(--obs-err-bg);
   --tier2-ink: var(--obs-err);
-  --denied-bg: rgba(233, 131, 122, 0.12);
-  --denied-ink: #f6aea9;
+  --denied-bg: rgba(219, 124, 114, 0.12);
+  --denied-ink: #e89c94;
 
   --mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
   --sans: "Inter", "IBM Plex Sans", system-ui, -apple-system, sans-serif;

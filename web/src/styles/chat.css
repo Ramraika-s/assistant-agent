@@ -1,5 +1,6 @@
-/* Gemini-style Obsidian Chat Workspace (Task 15B.2)
-   Scoped to .chat-workspace and reusable in Phase 15D Code-OSS Webview. */
+/* Claude Dark Chat Workspace (Task 16C.1)
+   Warm charcoal canvas (#1b1a19), elevated composer/panels (#232220),
+   hover/bubbles (#2a2826), hairline borders (#33312e), terracotta accent (#d97757). */
 
 .chat-workspace {
   flex: 1;
@@ -22,8 +23,8 @@
   gap: 12px;
   min-height: 50px;
   padding: 8px 20px;
-  border-bottom: 1px solid rgba(45, 48, 56, 0.72);
-  background: rgba(19, 19, 20, 0.92);
+  border-bottom: 1px solid var(--obs-border);
+  background: rgba(27, 26, 25, 0.92);
   backdrop-filter: blur(8px);
   flex-shrink: 0;
   z-index: 10;
@@ -244,7 +245,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(135deg, rgba(138, 180, 248, 0.22), rgba(79, 140, 255, 0.1));
+  background: linear-gradient(135deg, rgba(217, 119, 87, 0.22), rgba(201, 100, 66, 0.08));
   border: 1px solid var(--obs-accent-border);
   color: var(--obs-accent);
 }
@@ -375,13 +376,13 @@
 
 .chat-assistant-prose .md-code-block,
 .chat-assistant-prose pre {
-  background: #181a1f;
+  background: #141312;
   border: 1px solid var(--obs-border);
   border-radius: var(--radius-md);
 }
 
 .chat-assistant-prose .md-code-header {
-  background: #1f2229;
+  background: #201f1d;
   border-bottom: 1px solid var(--obs-border);
   color: var(--obs-text-muted);
 }
@@ -566,7 +567,7 @@
 }
 
 .obs-btn-allow:hover:not(:disabled) {
-  background: rgba(129, 201, 149, 0.24);
+  background: rgba(125, 184, 141, 0.24);
 }
 
 .obs-btn-accent {
@@ -576,7 +577,7 @@
 }
 
 .obs-btn-accent:hover:not(:disabled) {
-  background: rgba(138, 180, 248, 0.24);
+  background: rgba(217, 119, 87, 0.24);
 }
 
 .obs-btn-deny {
@@ -586,7 +587,7 @@
 }
 
 .obs-btn-deny:hover:not(:disabled) {
-  background: rgba(242, 139, 130, 0.24);
+  background: rgba(219, 124, 114, 0.24);
 }
 
 /* ---------- Restyle Legacy Cards Inside Obsidian Chat ---------- */
@@ -603,12 +604,12 @@
 
 .chat-workspace .pending-change-item {
   border-color: var(--obs-border);
-  background: rgba(19, 19, 20, 0.5);
+  background: rgba(27, 26, 25, 0.55);
 }
 
 .chat-workspace .pending-change-diff,
 .chat-workspace .mono-preview {
-  background: #101114;
+  background: #141312;
   color: var(--obs-text-secondary);
   border-color: var(--obs-border);
 }
@@ -636,7 +637,7 @@
 .chat-workspace .diagnostic-banner {
   background: var(--obs-err-bg);
   border: 1px solid var(--obs-err-border);
-  color: #f6aea9;
+  color: #e89c94;
   border-radius: var(--radius-md);
 }
 
@@ -650,24 +651,37 @@
   border-radius: var(--radius-md);
 }
 
-/* ---------- Floating Obsidian Composer ---------- */
+/* ---------- Turn Checkpoint Dock (Pinned Above Composer) ---------- */
+
+.chat-checkpoint-dock {
+  flex-shrink: 0;
+  padding: 6px 20px 0;
+}
+
+.chat-checkpoint-inner {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+/* ---------- Floating Claude Dark Composer ---------- */
 
 .chat-composer-dock {
   flex-shrink: 0;
   padding: 10px 20px 18px;
-  background: linear-gradient(180deg, rgba(19, 19, 20, 0), var(--obs-canvas) 26%);
+  background: linear-gradient(180deg, rgba(27, 26, 25, 0), var(--obs-canvas) 26%);
 }
 
 .chat-composer-card {
   width: 100%;
-  max-width: 920px;
+  max-width: 820px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 12px 14px 10px;
-  border-radius: 22px;
-  background: var(--obs-surface-raised);
+  border-radius: 20px;
+  background: var(--obs-surface);
   border: 1px solid var(--obs-border);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
   overflow: visible;
@@ -678,7 +692,7 @@
   border-color: var(--obs-accent-border);
   box-shadow:
     0 12px 34px rgba(0, 0, 0, 0.36),
-    0 0 0 3px rgba(138, 180, 248, 0.12);
+    0 0 0 2px var(--obs-accent-soft);
 }
 
 .chat-composer-textarea {
@@ -957,19 +971,20 @@
   height: 34px;
   padding: 0 14px;
   border-radius: var(--radius-pill);
-  border: 1px solid rgba(138, 180, 248, 0.45);
-  background: var(--obs-accent-strong);
-  color: #0e131b;
+  border: 1px solid var(--obs-accent);
+  background: var(--obs-accent);
+  color: #1b1a19;
   font-family: var(--sans);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background var(--motion-smooth), opacity var(--motion-smooth);
+  transition: background var(--motion-smooth), border-color var(--motion-smooth), opacity var(--motion-smooth);
 }
 
 .chat-send-btn:hover:not(:disabled) {
-  background: #6ea0ff;
+  background: var(--obs-accent-hover);
+  border-color: var(--obs-accent-hover);
 }
 
 .chat-send-btn:disabled {
@@ -998,7 +1013,7 @@
 }
 
 .chat-stop-btn:hover:not(:disabled) {
-  background: rgba(242, 139, 130, 0.24);
+  background: rgba(219, 124, 114, 0.24);
 }
 
 .chat-composer-card .composer-plus-menu {
@@ -1031,6 +1046,16 @@
   padding: 0;
   border-radius: var(--radius-pill);
   white-space: nowrap;
+}
+
+@media (max-width: 1120px) {
+  .chat-workspace .orch-flyout-panel {
+    position: static;
+    width: 100%;
+    max-height: 220px;
+    margin: 4px 0 0;
+    box-shadow: none;
+  }
 }
 
 @media (max-width: 720px) {

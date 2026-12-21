@@ -8,6 +8,7 @@ import {
   getWebLlmAlertFingerprint,
   mergeBatchLists,
   MessageList,
+  TurnCheckpointBar,
   type ApprovalDecision,
   type ApprovalResponse,
   type CheckpointRecord,
@@ -634,8 +635,7 @@ export function ChatWorkspace({
           onRevertChange={onRevertChange}
           onAcceptAllChanges={onAcceptAllChanges}
           onRevertAllChanges={onRevertAllChanges}
-          checkpoints={checkpoints}
-          onRestoreCheckpoint={onRestoreCheckpoint}
+          checkpoints={[]}
           pendingApprovals={pendingApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={onResolveApproval}
@@ -783,6 +783,18 @@ export function ChatWorkspace({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {onRestoreCheckpoint && checkpoints.length > 0 && (
+        <div className="chat-checkpoint-dock">
+          <div className="chat-checkpoint-inner">
+            <TurnCheckpointBar
+              checkpoints={checkpoints}
+              onRestoreCheckpoint={onRestoreCheckpoint}
+              disabled={actionLocked}
+            />
           </div>
         </div>
       )}
