@@ -105,7 +105,7 @@ describe("GeneralSettingsPage (Task 15B.4)", () => {
     );
 
     const tabs = [
-      /Prompts & Defaults/i,
+      /^Defaults$/i,
       /Profile & Memory/i,
       /^Skills$/i,
       /Operations & Data/i,

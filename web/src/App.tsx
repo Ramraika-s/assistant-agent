@@ -11,6 +11,7 @@ import { BrowserSettingsPage } from "./pages/settings/BrowserSettingsPage";
 import { ConnectorsSettingsPage } from "./pages/settings/ConnectorsSettingsPage";
 import { GeneralSettingsPage } from "./pages/settings/GeneralSettingsPage";
 import { ModelsSettingsPage } from "./pages/settings/ModelsSettingsPage";
+import { PromptsSettingsPage } from "./pages/settings/PromptsSettingsPage";
 import { TelegramSettingsPage } from "./pages/settings/TelegramSettingsPage";
 import { WorkspaceSettingsPage } from "./pages/settings/WorkspaceSettingsPage";
 import { SettingsShell } from "./components/settings/SettingsShell";
@@ -183,6 +184,10 @@ export function App({ client: injectedClient }: AppProps) {
               }
             />
             <Route
+              path="prompts"
+              element={<PromptsSettingsPage client={client} />}
+            />
+            <Route
               path="workspace"
               element={
                 <WorkspaceSettingsPage
@@ -240,6 +245,7 @@ export function App({ client: injectedClient }: AppProps) {
                   onLocalProfileUpdated={(updated) => chat.setUserProfile(updated)}
                   onWebLlmReset={() => void chat.refreshWebLlmStatus()}
                   onOpenConnectors={() => navigate("/settings/connectors")}
+                  onOpenPrompts={() => navigate("/settings/prompts")}
                   onRefreshHealth={() => void chat.refreshGlobals()}
                 />
               }

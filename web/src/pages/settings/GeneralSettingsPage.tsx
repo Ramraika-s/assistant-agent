@@ -13,7 +13,7 @@ import type {
   UserProfileResponse,
 } from "../../types";
 
-export type GeneralSettingsTab = "prompts" | "profile" | "skills" | "operations" | "system";
+export type GeneralSettingsTab = "defaults" | "profile" | "skills" | "operations" | "system";
 
 export interface GeneralSettingsPageProps {
   client: DaemonApiClient;
@@ -26,11 +26,12 @@ export interface GeneralSettingsPageProps {
   onLocalProfileUpdated?: (updated: UserProfileResponse) => void;
   onWebLlmReset?: () => void;
   onOpenConnectors?: () => void;
+  onOpenPrompts?: () => void;
   onRefreshHealth?: () => void;
 }
 
 const GENERAL_TABS: Array<SettingsTabItem<GeneralSettingsTab>> = [
-  { id: "prompts", label: "Prompts & Defaults" },
+  { id: "defaults", label: "Defaults" },
   { id: "profile", label: "Profile & Memory" },
   { id: "skills", label: "Skills" },
   { id: "operations", label: "Operations & Data" },
@@ -43,11 +44,12 @@ export function GeneralSettingsPage({
   health,
   userProfile,
   activeSessionId,
-  initialTab = "prompts",
+  initialTab = "defaults",
   onProfileUpdated,
   onLocalProfileUpdated,
   onWebLlmReset,
   onOpenConnectors,
+  onOpenPrompts,
   onRefreshHealth,
 }: GeneralSettingsPageProps) {
   const [activeTab, setActiveTab] = useState<GeneralSettingsTab>(initialTab);
@@ -55,18 +57,19 @@ export function GeneralSettingsPage({
   return (
     <SettingsLayout
       title="General & Data"
-      subtitle="System prompts, memory, local skills, data vault, backups, and diagnostics."
+      subtitle="Defaults, Send PIN, memory, local skills, data vault, backups, and diagnostics."
       tabs={GENERAL_TABS}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       tabsAriaLabel="General sections"
     >
-      {activeTab === "prompts" && (
+      {activeTab === "defaults" && (
         <SettingsView
           client={client}
           models={models}
           userProfile={userProfile}
           onProfileUpdated={onProfileUpdated}
+          onOpenPrompts={onOpenPrompts}
         />
       )}
       {activeTab === "profile" && (
@@ -75,7 +78,7 @@ export function GeneralSettingsPage({
           userProfile={userProfile}
           activeSessionId={activeSessionId}
           onProfileUpdated={(updated) => (onLocalProfileUpdated ?? onProfileUpdated)(updated)}
-          onOpenSettings={() => setActiveTab("prompts")}
+          onOpenSettings={() => setActiveTab("defaults")}
           onWebLlmReset={onWebLlmReset}
         />
       )}

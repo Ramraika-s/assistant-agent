@@ -343,6 +343,7 @@ describe("RouterShell & Obsidian Multi-Page Layout", () => {
       expect(screen.getByTestId("location-probe")).toHaveTextContent("/settings/models");
     });
     expect(screen.getByTestId("settings-nav-models")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-nav-prompts")).toBeInTheDocument();
     expect(screen.getByTestId("settings-nav-workspace")).toBeInTheDocument();
     expect(screen.getByTestId("settings-nav-connectors")).toBeInTheDocument();
     expect(screen.getByTestId("settings-nav-browser")).toBeInTheDocument();

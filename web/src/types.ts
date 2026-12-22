@@ -83,6 +83,10 @@ export interface UpdateUserProfileRequest {
   memory_enabled?: boolean;
 }
 
+export type PromptGroup = "core" | "modes" | "workers" | "namespaces";
+export type PromptTier = "full" | "compact";
+export type PromptFamily = "flat" | "markdown" | "xml";
+
 export interface PromptSectionResponse {
   key: string;
   title: string;
@@ -91,15 +95,40 @@ export interface PromptSectionResponse {
   default_content: string;
   warn_on_edit: boolean;
   is_customized: boolean;
+  is_overridden?: boolean;
+  group?: PromptGroup;
+  max_length?: number;
+  full_content?: string;
+  compact_content?: string;
+  default_full?: string;
+  default_compact?: string;
+  is_overridden_full?: boolean;
+  is_overridden_compact?: boolean;
+  source_path?: string;
 }
 
 export interface PromptSettingsResponse {
   sections: PromptSectionResponse[];
+  groups?: Partial<Record<PromptGroup, PromptSectionResponse[]>>;
+  total?: number;
   composed_preview: string;
 }
 
 export interface ResetPromptSettingsRequest {
   section?: string | null;
+  section_key?: string | null;
+  tier?: PromptTier | "all";
+}
+
+export interface PromptPreviewResponse {
+  tier: PromptTier;
+  family: PromptFamily;
+  coding_mode: CodingMode;
+  static_core: string;
+  dynamic_suffix: string;
+  composed_prompt: string;
+  static_core_chars: number;
+  static_core_estimated_tokens: number;
 }
 
 export interface MemoryItemResponse {

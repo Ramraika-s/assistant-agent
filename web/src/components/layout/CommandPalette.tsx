@@ -11,6 +11,7 @@ import {
   Check,
   Code2,
   Cpu,
+  FileText,
   FolderGit2,
   FolderPlus,
   Globe,
@@ -336,6 +337,14 @@ export function CommandPalette({
         icon: <Cpu size={15} aria-hidden="true" />,
       },
       {
+        id: "nav:settings-prompts",
+        label: "Settings — System Prompts",
+        subtitle: "Prompt library, Full/Compact tiers & live composed preview",
+        to: "/settings/prompts",
+        keywords: "prompts system core modes workers namespaces compact full xml markdown flat preview",
+        icon: <FileText size={15} aria-hidden="true" />,
+      },
+      {
         id: "nav:settings-workspace",
         label: "Settings — Workspace & Sandbox",
         subtitle: "Active workspace, bwrap isolation & command rules",
@@ -370,9 +379,9 @@ export function CommandPalette({
       {
         id: "nav:settings-general",
         label: "Settings — General & Data",
-        subtitle: "System prompts, Memory, Skills, Data Vault & diagnostics",
+        subtitle: "Defaults, Send PIN, Memory, Skills, Data Vault & diagnostics",
         to: "/settings/general",
-        keywords: "general data prompts memory skills vault backup diagnostics",
+        keywords: "general data defaults pin memory skills vault backup diagnostics",
         icon: <SlidersHorizontal size={15} aria-hidden="true" />,
       },
     ];

@@ -102,7 +102,10 @@ import type {
   OpsDoctorResponse,
   OpsServiceName,
   OpsStatusResponse,
+  PromptFamily,
+  PromptPreviewResponse,
   PromptSettingsResponse,
+  PromptTier,
   RegenerateMessageRequest,
   ResetBrowserProfileResponse,
   ResetCloudApiKeyResponse,
@@ -839,6 +842,50 @@ export class DaemonApiClient {
       method: "POST",
       body: JSON.stringify({ section: section ?? null }),
     });
+  }
+
+  fetchPrompts(): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts");
+  }
+
+  updatePrompts(payload: {
+    tier: PromptTier;
+    updates: Record<string, string>;
+  }): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  resetPrompts(payload?: {
+    section_key?: string | null;
+    tier?: PromptTier | "all";
+  }): Promise<PromptSettingsResponse> {
+    return this.requestJson<PromptSettingsResponse>("/settings/prompts/reset", {
+      method: "POST",
+      body: JSON.stringify({
+        section_key: payload?.section_key ?? null,
+        tier: payload?.tier ?? "all",
+      }),
+    });
+  }
+
+  fetchPromptPreview(params: {
+    tier: PromptTier;
+    family: PromptFamily;
+    coding_mode: "ask" | "plan" | "code";
+    supports_parallel_tool_calls?: boolean;
+  }): Promise<PromptPreviewResponse> {
+    const search = new URLSearchParams({
+      tier: params.tier,
+      family: params.family,
+      coding_mode: params.coding_mode,
+    });
+    if (params.supports_parallel_tool_calls !== undefined) {
+      search.set("supports_parallel_tool_calls", String(params.supports_parallel_tool_calls));
+    }
+    return this.requestJson<PromptPreviewResponse>(`/settings/prompts/preview?${search.toString()}`);
   }
 
   listMemories(params?: {

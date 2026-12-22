@@ -365,20 +365,25 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
         });
       }
       if (url.endsWith("/settings/prompts") && method === "PUT") {
-        const body = JSON.parse(String(init?.body)) as { sections: Record<string, string> };
+        const body = JSON.parse(String(init?.body)) as {
+          tier?: string;
+          updates?: Record<string, string>;
+          sections?: Record<string, string>;
+        };
+        const patch = body.updates ?? body.sections ?? {};
         promptState = {
           sections: promptState.sections.map((s) =>
-            s.key in body.sections
+            s.key in patch
               ? {
                 ...s,
-                content: body.sections[s.key],
-                is_customized: body.sections[s.key] !== s.default_content,
+                content: patch[s.key],
+                is_customized: patch[s.key] !== s.default_content,
               }
               : s,
           ),
           composed_preview: Object.values({
             ...Object.fromEntries(promptState.sections.map((s) => [s.key, s.content])),
-            ...body.sections,
+            ...patch,
           })
             .filter(Boolean)
             .join("\n\n"),
@@ -386,11 +391,15 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
         return jsonResponse(promptState);
       }
       if (url.endsWith("/settings/prompts/reset") && method === "POST") {
-        const body = JSON.parse(String(init?.body)) as { section: string | null };
+        const body = JSON.parse(String(init?.body)) as {
+          section?: string | null;
+          section_key?: string | null;
+        };
+        const targetKey = body.section_key ?? body.section ?? null;
         promptState = {
           ...promptState,
           sections: promptState.sections.map((s) =>
-            body.section === null || body.section === s.key
+            targetKey === null || targetKey === s.key
               ? { ...s, content: s.default_content, is_customized: false }
               : s,
           ),
@@ -675,8 +684,8 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     expect(screen.getByText("fedora_sys.systemd_user_action")).toBeInTheDocument();
     await user.click(toolsDrawer.querySelector('button[aria-label="Close drawer"]') as HTMLElement);
 
-    // 3. Navigate to General & Data -> Prompts & Defaults & verify compact prompt rows + edit drawer
-    await user.click(await screen.findByTestId("settings-nav-general"));
+    // 3. Navigate to dedicated System Prompts page & verify compact prompt cards + edit drawer
+    await user.click(await screen.findByTestId("settings-nav-prompts"));
     expect(await screen.findByText("Persona & Style")).toBeInTheDocument();
     expect(screen.getByText("Tool Usage & Live Truth")).toBeInTheDocument();
     expect(screen.getByText("Custom Instructions")).toBeInTheDocument();
@@ -688,18 +697,19 @@ describe("Sidebar Navigation & Dedicated Pages (Task 6.4)", () => {
     await user.click(screen.getByRole("button", { name: "Edit Security & Policy Guardrails" }));
     const secBox = (await screen.findByLabelText("Security & Policy Guardrails")) as HTMLTextAreaElement;
     expect(secBox).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: /I understand — Unlock Security Guardrails/i }));
+    await user.click(screen.getByLabelText(/Unlock to edit/i));
     expect(secBox).not.toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Close drawer" }));
 
     // Open Custom Instructions drawer -> edit -> save
     await user.click(screen.getByRole("button", { name: "Edit Custom Instructions" }));
     await user.type(await screen.findByLabelText("Custom Instructions"), "Be concise.");
-    await user.click(screen.getByRole("button", { name: "Save Prompt Changes" }));
-    expect(await screen.findAllByText("System prompt sections saved.")).not.toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save (Full)" }));
+    expect(await screen.findAllByText(/Saved "Custom Instructions"/)).not.toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Close drawer" }));
 
-    // 4. Navigate to Operations & Data tab
+    // 4. Navigate to General & Data -> Operations & Data tab
+    await user.click(await screen.findByTestId("settings-nav-general"));
     await user.click(screen.getByRole("tab", { name: "Operations & Data" }));
     expect(await screen.findByRole("heading", { name: /Operations & Maintenance/i })).toBeInTheDocument();
     assertUniqueFormIdsAndNames(container);

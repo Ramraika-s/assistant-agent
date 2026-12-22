@@ -1,5 +1,6 @@
 import {
   Cpu,
+  FileText,
   FolderGit2,
   Globe,
   Plug,
@@ -18,6 +19,7 @@ interface SettingsNavItem {
 
 const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   { id: "models", to: "/settings/models", label: "Models & Providers", icon: Cpu },
+  { id: "prompts", to: "/settings/prompts", label: "System Prompts", icon: FileText },
   { id: "workspace", to: "/settings/workspace", label: "Workspace & Sandbox", icon: FolderGit2 },
   { id: "connectors", to: "/settings/connectors", label: "Connectors & MCPs", icon: Plug },
   { id: "browser", to: "/settings/browser", label: "Browser Governance", icon: Globe },

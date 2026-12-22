@@ -991,6 +991,29 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
   - Sequential live WebSocket streaming smoke turns (throwaway sessions deleted immediately afterward; pre-existing IDE session left untouched): local 4B `fast` (`26.74s`, `content_chunk: 1`, `assistant_message: 1`, `reply='READY'`) and free cloud `cloud:nvidia_nim:nemotron-3-nano-omni-30b-a3b-reasoning` (`2.44s`, `reasoning_chunk: 24`, `reasoning_done: 1`, `content_chunk: 2`, `assistant_message: 1`, `reply='READY'`).
   - `python3 scripts/verify_stack.py --live` -> **`PASSED: 3/3 checks passed.`**
 
+### Task 18B — Dedicated `/settings/prompts` Web UI Page (Section Tiles, Tier Toggle, Live Preview & `SlideDrawer` Editor)
+
+- **Scope:** Strictly `web/` + `docs/phases.md` (zero edits to `daemon/`, `prompts/`, `crates/`, `mcp_servers/`, `packages/`, `clients/vscode-extension/`, `runtime/credentials/`, or `runtime/vscode-data/`; no daemon restart required).
+- **Deliverables:**
+  - **TypeScript Contract & API Client (`web/src/types.ts`, `web/src/lib/api.ts`):** Added `PromptGroup`, `PromptTier`, `PromptFamily`, `PromptPreviewResponse`, and tier-aware fields on `PromptSectionResponse`/`PromptSettingsResponse`/`ResetPromptSettingsRequest`. Added `fetchPrompts()`, `updatePrompts()`, `resetPrompts()`, and `fetchPromptPreview()` while keeping legacy helpers intact.
+  - **7th Left-Rail Route & Decluttered `/settings/general` (`SettingsShell.tsx`, `App.tsx`, `CommandPalette.tsx`, `GeneralSettingsPage.tsx`, `SettingsView.tsx`):** Promoted **System Prompts** (`/settings/prompts`) as the 7th category right after `Models & Providers` (`220px` rail, zero truncation) and wired it into the `Ctrl+K` Command Palette. Removed the old duplicate Modular System Prompt editor from `/settings/general`, renamed the first tab to `Defaults`, and added a single compact `"Open Prompt Registry"` hairline link row while preserving Defaults, Send PIN, Profile/Memory, Skills, Operations, and System.
+  - **Dedicated `PromptsSettingsPage.tsx` & Claude Dark Styles (`web/src/pages/settings/PromptsSettingsPage.tsx`, `web/src/styles/settings.css`):** Built a warm-charcoal + terracotta page with a top control bar (`Full (20B+ / Cloud)` | `Compact (4B–9B)` segmented toggle with override badges, group filter pills `All (27)` / `Core (4)` / `Modes (3)` / `Workers (8)` / `Namespaces (12)`, `Preview Composed`, and inline-confirmed `Reset Tier Overrides`), 4 distinct section tiles containing responsive 2-column prompt cards (collapsing to 1 column on narrow viewports), a tier-synced Prompt Editor `SlideDrawer` (`warn_on_edit` lock checkbox for `security_guardrails`, `tool_guidance` `{{tool_call_parallelism_rule}}` hint, live char/token counters vs. `max_length`, collapsible Disk Default comparison), and a Composed Prompt Preview `SlideDrawer` (`Tier`/`Family`/`Coding Mode` selectors, Static Core vs. Dynamic Suffix blocks, copy buttons).
+- **Verification (Hermetic):**
+  - Added `web/tests/PromptsSettingsPage.test.tsx` and updated `RouterShell.test.tsx`, `Pages.test.tsx`, and `GeneralSettingsPage.test.tsx`.
+  - `pnpm --config.verify-deps-before-run=false --dir web typecheck`: `0` errors.
+  - `pnpm --config.verify-deps-before-run=false --dir web exec vitest run --maxWorkers=4`: `Test Files 33 passed (33)`, `Tests 140 passed (140)`.
+  - `pnpm --config.verify-deps-before-run=false --dir web build`: clean (`dist/assets/index-DSSlDqQ7.css` `154.76 kB`, `dist/assets/index-Fk6QS6qX.js` `1,464.13 kB`).
+  - `python3 scripts/verify_stack.py --hermetic`: **`PASSED: 12/12 checks passed.`**
+- **Verification (Live Interactive Chrome via `agent-browser`, screenshots in gitignored `runtime/test-artifacts/verify-18b/`):**
+  - `1920×1057` `/settings/prompts`: `railWidth: 220`, `7/7` nav items (`anyNavTruncated: false`), `rootOverflowX: false`, `paneOverflowX: false`, `4` section tiles (`core: 4`, `modes: 3`, `workers: 8`, `namespaces: 12`, total `27`).
+  - Tier toggle (`Persona & Style`): `1875 chars · ~469 tok` (`Full`) -> `707 chars · ~177 tok` (`Compact`); group filter `Workers (8)` -> `8` cards, `All (27)` -> `27` cards.
+  - `security_guardrails` drawer: amber warning banner present, textarea disabled until unlocked, closed cleanly on `Escape`.
+  - `Preview Composed` drawer: verified `compact`+`flat` (`Persona & Style:`) and `full`+`xml` (`<persona>`, `<mode_ask>`), closed cleanly on `Escape`.
+  - `custom_instructions` round-trip (`Full`): saved `"Phase 18B live smoke test"` (`Edited` badge shown), reset to default (`Edited` badge cleared), confirmed via live `GET /settings/prompts` (`overridden_full: []`, `overridden_compact: []`).
+  - `960×1057` `/settings/prompts`: collapsed horizontal rail, `rootOverflowX: false`, `paneOverflowX: false`.
+  - `/settings/general` & `Ctrl+K`: tabs `["Defaults", "Profile & Memory", "Skills", "Operations & Data", "System & Tools"]`, no old editor clutter, `Open Prompt Registry` link present, `Ctrl+K` `"Prompts"` navigates to `/settings/prompts`.
+  - Totals: `0` console errors, `0` console warnings, `0` uncaught page errors, `0` HTTP `>=400` (`44` network lines), `0` stray browser processes.
+
 ### Upcoming Phases
 
 - **Phase 15 — Rust `files_rag` Migration:** Migrate `mcp_servers/files_rag/` allowlisted file indexing and SQLite FTS5 / `sqlite-vec` RAG into `crates/assistant-files-rag`.

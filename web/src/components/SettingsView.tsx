@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 
-import { SlideDrawer } from "./settings/SlideDrawer";
 import { DaemonApiClient } from "../lib/api";
 import type {
   ExternalSendSecurityStatus,
   ModelProfileSummary,
-  PromptSectionResponse,
   ReasoningEffort,
   UserProfileResponse,
 } from "../types";
@@ -15,14 +13,7 @@ interface SettingsViewProps {
   models: ModelProfileSummary[];
   userProfile: UserProfileResponse | null;
   onProfileUpdated: (profile: UserProfileResponse) => void;
-}
-
-function summarizePromptPreview(text: string): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (!cleaned) {
-    return "Empty — click Edit to add instructions.";
-  }
-  return cleaned.length > 110 ? `${cleaned.slice(0, 107)}…` : cleaned;
+  onOpenPrompts?: () => void;
 }
 
 export function SettingsView({
@@ -30,6 +21,7 @@ export function SettingsView({
   models,
   userProfile,
   onProfileUpdated,
+  onOpenPrompts,
 }: SettingsViewProps) {
   const visibleModels = models.filter((m) => !m.hidden_in_selector);
 
@@ -44,18 +36,6 @@ export function SettingsView({
   const [savingDefaults, setSavingDefaults] = useState(false);
   const [defaultsNotice, setDefaultsNotice] = useState<string | null>(null);
   const [defaultsError, setDefaultsError] = useState<string | null>(null);
-
-  const [sections, setSections] = useState<PromptSectionResponse[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [composedPreview, setComposedPreview] = useState("");
-  const [securityUnlocked, setSecurityUnlocked] = useState(false);
-  const [editingPromptKey, setEditingPromptKey] = useState<string | null>(null);
-  const [loadingPrompts, setLoadingPrompts] = useState(false);
-  const [savingPrompts, setSavingPrompts] = useState(false);
-  const [confirmResetAll, setConfirmResetAll] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [promptNotice, setPromptNotice] = useState<string | null>(null);
-  const [promptError, setPromptError] = useState<string | null>(null);
 
   const [securityState, setSecurityState] = useState<ExternalSendSecurityStatus | null>(null);
   const [loadingSecurity, setLoadingSecurity] = useState(false);
@@ -102,36 +82,6 @@ export function SettingsView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [changePinModalOpen, polkitModalOpen]);
-
-  const applyPromptResponse = (res: {
-    sections: PromptSectionResponse[];
-    composed_preview: string;
-  }) => {
-    setSections(res.sections);
-    setComposedPreview(res.composed_preview);
-    const nextDrafts: Record<string, string> = {};
-    for (const s of res.sections) {
-      nextDrafts[s.key] = s.content;
-    }
-    setDrafts(nextDrafts);
-  };
-
-  const loadPrompts = useCallback(async () => {
-    setLoadingPrompts(true);
-    setPromptError(null);
-    try {
-      const res = await client.getPromptSettings();
-      applyPromptResponse(res);
-    } catch (err) {
-      setPromptError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingPrompts(false);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    void loadPrompts();
-  }, [loadPrompts]);
 
   const loadExternalSendSecurity = useCallback(async () => {
     setLoadingSecurity(true);
@@ -297,62 +247,6 @@ export function SettingsView({
       setSavingDefaults(false);
     }
   };
-
-  const handleSavePromptSection = async (event: FormEvent, section: PromptSectionResponse) => {
-    event.preventDefault();
-    if (section.warn_on_edit && !securityUnlocked) {
-      return;
-    }
-    setSavingPrompts(true);
-    setPromptNotice(null);
-    setPromptError(null);
-    try {
-      const payload: Record<string, string> = {};
-      for (const s of sections) {
-        if (s.warn_on_edit && !securityUnlocked) {
-          continue;
-        }
-        payload[s.key] = drafts[s.key] ?? s.content;
-      }
-      const res = await client.updatePromptSettings(payload);
-      applyPromptResponse(res);
-      setPromptNotice("System prompt sections saved.");
-    } catch (err) {
-      setPromptError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingPrompts(false);
-    }
-  };
-
-  const handleResetSection = async (sectionKey: string) => {
-    setPromptNotice(null);
-    setPromptError(null);
-    try {
-      const res = await client.resetPromptSettings(sectionKey);
-      applyPromptResponse(res);
-      setPromptNotice(`Reset "${sectionKey}" to default.`);
-    } catch (err) {
-      setPromptError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleResetAll = async () => {
-    setPromptNotice(null);
-    setPromptError(null);
-    try {
-      const res = await client.resetPromptSettings(null);
-      applyPromptResponse(res);
-      setConfirmResetAll(false);
-      setSecurityUnlocked(false);
-      setPromptNotice("All prompt sections reset to defaults.");
-    } catch (err) {
-      setPromptError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const editingSection = sections.find((s) => s.key === editingPromptKey) ?? null;
-  const editingDraft = editingSection ? (drafts[editingSection.key] ?? editingSection.content) : "";
-  const isEditingSecurityLocked = Boolean(editingSection?.warn_on_edit && !securityUnlocked);
 
   return (
     <div className="settings-stack">
@@ -611,109 +505,30 @@ export function SettingsView({
         )}
       </section>
 
-      <section className="settings-group" aria-label="Modular System Prompt Editor">
-        <div className="settings-group-header">
-          <div className="settings-group-heading">
-            <h2 className="settings-group-title">Modular System Prompt</h2>
-            <p className="settings-group-desc">
-              Edit individual prompt sections in a spacious side drawer without cluttering settings.
-            </p>
-          </div>
-          <div className="settings-group-actions">
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              aria-expanded={previewOpen}
-              onClick={() => setPreviewOpen((prev) => !prev)}
-            >
-              {previewOpen ? "Hide Composed Preview" : "Preview Composed System Prompt"}
-            </button>
-            {confirmResetAll ? (
-              <>
-                <button
-                  type="button"
-                  className="btn-deny btn-xs"
-                  onClick={() => void handleResetAll()}
-                >
-                  Confirm Reset All
-                </button>
+      {onOpenPrompts && (
+        <section className="settings-group" aria-label="System Prompts Link">
+          <div className="settings-rows-list">
+            <div className="settings-row">
+              <div className="settings-row-info">
+                <span className="settings-row-label">System Prompts</span>
+                <span className="settings-row-desc">
+                  Manage all 27 core, mode, worker, and namespace prompts across Full and Compact
+                  tiers with live composed preview.
+                </span>
+              </div>
+              <div className="settings-row-control">
                 <button
                   type="button"
                   className="btn-ghost btn-xs"
-                  onClick={() => setConfirmResetAll(false)}
+                  onClick={onOpenPrompts}
                 >
-                  Cancel
+                  Open Prompt Registry
                 </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => setConfirmResetAll(true)}
-              >
-                Reset All Prompts
-              </button>
-            )}
+              </div>
+            </div>
           </div>
-        </div>
-
-        {previewOpen && (
-          <div className="composed-preview-box">
-            <div className="field-label">Composed Static System Prompt</div>
-            <pre className="mono-preview">{composedPreview}</pre>
-          </div>
-        )}
-
-        {loadingPrompts ? (
-          <p className="muted-note">Loading prompt sections...</p>
-        ) : (
-          <div className="settings-rows-list">
-            {sections.map((section) => {
-              const currentDraft = drafts[section.key] ?? section.content;
-              return (
-                <div key={section.key} className="settings-row">
-                  <div className="settings-row-info">
-                    <div className="settings-row-label">
-                      <span>{section.title}</span>
-                      <span className="char-counter">{currentDraft.length} chars</span>
-                      {section.is_customized && (
-                        <span className="pill pill-amber">Customized</span>
-                      )}
-                      {section.warn_on_edit && !securityUnlocked && (
-                        <span className="pill pill-neutral">Protected</span>
-                      )}
-                    </div>
-                    <span className="settings-row-desc">
-                      {summarizePromptPreview(currentDraft)}
-                    </span>
-                  </div>
-                  <div className="settings-row-control">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      aria-label={`Edit ${section.title}`}
-                      onClick={() => setEditingPromptKey(section.key)}
-                    >
-                      Edit
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {promptNotice && (
-          <div className="status-banner status-ok" role="status">
-            {promptNotice}
-          </div>
-        )}
-        {promptError && (
-          <div className="status-banner status-err" role="alert">
-            {promptError}
-          </div>
-        )}
-      </section>
+        </section>
+      )}
 
       {/* Change Send PIN Modal */}
       {changePinModalOpen && securityState && (
@@ -1006,112 +821,6 @@ export function SettingsView({
       )}
 
       {/* System Prompt Section Editor Slide-Over Drawer */}
-      <SlideDrawer
-        open={Boolean(editingSection)}
-        onClose={() => setEditingPromptKey(null)}
-        title={editingSection?.title ?? "Edit Prompt Section"}
-        subtitle={editingSection?.description}
-        ariaLabel={editingSection ? `Edit ${editingSection.title}` : "Edit Prompt Section"}
-        width="lg"
-        headerActions={
-          editingSection && (
-            <>
-              <span className="char-counter">{editingDraft.length} chars</span>
-              {editingSection.warn_on_edit && securityUnlocked && (
-                <button
-                  type="button"
-                  className="btn-ghost btn-xs"
-                  onClick={() => setSecurityUnlocked(false)}
-                >
-                  Re-lock
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn-ghost btn-xs"
-                onClick={() => void handleResetSection(editingSection.key)}
-              >
-                Reset
-              </button>
-            </>
-          )
-        }
-      >
-        {editingSection && (
-          <form
-            className="prompt-sections-form"
-            onSubmit={(e) => void handleSavePromptSection(e, editingSection)}
-          >
-            {editingSection.warn_on_edit && !securityUnlocked && (
-              <div className="security-warning-callout" role="note">
-                <div>
-                  <strong>Security Guardrails Locked:</strong> Weakening these instructions can
-                  degrade policy tier honesty, dry-run transparency, and DLP discipline.
-                </div>
-                <button
-                  type="button"
-                  className="btn-deny btn-xs"
-                  onClick={() => setSecurityUnlocked(true)}
-                >
-                  I understand — Unlock Security Guardrails
-                </button>
-              </div>
-            )}
-
-            <div className="form-field">
-              <label
-                className="field-label"
-                htmlFor={`prompt-section-${editingSection.key}`}
-              >
-                {editingSection.title}
-              </label>
-              <textarea
-                id={`prompt-section-${editingSection.key}`}
-                name={`prompt_section_${editingSection.key}`}
-                className="composer-input prompt-textarea"
-                rows={16}
-                value={editingDraft}
-                readOnly={isEditingSecurityLocked}
-                disabled={isEditingSecurityLocked || savingPrompts}
-                onChange={(e) =>
-                  setDrafts((prev) => ({
-                    ...prev,
-                    [editingSection.key]: e.target.value,
-                  }))
-                }
-              />
-            </div>
-
-            {promptNotice && (
-              <div className="status-banner status-ok" role="status">
-                {promptNotice}
-              </div>
-            )}
-            {promptError && (
-              <div className="status-banner status-err" role="alert">
-                {promptError}
-              </div>
-            )}
-
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setEditingPromptKey(null)}
-              >
-                Close
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={savingPrompts || isEditingSecurityLocked}
-              >
-                {savingPrompts ? "Saving..." : "Save Prompt Changes"}
-              </button>
-            </div>
-          </form>
-        )}
-      </SlideDrawer>
     </div>
   );
 }
