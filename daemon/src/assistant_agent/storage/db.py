@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from assistant_agent.utils import utc_now_iso as _utc_now_iso
 
@@ -2923,55 +2923,144 @@ class Database:
                 (key, payload, now),
             )
 
-    def get_prompt_sections(self) -> dict[str, str]:
-        """Return effective prompt sections (stored overrides merged over defaults)."""
+    def get_prompt_overrides(self) -> dict[str, dict[str, str]]:
+        """Return normalized tier-aware prompt overrides ({key: {'full'?: str, 'compact'?: str}}).
+
+        Legacy flat string entries ({key: str}) are normalized transparently as 'full' overrides.
+        """
+        stored = self._get_setting_json("prompt_sections")
+        normalized: dict[str, dict[str, str]] = {}
+        for key, val in stored.items():
+            if not isinstance(key, str) or not key:
+                continue
+            if isinstance(val, str):
+                normalized[key] = {"full": val}
+            elif isinstance(val, Mapping):
+                tier_map: dict[str, str] = {}
+                for tname in ("full", "compact"):
+                    tval = val.get(tname)
+                    if isinstance(tval, str):
+                        tier_map[tname] = tval
+                if tier_map:
+                    normalized[key] = tier_map
+        return normalized
+
+    def get_prompt_sections(
+        self,
+        *,
+        tier: Literal["full", "compact"] = "full",
+        registry: Any | None = None,
+    ) -> dict[str, str]:
+        """Return effective prompt sections for a tier (stored overrides merged over defaults)."""
         from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, PROMPT_SECTION_SPECS
 
-        stored = self._get_setting_json("prompt_sections")
+        if tier not in {"full", "compact"}:
+            raise ValueError(f"Unsupported prompt tier: {tier!r}")
+        overrides = self.get_prompt_overrides()
+        if registry is not None:
+            result: dict[str, str] = {}
+            for spec in registry.list_specs():
+                default_text = spec.body_for_tier(tier)
+                tier_override = overrides.get(spec.key, {}).get(tier)
+                raw = tier_override if isinstance(tier_override, str) else default_text
+                result[spec.key] = raw[: spec.max_length]
+            return result
+
         result = dict(DEFAULT_PROMPT_SECTIONS)
         for key, spec in PROMPT_SECTION_SPECS.items():
-            val = stored.get(key)
-            if isinstance(val, str):
-                result[key] = val[: spec.max_length]
+            tier_override = overrides.get(key, {}).get(tier)
+            if isinstance(tier_override, str):
+                result[key] = tier_override[: spec.max_length]
         return result
 
-    def update_prompt_sections(self, updates: Mapping[str, str]) -> dict[str, str]:
-        """Validate and persist prompt section overrides."""
+    def update_prompt_sections(
+        self,
+        updates: Mapping[str, str],
+        *,
+        tier: Literal["full", "compact"] = "full",
+        registry: Any | None = None,
+    ) -> dict[str, str]:
+        """Validate and persist tier-aware prompt overrides (auto-pruning values == default)."""
         from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
 
+        if tier not in {"full", "compact"}:
+            raise ValueError(f"Unsupported prompt tier: {tier!r}")
         if not updates:
             raise ValueError("At least one prompt section update is required")
-        stored = self._get_setting_json("prompt_sections")
+
+        spec_map: dict[str, Any] = (
+            {spec.key: spec for spec in registry.list_specs()}
+            if registry is not None
+            else dict(PROMPT_SECTION_SPECS)
+        )
+        stored = self.get_prompt_overrides()
         for key, value in updates.items():
-            if key not in PROMPT_SECTION_SPECS:
+            if key not in spec_map:
                 raise ValueError(f"Unknown prompt section: {key!r}")
             if not isinstance(value, str):
                 raise ValueError(f"Prompt section {key!r} content must be a string")
-            spec = PROMPT_SECTION_SPECS[key]
+            spec = spec_map[key]
             if len(value) > spec.max_length:
                 raise ValueError(
                     f"Prompt section {key!r} exceeds max length ({len(value)} > {spec.max_length})"
                 )
-            if value == spec.default_content:
-                stored.pop(key, None)
+            default_text = (
+                spec.body_for_tier(tier) if hasattr(spec, "body_for_tier") else spec.default_content
+            )
+            if value == default_text:
+                tier_entry = stored.get(key)
+                if tier_entry is not None:
+                    tier_entry.pop(tier, None)
+                    if not tier_entry:
+                        stored.pop(key, None)
             else:
-                stored[key] = value
+                stored.setdefault(key, {})[tier] = value
         self._set_setting_json("prompt_sections", stored)
-        return self.get_prompt_sections()
+        return self.get_prompt_sections(tier=tier, registry=registry)
 
-    def reset_prompt_sections(self, section_key: str | None = None) -> dict[str, str]:
-        """Reset a single prompt section or all sections back to defaults."""
+    def reset_prompt_sections(
+        self,
+        section_key: str | None = None,
+        *,
+        tier: Literal["full", "compact", "all"] = "all",
+        registry: Any | None = None,
+    ) -> dict[str, str]:
+        """Reset a single prompt section or all sections (per-tier or both) back to defaults."""
         from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
 
+        if tier not in {"full", "compact", "all"}:
+            raise ValueError(f"Unsupported prompt reset tier: {tier!r}")
+        spec_map: dict[str, Any] = (
+            {spec.key: spec for spec in registry.list_specs()}
+            if registry is not None
+            else dict(PROMPT_SECTION_SPECS)
+        )
+        result_tier: Literal["full", "compact"] = "compact" if tier == "compact" else "full"
         if section_key is None:
-            self._set_setting_json("prompt_sections", {})
-            return self.get_prompt_sections()
-        if section_key not in PROMPT_SECTION_SPECS:
+            if tier == "all":
+                self._set_setting_json("prompt_sections", {})
+            else:
+                stored = self.get_prompt_overrides()
+                for key in list(stored.keys()):
+                    stored[key].pop(tier, None)
+                    if not stored[key]:
+                        stored.pop(key, None)
+                self._set_setting_json("prompt_sections", stored)
+            return self.get_prompt_sections(tier=result_tier, registry=registry)
+
+        if section_key not in spec_map:
             raise ValueError(f"Unknown prompt section: {section_key!r}")
-        stored = self._get_setting_json("prompt_sections")
-        stored.pop(section_key, None)
+        stored = self.get_prompt_overrides()
+        if tier == "all":
+            stored.pop(section_key, None)
+        else:
+            tier_entry = stored.get(section_key)
+            if tier_entry is not None:
+                tier_entry.pop(tier, None)
+                if not tier_entry:
+                    stored.pop(section_key, None)
         self._set_setting_json("prompt_sections", stored)
-        return self.get_prompt_sections()
+        return self.get_prompt_sections(tier=result_tier, registry=registry)
 
     def get_user_profile(self) -> dict[str, Any]:
         """Return persisted user profile settings merged with defaults."""

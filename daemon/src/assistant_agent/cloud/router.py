@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 import httpx
 
+from assistant_agent.agent.prompt_registry import PromptRegistry
+from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_system_prompt
 from assistant_agent.cloud.adapters import (
     AnthropicMessagesAdapter,
     CloudAdapterError,
@@ -220,10 +222,12 @@ class CloudRouter:
         recovery_backoff_seconds: Sequence[float] = RECOVERY_BACKOFF_SECONDS,
         enable_background_probes: bool = True,
         web_llm_driver: WebLlmDriver | None = None,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self.registry = registry
         self.db = db
         self.web_llm_driver = web_llm_driver
+        self.prompt_registry = prompt_registry
         self._clock = clock or time.monotonic
         self._utc_date_fn = utc_date_fn or _utc_today_str
         self._extra_secrets_provider = extra_secrets_provider
@@ -1452,16 +1456,35 @@ class CloudRouter:
         user_msg = clean_task
         if context and context.strip():
             user_msg = f"{clean_task}\n\nContext:\n{context.strip()}"
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are an expert technical reasoning and coding consultant. "
-                    "Provide a concise, accurate, directly actionable answer."
-                ),
-            },
-            {"role": "user", "content": user_msg},
-        ]
+        fallback_sys = (
+            "You are an expert technical reasoning and coding consultant. "
+            "Provide a concise, accurate, directly actionable answer."
+        )
+
+        def _build_consult_messages(
+            *,
+            provider: CloudProviderRecord | None = None,
+            model: CloudModelRecord | None = None,
+            is_web_llm: bool = False,
+        ) -> list[dict[str, Any]]:
+            target = resolve_prompt_target(
+                "@web_llm" if is_web_llm else (model.id if model is not None else "cloud:default"),
+                cloud_provider_record=provider,
+                cloud_model_record=model,
+            )
+            sys_text = resolve_worker_system_prompt(
+                "cloud_consultant",
+                registry=self.prompt_registry,
+                db=self.db,
+                target=target,
+                fallback_text=fallback_sys,
+            )
+            return [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": user_msg},
+            ]
+
+        web_messages = _build_consult_messages(is_web_llm=True)
 
         attempts: list[str] = []
 
@@ -1483,7 +1506,7 @@ class CloudRouter:
                     ),
                 }
             web_res = await self._consult_web_llm(
-                messages=messages,
+                messages=web_messages,
                 session_id=session_id,
                 caller="web_llm",
                 preferred_site=preferred_web_llm_site,
@@ -1509,7 +1532,7 @@ class CloudRouter:
                         provider=provider,
                         key=key,
                         model=model,
-                        messages=messages,
+                        messages=_build_consult_messages(provider=provider, model=model),
                         tools=None,
                         max_tokens=max_tokens,
                         caller="cloud.consult",
@@ -1550,7 +1573,7 @@ class CloudRouter:
             if mode == "free":
                 if not prefer_web_llm and not require_vision:
                     web_res = await self._consult_web_llm(
-                        messages=messages,
+                        messages=web_messages,
                         session_id=session_id,
                         caller="cloud.consult",
                         preferred_site=preferred_web_llm_site,
@@ -1568,7 +1591,7 @@ class CloudRouter:
         if mode == "auto" and not budgets.auto_spillover_to_paid:
             if not prefer_web_llm and not require_vision:
                 web_res = await self._consult_web_llm(
-                    messages=messages,
+                    messages=web_messages,
                     session_id=session_id,
                     caller="cloud.consult",
                     preferred_site=preferred_web_llm_site,
@@ -1591,7 +1614,7 @@ class CloudRouter:
             if not within_budget:
                 if mode == "auto" and not prefer_web_llm and not require_vision:
                     web_res = await self._consult_web_llm(
-                        messages=messages,
+                        messages=web_messages,
                         session_id=session_id,
                         caller="cloud.consult",
                         preferred_site=preferred_web_llm_site,
@@ -1611,7 +1634,7 @@ class CloudRouter:
 
         if mode == "auto" and not prefer_web_llm and not require_vision:
             web_res = await self._consult_web_llm(
-                messages=messages,
+                messages=web_messages,
                 session_id=session_id,
                 caller="cloud.consult",
                 preferred_site=preferred_web_llm_site,

@@ -10,6 +10,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
+from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_system_prompt
 from assistant_agent.cloud import CloudUnavailableError
 from assistant_agent.coding import (
     CodingDoctor,
@@ -17,7 +18,7 @@ from assistant_agent.coding import (
     validate_workspace_path,
 )
 from assistant_agent.llm import LocalLLMUnavailableError
-from assistant_agent.utils import is_web_llm_model_id
+from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id
 
 from ..context import ApiContext
 from ..schemas import (
@@ -239,6 +240,8 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
         st = _state()
         force = bool(req.force) if req is not None else False
         res = st.coding_staging.revert_all(session_id=session_id, force=force)
+        if int(res.get("reverted") or 0) > 0:
+            st.orchestrator.clear_read_files(session_id)
         await _broadcast_global_event(
             "coding_pending_changes_updated",
             {
@@ -286,6 +289,11 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
                 status_code=404,
                 detail=str(res.get("error") or res.get("reason") or "Change not found"),
             )
+        reverted_path = res.get("path")
+        st.orchestrator.clear_read_files(
+            None,
+            paths=[str(reverted_path)] if reverted_path else None,
+        )
         await _broadcast_global_event(
             "coding_pending_changes_updated",
             {
@@ -417,6 +425,7 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
                 status_code=500,
                 detail=str(res.get("error") or "Checkpoint restore failed"),
             )
+        st.orchestrator.clear_read_files(req.session_id)
         await _broadcast_global_event(
             "checkpoint_restored",
             {
@@ -565,13 +574,33 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
         prompt_parts.extend(["", "Staged diff (lockfiles/minified assets excluded):"])
         prompt_parts.append(bounded_diff.strip() or "(only excluded lockfile/asset changes staged)")
 
+        cloud_provider = None
+        cloud_model = None
+        if is_cloud_model_id(candidate_model_id):
+            try:
+                cloud_model = st.cloud_router.registry.get_model(candidate_model_id)
+                cloud_provider = st.cloud_router.registry.get_provider(cloud_model.provider_id)
+            except KeyError:
+                cloud_provider = None
+                cloud_model = None
+        target = resolve_prompt_target(
+            candidate_model_id,
+            st.config.model_profiles,
+            cloud_provider,
+            model_profile=profile,
+            cloud_model_record=cloud_model,
+        )
+        sys_commit_prompt = resolve_worker_system_prompt(
+            "commit_message",
+            registry=st.prompt_registry,
+            db=st.db,
+            target=target,
+            fallback_text=(
+                "You write crisp, accurate Git commit messages based strictly on staged diffs."
+            ),
+        )
         messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You write crisp, accurate Git commit messages based strictly on staged diffs."
-                ),
-            },
+            {"role": "system", "content": sys_commit_prompt},
             {"role": "user", "content": "\n".join(prompt_parts)},
         ]
         try:

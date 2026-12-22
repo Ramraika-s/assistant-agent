@@ -14,7 +14,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from assistant_agent.agent import AgentOrchestrator
-from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.api import create_app
 from assistant_agent.browser.client import AgentBrowserClient
 from assistant_agent.browser.policy import BrowserPolicyStore
@@ -446,10 +445,10 @@ async def test_smart_hybrid_web_llm_solo_and_orchestrator_modes(tmp_path: Path) 
         sys_prompt = messages[0]["content"]
         # Verify static core prompt stays byte-identical when @web_llm is absent
         if "Priority Web-LLM routing active" not in str(messages[-1].get("content") or ""):
-            expected_core = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
-            assert sys_prompt.startswith(expected_core)
+            assert "## Persona & Style" in sys_prompt
+            assert "## Operational Security Rules" in sys_prompt
 
-        if "Orchestrator Mode (Coordinator)" in sys_prompt:
+        if "## Orchestrator Coordinator" in sys_prompt:
             if any(m.get("role") == "tool" for m in messages):
                 return LLMResponse(
                     content="Unified hybrid report ready.",

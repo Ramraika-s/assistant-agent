@@ -32,7 +32,7 @@ from assistant_agent.cloud import (
     CloudRouter,
     CloudUnavailableError,
 )
-from assistant_agent.config import DaemonConfig, ModelProfile, ThinkingLevel
+from assistant_agent.config import DaemonConfig, ModelProfile, PromptTier, ThinkingLevel
 from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id, parse_web_llm_site
 
 if TYPE_CHECKING:
@@ -113,13 +113,18 @@ from .compaction import (
     prune_bulky_tool_outputs,
     slice_messages_after_compaction,
 )
+from .prompt_registry import PromptRegistry, resolve_default_prompts_dir
 from .prompts import (
     DEFAULT_PROMPT_SECTIONS,
+    PromptTarget,
+    compose_static_core_from_registry,
     compose_system_prompt,
+    compose_system_prompt_from_registry,
     format_jit_micro_rules_block,
-    format_orchestrator_coordinator_directive,
     format_priority_connectors_block,
+    format_runtime_context_block,
     format_web_llm_priority_hint,
+    resolve_prompt_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,6 +132,10 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
 
 BASE_TOOL_NAMESPACES: frozenset[str] = frozenset({"memory", "skills"})
+ALWAYS_ON_NAMESPACES: frozenset[str] = frozenset(
+    {"tools", "skills", "memory", "data", "cloud", "subagent"}
+)
+COMPACT_MAX_ACTIVE_EXTERNAL_NAMESPACES = 2
 MAX_TOOLS_ACTIVATE_SERVERS = 3
 
 TOOLS_ACTIVATE_TOOL_SCHEMA: dict[str, Any] = {
@@ -1453,6 +1462,7 @@ class AgentOrchestrator:
         vision_inspector: VisionInspector | None = None,
         memory_manager: MemoryManager | None = None,
         skill_registry: SkillRegistry | None = None,
+        prompt_registry: PromptRegistry | None = None,
         data_vault: DataVault | None = None,
         connector_registry: ConnectorRegistry | None = None,
         custom_mcp_registry: CustomMcpRegistry | None = None,
@@ -1511,6 +1521,15 @@ class AgentOrchestrator:
         )
         self.global_event_callback = global_event_callback
         self.session_updated_callback = session_updated_callback
+        self.prompt_registry = (
+            prompt_registry
+            if prompt_registry is not None
+            else PromptRegistry(
+                resolve_default_prompts_dir(config.prompts_dir, repo_root=policy._repo_root),
+                repo_root=policy._repo_root,
+            )
+        )
+        self._read_files_by_session: dict[str, set[str]] = {}
         self.vision_inspector = (
             vision_inspector
             if vision_inspector is not None
@@ -1519,12 +1538,19 @@ class AgentOrchestrator:
                 config=config,
                 repo_root=policy._repo_root,
                 home_dir=policy._home_dir,
+                prompt_registry=self.prompt_registry,
+                db=db,
             )
         )
         self.memory_manager = (
             memory_manager
             if memory_manager is not None
-            else MemoryManager(db=db, llm_client=llm_client, config=config)
+            else MemoryManager(
+                db=db,
+                llm_client=llm_client,
+                config=config,
+                prompt_registry=self.prompt_registry,
+            )
         )
         self.skill_registry = (
             skill_registry
@@ -1559,6 +1585,7 @@ class AgentOrchestrator:
                 repo_root=policy._repo_root,
                 runtime_dir=runtime_dir,
                 default_profile=default_prof,
+                prompt_registry=self.prompt_registry,
             )
         self.connector_registry = (
             connector_registry
@@ -1590,6 +1617,7 @@ class AgentOrchestrator:
                 registry=CloudProviderRegistry(default_cloud_vault),
                 db=db,
                 extra_secrets_provider=self.memory_manager._extra_secrets,
+                prompt_registry=self.prompt_registry,
             )
         self.enable_auto_summarize = enable_auto_summarize
         self._summarizing_sessions: set[str] = set()
@@ -1744,6 +1772,12 @@ class AgentOrchestrator:
             if not cloud_model.allow_in_chat:
                 raise ValueError(f"Cloud model {key!r} is not allowed for direct chat.")
             thinking_cfg = resolve_cloud_thinking_config(provider, cloud_model)
+            cloud_target = resolve_prompt_target(
+                cloud_model.id,
+                self.config.model_profiles,
+                provider,
+                cloud_model_record=cloud_model,
+            )
             profile = ModelProfile(
                 model=cloud_model.id,
                 display_name=cloud_model.display_name,
@@ -1752,6 +1786,8 @@ class AgentOrchestrator:
                 supports_vision=cloud_model.supports_vision,
                 supports_tools=cloud_model.supports_tools,
                 supports_parallel_tool_calls=True,
+                prompt_tier=cloud_target.tier,
+                prompt_family=cloud_target.family,
                 resource_pool=f"cloud:{cloud_model.provider_id}",
                 thinking_mode=thinking_cfg["thinking_mode"],
                 thinking_options=tuple(thinking_cfg["thinking_options"]),
@@ -1777,15 +1813,80 @@ class AgentOrchestrator:
             user_default_reasoning_effort=user_default_reasoning_effort,
         )
 
+    def _resolve_prompt_target_for_model(
+        self,
+        profile: ModelProfile | None = None,
+        model_id: str | None = None,
+    ) -> PromptTarget:
+        eff_model_id = model_id or (
+            profile.model if profile is not None else self.config.default_profile
+        )
+        cloud_provider = None
+        cloud_model = None
+        if eff_model_id and is_cloud_model_id(eff_model_id):
+            try:
+                cloud_model = self.cloud_router.registry.get_model(eff_model_id)
+                cloud_provider = self.cloud_router.registry.get_provider(cloud_model.provider_id)
+            except KeyError:
+                cloud_model = None
+                cloud_provider = None
+        return resolve_prompt_target(
+            eff_model_id,
+            self.config.model_profiles,
+            cloud_provider,
+            model_profile=profile,
+            cloud_model_record=cloud_model,
+        )
+
+    def compose_static_core_prompt(
+        self,
+        *,
+        profile: ModelProfile | None = None,
+        model_id: str | None = None,
+    ) -> str:
+        """Render the strictly KV-cache-invariant static core prefix for a model target."""
+        eff_profile = profile
+        if eff_profile is None and model_id is None:
+            eff_profile = self.config.get_profile(self.config.default_profile)
+        target = self._resolve_prompt_target_for_model(eff_profile, model_id=model_id)
+        overrides = self.db.get_prompt_overrides()
+        return compose_static_core_from_registry(
+            registry=self.prompt_registry,
+            overrides=overrides,
+            target=target,
+        )
+
+    def _format_skills_index_body(self) -> str:
+        entries = self.skill_registry.build_skills_index()
+        if not entries:
+            return ""
+        lines = [
+            "Optional reference guides (not executable tools; "
+            "call `skills__load` with a slug to read):"
+        ]
+        for slug, desc in sorted(entries, key=lambda pair: pair[0]):
+            lines.append(f"- /{slug}: {desc}")
+        return "\n".join(lines)
+
     def _compose_system_prompt(
         self,
         *,
+        session_id: str | None = None,
+        profile: ModelProfile | None = None,
+        model_id: str | None = None,
         mode: str = "solo",
         priority_connectors_block: str = "",
         tool_catalog_block: str = "",
         jit_micro_rules_block: str = "",
+        active_namespaces: Iterable[str] = (),
+        coding_mode_override: str | None = None,
     ) -> str:
-        sections = self.db.get_prompt_sections()
+        del jit_micro_rules_block
+        eff_profile = profile
+        if eff_profile is None and model_id is None:
+            eff_profile = self.config.get_profile(self.config.default_profile)
+        target = self._resolve_prompt_target_for_model(eff_profile, model_id=model_id)
+        overrides = self.db.get_prompt_overrides()
         user_profile = self.db.get_user_profile()
         display_name = str(user_profile.get("display_name") or "")
         core_block = ""
@@ -1794,22 +1895,36 @@ class AgentOrchestrator:
                 core_block = self.memory_manager.format_core_memories_block()
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.warning("Failed to load core memories: %s", exc)
-        skills_block = ""
+        skills_body = ""
         try:
-            skills_block = self.skill_registry.format_skills_index_block()
+            skills_body = self._format_skills_index_body()
         except Exception as exc:  # pragma: no cover - defensive fallback
             logger.warning("Failed to load skills index: %s", exc)
-        coordinator_directive_block = format_orchestrator_coordinator_directive(mode)
-        return compose_system_prompt(
-            sections,
-            user_display_name=display_name,
-            core_memories_block=core_block,
-            skills_index_block=skills_block,
-            priority_connectors_block=priority_connectors_block,
-            tool_catalog_block=tool_catalog_block,
-            jit_micro_rules_block=jit_micro_rules_block,
-            coordinator_directive_block=coordinator_directive_block,
+        coding_mode = coding_mode_override or self.get_effective_coding_mode(session_id)
+        permission_mode = self.get_effective_permission_mode(session_id)
+        eff_ws = self.get_effective_workspace(session_id)
+        sandbox_net = bool(self.coding_policy_store.get().sandbox_network_enabled)
+        runtime_ctx = format_runtime_context_block(
+            workspace_path=str(eff_ws) if eff_ws is not None else None,
+            coding_mode=coding_mode,
+            permission_mode=permission_mode,
+            sandbox_network_enabled=sandbox_net,
         )
+        _, _, full_prompt = compose_system_prompt_from_registry(
+            registry=self.prompt_registry,
+            overrides=overrides,
+            target=target,
+            user_display_name=display_name,
+            core_memories_body=core_block,
+            skills_index_body=skills_body,
+            coding_mode=coding_mode,
+            runtime_context_body=runtime_ctx,
+            mode=mode,
+            priority_connectors_body=priority_connectors_block,
+            tool_catalog_body=tool_catalog_block,
+            active_namespaces=active_namespaces,
+        )
+        return full_prompt
 
     def _build_active_skills_context(
         self,
@@ -1944,6 +2059,7 @@ class AgentOrchestrator:
         self,
         session_id: str,
         *,
+        profile: ModelProfile | None = None,
         mode: str = "solo",
         turn_memory_context: str = "",
         turn_skills_context: str = "",
@@ -1952,12 +2068,16 @@ class AgentOrchestrator:
         priority_connectors_block: str = "",
         tool_catalog_block: str = "",
         jit_micro_rules_block: str = "",
+        active_namespaces: Iterable[str] = (),
     ) -> list[dict[str, Any]]:
         system_prompt = self._compose_system_prompt(
+            session_id=session_id,
+            profile=profile,
             mode=mode,
             priority_connectors_block=priority_connectors_block,
             tool_catalog_block=tool_catalog_block,
             jit_micro_rules_block=jit_micro_rules_block,
+            active_namespaces=active_namespaces,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
@@ -2140,7 +2260,10 @@ class AgentOrchestrator:
             reasoning_effort=resolved_effort,
             extra_secrets=extra_secrets,
             system_prompt_chars=sys_chars,
+            prompt_registry=self.prompt_registry,
         )
+        if outcome.compacted:
+            self.clear_read_files(session_id)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         tool_name = "session.auto_compact" if trigger == "auto" else "session.manual_compact"
         self.db.record_audit_event(
@@ -2312,15 +2435,16 @@ class AgentOrchestrator:
         by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
         active_namespaces: set[str] | frozenset[str],
     ) -> str:
-        """Format compact server + tool-name catalog (zero parameter schemas)."""
+        """Format compact deterministic sorted server + tool-name catalog (zero schemas)."""
         lines: list[str] = []
-        for ns, entries in by_namespace.items():
+        for ns in sorted(by_namespace.keys()):
+            entries = by_namespace[ns]
             if ns in {"tools", "memory", "skills", "subagent"} or not entries:
                 continue
             if ns in active_namespaces:
                 lines.append(f"- {ns} ({len(entries)}, loaded)")
             else:
-                names = ", ".join(short for _, short, _ in entries)
+                names = ", ".join(sorted(short for _, short, _ in entries))
                 lines.append(f"- {ns} ({len(entries)}): {names}")
         if not lines:
             return ""
@@ -2329,6 +2453,84 @@ class AgentOrchestrator:
             "before calling):\n" + "\n".join(lines)
         )
 
+    def _effective_pinned_namespaces(
+        self,
+        base_pinned: Iterable[str],
+        active_namespaces: set[str],
+        *,
+        session_id: str | None,
+    ) -> set[str]:
+        pinned = {
+            ns.strip()
+            for ns in base_pinned
+            if isinstance(ns, str)
+            and ns.strip()
+            and ns.strip() not in ALWAYS_ON_NAMESPACES
+            and ns.strip() in active_namespaces
+        }
+        if "coding" in active_namespaces:
+            sess = self.db.get_session(session_id) if session_id is not None else None
+            client_source = getattr(sess, "client_source", "web") if sess is not None else "web"
+            coding_mode = self.get_effective_coding_mode(session_id)
+            if client_source == "ide" or coding_mode in {"code", "plan"}:
+                pinned.add("coding")
+        return pinned
+
+    def _touch_and_enforce_namespace_cap(
+        self,
+        active_namespaces: set[str],
+        active_ns_mru: list[str] | None,
+        touched: Sequence[str],
+        *,
+        prompt_tier: PromptTier = "full",
+        base_pinned: Iterable[str] = (),
+        session_id: str | None = None,
+        protect_newly_activated: Iterable[str] = (),
+    ) -> list[str]:
+        """Track MRU order for external namespaces and enforce LRU cap on compact tier."""
+        mru = active_ns_mru if active_ns_mru is not None else []
+        # Sync existing active external namespaces into MRU without losing recency order.
+        for ns in sorted(active_namespaces):
+            if ns not in ALWAYS_ON_NAMESPACES and ns not in mru:
+                mru.append(ns)
+        # Drop any namespaces no longer active.
+        mru[:] = [ns for ns in mru if ns in active_namespaces and ns not in ALWAYS_ON_NAMESPACES]
+        # Move touched external namespaces to the MRU end (most recently used).
+        for raw in touched:
+            ns = raw.strip() if isinstance(raw, str) else ""
+            if not ns or ns in ALWAYS_ON_NAMESPACES or ns not in active_namespaces:
+                continue
+            if ns in mru:
+                mru.remove(ns)
+            mru.append(ns)
+
+        if prompt_tier != "compact":
+            return []
+
+        pinned = self._effective_pinned_namespaces(
+            base_pinned, active_namespaces, session_id=session_id
+        )
+        protected = {
+            ns.strip() for ns in protect_newly_activated if isinstance(ns, str) and ns.strip()
+        }
+        effective_cap = max(COMPACT_MAX_ACTIVE_EXTERNAL_NAMESPACES, len(pinned))
+        evicted: list[str] = []
+        while (
+            len([ns for ns in active_namespaces if ns not in ALWAYS_ON_NAMESPACES]) > effective_cap
+        ):
+            victim: str | None = None
+            for cand in mru:
+                if cand not in pinned and cand not in protected:
+                    victim = cand
+                    break
+            if victim is None:
+                break
+            active_namespaces.discard(victim)
+            if victim in mru:
+                mru.remove(victim)
+            evicted.append(victim)
+        return evicted
+
     def _execute_tools_activate(
         self,
         arguments: Mapping[str, Any],
@@ -2336,6 +2538,9 @@ class AgentOrchestrator:
         active_namespaces: set[str],
         by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
         session_id: str | None = None,
+        active_ns_mru: list[str] | None = None,
+        prompt_tier: PromptTier = "full",
+        pinned_namespaces: Iterable[str] = (),
     ) -> str:
         """Activate 1..3 toolset namespaces for the remainder of the current turn."""
         available = [ns for ns in by_namespace if ns not in {"tools", "subagent"}]
@@ -2458,12 +2663,23 @@ class AgentOrchestrator:
                 if isinstance(wire, str):
                     activated_tools.append(wire)
 
+        evicted = self._touch_and_enforce_namespace_cap(
+            active_namespaces,
+            active_ns_mru,
+            [*already_active, *activated],
+            prompt_tier=prompt_tier,
+            base_pinned=pinned_namespaces,
+            session_id=session_id,
+            protect_newly_activated=activated,
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "activated": activated,
             "tools": activated_tools,
             "already_active": already_active,
         }
+        if evicted:
+            payload["evicted"] = evicted
         if unknown_servers:
             payload["unknown_servers"] = unknown_servers
         if cap_note is not None:
@@ -2981,6 +3197,86 @@ class AgentOrchestrator:
 
         return "allow", None, ""
 
+    def canonicalize_coding_path(self, raw_path: str, *, session_id: str | None = None) -> str:
+        """Resolve a workspace-relative or absolute coding path to its canonical string."""
+        return str(self._resolve_coding_path(raw_path, session_id=session_id))
+
+    def mark_file_read(
+        self,
+        session_id: str | None,
+        raw_path: str,
+        *,
+        read_files_override: set[str] | None = None,
+    ) -> str | None:
+        """Record a successfully read or written file in the active read-before-edit set."""
+        cleaned = raw_path.strip() if isinstance(raw_path, str) else ""
+        if not cleaned:
+            return None
+        canonical = self.canonicalize_coding_path(cleaned, session_id=session_id)
+        if read_files_override is not None:
+            read_files_override.add(canonical)
+        else:
+            self._read_files_by_session.setdefault(session_id or "default", set()).add(canonical)
+        return canonical
+
+    def clear_read_files(
+        self,
+        session_id: str | None = None,
+        *,
+        paths: Iterable[str] | None = None,
+    ) -> None:
+        """Clear read-before-edit tracking for a session (or specific reverted paths)."""
+        if paths is None:
+            if session_id is None:
+                self._read_files_by_session.clear()
+            else:
+                self._read_files_by_session.pop(session_id, None)
+            return
+        targets = {
+            self.canonicalize_coding_path(str(p), session_id=session_id)
+            for p in paths
+            if isinstance(p, str) and p.strip()
+        }
+        if not targets:
+            return
+        if session_id is None:
+            for tracked in self._read_files_by_session.values():
+                tracked.difference_update(targets)
+        else:
+            tracked = self._read_files_by_session.get(session_id)
+            if tracked is not None:
+                tracked.difference_update(targets)
+
+    def check_read_before_edit(
+        self,
+        raw_path: str,
+        *,
+        session_id: str | None = None,
+        read_files_override: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return a structured non-policy error if editing an unread existing file."""
+        cleaned = raw_path.strip() if isinstance(raw_path, str) else ""
+        if not cleaned:
+            return None
+        resolved = self._resolve_coding_path(cleaned, session_id=session_id)
+        if not resolved.exists():
+            return None
+        tracked = (
+            read_files_override
+            if read_files_override is not None
+            else self._read_files_by_session.get(session_id or "default", set())
+        )
+        if str(resolved) not in tracked:
+            return {
+                "ok": False,
+                "error": "read_before_edit_required",
+                "message": (
+                    "Read this file with code_read first to inspect exact lines before "
+                    "calling code_edit."
+                ),
+            }
+        return None
+
     async def _execute_coding_tool_tracked(
         self,
         canonical_name: str,
@@ -2990,6 +3286,7 @@ class AgentOrchestrator:
         run_id: str,
         decision_label: str,
         on_event: EventCallback | None,
+        read_files_override: set[str] | None = None,
     ) -> str:
         """Execute a coding.* MCP tool with checkpoints (auto-apply) or staged diffs."""
         cfg = self.coding_policy_store.get()
@@ -3029,6 +3326,24 @@ class AgentOrchestrator:
             parsed = json.loads(raw_output)
         except ValueError:
             parsed = None
+
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("ok") is True
+            and canonical_name in {"coding.code_read", "coding.code_write"}
+        ):
+            self.mark_file_read(
+                session_id,
+                str(arguments.get("path") or ""),
+                read_files_override=read_files_override,
+            )
+            out_path_raw = parsed.get("path")
+            if isinstance(out_path_raw, str) and out_path_raw.strip():
+                self.mark_file_read(
+                    session_id,
+                    out_path_raw,
+                    read_files_override=read_files_override,
+                )
 
         if (
             isinstance(parsed, dict)
@@ -3235,7 +3550,11 @@ class AgentOrchestrator:
             prompt = (
                 raw_prompt
                 if isinstance(raw_prompt, str) and raw_prompt.strip()
-                else DEFAULT_VISION_PROMPT
+                else (
+                    self.vision_inspector.default_prompt()
+                    if hasattr(self.vision_inspector, "default_prompt")
+                    else DEFAULT_VISION_PROMPT
+                )
             )
             result = await self.vision_inspector.inspect_image(
                 path=str(arguments.get("path", "")),
@@ -3941,6 +4260,14 @@ class AgentOrchestrator:
         for ns in preloaded_connector_namespaces:
             if isinstance(ns, str) and ns.strip():
                 active_namespaces.add(ns.strip())
+        turn_pinned_namespaces: set[str] = {
+            ns.strip()
+            for ns in (*priority_mcp_servers, *preloaded_connector_namespaces)
+            if isinstance(ns, str) and ns.strip() and ns.strip() not in ALWAYS_ON_NAMESPACES
+        }
+        active_ns_mru: list[str] = [
+            ns for ns in sorted(active_namespaces) if ns not in ALWAYS_ON_NAMESPACES
+        ]
         priority_connectors_block = (
             format_priority_connectors_block(priority_mcp_servers) if profile.supports_tools else ""
         )
@@ -3978,6 +4305,8 @@ class AgentOrchestrator:
                 clean_attachments=clean_attachments,
                 multimodal_uris=multimodal_uris,
                 active_namespaces=active_namespaces,
+                active_ns_mru=active_ns_mru,
+                pinned_namespaces=turn_pinned_namespaces,
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
                 turn_workspace_context=turn_workspace_context,
@@ -4833,6 +5162,8 @@ class AgentOrchestrator:
         clean_attachments: list[str],
         multimodal_uris: list[str],
         active_namespaces: set[str],
+        active_ns_mru: list[str] | None = None,
+        pinned_namespaces: Iterable[str] = (),
         turn_memory_context: str,
         turn_skills_context: str,
         turn_workspace_context: str,
@@ -4854,6 +5185,12 @@ class AgentOrchestrator:
         batches_acc: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] = (
             list(turn_batches) if turn_batches is not None else []
         )
+        ns_mru = (
+            active_ns_mru
+            if active_ns_mru is not None
+            else [ns for ns in sorted(active_namespaces) if ns not in ALWAYS_ON_NAMESPACES]
+        )
+        turn_target = self._resolve_prompt_target_for_model(profile, model_id=profile_name)
         allow_subagent = mode == "orchestrator"
         xml_recovery_count = 0
         ephemeral_nudge: str | None = None
@@ -4876,6 +5213,7 @@ class AgentOrchestrator:
 
             messages = self._build_openai_messages(
                 session_id,
+                profile=profile,
                 mode=mode,
                 turn_memory_context=turn_memory_context,
                 turn_skills_context=turn_skills_context,
@@ -4884,6 +5222,7 @@ class AgentOrchestrator:
                 priority_connectors_block=priority_connectors_block,
                 tool_catalog_block=tool_catalog_block,
                 jit_micro_rules_block=jit_micro_rules_block,
+                active_namespaces=active_namespaces if profile.supports_tools else (),
             )
             if _step == 0 and ephemeral_step0_user_message:
                 messages.append({"role": "user", "content": ephemeral_step0_user_message})
@@ -5174,6 +5513,15 @@ class AgentOrchestrator:
                     tool_ns = canonical_name.split(".", 1)[0]
                     if tool_ns != "tools" and tool_ns not in active_namespaces:
                         active_namespaces.add(tool_ns)
+                        self._touch_and_enforce_namespace_cap(
+                            active_namespaces,
+                            ns_mru,
+                            [tool_ns],
+                            prompt_tier=turn_target.tier,
+                            base_pinned=pinned_namespaces,
+                            session_id=session_id,
+                            protect_newly_activated=[tool_ns],
+                        )
                         schema_err = _validate_tool_arguments(
                             catalog_by_canonical[canonical_name], args
                         )
@@ -5249,6 +5597,16 @@ class AgentOrchestrator:
                             )
                             await _emit(on_event, "tool_event", asdict(event))
                             continue
+
+                    elif tool_ns != "tools" and tool_ns not in ALWAYS_ON_NAMESPACES:
+                        self._touch_and_enforce_namespace_cap(
+                            active_namespaces,
+                            ns_mru,
+                            [tool_ns],
+                            prompt_tier=turn_target.tier,
+                            base_pinned=pinned_namespaces,
+                            session_id=session_id,
+                        )
 
                 evaluation = self._evaluate_policy(canonical_name, args)
                 tier_label = (
@@ -5328,6 +5686,37 @@ class AgentOrchestrator:
                         )
                         await _emit(on_event, "tool_event", asdict(event))
                         continue
+                    if canonical_name == "coding.code_edit" and gate_action in {"allow", "approve"}:
+                        rbe_err = self.check_read_before_edit(
+                            str(args.get("path") or ""),
+                            session_id=session_id,
+                        )
+                        if rbe_err is not None:
+                            rbe_json = json.dumps(rbe_err)
+                            self._append_tool_message(
+                                session_id,
+                                tool_call_id=tc.id,
+                                wire_name=tc.name,
+                                content=rbe_json,
+                            )
+                            responded_call_ids.add(tc.id)
+                            trace_entry = {
+                                "call_id": tc.id,
+                                "tool_name": canonical_name,
+                                "arguments": safe_args,
+                                "output": rbe_err["message"],
+                                "tier": tier_label,
+                                "decision": "read_before_edit_required",
+                                "duration_ms": None,
+                                "status": "error",
+                            }
+                            tool_trace.append(trace_entry)
+                            await _emit(
+                                on_event,
+                                "tool_call_finished",
+                                {"session_id": session_id, **trace_entry},
+                            )
+                            continue
                     if gate_action == "approve" and gate_payload is not None:
                         approval_payload = {**gate_payload, "call_id": tc.id}
                         ap_audit = self.db.record_audit_event(
@@ -5658,6 +6047,9 @@ class AgentOrchestrator:
                                 active_namespaces=active_namespaces,
                                 by_namespace=catalog_by_namespace,
                                 session_id=session_id,
+                                active_ns_mru=ns_mru,
+                                prompt_tier=turn_target.tier,
+                                pinned_namespaces=pinned_namespaces,
                             )
                             tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                             elapsed_ms = int((time.perf_counter() - t0) * 1000)

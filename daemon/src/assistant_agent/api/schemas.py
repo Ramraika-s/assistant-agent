@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from assistant_agent.agent.prompts import PROMPT_SECTION_SPECS
 from assistant_agent.mcp.custom_registry import CustomMcpDefaultTier
 
 CloudMetadataSource = Literal[
@@ -522,45 +521,65 @@ class PromptSectionResponse(BaseModel):
     default_content: str
     warn_on_edit: bool
     is_customized: bool
+    is_overridden: bool = False
+    group: Literal["core", "modes", "workers", "namespaces"] = "core"
+    max_length: int = 4000
+    full_content: str = ""
+    compact_content: str = ""
+    default_full: str = ""
+    default_compact: str = ""
+    is_overridden_full: bool = False
+    is_overridden_compact: bool = False
+    source_path: str = ""
 
 
 class PromptSettingsResponse(BaseModel):
     sections: list[PromptSectionResponse]
+    groups: dict[str, list[PromptSectionResponse]] = Field(default_factory=dict)
+    total: int = 0
     composed_preview: str
+
+
+class PromptPreviewResponse(BaseModel):
+    tier: Literal["full", "compact"]
+    family: Literal["flat", "markdown", "xml"]
+    coding_mode: Literal["ask", "plan", "code"]
+    static_core: str
+    dynamic_suffix: str
+    composed_prompt: str
+    static_core_chars: int
+    static_core_estimated_tokens: int
 
 
 class UpdatePromptSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    sections: dict[str, str]
+    tier: Literal["full", "compact"] = "full"
+    updates: dict[str, str] | None = None
+    sections: dict[str, str] | None = None
 
-    @field_validator("sections")
-    @classmethod
-    def _validate_sections(cls, value: dict[str, str]) -> dict[str, str]:
-        if not value:
-            raise ValueError("sections must contain at least one section key")
-        for key, content in value.items():
-            if key not in PROMPT_SECTION_SPECS:
-                raise ValueError(f"Unknown prompt section key: {key!r}")
-            max_len = PROMPT_SECTION_SPECS[key].max_length
-            if len(content) > max_len:
-                raise ValueError(
-                    f"Prompt section {key!r} exceeds max length ({len(content)} > {max_len})"
-                )
-        return value
+    @model_validator(mode="after")
+    def _validate_updates(self) -> UpdatePromptSettingsRequest:
+        merged: dict[str, str] = {}
+        if self.sections:
+            merged.update(self.sections)
+        if self.updates:
+            merged.update(self.updates)
+        if not merged:
+            raise ValueError("updates (or legacy sections) must contain at least one prompt key")
+        self.updates = merged
+        return self
 
 
 class ResetPromptSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    section_key: str | None = None
     section: str | None = None
+    tier: Literal["full", "compact", "all"] = "all"
 
-    @field_validator("section")
-    @classmethod
-    def _validate_section(cls, value: str | None) -> str | None:
-        if value is not None and value not in PROMPT_SECTION_SPECS:
-            raise ValueError(f"Unknown prompt section key: {value!r}")
-        return value
+    def resolved_section_key(self) -> str | None:
+        return self.section_key if self.section_key is not None else self.section
 
 
 class UserProfileResponse(BaseModel):

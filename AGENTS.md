@@ -6,6 +6,12 @@
 - **Hardware:** HP EliteBook 845 14" G11 · AMD Ryzen 7 8840HS (Zen 4) + Radeon 780M (RDNA3) · 32 GiB unified RAM (~30.6 GiB usable)
 - **OS & Desktop:** Fedora Linux 45 (`x86_64`), SELinux enforcing, `dnf5`, `systemd --user`, rootless Podman, KDE Plasma 6.8+ on **Wayland** (PipeWire, D-Bus, Polkit)
 
+### Directory Map
+- **`prompts/` & `skills/`:** Runtime assistant assets hot-reloaded by `PromptRegistry` (`prompts/{core,modes,workers,namespaces}/*.md`) and `SkillRegistry` (`skills/<slug>/SKILL.md`).
+- **`daemon/`, `mcp_servers/`, `crates/assistant-code/`:** Executable runtime code—FastAPI core daemon & built-in tools, Python stdio MCP servers, and the Rust sandboxed coding MCP binary.
+- **`web/`, `packages/agent-ui/`, `clients/`:** Local Web UI SPA, shared UI package, VSCodium extension, and KDE Plasma desktop clients.
+- **`runtime/` (ignored):** Local SQLite DB, IPC socket, token, uploads, browser profiles, and sacred `runtime/credentials/`.
+
 ---
 
 ## 2. Hard Invariants (NEVER VIOLATE)

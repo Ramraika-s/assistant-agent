@@ -10,6 +10,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from assistant_agent.agent.prompt_registry import PromptRegistry
 from assistant_agent.browser.client import (
     AgentBrowserClient,
     AgentBrowserNotFoundError,
@@ -61,6 +62,7 @@ class BrowserService:
         browser_client: AgentBrowserClient | None = None,
         subagent: BrowserSubagent | None = None,
         session_name: str = "browser_agent",
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self.policy_store = policy_store
         self.db = db
@@ -70,6 +72,7 @@ class BrowserService:
         self.runtime_dir = runtime_dir.resolve(strict=False)
         self.default_profile = default_profile
         self.session_name = session_name
+        self.prompt_registry = prompt_registry
 
         self._client: AgentBrowserClient | None = browser_client
         self._subagent: BrowserSubagent | None = subagent
@@ -135,6 +138,8 @@ class BrowserService:
                 policy_store=self.policy_store,
                 vision_inspector=self.vision_inspector,
                 default_profile=self.default_profile,
+                prompt_registry=self.prompt_registry,
+                db=self.db,
             )
         return self._subagent
 

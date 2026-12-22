@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMClient
+
+if TYPE_CHECKING:
+    from assistant_agent.agent.prompt_registry import PromptRegistry
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_PROMPT_CHARS = 2000
@@ -73,6 +76,8 @@ class VisionInspector:
         config: DaemonConfig | None = None,
         repo_root: Path | None = None,
         home_dir: Path | None = None,
+        prompt_registry: PromptRegistry | None = None,
+        db: Any | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.config = config if config is not None else DaemonConfig()
@@ -80,15 +85,39 @@ class VisionInspector:
             repo_root if repo_root is not None else Path(__file__).resolve().parents[4]
         ).resolve(strict=False)
         self.home_dir = (home_dir if home_dir is not None else Path.home()).resolve(strict=False)
+        self.prompt_registry = prompt_registry
+        self.db = db
+
+    def default_prompt(self) -> str:
+        """Resolve the default vision_inspector prompt for the local vision profile."""
+        from assistant_agent.agent.prompts import (
+            resolve_prompt_target,
+            resolve_worker_system_prompt,
+        )
+
+        profile = self.config.get_profile("vision")
+        target = resolve_prompt_target(
+            "vision",
+            self.config.model_profiles,
+            model_profile=profile,
+        )
+        return resolve_worker_system_prompt(
+            "vision_inspector",
+            registry=self.prompt_registry,
+            db=self.db,
+            target=target,
+            fallback_text=DEFAULT_VISION_PROMPT,
+        )
 
     async def inspect_image(
         self,
         path: str,
-        prompt: str = DEFAULT_VISION_PROMPT,
+        prompt: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Validate image metadata/magic bytes and analyze via local vision model."""
-        clean_prompt = validate_vision_prompt(prompt)
+        effective_prompt = self.default_prompt() if prompt is None else prompt
+        clean_prompt = validate_vision_prompt(effective_prompt)
         resolved = resolve_vision_image_path(
             path,
             home_dir=self.home_dir,

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from assistant_agent.agent.prompt_registry import PromptRegistry
+from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_system_prompt
 from assistant_agent.browser.client import (
     AgentBrowserClient,
     AgentBrowserError,
@@ -773,6 +775,8 @@ class BrowserSubagent:
         default_profile: ModelProfile | None = None,
         snapshot_window: int = DEFAULT_SNAPSHOT_WINDOW,
         checkpoint_extension: int = DEFAULT_CHECKPOINT_EXTENSION,
+        prompt_registry: PromptRegistry | None = None,
+        db: Any | None = None,
     ) -> None:
         self.llm_client = llm_client
         self.browser_client = browser_client
@@ -781,6 +785,8 @@ class BrowserSubagent:
         self.default_profile = default_profile
         self.snapshot_window = max(1, int(snapshot_window))
         self.checkpoint_extension = max(1, int(checkpoint_extension))
+        self.prompt_registry = prompt_registry
+        self.db = db
 
     def _resolve_local_profile(self, profile: ModelProfile | None) -> ModelProfile:
         candidate = profile or self.default_profile
@@ -792,8 +798,17 @@ class BrowserSubagent:
 
     def build_messages(self, state: BrowserSubagentRunState) -> list[dict[str, Any]]:
         """Assemble sliding-window OpenAI messages keeping only recent snapshots/observations."""
+        active_profile = self._resolve_local_profile(state.profile)
+        target = resolve_prompt_target(active_profile.model, model_profile=active_profile)
+        sys_prompt = resolve_worker_system_prompt(
+            "browser_subagent",
+            registry=self.prompt_registry,
+            db=self.db,
+            target=target,
+            fallback_text=BROWSER_SUBAGENT_SYSTEM_PROMPT,
+        )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": BROWSER_SUBAGENT_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": state.task},
         ]
         records = state.step_records

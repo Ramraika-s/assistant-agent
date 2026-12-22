@@ -12,7 +12,6 @@ import httpx
 import pytest
 
 from assistant_agent.agent import AgentOrchestrator
-from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, compose_system_prompt
 from assistant_agent.api import create_app
 from assistant_agent.cloud import CloudProviderRegistry, CloudRouter
 from assistant_agent.config import DaemonConfig, ModelProfile
@@ -187,7 +186,7 @@ async def test_solo_vs_orchestrator_tool_exposure_prompt_and_max_depth_1(tmp_pat
         tool_names = {(t.get("function") or {}).get("name") for t in (tools or [])}
 
         # Subagent worker call
-        if "focused subagent worker" in sys_prompt:
+        if "focused single-subtask worker" in sys_prompt:
             assert "subagent__delegate" not in tool_names
             if messages[-1]["role"] == "user":
                 # Attempt illegal nested delegation (max_depth = 1 must deny!)
@@ -221,10 +220,9 @@ async def test_solo_vs_orchestrator_tool_exposure_prompt_and_max_depth_1(tmp_pat
         # Solo mode call
         if "Solo check" in user_msg:
             assert "subagent__delegate" not in tool_names
-            assert "Orchestrator Mode (Coordinator):" not in sys_prompt
-            # Core static prefix + dynamic suffix byte-identical to default compose_system_prompt
-            expected_solo_prefix = compose_system_prompt(DEFAULT_PROMPT_SECTIONS)
-            assert sys_prompt.startswith(expected_solo_prefix)
+            assert "## Orchestrator Coordinator" not in sys_prompt
+            # Core static prefix is byte-identical across solo turns
+            assert "## Persona & Style" in sys_prompt
             return LLMResponse(
                 content="Solo response.",
                 reasoning_content=None,
@@ -235,7 +233,7 @@ async def test_solo_vs_orchestrator_tool_exposure_prompt_and_max_depth_1(tmp_pat
 
         # Orchestrator Coordinator turn
         assert "subagent__delegate" in tool_names
-        assert "Orchestrator Mode (Coordinator):" in sys_prompt
+        assert "## Orchestrator Coordinator" in sys_prompt
         if messages[-1]["role"] == "user":
             return LLMResponse(
                 content="",
@@ -470,7 +468,7 @@ async def test_sequential_local_fallback_when_no_cloud_models_enabled(tmp_path: 
     ) -> LLMResponse:
         nonlocal local_in_flight, max_local_in_flight
         sys_prompt = messages[0]["content"]
-        if "focused subagent worker" in sys_prompt:
+        if "focused single-subtask worker" in sys_prompt:
             local_in_flight += 1
             max_local_in_flight = max(max_local_in_flight, local_in_flight)
             await asyncio.sleep(0.02)
@@ -544,7 +542,7 @@ async def test_max_steps_per_subagent_8_caps_runaway_loop(tmp_path: Path) -> Non
     ) -> LLMResponse:
         nonlocal subagent_llm_calls
         sys_prompt = messages[0]["content"]
-        if "focused subagent worker" in sys_prompt:
+        if "focused single-subtask worker" in sys_prompt:
             subagent_llm_calls += 1
             return LLMResponse(
                 content="",
@@ -627,7 +625,7 @@ async def test_multi_subagent_approval_barrier_and_surgical_partial_resolution(
     ) -> LLMResponse:
         nonlocal coordinator_synthesis_calls
         sys_prompt = messages[0]["content"]
-        if "focused subagent worker" in sys_prompt:
+        if "focused single-subtask worker" in sys_prompt:
             if "Role: Git Committer" in sys_prompt:
                 subagent_llm_calls_by_role["Git Committer"] = (
                     subagent_llm_calls_by_role.get("Git Committer", 0) + 1

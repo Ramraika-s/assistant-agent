@@ -24,6 +24,7 @@ from assistant_agent.agent import AgentOrchestrator
 from assistant_agent.agent.orchestrator import (
     BROWSER_TOOL_SCHEMAS,
 )
+from assistant_agent.agent.prompt_registry import PromptRegistry, resolve_default_prompts_dir
 from assistant_agent.agent.runs import RunManager
 from assistant_agent.browser import (
     BrowserPolicyStore,
@@ -129,6 +130,7 @@ class AppState:
     vision_inspector: VisionInspector
     memory_manager: MemoryManager
     skill_registry: SkillRegistry
+    prompt_registry: PromptRegistry
     data_vault: DataVault
     workspace_assets: WorkspaceAssetsService
     connector_registry: ConnectorRegistry
@@ -224,6 +226,7 @@ def create_app(
     policy: PolicyEngine | None = None,
     vision_inspector: VisionInspector | None = None,
     skill_registry: SkillRegistry | None = None,
+    prompt_registry: PromptRegistry | None = None,
     ops_service: OpsService | None = None,
     workspace_assets: WorkspaceAssetsService | None = None,
     connector_registry: ConnectorRegistry | None = None,
@@ -276,6 +279,14 @@ def create_app(
         )
     )
     resolved_policy = policy if policy is not None else PolicyEngine(repo_root=resolved_root)
+    resolved_prompts = (
+        prompt_registry
+        if prompt_registry is not None
+        else PromptRegistry(
+            resolve_default_prompts_dir(cfg.prompts_dir, repo_root=resolved_root),
+            repo_root=resolved_root,
+        )
+    )
     resolved_vision = (
         vision_inspector
         if vision_inspector is not None
@@ -284,6 +295,7 @@ def create_app(
             config=cfg,
             repo_root=resolved_policy._repo_root,
             home_dir=resolved_policy._home_dir,
+            prompt_registry=resolved_prompts,
         )
     )
 
@@ -348,6 +360,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(cfg.db_path)
+        if getattr(resolved_vision, "db", None) is None:
+            resolved_vision.db = db
+        if getattr(resolved_vision, "prompt_registry", None) is None:
+            resolved_vision.prompt_registry = resolved_prompts
         if not getattr(resolved_policy, "_has_custom_external_send_provider", False):
 
             def _policy_external_send_state() -> tuple[bool, bool]:
@@ -371,6 +387,7 @@ def create_app(
             token_path=token_file,
             api_token=resolved_token,
             config=cfg,
+            prompt_registry=resolved_prompts,
         )
         data_vault = DataVault(
             db=db,
@@ -400,10 +417,13 @@ def create_app(
                 repo_root=resolved_root,
                 runtime_dir=resolved_db_path.parent,
                 default_profile=cfg.get_profile(cfg.default_profile),
+                prompt_registry=resolved_prompts,
             )
         )
         if resolved_browser_service.db is None:
             resolved_browser_service.db = db
+        if getattr(resolved_browser_service, "prompt_registry", None) is None:
+            resolved_browser_service.prompt_registry = resolved_prompts
         if (
             resolved_browser_service._client is not None
             and resolved_browser_service._client.db is None
@@ -478,6 +498,7 @@ def create_app(
             transport=cloud_transport,
             extra_secrets_provider=memory_manager._extra_secrets,
             web_llm_driver=resolved_web_llm_driver,
+            prompt_registry=resolved_prompts,
         )
         resolved_cloud_discovery = CloudCatalogSyncService(
             registry=resolved_cloud_registry,
@@ -579,6 +600,7 @@ def create_app(
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
+            prompt_registry=resolved_prompts,
             data_vault=data_vault,
             connector_registry=resolved_connectors,
             custom_mcp_registry=resolved_custom_registry,
@@ -621,6 +643,7 @@ def create_app(
             vision_inspector=resolved_vision,
             memory_manager=memory_manager,
             skill_registry=resolved_skills,
+            prompt_registry=resolved_prompts,
             data_vault=data_vault,
             workspace_assets=resolved_workspace_assets,
             connector_registry=resolved_connectors,
@@ -775,6 +798,7 @@ def create_app(
         resolved_root=resolved_root,
         resolved_db_path=resolved_db_path,
         gh_cli_available=lambda: gh_cli_available(),
+        prompt_registry=resolved_prompts,
     )
     app.include_router(build_models_router(api_ctx))
     app.include_router(build_connectors_router(api_ctx))

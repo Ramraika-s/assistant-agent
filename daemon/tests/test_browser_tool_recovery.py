@@ -253,7 +253,7 @@ async def test_approval_resume_restores_browser_namespace_and_continues_loop(
             "browser__act",
             "browser__read",
         }.issubset(resumed_tool_names)
-        assert "- **browser**:" in resumed_call["messages"][0]["content"]
+        assert "## Browser Automation" in resumed_call["messages"][0]["content"]
         assert "- browser (4, loaded)" in resumed_call["messages"][0]["content"]
 
         # Snapshot was actually executed on hub after the approved browser.act!

@@ -21,7 +21,12 @@ from assistant_agent.agent.orchestrator import (
     SUBAGENT_DELEGATE_TOOL_SCHEMA,
     VISION_INSPECT_TOOL_SCHEMA,
 )
-from assistant_agent.agent.prompts import PROMPT_SECTIONS, compose_system_prompt
+from assistant_agent.agent.prompt_registry import PROMPT_GROUPS, PromptRegistry
+from assistant_agent.agent.prompts import (
+    PromptTarget,
+    compose_system_prompt_from_registry,
+    format_runtime_context_block,
+)
 from assistant_agent.data_vault import (
     DataFileRecord,
     DataVaultNotFoundError,
@@ -73,6 +78,7 @@ from ..schemas import (
     MemoryListResponse,
     OpsDoctorResponse,
     OpsStatusResponse,
+    PromptPreviewResponse,
     PromptSectionResponse,
     PromptSettingsResponse,
     ResetBrowserProfileDataResponse,
@@ -227,27 +233,65 @@ def _categorize_rule(rule: Any) -> tuple[str, str, bool, str]:
     )
 
 
-def _build_prompt_settings_response(db: Database) -> PromptSettingsResponse:
-    sections_map = db.get_prompt_sections()
+def _build_prompt_settings_response(
+    db: Database,
+    prompt_registry: PromptRegistry,
+) -> PromptSettingsResponse:
+    overrides = db.get_prompt_overrides()
     user_profile = db.get_user_profile()
     display_name = str(user_profile.get("display_name") or "")
-    items = [
-        PromptSectionResponse(
+    specs = prompt_registry.list_specs()
+    items: list[PromptSectionResponse] = []
+    groups: dict[str, list[PromptSectionResponse]] = {grp: [] for grp in PROMPT_GROUPS}
+    for spec in specs:
+        tier_ovr = overrides.get(spec.key, {})
+        ovr_full = tier_ovr.get("full")
+        ovr_compact = tier_ovr.get("compact")
+        full_content = (ovr_full if isinstance(ovr_full, str) else spec.full)[: spec.max_length]
+        compact_content = (ovr_compact if isinstance(ovr_compact, str) else spec.compact)[
+            : spec.max_length
+        ]
+        is_ovr_full = full_content != spec.full
+        is_ovr_compact = compact_content != spec.compact
+        item = PromptSectionResponse(
             key=spec.key,
             title=spec.title,
             description=spec.description,
-            content=sections_map.get(spec.key, spec.default_content),
-            default_content=spec.default_content,
+            content=full_content,
+            default_content=spec.full,
             warn_on_edit=spec.warn_on_edit,
-            is_customized=(
-                sections_map.get(spec.key, spec.default_content) != spec.default_content
-            ),
+            is_customized=is_ovr_full,
+            is_overridden=is_ovr_full,
+            group=spec.group,
+            max_length=spec.max_length,
+            full_content=full_content,
+            compact_content=compact_content,
+            default_full=spec.full,
+            default_compact=spec.compact,
+            is_overridden_full=is_ovr_full,
+            is_overridden_compact=is_ovr_compact,
+            source_path=spec.source_path,
         )
-        for spec in PROMPT_SECTIONS
-    ]
+        items.append(item)
+        groups.setdefault(spec.group, []).append(item)
+
+    _, _, composed_preview = compose_system_prompt_from_registry(
+        registry=prompt_registry,
+        overrides=overrides,
+        target=PromptTarget(
+            tier="full",
+            family="markdown",
+            supports_parallel_tool_calls=True,
+            supports_vision=False,
+            thinking_mode="none",
+        ),
+        user_display_name=display_name,
+    )
     return PromptSettingsResponse(
         sections=items,
-        composed_preview=compose_system_prompt(sections_map, user_display_name=display_name),
+        groups=groups,
+        total=len(items),
+        composed_preview=composed_preview,
     )
 
 
@@ -264,7 +308,15 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
     )
     async def inspect_vision(req: VisionInspectRequest) -> VisionInspectResponse:
         st = _state()
-        prompt = req.prompt if req.prompt is not None else DEFAULT_VISION_PROMPT
+        prompt = (
+            req.prompt
+            if req.prompt is not None and req.prompt.strip()
+            else (
+                st.vision_inspector.default_prompt()
+                if hasattr(st.vision_inspector, "default_prompt")
+                else DEFAULT_VISION_PROMPT
+            )
+        )
         args = {"path": req.path, "prompt": prompt}
         evaluation = st.policy.evaluate("vision.inspect_image", args)
         tier_label = evaluation.tier.value if evaluation.tier is not None else "unregistered"
@@ -364,7 +416,8 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
         dependencies=[Depends(require_bearer_auth)],
     )
     async def get_prompt_settings() -> PromptSettingsResponse:
-        return _build_prompt_settings_response(_state().db)
+        st = _state()
+        return _build_prompt_settings_response(st.db, st.prompt_registry)
 
     @router.put(
         "/settings/prompts",
@@ -374,10 +427,14 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
     async def update_prompt_settings(req: UpdatePromptSettingsRequest) -> PromptSettingsResponse:
         st = _state()
         try:
-            st.db.update_prompt_sections(req.sections)
+            st.db.update_prompt_sections(
+                req.updates or {},
+                tier=req.tier,
+                registry=st.prompt_registry,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _build_prompt_settings_response(st.db)
+        return _build_prompt_settings_response(st.db, st.prompt_registry)
 
     @router.post(
         "/settings/prompts/reset",
@@ -387,10 +444,71 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
     async def reset_prompt_settings(req: ResetPromptSettingsRequest) -> PromptSettingsResponse:
         st = _state()
         try:
-            st.db.reset_prompt_sections(req.section)
+            st.db.reset_prompt_sections(
+                req.resolved_section_key(),
+                tier=req.tier,
+                registry=st.prompt_registry,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _build_prompt_settings_response(st.db)
+        return _build_prompt_settings_response(st.db, st.prompt_registry)
+
+    @router.get(
+        "/settings/prompts/preview",
+        response_model=PromptPreviewResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def preview_prompt_settings(
+        tier: Literal["full", "compact"] = Query(default="full"),
+        family: Literal["flat", "markdown", "xml"] = Query(default="markdown"),
+        coding_mode: Literal["ask", "plan", "code"] = Query(default="ask"),
+        supports_parallel_tool_calls: bool = Query(default=True),
+    ) -> PromptPreviewResponse:
+        st = _state()
+        overrides = st.db.get_prompt_overrides()
+        user_profile = st.db.get_user_profile()
+        display_name = str(user_profile.get("display_name") or "")
+        core_block = ""
+        if user_profile.get("memory_enabled", True):
+            with suppress(Exception):
+                core_block = st.memory_manager.format_core_memories_block()
+        skills_body = ""
+        with suppress(Exception):
+            skills_body = st.orchestrator._format_skills_index_body()
+        coding_cfg = st.coding_policy_store.get()
+        runtime_ctx = format_runtime_context_block(
+            workspace_path=None,
+            coding_mode=coding_mode,
+            permission_mode=coding_cfg.default_permission_mode,
+            sandbox_network_enabled=bool(coding_cfg.sandbox_network_enabled),
+        )
+        static_core, dynamic_suffix, composed_prompt = compose_system_prompt_from_registry(
+            registry=st.prompt_registry,
+            overrides=overrides,
+            target=PromptTarget(
+                tier=tier,
+                family=family,
+                supports_parallel_tool_calls=supports_parallel_tool_calls,
+                supports_vision=False,
+                thinking_mode="none",
+            ),
+            user_display_name=display_name,
+            core_memories_body=core_block,
+            skills_index_body=skills_body,
+            coding_mode=coding_mode,
+            runtime_context_body=runtime_ctx,
+        )
+        core_chars = len(static_core)
+        return PromptPreviewResponse(
+            tier=tier,
+            family=family,
+            coding_mode=coding_mode,
+            static_core=static_core,
+            dynamic_suffix=dynamic_suffix,
+            composed_prompt=composed_prompt,
+            static_core_chars=core_chars,
+            static_core_estimated_tokens=round(core_chars / 4),
+        )
 
     @router.get(
         "/profile",

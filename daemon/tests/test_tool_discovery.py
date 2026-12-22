@@ -11,7 +11,6 @@ from typing import Any
 import pytest
 
 from assistant_agent.agent import AgentOrchestrator
-from assistant_agent.agent.prompts import DEFAULT_PROMPT_SECTIONS, compose_static_core_prompt
 from assistant_agent.config import DaemonConfig, ModelProfile
 from assistant_agent.llm import LLMResponse, LLMToolCall
 from assistant_agent.mcp import canonical_to_wire_name
@@ -287,7 +286,7 @@ async def test_untagged_step1_lean_tools_catalog_and_vision_on_attachment(
 
         sys_msg = llm.calls[0]["messages"][0]["content"]
         assert "Available toolsets" in sys_msg
-        assert "- google (4): list_accounts, gmail_list, gmail_read, gmail_send" in sys_msg
+        assert "- google (4): gmail_list, gmail_read, gmail_send, list_accounts" in sys_msg
         assert "- blender (1): render_scene" in sys_msg
         assert "browser_evaluate" not in sys_msg  # forbidden tool excluded from catalog
         assert "Active toolset rules:" not in sys_msg
@@ -303,7 +302,7 @@ async def test_untagged_step1_lean_tools_catalog_and_vision_on_attachment(
         step1_img_names = {t["function"]["name"] for t in llm.calls[1]["tools"]}
         assert "vision__inspect_image" in step1_img_names
         assert len(step1_img_names) == 7
-        assert "- **vision**:" in llm.calls[1]["messages"][0]["content"]
+        assert "Vision Analysis:" in llm.calls[1]["messages"][0]["content"]
 
 
 @pytest.mark.anyio
@@ -377,8 +376,8 @@ async def test_tools_activate_by_server_query_and_3_server_cap(tmp_path: Path) -
         assert "github__list_repos" not in step2_names
         step2_sys = llm.calls[1]["messages"][0]["content"]
         assert "- google (4, loaded)" in step2_sys
-        assert "- **google**:" in step2_sys
-        assert "- **github**:" not in step2_sys
+        assert "## Google Workspace" in step2_sys
+        assert "## GitHub" not in step2_sys
 
         # Verify tool outputs for query="email" and >3 server cap
         step3_tool_msgs = [
@@ -468,8 +467,8 @@ async def test_connector_scoping_escape_hatch_turn_reset_and_kv_cache_prefix(
 
         t1_sys = llm.calls[0]["messages"][0]["content"]
         assert "Priority connector for this turn: @google (schemas pre-loaded)." in t1_sys
-        assert "- **google**:" in t1_sys
-        assert "- **github**:" not in t1_sys
+        assert "## Google Workspace" in t1_sys
+        assert "## GitHub" not in t1_sys
         # Old redundant injection must not appear in user message
         t1_user = llm.calls[0]["messages"][-1]["content"]
         assert "Prioritize tools from MCP server" not in t1_user
@@ -495,7 +494,7 @@ async def test_connector_scoping_escape_hatch_turn_reset_and_kv_cache_prefix(
 
         # KV-cache prefix stability: static Core System Prompt prefix is byte-identical across
         # @google, untagged, and @github turns!
-        static_core = compose_static_core_prompt(DEFAULT_PROMPT_SECTIONS)
+        static_core = orch.compose_static_core_prompt(model_id="primary")
         for call in llm.calls:
             sys_prompt = call["messages"][0]["content"]
             assert sys_prompt.startswith(static_core)

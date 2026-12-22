@@ -14,6 +14,8 @@ ALLOWED_DAEMON_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 ThinkingMode = Literal["effort", "toggle", "none"]
 ThinkingLevel = Literal["low", "medium", "high", "off", "on"]
+PromptTier = Literal["compact", "full"]
+PromptFamily = Literal["flat", "markdown", "xml"]
 
 
 class ModelProfile(BaseModel):
@@ -43,6 +45,8 @@ class ModelProfile(BaseModel):
     supports_vision: bool = False
     supports_tools: bool = True
     supports_parallel_tool_calls: bool = True
+    prompt_tier: PromptTier = "full"
+    prompt_family: PromptFamily = "markdown"
     resource_pool: str = "local_gpu"
     hidden_in_selector: bool = False
 
@@ -72,6 +76,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             supports_vision=False,
             supports_tools=True,
             supports_parallel_tool_calls=False,
+            prompt_tier="full",
+            prompt_family="markdown",
             resource_pool="local_gpu",
             hidden_in_selector=False,
         ),
@@ -97,6 +103,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             supports_vision=False,
             supports_tools=True,
             supports_parallel_tool_calls=False,
+            prompt_tier="full",
+            prompt_family="markdown",
             resource_pool="local_gpu",
             hidden_in_selector=True,
         ),
@@ -121,6 +129,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             context_window=32768,
             supports_vision=True,
             supports_tools=True,
+            prompt_tier="compact",
+            prompt_family="flat",
             hidden_in_selector=False,
         ),
         "vision": ModelProfile(
@@ -144,6 +154,8 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             context_window=65536,
             supports_vision=True,
             supports_tools=True,
+            prompt_tier="compact",
+            prompt_family="flat",
             hidden_in_selector=False,
         ),
     }
@@ -178,6 +190,7 @@ class DaemonConfig(BaseModel):
     github_mcp_enabled: bool = False
     custom_mcps_path: Path = Path("runtime/custom_mcps.json")
     skills_dir: Path = Path("skills")
+    prompts_dir: Path = Path("prompts")
     data_dir: Path = Path("data")
     default_profile: str = "primary"
     model_profiles: dict[str, ModelProfile] = Field(default_factory=default_model_profiles)

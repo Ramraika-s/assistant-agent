@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from assistant_agent.agent.prompt_registry import PromptRegistry
+from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_system_prompt
 from assistant_agent.config import ModelProfile
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.storage.db import CompactionRecord, Database, MessageRecord, SessionRecord
@@ -250,6 +252,7 @@ async def compact_session(
     reasoning_effort: str | None = None,
     extra_secrets: Sequence[str] = (),
     system_prompt_chars: int = 1600,
+    prompt_registry: PromptRegistry | None = None,
 ) -> CompactionOutcome:
     """Run lossless 2-stage context compaction on the active model with zero model swap."""
     all_messages = db.get_messages(session.id)
@@ -288,8 +291,19 @@ async def compact_session(
         user_parts.append(f"User Focus Hint (prioritize preserving details about): {focus.strip()}")
     user_parts.append(f"Older Conversation Messages to Compact:\n{transcript}")
 
+    target = resolve_prompt_target(
+        profile_name or active_profile.model,
+        model_profile=active_profile,
+    )
+    compaction_sys_prompt = resolve_worker_system_prompt(
+        "compaction",
+        registry=prompt_registry,
+        db=db,
+        target=target,
+        fallback_text=COMPACTION_SYSTEM_PROMPT,
+    )
     prompt_messages = [
-        {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+        {"role": "system", "content": compaction_sys_prompt},
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
     compaction_effort = _compaction_thinking_effort(active_profile)

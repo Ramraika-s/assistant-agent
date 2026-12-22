@@ -104,7 +104,7 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 175
+    assert len(flat) == 176
 
     expected = {
         # Coding router
@@ -144,6 +144,7 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
         ("HTTP", "GET", "/browser/policy"),
         ("HTTP", "POST", "/browser/doctor"),
         # Core routes remaining in app.py
+        ("HTTP", "GET", "/settings/prompts/preview"),
         ("HTTP", "GET", "/health"),
         ("HTTP", "GET", "/sessions"),
         ("HTTP", "POST", "/sessions"),

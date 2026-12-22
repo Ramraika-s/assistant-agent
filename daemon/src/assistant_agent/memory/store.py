@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from assistant_agent.agent.prompt_registry import PromptRegistry
+from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_system_prompt
 from assistant_agent.config import DaemonConfig
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.storage.db import Database
@@ -150,6 +152,7 @@ class MemoryManager:
         token_path: Path | str | None = None,
         api_token: str | None = None,
         config: DaemonConfig | None = None,
+        prompt_registry: PromptRegistry | None = None,
     ) -> None:
         self.db = db
         self.llm_client = llm_client
@@ -158,6 +161,7 @@ class MemoryManager:
             api_token.strip() if isinstance(api_token, str) and api_token.strip() else None
         )
         self.config = config or DaemonConfig()
+        self.prompt_registry = prompt_registry
 
     def _extra_secrets(self) -> list[str]:
         secrets: list[str] = []
@@ -678,15 +682,20 @@ class MemoryManager:
             transcript_lines.append(f"{msg.role}: {snippet}")
 
         profile = self.config.get_profile("fast")
+        target = resolve_prompt_target("fast", self.config.model_profiles, model_profile=profile)
+        sys_prompt = resolve_worker_system_prompt(
+            "memory_summarizer",
+            registry=self.prompt_registry,
+            db=self.db,
+            target=target,
+            fallback_text=(
+                "Summarize the following conversation in 1-2 concise, factual sentences "
+                "capturing what was accomplished or decided. Never include passwords, "
+                "tokens, API keys, or secrets."
+            ),
+        )
         prompt_messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Summarize the following conversation in 1-2 concise, factual sentences "
-                    "capturing what was accomplished or decided. Never include passwords, "
-                    "tokens, API keys, or secrets."
-                ),
-            },
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n".join(transcript_lines)},
         ]
         resp = await self.llm_client.chat_completion(

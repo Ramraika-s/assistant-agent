@@ -12,6 +12,8 @@ from fastapi import Request
 from .event_bus import EventBus
 
 if TYPE_CHECKING:
+    from assistant_agent.agent.prompt_registry import PromptRegistry
+
     from .app import AppState
 
 
@@ -28,3 +30,4 @@ class ApiContext:
     resolved_root: Path
     resolved_db_path: Path
     gh_cli_available: Callable[[], bool]
+    prompt_registry: PromptRegistry | None = None

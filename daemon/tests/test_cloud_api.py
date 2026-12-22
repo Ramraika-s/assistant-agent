@@ -369,7 +369,7 @@ def test_orchestrator_cloud_consult_and_cloud_status_via_tools_activate(tmp_path
 
         # Step 1 system prompt included cloud in Available toolsets; step 2 included JIT micro-rule
         assert "- cloud (2): consult, status" in local_llm.calls[0]["messages"][0]["content"]
-        assert "- **cloud**:" in local_llm.calls[1]["messages"][0]["content"]
+        assert "## Cloud Model Consult" in local_llm.calls[1]["messages"][0]["content"]
 
         # Audit log and cloud_usage_log both recorded the consult call with PII redaction
         usage = client.get("/cloud/usage", headers=AUTH_HEADERS).json()
