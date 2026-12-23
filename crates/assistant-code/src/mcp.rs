@@ -55,8 +55,8 @@ struct ToolDef {
 }
 
 use crate::sandbox::{
-    BWRAP_BINARY, RunRequest, build_bwrap_args, build_sanitized_env, execute_command,
-    sandbox_cache_dir,
+    BWRAP_BINARY, RunRequest, build_bwrap_args, build_sanitized_env, detect_foreground_dev_server,
+    execute_command, sandbox_cache_dir,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -1003,6 +1003,7 @@ impl BgManager {
             &req.home_dir,
             &cache_dir,
             req.sandbox_enabled,
+            req.network_enabled,
         );
 
         let mut cmd = if req.sandbox_enabled {
@@ -1792,7 +1793,29 @@ impl McpServer {
             },
             None => self.active_workspace(policy),
         };
-        if let Err(err) = self.check_command_allowed(policy, command, &cwd, approved_once) {
+        let cmd_check = self.check_command_allowed(policy, command, &cwd, approved_once);
+        if let Err(ref err) = cmd_check
+            && err.get("blocked").and_then(Value::as_bool) == Some(true)
+        {
+            return err.clone();
+        }
+        if let Some(matched) = detect_foreground_dev_server(command) {
+            let msg = format!(
+                "Foreground dev server '{matched}' cannot run in code_run because it blocks until timeout. Use coding__code_bg_start (with ready_port/ready_pattern) and stop it afterward with coding__code_bg_stop."
+            );
+            return json!({
+                "ok": false,
+                "exit_code": 2,
+                "cwd": cwd.display().to_string(),
+                "stdout": "",
+                "stderr": msg,
+                "duration_ms": 0,
+                "truncated": false,
+                "sandboxed": true,
+                "hint": msg,
+            });
+        }
+        if let Err(err) = cmd_check {
             return err;
         }
         let allow_network = args
@@ -2554,7 +2577,8 @@ mod tests {
         let mut srv = env.server();
         let mut bwrap_policy = policy.clone();
         bwrap_policy.sandbox_enabled = true;
-        let dummy_env = build_sanitized_env(vec![], &env.home, &sandbox_cache_dir(&env.root), true);
+        let dummy_env =
+            build_sanitized_env(vec![], &env.home, &sandbox_cache_dir(&env.root), true, false);
 
         let req_default = srv.build_code_run_request(&bwrap_policy, &json!({}), "echo hi", env.ws.clone());
         assert!(!req_default.network_enabled);
@@ -2614,6 +2638,58 @@ mod tests {
             "Sandbox network is disabled. Retry coding__code_run with allow_network=true to request one-time user approval."
         );
         assert_eq!(fs::read(&env.policy_path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn code_run_rejects_foreground_dev_server_immediately() {
+        let env = TestEnv::new("fgdev");
+        let mut srv = env.server();
+
+        let started = Instant::now();
+        let res = srv.call_tool("code_run", &json!({ "command": "npm run dev" }));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "expected instant rejection, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(res["ok"], false, "got {res}");
+        assert_eq!(res["exit_code"], 2);
+        assert_eq!(res["duration_ms"], 0);
+        assert_eq!(res["sandboxed"], true);
+        let hint = res["hint"].as_str().unwrap_or("");
+        assert!(hint.contains("coding__code_bg_start"), "got hint: {hint}");
+        assert!(hint.contains("coding__code_bg_stop"), "got hint: {hint}");
+        assert!(hint.contains("npm run dev"), "got hint: {hint}");
+        assert_eq!(res["stderr"].as_str(), Some(hint));
+
+        // Even with allow_network=true, foreground dev servers are redirected before approval.
+        let res_net = srv.call_tool(
+            "code_run",
+            &json!({ "command": "next dev", "allow_network": true }),
+        );
+        assert_eq!(res_net["ok"], false);
+        assert_eq!(res_net["exit_code"], 2);
+        assert!(res_net.get("requires_approval").is_none());
+
+        // Quoted reference and safe one-shot commands are NOT rejected by the guardrail.
+        let quoted = srv.call_tool(
+            "code_run",
+            &json!({ "command": "echo \"npm run dev\"", "_approved_once": true }),
+        );
+        assert_eq!(quoted["ok"], true, "got {quoted}");
+        assert!(quoted["stdout"].as_str().unwrap().contains("npm run dev"));
+
+        let safe = srv.call_tool(
+            "code_run",
+            &json!({ "command": "npm run build --help", "_approved_once": true }),
+        );
+        assert_ne!(
+            safe["hint"]
+                .as_str()
+                .map(|h| h.contains("coding__code_bg_start")),
+            Some(true),
+            "unexpected dev-server redirect for npm run build --help: {safe}"
+        );
     }
 
     #[test]

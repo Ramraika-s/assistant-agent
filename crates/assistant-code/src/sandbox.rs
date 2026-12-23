@@ -54,21 +54,541 @@ pub struct RunResult {
     pub duration_ms: u64,
     pub truncated: bool,
     pub sandboxed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
 
 const OFFLINE_HINT_TEXT: &str = "Sandbox network is disabled. Retry coding__code_run with allow_network=true to request one-time user approval.";
 
-/// Return a self-correcting hint when a command fails due to offline/DNS errors while network is disabled.
+/// Split a shell command string into segments separated outside quotes by `&&`, `||`, `;`, `|`, or `\n`.
+/// Each token stores `(value, was_quoted)`.
+fn split_command_segments(command: &str) -> Vec<Vec<(String, bool)>> {
+    let mut segments: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut current_seg: Vec<(String, bool)> = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut was_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    let flush_token = |seg: &mut Vec<(String, bool)>,
+                       tok: &mut String,
+                       has: &mut bool,
+                       quoted: &mut bool| {
+        if *has {
+            seg.push((std::mem::take(tok), *quoted));
+            *has = false;
+            *quoted = false;
+        }
+    };
+    let flush_seg = |segs: &mut Vec<Vec<(String, bool)>>,
+                     seg: &mut Vec<(String, bool)>,
+                     tok: &mut String,
+                     has: &mut bool,
+                     quoted: &mut bool| {
+        flush_token(seg, tok, has, quoted);
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        match next {
+                            '"' | '\\' | '$' | '`' => {
+                                current.push(chars.next().unwrap());
+                            }
+                            '\n' => {
+                                chars.next();
+                            }
+                            _ => current.push(ch),
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                }
+                _ => current.push(ch),
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+                was_quoted = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+                was_quoted = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    has_token = true;
+                    current.push(next);
+                }
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                flush_seg(
+                    &mut segments,
+                    &mut current_seg,
+                    &mut current,
+                    &mut has_token,
+                    &mut was_quoted,
+                );
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                flush_seg(
+                    &mut segments,
+                    &mut current_seg,
+                    &mut current,
+                    &mut has_token,
+                    &mut was_quoted,
+                );
+            }
+            ';' | '\n' => {
+                flush_seg(
+                    &mut segments,
+                    &mut current_seg,
+                    &mut current,
+                    &mut has_token,
+                    &mut was_quoted,
+                );
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut current_seg, &mut current, &mut has_token, &mut was_quoted);
+            }
+            _ => {
+                has_token = true;
+                current.push(ch);
+            }
+        }
+    }
+
+    flush_seg(
+        &mut segments,
+        &mut current_seg,
+        &mut current,
+        &mut has_token,
+        &mut was_quoted,
+    );
+    segments
+}
+
+fn token_basename(tok: &str) -> &str {
+    tok.rsplit('/').next().unwrap_or(tok)
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _val)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn strip_env_and_wrappers(mut tokens: &[(String, bool)]) -> &[(String, bool)] {
+    loop {
+        while let Some((tok, quoted)) = tokens.first() {
+            if !quoted && is_env_assignment(tok) {
+                tokens = &tokens[1..];
+            } else {
+                break;
+            }
+        }
+        let Some((head, quoted)) = tokens.first() else {
+            return tokens;
+        };
+        if *quoted {
+            return tokens;
+        }
+        match token_basename(head) {
+            "command" => {
+                tokens = &tokens[1..];
+                while let Some((tok, q)) = tokens.first() {
+                    if *q {
+                        break;
+                    }
+                    if tok == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(tok.as_str(), "-p" | "-v" | "-V") {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                tokens = &tokens[1..];
+                while let Some((tok, q)) = tokens.first() {
+                    if *q {
+                        break;
+                    }
+                    if tok == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(tok.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string") {
+                        tokens = &tokens[tokens.len().min(2)..];
+                    } else if tok.starts_with('-') || is_env_assignment(tok) {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "time" => {
+                tokens = &tokens[1..];
+                while let Some((tok, q)) = tokens.first() {
+                    if *q {
+                        break;
+                    }
+                    if tok == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if matches!(tok.as_str(), "-f" | "-o") {
+                        tokens = &tokens[tokens.len().min(2)..];
+                    } else if tok.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                tokens = &tokens[1..];
+                while let Some((tok, q)) = tokens.first() {
+                    if *q {
+                        break;
+                    }
+                    if tok == "--" {
+                        tokens = &tokens[1..];
+                        break;
+                    }
+                    if tok == "-n" || tok == "--adjustment" {
+                        tokens = &tokens[tokens.len().min(2)..];
+                    } else if tok.starts_with('-') {
+                        tokens = &tokens[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nohup" => {
+                tokens = &tokens[1..];
+                if let Some((tok, q)) = tokens.first()
+                    && !q
+                    && tok == "--"
+                {
+                    tokens = &tokens[1..];
+                }
+            }
+            _ => return tokens,
+        }
+    }
+}
+
+fn has_help_or_version_flag(tokens: &[(String, bool)]) -> bool {
+    tokens
+        .iter()
+        .skip(1)
+        .any(|(tok, quoted)| !quoted && matches!(tok.as_str(), "--help" | "-h" | "--version" | "-v" | "-V"))
+}
+
+fn next_positional_index(tokens: &[(String, bool)], start: usize, value_flags: &[&str]) -> Option<usize> {
+    let mut i = start;
+    while i < tokens.len() {
+        let (tok, quoted) = &tokens[i];
+        if *quoted {
+            return None;
+        }
+        if tok == "--" {
+            return (i + 1 < tokens.len() && !tokens[i + 1].1).then_some(i + 1);
+        }
+        if value_flags.contains(&tok.as_str()) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn command_uses_network_tool(command: &str) -> bool {
+    for seg in split_command_segments(command) {
+        let tokens = strip_env_and_wrappers(&seg);
+        let Some((head, _)) = tokens.first() else {
+            continue;
+        };
+        match token_basename(head) {
+            "npm" | "npx" | "pnpm" | "yarn" | "pip" | "pip3" | "uv" | "cargo" | "curl" | "wget" => {
+                return true;
+            }
+            "git" => {
+                let value_flags = [
+                    "-C",
+                    "-c",
+                    "--git-dir",
+                    "--work-tree",
+                    "--namespace",
+                    "--exec-path",
+                    "--super-prefix",
+                ];
+                if let Some(sub_idx) = next_positional_index(tokens, 1, &value_flags)
+                    && matches!(
+                        tokens[sub_idx].0.as_str(),
+                        "clone" | "fetch" | "pull" | "push"
+                    )
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn detect_vite_subcommand(tokens: &[(String, bool)], start: usize) -> Option<&'static str> {
+    let value_flags = [
+        "--config", "-c", "--base", "--mode", "-m", "--logLevel", "-l", "--host", "--port",
+        "--outDir",
+    ];
+    match next_positional_index(tokens, start, &value_flags) {
+        None => Some("vite"),
+        Some(idx) => match tokens[idx].0.as_str() {
+            "dev" => Some("vite dev"),
+            "serve" => Some("vite serve"),
+            "preview" => Some("vite preview"),
+            _ => None,
+        },
+    }
+}
+
+fn detect_flask_subcommand(tokens: &[(String, bool)], start: usize) -> Option<&'static str> {
+    let value_flags = ["-A", "--app", "-e", "--env-file", "--instance-path"];
+    if let Some(idx) = next_positional_index(tokens, start, &value_flags)
+        && tokens[idx].0 == "run"
+    {
+        return Some("flask run");
+    }
+    None
+}
+
+fn detect_foreground_dev_server_in_tokens(tokens: &[(String, bool)]) -> Option<&'static str> {
+    let tokens = strip_env_and_wrappers(tokens);
+    let (head, head_quoted) = tokens.first()?;
+    if *head_quoted || has_help_or_version_flag(tokens) {
+        return None;
+    }
+
+    let bin = token_basename(head);
+    match bin {
+        "uv" => {
+            if let Some((sub, sub_quoted)) = tokens.get(1)
+                && !sub_quoted
+                && sub == "run"
+            {
+                let value_flags = [
+                    "-p",
+                    "--python",
+                    "--with",
+                    "--group",
+                    "--extra",
+                    "--directory",
+                    "--project",
+                    "--env-file",
+                    "--package",
+                ];
+                if let Some(inner_idx) = next_positional_index(tokens, 2, &value_flags) {
+                    return detect_foreground_dev_server_in_tokens(&tokens[inner_idx..]);
+                }
+            }
+            None
+        }
+        "npm" => {
+            let value_flags = ["--prefix", "-C", "--workspace", "-w", "--cwd"];
+            let idx = next_positional_index(tokens, 1, &value_flags)?;
+            match tokens[idx].0.as_str() {
+                "start" => Some("npm start"),
+                "run" | "run-script" => {
+                    let script_idx = next_positional_index(tokens, idx + 1, &value_flags)?;
+                    match tokens[script_idx].0.as_str() {
+                        "dev" => Some("npm run dev"),
+                        "start" => Some("npm run start"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        "pnpm" => {
+            let value_flags = ["-C", "--dir", "--filter", "-F", "--workspace"];
+            let idx = next_positional_index(tokens, 1, &value_flags)?;
+            match tokens[idx].0.as_str() {
+                "dev" => Some("pnpm dev"),
+                "start" => Some("pnpm start"),
+                "run" => {
+                    let script_idx = next_positional_index(tokens, idx + 1, &value_flags)?;
+                    match tokens[script_idx].0.as_str() {
+                        "dev" => Some("pnpm run dev"),
+                        "start" => Some("pnpm start"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        "yarn" => {
+            let value_flags = ["--cwd"];
+            let idx = next_positional_index(tokens, 1, &value_flags)?;
+            match tokens[idx].0.as_str() {
+                "dev" => Some("yarn dev"),
+                "start" => Some("yarn start"),
+                "run" => {
+                    let script_idx = next_positional_index(tokens, idx + 1, &value_flags)?;
+                    match tokens[script_idx].0.as_str() {
+                        "dev" => Some("yarn run dev"),
+                        "start" => Some("yarn start"),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        "next" => {
+            let idx = next_positional_index(tokens, 1, &[])?;
+            (tokens[idx].0 == "dev").then_some("next dev")
+        }
+        "npx" => {
+            let value_flags = ["-p", "--package", "-c", "--call"];
+            let idx = next_positional_index(tokens, 1, &value_flags)?;
+            match token_basename(&tokens[idx].0) {
+                "next" => {
+                    let sub_idx = next_positional_index(tokens, idx + 1, &[])?;
+                    (tokens[sub_idx].0 == "dev").then_some("npx next dev")
+                }
+                "vite" => detect_vite_subcommand(tokens, idx + 1),
+                _ => None,
+            }
+        }
+        "vite" => detect_vite_subcommand(tokens, 1),
+        "uvicorn" => Some("uvicorn"),
+        "flask" => detect_flask_subcommand(tokens, 1),
+        "manage.py" => {
+            let idx = next_positional_index(tokens, 1, &[])?;
+            (tokens[idx].0 == "runserver").then_some("manage.py runserver")
+        }
+        "cargo" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let (tok, quoted) = &tokens[i];
+                if *quoted {
+                    return None;
+                }
+                if tok.starts_with('+') || tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                return (tok == "watch").then_some("cargo watch");
+            }
+            None
+        }
+        _ if bin == "python" || bin == "python3" || bin.starts_with("python3.") => {
+            let mut i = 1;
+            while i < tokens.len() {
+                let (tok, quoted) = &tokens[i];
+                if *quoted {
+                    return None;
+                }
+                if tok == "-m" {
+                    let (module, mod_quoted) = tokens.get(i + 1)?;
+                    if *mod_quoted {
+                        return None;
+                    }
+                    return match module.as_str() {
+                        "uvicorn" => Some("uvicorn"),
+                        "flask" => detect_flask_subcommand(tokens, i + 2),
+                        _ => None,
+                    };
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if token_basename(tok) == "manage.py"
+                    && let Some(sub_idx) = next_positional_index(tokens, i + 1, &[])
+                    && tokens[sub_idx].0 == "runserver"
+                {
+                    return Some("manage.py runserver");
+                }
+                return None;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Detect long-running foreground dev/watch servers that would hang `code_run` until timeout.
+pub fn detect_foreground_dev_server(command: &str) -> Option<&'static str> {
+    for seg in split_command_segments(command) {
+        if let Some(matched) = detect_foreground_dev_server_in_tokens(&seg) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Return a self-correcting hint when a command fails due to offline/DNS errors or times out on a network tool while network is disabled.
 pub fn detect_offline_network_hint(
+    command: &str,
     network_enabled: bool,
     exit_code: i32,
+    timed_out: bool,
     stdout: &str,
     stderr: &str,
 ) -> Option<String> {
-    if network_enabled || exit_code == 0 {
+    if network_enabled || (exit_code == 0 && !timed_out) {
         return None;
+    }
+    if timed_out && command_uses_network_tool(command) {
+        return Some(OFFLINE_HINT_TEXT.to_string());
     }
     const SIGNATURES: &[&str] = &[
         "eai_again",
@@ -78,6 +598,9 @@ pub fn detect_offline_network_hint(
         "could not resolve host",
         "network is unreachable",
         "econnrefused",
+        "eai_noname",
+        "err_socket_timeout",
+        "etimedout",
     ];
     let combined = format!("{}\n{}", stdout.to_ascii_lowercase(), stderr.to_ascii_lowercase());
     if SIGNATURES.iter().any(|sig| combined.contains(sig)) {
@@ -109,6 +632,7 @@ pub fn build_sanitized_env(
     home_dir: &Path,
     sandbox_cache_dir: &Path,
     sandboxed: bool,
+    network_enabled: bool,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (k, v) in host_env {
@@ -188,6 +712,22 @@ pub fn build_sanitized_env(
     env.insert("CI".to_string(), "true".to_string());
     env.insert("NPM_CONFIG_YES".to_string(), "true".to_string());
     env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+
+    // Fast-fail retry caps strictly when network is disabled so package managers fail quickly
+    // instead of burning 60s on exponential DNS backoff.
+    if !network_enabled {
+        env.insert("NPM_CONFIG_FETCH_RETRIES".to_string(), "0".to_string());
+        env.insert(
+            "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT".to_string(),
+            "500".to_string(),
+        );
+        env.insert(
+            "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT".to_string(),
+            "1000".to_string(),
+        );
+        env.insert("PIP_RETRIES".to_string(), "0".to_string());
+        env.insert("PIP_DEFAULT_TIMEOUT".to_string(), "5".to_string());
+    }
 
     env
 }
@@ -384,22 +924,70 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     (buf, truncated)
 }
 
-fn kill_process_group(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    unsafe {
-        let _ = libc::kill(-pid, libc::SIGTERM);
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
-    let deadline = Instant::now() + Duration::from_millis(200);
+}
+
+fn kill_process_group(child: &mut Child) {
+    let pgid = child.id() as libc::pid_t;
+    if pgid <= 0 {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+    }
+    let mut reaped = false;
+    let deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
+        if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            reaped = true;
+        }
+        if reaped && !process_group_alive(pgid) {
             return;
         }
         thread::sleep(Duration::from_millis(20));
     }
     unsafe {
-        let _ = libc::kill(-pid, libc::SIGKILL);
+        let _ = libc::kill(-pgid, libc::SIGKILL);
     }
-    let _ = child.wait();
+    if !reaped {
+        let _ = child.wait();
+    }
+    let kill_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < kill_deadline && process_group_alive(pgid) {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct ChildGroupGuard {
+    child: Option<Child>,
+}
+
+impl ChildGroupGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child already disarmed")
+    }
+
+    fn disarm(mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            kill_process_group(child);
+        }
+    }
 }
 
 pub fn execute_command(req: &RunRequest) -> RunResult {
@@ -420,6 +1008,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
             duration_ms: started.elapsed().as_millis() as u64,
             truncated: false,
             sandboxed: req.sandbox_enabled,
+            timed_out: false,
             hint: None,
         };
     }
@@ -432,6 +1021,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
         &req.home_dir,
         &cache_dir,
         req.sandbox_enabled,
+        req.network_enabled,
     );
 
     let mut cmd = if req.sandbox_enabled {
@@ -451,16 +1041,8 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+        .stderr(Stdio::piped())
+        .process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -474,6 +1056,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
                 duration_ms: started.elapsed().as_millis() as u64,
                 truncated: false,
                 sandboxed: req.sandbox_enabled,
+                timed_out: false,
                 hint: None,
             };
         }
@@ -481,6 +1064,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let mut guard = ChildGroupGuard::new(child);
 
     let stdout_handle = thread::spawn(move || {
         stdout_pipe
@@ -496,22 +1080,23 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
     let mut timed_out = false;
     let exit_code = loop {
-        match child.try_wait() {
+        match guard.child_mut().try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    kill_process_group(&mut child);
+                    kill_process_group(guard.child_mut());
                     break 124;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                kill_process_group(&mut child);
+                kill_process_group(guard.child_mut());
                 break -1;
             }
         }
     };
+    guard.disarm();
 
     let (stdout_bytes, out_trunc) = stdout_handle.join().unwrap_or_default();
     let (stderr_bytes, err_trunc) = stderr_handle.join().unwrap_or_default();
@@ -527,7 +1112,14 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
     }
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    let hint = detect_offline_network_hint(req.network_enabled, exit_code, &stdout, &stderr);
+    let hint = detect_offline_network_hint(
+        &req.command,
+        req.network_enabled,
+        exit_code,
+        timed_out,
+        &stdout,
+        &stderr,
+    );
 
     RunResult {
         ok: exit_code == 0 && !timed_out,
@@ -538,6 +1130,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
         duration_ms: started.elapsed().as_millis() as u64,
         truncated: out_trunc || err_trunc,
         sandboxed: req.sandbox_enabled,
+        timed_out,
         hint,
     }
 }
@@ -597,7 +1190,7 @@ mod tests {
 
         let home = PathBuf::from("/tmp/mock-home");
         let cache = PathBuf::from("/tmp/mock-cache");
-        let env = build_sanitized_env(host, &home, &cache, true);
+        let env = build_sanitized_env(host, &home, &cache, true, false);
 
         for forbidden in [
             "API_KEY",
@@ -651,7 +1244,7 @@ mod tests {
             policy,
         };
 
-        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&repo), true);
+        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&repo), true, true);
 
         let args_on = arg_strings(&build_bwrap_args(&req, &env));
         assert!(args_on.contains(&"--die-with-parent".to_string()));
@@ -718,7 +1311,7 @@ mod tests {
             home_dir: home.clone(),
             policy: CodingPolicy::default(),
         };
-        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&ws), true);
+        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&ws), true, true);
         let args = arg_strings(&build_bwrap_args(&req, &env));
         let cargo_str = cargo.to_string_lossy().to_string();
         assert!(
@@ -746,7 +1339,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&ws).unwrap();
 
-        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&ws), true);
+        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&ws), true, false);
         assert_eq!(env.get("CI").map(String::as_str), Some("true"));
         assert_eq!(env.get("NPM_CONFIG_YES").map(String::as_str), Some("true"));
         assert_eq!(env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
@@ -786,19 +1379,209 @@ mod tests {
             "curl: (6) Could not resolve host: example.com",
             "connect: Network is unreachable",
             "Error: ECONNREFUSED 127.0.0.1:443",
+            "getaddrinfo EAI_NONAME registry.npmjs.org",
+            "Error: ERR_SOCKET_TIMEOUT",
+            "connect ETIMEDOUT 104.16.25.34:443",
         ];
         for sig in signatures {
-            let hint = detect_offline_network_hint(false, 1, "", sig);
+            let hint = detect_offline_network_hint("echo test", false, 1, false, "", sig);
             assert_eq!(hint.as_deref(), Some(OFFLINE_HINT_TEXT), "missed {sig}");
-            let hint_stdout = detect_offline_network_hint(false, 2, sig, "");
+            let hint_stdout = detect_offline_network_hint("echo test", false, 2, false, sig, "");
             assert_eq!(
                 hint_stdout.as_deref(),
                 Some(OFFLINE_HINT_TEXT),
                 "missed stdout {sig}"
             );
-            assert!(detect_offline_network_hint(true, 1, "", sig).is_none());
-            assert!(detect_offline_network_hint(false, 0, "", sig).is_none());
+            assert!(detect_offline_network_hint("echo test", true, 1, false, "", sig).is_none());
+            assert!(detect_offline_network_hint("echo test", false, 0, false, "", sig).is_none());
         }
-        assert!(detect_offline_network_hint(false, 1, "", "syntax error near token").is_none());
+        assert!(
+            detect_offline_network_hint("echo test", false, 1, false, "", "syntax error near token")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn offline_fast_fail_env_injected_only_when_network_disabled() {
+        let home = PathBuf::from("/tmp/mock-home");
+        let cache = PathBuf::from("/tmp/mock-cache");
+        let offline = build_sanitized_env(vec![], &home, &cache, true, false);
+        assert_eq!(
+            offline.get("NPM_CONFIG_FETCH_RETRIES").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            offline
+                .get("NPM_CONFIG_FETCH_RETRY_MINTIMEOUT")
+                .map(String::as_str),
+            Some("500")
+        );
+        assert_eq!(
+            offline
+                .get("NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT")
+                .map(String::as_str),
+            Some("1000")
+        );
+        assert_eq!(offline.get("PIP_RETRIES").map(String::as_str), Some("0"));
+        assert_eq!(
+            offline.get("PIP_DEFAULT_TIMEOUT").map(String::as_str),
+            Some("5")
+        );
+
+        let online = build_sanitized_env(vec![], &home, &cache, true, true);
+        for key in [
+            "NPM_CONFIG_FETCH_RETRIES",
+            "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT",
+            "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT",
+            "PIP_RETRIES",
+            "PIP_DEFAULT_TIMEOUT",
+        ] {
+            assert!(
+                !online.contains_key(key),
+                "online env must not inject fast-fail var {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_network_hint_triggers_on_network_tool_timeout_only() {
+        for cmd in [
+            "npm install",
+            "pnpm add react",
+            "cargo fetch",
+            "git clone https://example.com/repo.git",
+            "curl https://example.com",
+            "pip install requests",
+        ] {
+            assert_eq!(
+                detect_offline_network_hint(cmd, false, 124, true, "", "Command timed out after 5s")
+                    .as_deref(),
+                Some(OFFLINE_HINT_TEXT),
+                "expected timeout hint for {cmd}"
+            );
+            assert!(
+                detect_offline_network_hint(cmd, true, 124, true, "", "Command timed out after 5s")
+                    .is_none(),
+                "must not hint when network_enabled=true for {cmd}"
+            );
+        }
+        assert!(
+            detect_offline_network_hint(
+                "sleep 5",
+                false,
+                124,
+                true,
+                "",
+                "Command timed out after 1s"
+            )
+            .is_none()
+        );
+        assert!(
+            detect_offline_network_hint(
+                "git status",
+                false,
+                124,
+                true,
+                "",
+                "Command timed out after 1s"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn foreground_dev_server_detection_true_and_false_positives() {
+        for dev_cmd in [
+            "npm run dev",
+            "npm start",
+            "pnpm dev",
+            "pnpm start",
+            "yarn dev",
+            "yarn start",
+            "next dev",
+            "npx next dev",
+            "vite",
+            "vite dev",
+            "vite preview",
+            "uvicorn app:app --reload",
+            "python -m uvicorn app:app",
+            "flask run",
+            "python manage.py runserver",
+            "cargo watch -x test",
+            "cd app && npm run dev",
+            "FOO=bar env npm run dev",
+            "uv run uvicorn app:app",
+        ] {
+            assert!(
+                detect_foreground_dev_server(dev_cmd).is_some(),
+                "expected dev-server match for: {dev_cmd}"
+            );
+        }
+
+        for safe_cmd in [
+            "npm run build",
+            "npm test",
+            "npm run lint",
+            "npm install",
+            "npm ci",
+            "next build",
+            "vite build",
+            "vite --mode production build",
+            "cargo build",
+            "cargo test",
+            "pytest",
+            "npm run dev -- --help",
+            "vite --version",
+            "echo \"npm run dev\"",
+            "grep \"next dev\" package.json",
+            "git status",
+        ] {
+            assert_eq!(
+                detect_foreground_dev_server(safe_cmd),
+                None,
+                "false positive for: {safe_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_kills_entire_process_group_including_grandchildren() {
+        let tmp = TempDir::new("pgkill");
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let req = RunRequest {
+            workspace: ws.clone(),
+            cwd: ws.clone(),
+            command: "sh -c 'sleep 30 & echo $!; wait'".to_string(),
+            timeout_secs: 1,
+            sandbox_enabled: false,
+            network_enabled: false,
+            repo_root: ws.clone(),
+            home_dir: home,
+            policy: CodingPolicy::default(),
+        };
+
+        let res = execute_command(&req);
+        assert!(res.timed_out, "expected timed_out=true, got {res:?}");
+        assert_eq!(res.exit_code, 124);
+        assert!(!res.ok);
+
+        let pid: libc::pid_t = res
+            .stdout
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("expected grandchild PID in stdout {:?}: {e}", res.stdout));
+        assert!(pid > 0);
+
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(rc, -1, "grandchild PID {pid} is still alive after timeout");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH for dead grandchild PID {pid}"
+        );
     }
 }
