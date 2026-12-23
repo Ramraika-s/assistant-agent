@@ -1104,6 +1104,5 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
   - Direct release binary smoke check (`./bin/assistant-code mcp --policy runtime/coding_policy.json` -> `code_run("npm run dev")`): **`0.28ms`**, `ok: false`, `exit_code: 2`, `sandboxed: true`, `coding__code_bg_start` / `coding__code_bg_stop` redirect hint, `0` stray processes.
   - **Live Single-Turn Next.js Calculator E2E (`cloud:nvidia_nim:nemotron-3-nano-omni-30b-a3b-reasoning`, `coding_mode="code"`, `permission_mode="turbo"`, `auto_apply_edits=False`, `sandbox_network_enabled: false`):** `1m4s`, `USER_TURNS_SENT: 1`, `FILE_CREATE_APPROVALS: 0`, `STAGED_PENDING_CHANGES: 0`, `NETWORK_APPROVALS_RESOLVED: 1` (`npm install` `tier_1_network` `allow_once` → auto-resumed straight through `npm run build` to final assistant message), `STATUS: completed`, created `['next.config.js', 'package-lock.json', 'package.json', 'pages/index.js']`, `NEXT_DIR_EXISTS: True`, `NEXT_BUILD_ID_EXISTS: True`, `STRAY_PROCESSES: []`, `POLICY_MODE: 0o600`, `POLICY_BYTES_UNCHANGED: True`, `SANDBOX_NETWORK_ENABLED: False`; throwaway session and `runtime/test-artifacts/verify-18f` deleted.
 
-### Upcoming Phases
-
-- **Phase 15 — Rust `files_rag` Migration:** Migrate `mcp_servers/files_rag/` allowlisted file indexing and SQLite FTS5 / `sqlite-vec` RAG into `crates/assistant-files-rag`.
+### Backlog / Deferred
+- **Rust `files_rag` Migration (Optional):** Only revisit if profiling shows Python file walking/chunking becoming a real bottleneck on large `~/Documents` libraries (SQLite FTS5 and `sqlite-vec` already run natively in C).
