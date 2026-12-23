@@ -55,6 +55,7 @@ class SessionRecord:
     last_context_window: int = 32768
     last_model_id: str | None = None
     workspace_path: str | None = None
+    workspace_trusted: bool = True
     permission_mode: str = "request_review"
     auto_apply_edits: bool = False
 
@@ -349,6 +350,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_context_window INTEGER NOT NULL DEFAULT 32768,
     last_model_id TEXT,
     workspace_path TEXT,
+    workspace_trusted INTEGER NOT NULL DEFAULT 1,
     permission_mode TEXT NOT NULL DEFAULT 'request_review',
     auto_apply_edits INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -705,6 +707,10 @@ class Database:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN last_model_id TEXT;")
         if "workspace_path" not in session_cols:
             self._conn.execute("ALTER TABLE sessions ADD COLUMN workspace_path TEXT;")
+        if "workspace_trusted" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN workspace_trusted INTEGER NOT NULL DEFAULT 1;"
+            )
         if "permission_mode" not in session_cols:
             self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN permission_mode TEXT "
@@ -866,6 +872,9 @@ class Database:
                 if "workspace_path" in keys and row["workspace_path"] is not None
                 else None
             ),
+            workspace_trusted=(
+                bool(row["workspace_trusted"]) if "workspace_trusted" in keys else True
+            ),
             permission_mode=(
                 str(row["permission_mode"])
                 if "permission_mode" in keys and row["permission_mode"] in ALLOWED_PERMISSION_MODES
@@ -977,6 +986,7 @@ class Database:
         client_source: str = "web",
         last_model_id: str | None = None,
         workspace_path: str | None = None,
+        workspace_trusted: bool = True,
         permission_mode: str = "request_review",
         auto_apply_edits: bool = False,
     ) -> SessionRecord:
@@ -996,10 +1006,10 @@ class Database:
                 """
                 INSERT INTO sessions (
                     id, title, model_profile, mode, coding_mode, client_source,
-                    last_model_id, workspace_path, permission_mode, auto_apply_edits,
-                    created_at, updated_at
+                    last_model_id, workspace_path, workspace_trusted, permission_mode,
+                    auto_apply_edits, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1010,6 +1020,7 @@ class Database:
                     client_source,
                     last_model_id,
                     workspace_path,
+                    1 if workspace_trusted else 0,
                     permission_mode,
                     1 if auto_apply_edits else 0,
                     now,
@@ -1027,6 +1038,7 @@ class Database:
             client_source=client_source,
             last_model_id=last_model_id,
             workspace_path=workspace_path,
+            workspace_trusted=bool(workspace_trusted),
             permission_mode=permission_mode,
             auto_apply_edits=bool(auto_apply_edits),
         )
@@ -1037,7 +1049,7 @@ class Database:
             """
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                   last_context_window, last_model_id, workspace_path,
+                   last_context_window, last_model_id, workspace_path, workspace_trusted,
                    permission_mode, auto_apply_edits, created_at, updated_at
             FROM sessions
             ORDER BY updated_at DESC, rowid DESC
@@ -1053,7 +1065,7 @@ class Database:
             """
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                   last_context_window, last_model_id, workspace_path,
+                   last_context_window, last_model_id, workspace_path, workspace_trusted,
                    permission_mode, auto_apply_edits, created_at, updated_at
             FROM sessions
             WHERE id = ?
@@ -1235,7 +1247,7 @@ class Database:
                 """
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                       last_context_window, last_model_id, workspace_path,
+                       last_context_window, last_model_id, workspace_path, workspace_trusted,
                        permission_mode, auto_apply_edits, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
@@ -1258,10 +1270,11 @@ class Database:
         model_profile: str | None = None,
         last_model_id: str | None = None,
         workspace_path: Any = _UNSET,
+        workspace_trusted: bool | None = None,
         permission_mode: str | None = None,
         auto_apply_edits: bool | None = None,
     ) -> SessionRecord | None:
-        """Update a session's title, modes, workspace scope, permissions, and/or model ID."""
+        """Update a session's title, modes, workspace scope, trust, permissions, and/or model ID."""
         updates: list[str] = []
         params: list[Any] = []
         if title is not None:
@@ -1286,6 +1299,9 @@ class Database:
         if workspace_path is not _UNSET:
             updates.append("workspace_path = ?")
             params.append(workspace_path)
+        if workspace_trusted is not None:
+            updates.append("workspace_trusted = ?")
+            params.append(1 if workspace_trusted else 0)
         if permission_mode is not None:
             if permission_mode not in ALLOWED_PERMISSION_MODES:
                 raise ValueError(f"Unsupported permission_mode: {permission_mode!r}")
@@ -1311,7 +1327,7 @@ class Database:
                 """
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
-                       last_context_window, last_model_id, workspace_path,
+                       last_context_window, last_model_id, workspace_path, workspace_trusted,
                        permission_mode, auto_apply_edits, created_at, updated_at
                 FROM sessions
                 WHERE id = ?

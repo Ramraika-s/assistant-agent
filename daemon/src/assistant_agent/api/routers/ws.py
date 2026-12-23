@@ -161,6 +161,15 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                             {"detail": "connectors must be a list of at most 8 strings"},
                         )
                         continue
+                    raw_workspace_trusted = data.get("workspace_trusted")
+                    if raw_workspace_trusted is not None and not isinstance(
+                        raw_workspace_trusted, bool
+                    ):
+                        await _send_event(
+                            "error",
+                            {"detail": "workspace_trusted must be a boolean"},
+                        )
+                        continue
 
                     try:
                         resource_pool = _resolve_session_run_pool(st, session_id, model_profile)
@@ -178,6 +187,7 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                         _attachments: Any = raw_attachments,
                         _active_skills: Any = raw_active_skills,
                         _connectors: Any = raw_connectors,
+                        _workspace_trusted: bool | None = raw_workspace_trusted,
                     ) -> TurnResult:
                         return await st.orchestrator.run_turn(
                             session_id,
@@ -188,6 +198,7 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                             attachments=_attachments,
                             active_skills=_active_skills,
                             connectors=_connectors,
+                            workspace_trusted=_workspace_trusted,
                             on_event=on_event,
                         )
 

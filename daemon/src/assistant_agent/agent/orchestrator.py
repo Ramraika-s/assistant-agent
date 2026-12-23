@@ -92,10 +92,12 @@ from assistant_agent.security import (
     wrap_untrusted_external_content,
 )
 from assistant_agent.skills import (
+    MergedSkillsView,
     SkillDisabledError,
     SkillNotFoundError,
     SkillRegistry,
     SkillValidationError,
+    render_agents_md_block,
 )
 from assistant_agent.storage import (
     ApprovalRecord,
@@ -296,8 +298,8 @@ SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     _builtin_tool(
         "skills__load",
         (
-            "Load an optional specialized SKILL.md workflow guide by slug. "
-            "Never required to execute coding or desktop tools; use tools__activate for toolsets."
+            "Load an optional system or trusted workspace SKILL.md guide by slug, "
+            "returning instructions and readable resource paths. Never required to run tools."
         ),
         {
             "type": "object",
@@ -313,8 +315,8 @@ SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     _builtin_tool(
         "skills__read_resource",
         (
-            "Read a UTF-8 reference file inside an optional skill's references/ directory. "
-            "Never required to execute coding or desktop tools."
+            "Read a UTF-8 text resource inside an enabled skill directory "
+            "(references/, scripts/, or sibling .md files). Read-only; never executes scripts."
         ),
         {
             "type": "object",
@@ -325,7 +327,10 @@ SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
                 },
                 "path": {
                     "type": "string",
-                    "description": "Relative path inside references/ (e.g. 'guide.md').",
+                    "description": (
+                        "Relative path inside the skill directory "
+                        "(e.g. 'references/guide.md', 'scripts/check.sh', or 'notes.md')."
+                    ),
                 },
             },
             "required": ["slug", "path"],
@@ -1942,16 +1947,51 @@ class AgentOrchestrator:
             target=target,
         )
 
-    def _format_skills_index_body(self) -> str:
-        entries = self.skill_registry.build_skills_index()
-        if not entries:
+    def _resolve_session_workspace_context(
+        self,
+        session_id: str | None,
+        *,
+        workspace_trusted_override: bool | None = None,
+    ) -> MergedSkillsView:
+        cfg_policy = self.coding_policy_store.get()
+        eff_ws: str | None = None
+        workspace_trusted = True
+        if session_id is not None:
+            sess = self.db.get_session(session_id)
+            if sess is not None:
+                raw_ws = getattr(sess, "workspace_path", None)
+                if isinstance(raw_ws, str) and raw_ws.strip():
+                    eff_ws = raw_ws.strip()
+                workspace_trusted = bool(getattr(sess, "workspace_trusted", True))
+        if workspace_trusted_override is not None:
+            workspace_trusted = bool(workspace_trusted_override)
+        return self.skill_registry.resolve_for_workspace(
+            eff_ws,
+            workspace_trusted=workspace_trusted,
+            protected_dirs=cfg_policy.protected_directories,
+            home_dir=self.policy._home_dir,
+            repo_root=self.policy._repo_root,
+        )
+
+    def _format_skills_index_body(
+        self,
+        merged_view: MergedSkillsView | None = None,
+    ) -> str:
+        if merged_view is not None:
+            summaries = merged_view.build_skills_index()
+        else:
+            summaries = [
+                s for s in self.skill_registry.list_skills(include_disabled=False) if s.description
+            ]
+        if not summaries:
             return ""
         lines = [
             "Optional reference guides (not executable tools; "
             "call `skills__load` with a slug to read):"
         ]
-        for slug, desc in sorted(entries, key=lambda pair: pair[0]):
-            lines.append(f"- /{slug}: {desc}")
+        for s in sorted(summaries, key=lambda item: item.slug):
+            tag = " [workspace]" if s.source == "workspace" else ""
+            lines.append(f"- /{s.slug}{tag}: {s.description}")
         return "\n".join(lines)
 
     def _compose_system_prompt(
@@ -1966,6 +2006,7 @@ class AgentOrchestrator:
         jit_micro_rules_block: str = "",
         active_namespaces: Iterable[str] = (),
         coding_mode_override: str | None = None,
+        workspace_trusted_override: bool | None = None,
     ) -> str:
         del jit_micro_rules_block
         eff_profile = profile
@@ -1982,10 +2023,19 @@ class AgentOrchestrator:
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.warning("Failed to load core memories: %s", exc)
         skills_body = ""
+        workspace_instructions_body = ""
         try:
-            skills_body = self._format_skills_index_body()
+            merged_view = self._resolve_session_workspace_context(
+                session_id,
+                workspace_trusted_override=workspace_trusted_override,
+            )
+            skills_body = self._format_skills_index_body(merged_view)
+            workspace_instructions_body = render_agents_md_block(
+                merged_view.agents_md,
+                tier=target.tier,
+            )
         except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.warning("Failed to load skills index: %s", exc)
+            logger.warning("Failed to load workspace context / skills index: %s", exc)
         coding_mode = coding_mode_override or self.get_effective_coding_mode(session_id)
         permission_mode = self.get_effective_permission_mode(session_id)
         eff_ws = self.get_effective_workspace(session_id)
@@ -2005,6 +2055,7 @@ class AgentOrchestrator:
             skills_index_body=skills_body,
             coding_mode=coding_mode,
             runtime_context_body=runtime_ctx,
+            workspace_instructions_body=workspace_instructions_body,
             mode=mode,
             priority_connectors_body=priority_connectors_block,
             tool_catalog_body=tool_catalog_block,
@@ -2016,6 +2067,8 @@ class AgentOrchestrator:
         self,
         session: Any,
         active_skills: list[str] | None = None,
+        *,
+        merged_view: MergedSkillsView | None = None,
     ) -> str:
         """Load pinned + per-turn requested skill bodies for injection before latest user turn."""
         ordered_slugs: list[str] = []
@@ -2039,19 +2092,22 @@ class AgentOrchestrator:
         if not ordered_slugs:
             return ""
 
+        loader = merged_view if merged_view is not None else self.skill_registry
         blocks: list[str] = []
         for slug in ordered_slugs[:16]:
             try:
-                detail = self.skill_registry.load_skill(slug)
+                detail = loader.load_skill(slug)
             except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
                 logger.warning("Skipping active skill %r: %s", slug, exc)
                 continue
-            header = f"[Active Skill: /{detail.summary.slug}]"
-            if detail.summary.references:
-                refs_line = ", ".join(detail.summary.references)
+            src_tag = " [workspace]" if detail.summary.source == "workspace" else ""
+            header = f"[Active Skill: /{detail.summary.slug}{src_tag}]"
+            res_list = detail.summary.resources or detail.summary.references
+            if res_list:
+                refs_line = ", ".join(res_list)
                 blocks.append(
                     f"{header}\nDescription: {detail.summary.description}\n"
-                    f"References: {refs_line}\n\n{detail.body}"
+                    f"Resources: {refs_line}\n\n{detail.body}"
                 )
             else:
                 blocks.append(
@@ -2155,6 +2211,7 @@ class AgentOrchestrator:
         tool_catalog_block: str = "",
         jit_micro_rules_block: str = "",
         active_namespaces: Iterable[str] = (),
+        workspace_trusted_override: bool | None = None,
     ) -> list[dict[str, Any]]:
         system_prompt = self._compose_system_prompt(
             session_id=session_id,
@@ -2164,6 +2221,7 @@ class AgentOrchestrator:
             tool_catalog_block=tool_catalog_block,
             jit_micro_rules_block=jit_micro_rules_block,
             active_namespaces=active_namespaces,
+            workspace_trusted_override=workspace_trusted_override,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
@@ -3721,6 +3779,7 @@ class AgentOrchestrator:
         preferred_web_llm_site: WebLlmSiteId | None = None,
         on_event: EventCallback | None = None,
         extra_allowed_domains: Sequence[str] | None = None,
+        workspace_trusted_override: bool | None = None,
     ) -> str:
         if canonical_name.startswith("browser."):
             connected = (
@@ -3907,24 +3966,35 @@ class AgentOrchestrator:
         if canonical_name == "skills.load":
             slug = str(arguments.get("slug", "")).strip()
             try:
-                detail = self.skill_registry.load_skill(slug)
+                view = self._resolve_session_workspace_context(
+                    session_id,
+                    workspace_trusted_override=workspace_trusted_override,
+                )
+                detail = view.load_skill(slug)
             except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
                 return json.dumps({"ok": False, "error": str(exc)})
+            res_list = list(detail.summary.resources or detail.summary.references)
             return json.dumps(
                 {
                     "ok": True,
                     "slug": detail.summary.slug,
                     "name": detail.summary.name,
+                    "source": detail.summary.source,
                     "description": detail.summary.description,
                     "instructions": detail.body,
                     "references": list(detail.summary.references),
+                    "resources": res_list,
                 }
             )
         if canonical_name == "skills.read_resource":
             slug = str(arguments.get("slug", "")).strip()
             rel_path = str(arguments.get("path", "")).strip()
             try:
-                res = self.skill_registry.read_reference(slug, rel_path)
+                view = self._resolve_session_workspace_context(
+                    session_id,
+                    workspace_trusted_override=workspace_trusted_override,
+                )
+                res = view.read_resource(slug, rel_path)
             except (SkillValidationError, SkillNotFoundError, SkillDisabledError) as exc:
                 return json.dumps({"ok": False, "error": str(exc)})
             return json.dumps(res)
@@ -4202,6 +4272,7 @@ class AgentOrchestrator:
         attachments: list[str] | None = None,
         active_skills: list[str] | None = None,
         connectors: list[str] | None = None,
+        workspace_trusted: bool | None = None,
         on_event: EventCallback | None = None,
         skip_user_message_append: bool = False,
     ) -> TurnResult:
@@ -4536,8 +4607,14 @@ class AgentOrchestrator:
                 turn_memory_context = await self.memory_manager.retrieve_turn_context(user_content)
             except Exception as exc:  # pragma: no cover - graceful degradation
                 logger.warning("Turn memory retrieval failed: %s", exc)
+        turn_merged_view = self._resolve_session_workspace_context(
+            session_id,
+            workspace_trusted_override=workspace_trusted,
+        )
         turn_skills_context = self._build_active_skills_context(
-            session, active_skills=active_skills
+            session,
+            active_skills=active_skills,
+            merged_view=turn_merged_view,
         )
         turn_workspace_context = self._build_workspace_context(
             session_id,
@@ -4581,6 +4658,7 @@ class AgentOrchestrator:
                 on_event=on_event,
                 prefer_web_llm=prefer_web_llm,
                 preferred_web_llm_site=preferred_web_llm_site,
+                workspace_trusted_override=workspace_trusted,
             )
         except asyncio.CancelledError:
             for call_id, wire_name in active_batch_calls:
@@ -5441,6 +5519,7 @@ class AgentOrchestrator:
         ephemeral_step0_user_message: str | None = None,
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
+        workspace_trusted_override: bool | None = None,
     ) -> TurnResult:
         batches_acc: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] = (
             list(turn_batches) if turn_batches is not None else []
@@ -5483,6 +5562,7 @@ class AgentOrchestrator:
                 tool_catalog_block=tool_catalog_block,
                 jit_micro_rules_block=jit_micro_rules_block,
                 active_namespaces=active_namespaces if profile.supports_tools else (),
+                workspace_trusted_override=workspace_trusted_override,
             )
             if _step == 0 and ephemeral_step0_user_message:
                 messages.append({"role": "user", "content": ephemeral_step0_user_message})
@@ -6281,6 +6361,7 @@ class AgentOrchestrator:
                                 on_event=on_event,
                                 prefer_web_llm=prefer_web_llm,
                                 preferred_web_llm_site=preferred_web_llm_site,
+                                workspace_trusted_override=workspace_trusted_override,
                             )
                             batches_acc.append((batch_outcome.batch, batch_outcome.runs))
                             tool_output = batch_outcome.combined_output_json
@@ -6349,6 +6430,7 @@ class AgentOrchestrator:
                                 prefer_web_llm=prefer_web_llm,
                                 preferred_web_llm_site=preferred_web_llm_site,
                                 on_event=on_event,
+                                workspace_trusted_override=workspace_trusted_override,
                             )
                             tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                             elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -7711,7 +7793,11 @@ class AgentOrchestrator:
                 extra_tool_name=resolved.tool_name,
                 include_subagent=(session_mode == "orchestrator"),
             )
-            turn_skills_context = self._build_active_skills_context(session)
+            resume_merged_view = self._resolve_session_workspace_context(resolved.session_id)
+            turn_skills_context = self._build_active_skills_context(
+                session,
+                merged_view=resume_merged_view,
+            )
             turn_workspace_context = self._build_workspace_context(
                 resolved.session_id,
                 supports_vision=profile.supports_vision,

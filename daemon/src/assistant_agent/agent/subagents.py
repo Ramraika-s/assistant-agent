@@ -34,6 +34,7 @@ from assistant_agent.mcp import wire_to_canonical_name
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.policy import PolicyDecision, PolicyTier
 from assistant_agent.security import build_payload_preview, compute_payload_sha256
+from assistant_agent.skills import render_agents_md_block
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus
 from assistant_agent.storage.db import SubagentBatchRecord, SubagentRunRecord
 from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id
@@ -607,6 +608,8 @@ class SubagentExecutor:
         jit_micro_rules_block: str = "",
         target: PromptTarget | None = None,
         active_namespaces: Sequence[str] | set[str] = (),
+        skills_index_body: str = "",
+        workspace_instructions_body: str = "",
     ) -> str:
         resolved_target = target or resolve_prompt_target(
             "primary", self._orch.config.model_profiles
@@ -633,6 +636,22 @@ class SubagentExecutor:
         ]
         if context:
             extra_blocks.append(PromptBlock(key="context", title="Context", body=context))
+        if skills_index_body.strip():
+            extra_blocks.append(
+                PromptBlock(
+                    key="reference_skills",
+                    title="Reference Skills (Optional Guides)",
+                    body=skills_index_body.strip(),
+                )
+            )
+        if workspace_instructions_body.strip():
+            extra_blocks.append(
+                PromptBlock(
+                    key="workspace_instructions",
+                    title="Workspace Instructions (AGENTS.md)",
+                    body=workspace_instructions_body.strip(),
+                )
+            )
         if tool_catalog_block:
             extra_blocks.append(
                 PromptBlock(
@@ -850,6 +869,7 @@ class SubagentExecutor:
         on_event: EventCallback | None,
         start_time: float,
         max_steps: int = MAX_STEPS_PER_SUBAGENT,
+        workspace_trusted_override: bool | None = None,
     ) -> SubagentRunRecord:
         from assistant_agent.agent.orchestrator import (
             MAX_XML_TOOL_RECOVERY_RETRIES,
@@ -982,6 +1002,20 @@ class SubagentExecutor:
                 )
                 jit_micro_rules_block = format_jit_micro_rules_block(active_namespaces)
                 worker_target = self._resolve_worker_prompt_target(current_assignment)
+                sub_skills_body = ""
+                sub_ws_instructions = ""
+                try:
+                    sub_view = self._orch._resolve_session_workspace_context(
+                        session_id,
+                        workspace_trusted_override=workspace_trusted_override,
+                    )
+                    sub_skills_body = self._orch._format_skills_index_body(sub_view)
+                    sub_ws_instructions = render_agents_md_block(
+                        sub_view.agents_md,
+                        tier=worker_target.tier,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive fallback
+                    logger.warning("Subagent failed to load workspace context: %s", exc)
                 sys_content = self._compose_subagent_system_prompt(
                     role=run.role,
                     goal=run.goal,
@@ -990,6 +1024,8 @@ class SubagentExecutor:
                     jit_micro_rules_block=jit_micro_rules_block,
                     target=worker_target,
                     active_namespaces=active_namespaces,
+                    skills_index_body=sub_skills_body,
+                    workspace_instructions_body=sub_ws_instructions,
                 )
                 if messages and messages[0].get("role") == "system":
                     messages[0]["content"] = sys_content
@@ -1342,6 +1378,7 @@ class SubagentExecutor:
                                     canonical_name,
                                     args,
                                     session_id=session_id,
+                                    workspace_trusted_override=workspace_trusted_override,
                                 )
                                 if canonical_name in {"coding.code_read", "coding.code_write"}:
                                     try:
@@ -1821,6 +1858,7 @@ class SubagentExecutor:
         on_event: EventCallback | None,
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
+        workspace_trusted_override: bool | None = None,
     ) -> SubagentBatchOutcome:
         """Launch 1..8 subtasks under max_parallel_subagents=4 and wait at the batch barrier."""
         from assistant_agent.agent.orchestrator import _emit
@@ -1917,6 +1955,7 @@ class SubagentExecutor:
                     tool_trace=[],
                     on_event=on_event,
                     start_time=time.perf_counter(),
+                    workspace_trusted_override=workspace_trusted_override,
                 )
 
         slot_tasks = [

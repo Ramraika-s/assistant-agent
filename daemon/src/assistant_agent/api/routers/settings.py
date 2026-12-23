@@ -42,18 +42,21 @@ from assistant_agent.memory import (
 from assistant_agent.ops import AuditAlreadyRunningError, AuditJobState
 from assistant_agent.policy import PolicyDecision, PolicyTier
 from assistant_agent.skills import (
+    AgentsMdSnapshot,
     SkillAlreadyExistsError,
     SkillDetail,
     SkillNotFoundError,
     SkillRegistry,
     SkillSummary,
     SkillValidationError,
+    WorkspaceSkillWarning,
 )
 from assistant_agent.storage import ApprovalStatus, Database
 from assistant_agent.vision import DEFAULT_VISION_PROMPT
 
 from ..context import ApiContext
 from ..schemas import (
+    AgentsMdSummaryResponse,
     AuditJobResponse,
     BackupListResponse,
     BrowserProfileItemResponse,
@@ -87,6 +90,7 @@ from ..schemas import (
     SkillDetailResponse,
     SkillListResponse,
     SkillSummaryResponse,
+    SkillWarningResponse,
     SqliteCheckpointResponse,
     SystemToolItem,
     SystemToolServerGroup,
@@ -120,7 +124,35 @@ def _to_data_file_response(rec: DataFileRecord) -> DataFileItemResponse:
     )
 
 
+def _to_skill_warning(warning: WorkspaceSkillWarning) -> SkillWarningResponse:
+    return SkillWarningResponse(
+        code=warning.code,
+        message=warning.message,
+        skill_name=warning.skill_name,
+        path=warning.path,
+    )
+
+
+def _to_agents_md_summary(snapshot: AgentsMdSnapshot | None) -> AgentsMdSummaryResponse | None:
+    if snapshot is None:
+        return None
+    return AgentsMdSummaryResponse(
+        exists=snapshot.exists,
+        path=snapshot.path,
+        status=snapshot.status,
+        mode=snapshot.mode,
+        chars=snapshot.chars,
+        lines=snapshot.lines,
+        est_tokens=snapshot.est_tokens,
+        budget_compact=snapshot.budget_compact,
+        budget_full=snapshot.budget_full,
+        headings_count=snapshot.headings_count,
+        warning=_to_skill_warning(snapshot.warning) if snapshot.warning is not None else None,
+    )
+
+
 def _to_skill_summary(summary: SkillSummary) -> SkillSummaryResponse:
+    resources = list(summary.resources) if summary.resources else list(summary.references)
     return SkillSummaryResponse(
         slug=summary.slug,
         name=summary.name,
@@ -129,6 +161,8 @@ def _to_skill_summary(summary: SkillSummary) -> SkillSummaryResponse:
         enabled=summary.enabled,
         path=summary.path,
         references=list(summary.references),
+        resources=resources,
+        source=summary.source,
         updated_at=summary.updated_at,
         line_count=summary.line_count,
         char_count=summary.char_count,
@@ -150,8 +184,35 @@ def _to_skill_detail(detail: SkillDetail) -> SkillDetailResponse:
 
 
 def _build_skill_list_response(
-    registry: SkillRegistry, *, force_reload: bool = False
+    registry: SkillRegistry,
+    *,
+    force_reload: bool = False,
+    workspace_path: str | None = None,
+    workspace_trusted: bool = True,
+    protected_dirs: tuple[str, ...] = (),
+    home_dir: Path | None = None,
+    repo_root: Path | None = None,
 ) -> SkillListResponse:
+    if workspace_path is not None and workspace_path.strip():
+        view = registry.resolve_for_workspace(
+            workspace_path,
+            workspace_trusted=workspace_trusted,
+            protected_dirs=protected_dirs,
+            home_dir=home_dir,
+            repo_root=repo_root,
+            force_reload=force_reload,
+        )
+        summaries = view.list_skills(include_disabled=True)
+        enabled_count = sum(1 for s in summaries if s.enabled and s.parse_error is None)
+        return SkillListResponse(
+            skills=[_to_skill_summary(s) for s in summaries],
+            skills_dir=registry.display_skills_dir(),
+            revision=registry.revision,
+            total=len(summaries),
+            enabled_count=enabled_count,
+            warnings=[_to_skill_warning(w) for w in view.warnings],
+            agents_md=_to_agents_md_summary(view.agents_md),
+        )
     summaries = registry.reload() if force_reload else registry.list_skills(include_disabled=True)
     enabled_count = sum(1 for s in summaries if s.enabled and s.parse_error is None)
     return SkillListResponse(
@@ -160,6 +221,8 @@ def _build_skill_list_response(
         revision=registry.revision,
         total=len(summaries),
         enabled_count=enabled_count,
+        warnings=[],
+        agents_md=None,
     )
 
 
@@ -778,8 +841,21 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
         response_model=SkillListResponse,
         dependencies=[Depends(require_bearer_auth)],
     )
-    async def list_skills() -> SkillListResponse:
-        return _build_skill_list_response(_state().skill_registry, force_reload=False)
+    async def list_skills(
+        workspace_path: str | None = Query(default=None),
+        workspace_trusted: bool = Query(default=True),
+    ) -> SkillListResponse:
+        st = _state()
+        cfg_policy = st.coding_policy_store.get()
+        return _build_skill_list_response(
+            st.skill_registry,
+            force_reload=False,
+            workspace_path=workspace_path,
+            workspace_trusted=workspace_trusted,
+            protected_dirs=tuple(cfg_policy.protected_directories),
+            home_dir=st.policy._home_dir,
+            repo_root=st.policy._repo_root,
+        )
 
     @router.post(
         "/skills/reload",
@@ -830,9 +906,25 @@ def build_settings_router(ctx: ApiContext) -> APIRouter:
         response_model=SkillDetailResponse,
         dependencies=[Depends(require_bearer_auth)],
     )
-    async def get_skill(slug: str) -> SkillDetailResponse:
+    async def get_skill(
+        slug: str,
+        workspace_path: str | None = Query(default=None),
+        workspace_trusted: bool = Query(default=True),
+    ) -> SkillDetailResponse:
+        st = _state()
         try:
-            detail = _state().skill_registry.get_skill(slug)
+            if workspace_path is not None and workspace_path.strip():
+                cfg_policy = st.coding_policy_store.get()
+                view = st.skill_registry.resolve_for_workspace(
+                    workspace_path,
+                    workspace_trusted=workspace_trusted,
+                    protected_dirs=cfg_policy.protected_directories,
+                    home_dir=st.policy._home_dir,
+                    repo_root=st.policy._repo_root,
+                )
+                detail = view.get_skill(slug)
+            else:
+                detail = st.skill_registry.get_skill(slug)
         except SkillValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except SkillNotFoundError as exc:

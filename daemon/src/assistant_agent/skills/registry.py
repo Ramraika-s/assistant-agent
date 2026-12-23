@@ -14,12 +14,21 @@ from typing import Any
 
 from assistant_agent.utils import atomic_write_text
 
+from .workspace_context import (
+    MAX_SKILL_RESOURCE_BYTES,
+    MergedSkillsView,
+    SkillSource,
+    WorkspaceSkillsResolver,
+    discover_safe_skill_resources,
+    read_safe_skill_resource,
+)
+
 logger = logging.getLogger(__name__)
 
 SKILL_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
 MAX_DESCRIPTION_CHARS = 1024
 MAX_BODY_CHARS = 65_536
-MAX_REFERENCE_BYTES = 64 * 1024
+MAX_REFERENCE_BYTES = MAX_SKILL_RESOURCE_BYTES
 MAX_TAGS = 16
 MAX_ARGUMENT_HINT_CHARS = 200
 _KNOWN_FRONTMATTER_KEYS = frozenset(
@@ -34,7 +43,7 @@ _KNOWN_FRONTMATTER_KEYS = frozenset(
         "metadata",
     }
 )
-_RESOURCE_SUBDIRS: tuple[str, ...] = ("references", "assets", "scripts")
+_SKIPPED_RESOURCE_DIRS: frozenset[str] = frozenset({"__pycache__", "node_modules"})
 
 
 class SkillValidationError(ValueError):
@@ -72,6 +81,8 @@ class SkillSummary:
     compatibility: str = ""
     parse_error: str | None = None
     revision: int = 0
+    source: SkillSource = "system"
+    resources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +447,7 @@ class SkillRegistry:
         self._revision: int = 0
         self._last_fingerprint: tuple[tuple[str, int, int], ...] | None = None
         self._skills: dict[str, SkillDetail] = {}
+        self._workspace_resolver = WorkspaceSkillsResolver()
 
     @property
     def revision(self) -> int:
@@ -460,52 +472,50 @@ class SkillRegistry:
         for child in children:
             if child.name.startswith(".") or not child.is_dir():
                 continue
-            skill_file = child / "SKILL.md"
-            if skill_file.is_file():
-                try:
-                    st = skill_file.stat()
-                    entries.append((f"{child.name}/SKILL.md", st.st_mtime_ns, st.st_size))
-                except OSError:
-                    continue
-            else:
-                try:
-                    st = child.stat()
-                    entries.append((f"{child.name}/", st.st_mtime_ns, 0))
-                except OSError:
-                    continue
-            for sub in _RESOURCE_SUBDIRS:
-                sub_dir = child / sub
-                if not sub_dir.is_dir():
-                    continue
-                for root, dirs, files in os.walk(sub_dir):
-                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-                    for fname in sorted(files):
-                        if fname.startswith("."):
-                            continue
-                        fpath = Path(root) / fname
+            try:
+                st = os.lstat(child)
+                entries.append((f"{child.name}/", st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+            for root, dirs, files in os.walk(child, followlinks=False):
+                root_path = Path(root)
+                next_dirs: list[str] = []
+                for dname in sorted(dirs):
+                    if dname.startswith(".") or dname in _SKIPPED_RESOURCE_DIRS:
+                        continue
+                    dpath = root_path / dname
+                    if os.path.islink(dpath):
                         try:
-                            st = fpath.stat()
-                            rel = fpath.relative_to(self.skills_dir).as_posix()
-                            entries.append((rel, st.st_mtime_ns, st.st_size))
+                            dst = os.lstat(dpath)
+                            rel = dpath.relative_to(self.skills_dir).as_posix()
+                            entries.append((rel, dst.st_mtime_ns, dst.st_size))
                         except OSError:
                             continue
-        return tuple(entries)
-
-    def _discover_resources(self, skill_folder: Path) -> tuple[str, ...]:
-        found: list[str] = []
-        for sub in _RESOURCE_SUBDIRS:
-            sub_dir = skill_folder / sub
-            if not sub_dir.is_dir():
-                continue
-            for root, dirs, files in os.walk(sub_dir):
-                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                        continue
+                    next_dirs.append(dname)
+                dirs[:] = next_dirs
                 for fname in sorted(files):
                     if fname.startswith("."):
                         continue
-                    fpath = Path(root) / fname
-                    if fpath.is_file():
-                        found.append(fpath.relative_to(skill_folder).as_posix())
-        return tuple(found)
+                    fpath = root_path / fname
+                    try:
+                        st = os.lstat(fpath)
+                        rel = fpath.relative_to(self.skills_dir).as_posix()
+                        entries.append((rel, st.st_mtime_ns, st.st_size))
+                    except OSError:
+                        continue
+        return tuple(entries)
+
+    def _discover_resources(self, skill_folder: Path, skill_name: str = "") -> tuple[str, ...]:
+        name = skill_name or skill_folder.name
+        found, warnings = discover_safe_skill_resources(
+            skill_folder,
+            skill_name=name,
+            workspace_root=None,
+        )
+        for warning in warnings:
+            logger.warning("%s", warning.message)
+        return found
 
     def _display_skill_path(self, skill_file: Path) -> str:
         if self.repo_root is not None:
@@ -529,7 +539,7 @@ class SkillRegistry:
                     continue
                 slug = child.name
                 skill_file = child / "SKILL.md"
-                resources = self._discover_resources(child)
+                resources = self._discover_resources(child, slug)
 
                 try:
                     validate_skill_slug(slug)
@@ -548,6 +558,8 @@ class SkillRegistry:
                         char_count=0,
                         parse_error=str(exc),
                         revision=next_rev,
+                        source="system",
+                        resources=resources,
                     )
                     parsed[slug] = SkillDetail(summary=summary, body="", frontmatter={})
                     continue
@@ -568,6 +580,8 @@ class SkillRegistry:
                         char_count=0,
                         parse_error=err,
                         revision=next_rev,
+                        source="system",
+                        resources=resources,
                     )
                     parsed[slug] = SkillDetail(summary=summary, body="", frontmatter={})
                     continue
@@ -591,6 +605,8 @@ class SkillRegistry:
                         compatibility=str(fm.get("compatibility") or ""),
                         parse_error=None,
                         revision=next_rev,
+                        source="system",
+                        resources=resources,
                     )
                     parsed[slug] = SkillDetail(summary=summary, body=body, frontmatter=fm)
                 except (OSError, UnicodeDecodeError, SkillValidationError) as exc:
@@ -608,6 +624,8 @@ class SkillRegistry:
                         char_count=0,
                         parse_error=str(exc),
                         revision=next_rev,
+                        source="system",
+                        resources=resources,
                     )
                     parsed[slug] = SkillDetail(summary=summary, body="", frontmatter={})
 
@@ -617,9 +635,33 @@ class SkillRegistry:
         return True
 
     def reload(self) -> list[SkillSummary]:
-        """Force a full rescan of skills_dir and return sorted skill summaries."""
+        """Force a full rescan of skills_dir and clear workspace cache."""
         self._scan(force=True)
+        self._workspace_resolver.clear_cache()
         return [d.summary for d in self._skills.values()]
+
+    def resolve_for_workspace(
+        self,
+        workspace_path: str | Path | None,
+        *,
+        workspace_trusted: bool = True,
+        protected_dirs: Iterable[Path | str] = (),
+        home_dir: Path | None = None,
+        repo_root: Path | None = None,
+        force_reload: bool = False,
+    ) -> MergedSkillsView:
+        """Return an immutable merged view of system skills + trusted workspace skills/AGENTS.md."""
+        self._scan(force=force_reload)
+        return self._workspace_resolver.resolve(
+            system_skills=self._skills,
+            system_skills_dir=self.skills_dir,
+            workspace_path=workspace_path,
+            workspace_trusted=workspace_trusted,
+            protected_dirs=protected_dirs,
+            home_dir=home_dir,
+            repo_root=repo_root if repo_root is not None else self.repo_root,
+            force_reload=force_reload,
+        )
 
     def list_skills(self, *, include_disabled: bool = True) -> list[SkillSummary]:
         """Hot-reload if needed and return sorted skill summaries."""
@@ -775,43 +817,29 @@ class SkillRegistry:
         self._scan(force=True)
         return True
 
-    def read_reference(self, slug: str, rel_path: str) -> dict[str, Any]:
-        """Read a UTF-8 reference file strictly inside skills/<slug>/references/."""
+    def read_resource(
+        self,
+        slug: str,
+        rel_path: str,
+        *,
+        protected_dirs: Iterable[Path | str] = (),
+        home_dir: Path | None = None,
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Read a safe UTF-8 text resource strictly inside skills/<slug>/."""
         detail = self.load_skill(slug)
-        if not isinstance(rel_path, str) or not rel_path.strip():
-            raise SkillValidationError("Reference path must be a non-empty relative path")
-        if "\x00" in rel_path:
-            raise SkillValidationError("Reference path must not contain null bytes")
+        skill_folder = self.skills_dir / detail.summary.slug
+        return read_safe_skill_resource(
+            skill_folder,
+            slug=detail.summary.slug,
+            source=detail.summary.source,
+            rel_path=rel_path,
+            workspace_root=None,
+            protected_dirs=protected_dirs,
+            home_dir=home_dir,
+            repo_root=repo_root if repo_root is not None else self.repo_root,
+        )
 
-        cleaned = rel_path.strip().replace("\\", "/")
-        if cleaned.startswith("references/"):
-            cleaned = cleaned[len("references/") :]
-        if cleaned.startswith("/") or ".." in Path(cleaned).parts:
-            raise SkillValidationError("Reference path traversal is forbidden")
-
-        refs_root = (self.skills_dir / detail.summary.slug / "references").resolve(strict=False)
-        target = (refs_root / cleaned).resolve(strict=False)
-        if not target.is_relative_to(refs_root) or target == refs_root:
-            raise SkillValidationError("Reference path escapes skill references/ directory")
-        if not target.exists() or not target.is_file():
-            raise SkillNotFoundError(
-                f"Reference file not found for skill {detail.summary.slug!r}: {rel_path!r}"
-            )
-
-        size = target.stat().st_size
-        if size > MAX_REFERENCE_BYTES:
-            raise SkillValidationError(
-                f"Reference file exceeds {MAX_REFERENCE_BYTES} byte limit ({size} bytes)"
-            )
-        try:
-            text = target.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise SkillValidationError("Reference file must be valid UTF-8 text") from exc
-
-        return {
-            "ok": True,
-            "slug": detail.summary.slug,
-            "path": f"references/{target.relative_to(refs_root).as_posix()}",
-            "size_bytes": size,
-            "content": text,
-        }
+    def read_reference(self, slug: str, rel_path: str) -> dict[str, Any]:
+        """Read a UTF-8 resource file inside skills/<slug>/ (backward-compat alias)."""
+        return self.read_resource(slug, rel_path)

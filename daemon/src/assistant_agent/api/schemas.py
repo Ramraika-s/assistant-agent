@@ -7,6 +7,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from assistant_agent.mcp.custom_registry import CustomMcpDefaultTier
+from assistant_agent.skills.workspace_context import (
+    AGENTS_MD_BUDGET_COMPACT,
+    AGENTS_MD_BUDGET_FULL,
+)
 
 CloudMetadataSource = Literal[
     "openrouter_api",
@@ -94,6 +98,7 @@ class CreateSessionRequest(BaseModel):
     client_source: SessionClientSource = "web"
     cwd: str | None = None
     workspace_path: str | None = None
+    workspace_trusted: bool = True
     permission_mode: PermissionMode = "request_review"
     auto_apply_edits: bool = False
 
@@ -109,6 +114,7 @@ class RenameSessionRequest(BaseModel):
     model: str | None = None
     last_model_id: str | None = Field(default=None, min_length=1, max_length=256)
     workspace_path: str | None = None
+    workspace_trusted: bool | None = None
     permission_mode: PermissionMode | None = None
     auto_apply_edits: bool | None = None
 
@@ -133,13 +139,14 @@ class RenameSessionRequest(BaseModel):
             and self.model is None
             and self.last_model_id is None
             and "workspace_path" not in self.model_fields_set
+            and self.workspace_trusted is None
             and self.permission_mode is None
             and self.auto_apply_edits is None
         ):
             raise ValueError(
                 "At least one of 'title', 'mode', 'execution_mode', 'coding_mode', "
                 "'model_profile', 'model', 'last_model_id', 'workspace_path', "
-                "'permission_mode', or 'auto_apply_edits' must be provided"
+                "'workspace_trusted', 'permission_mode', or 'auto_apply_edits' must be provided"
             )
         return self
 
@@ -159,6 +166,7 @@ class SessionResponse(BaseModel):
     coding_mode: CodingMode | None = None
     client_source: SessionClientSource = "web"
     workspace_path: str | None = None
+    workspace_trusted: bool = True
     permission_mode: PermissionMode = "request_review"
     auto_apply_edits: bool = False
     pinned_skills: list[str] = Field(default_factory=list)
@@ -240,6 +248,7 @@ class ChatRequest(BaseModel):
     attachments: list[str] = Field(default_factory=list, max_length=4)
     active_skills: list[str] = Field(default_factory=list, max_length=6)
     connectors: list[str] = Field(default_factory=list, max_length=8)
+    workspace_trusted: bool | None = None
 
 
 class ToolEventResponse(BaseModel):
@@ -840,6 +849,34 @@ class AuditJobResponse(BaseModel):
     output_lines: list[str] = Field(default_factory=list)
 
 
+class SkillWarningResponse(BaseModel):
+    code: str
+    message: str
+    skill_name: str | None = None
+    path: str | None = None
+
+
+class AgentsMdSummaryResponse(BaseModel):
+    exists: bool
+    path: str
+    status: Literal[
+        "loaded",
+        "missing",
+        "skipped_untrusted",
+        "blocked_symlink",
+        "blocked_protected",
+        "invalid_encoding",
+    ]
+    mode: Literal["full", "heading_map"] | None = None
+    chars: int = 0
+    lines: int = 0
+    est_tokens: int = 0
+    budget_compact: int = AGENTS_MD_BUDGET_COMPACT
+    budget_full: int = AGENTS_MD_BUDGET_FULL
+    headings_count: int = 0
+    warning: SkillWarningResponse | None = None
+
+
 class SkillSummaryResponse(BaseModel):
     slug: str
     name: str
@@ -848,6 +885,8 @@ class SkillSummaryResponse(BaseModel):
     enabled: bool
     path: str
     references: list[str] = Field(default_factory=list)
+    resources: list[str] = Field(default_factory=list)
+    source: Literal["system", "workspace"] = "system"
     updated_at: str
     line_count: int
     char_count: int
@@ -869,6 +908,8 @@ class SkillListResponse(BaseModel):
     revision: int
     total: int
     enabled_count: int
+    warnings: list[SkillWarningResponse] = Field(default_factory=list)
+    agents_md: AgentsMdSummaryResponse | None = None
 
 
 class CreateSkillRequest(BaseModel):

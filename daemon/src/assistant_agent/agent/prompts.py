@@ -738,6 +738,7 @@ def compose_system_prompt_from_registry(
     skills_index_body: str = "",
     coding_mode: str = "ask",
     runtime_context_body: str = "",
+    workspace_instructions_body: str = "",
     mode: str = "solo",
     priority_connectors_body: str = "",
     tool_catalog_body: str = "",
@@ -798,6 +799,15 @@ def compose_system_prompt_from_registry(
                 key="runtime_context",
                 title="Runtime Context",
                 body=runtime_context_body.strip(),
+            )
+        )
+    # 4b. Workspace Instructions (AGENTS.md) — strictly dynamic suffix, subordinate to guardrails
+    if workspace_instructions_body.strip():
+        dynamic_blocks.append(
+            PromptBlock(
+                key="workspace_instructions",
+                title="Workspace Instructions (AGENTS.md)",
+                body=workspace_instructions_body.strip(),
             )
         )
     # 5. Orchestrator coordinator (only in orchestrator mode)

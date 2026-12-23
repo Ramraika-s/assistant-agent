@@ -185,6 +185,7 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
         coding_mode=coding_mode,  # type: ignore[arg-type]
         client_source=client_source,
         workspace_path=getattr(rec, "workspace_path", None),
+        workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
         permission_mode=permission_mode,
         auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
@@ -532,6 +533,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             coding_mode=req.coding_mode,
             client_source=req.client_source,
             workspace_path=validated_workspace,
+            workspace_trusted=req.workspace_trusted,
             permission_mode=req.permission_mode,
             auto_apply_edits=req.auto_apply_edits,
         )
@@ -587,6 +589,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             model_profile=next_profile,
             last_model_id=next_last_model_id,
             workspace_path=next_workspace,
+            workspace_trusted=req.workspace_trusted,
             permission_mode=req.permission_mode,
             auto_apply_edits=req.auto_apply_edits,
         )
@@ -606,15 +609,24 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         req: UpdateSessionSkillsRequest,
     ) -> SessionSkillsResponse:
         st = _state()
-        if st.db.get_session(session_id) is None:
+        sess = st.db.get_session(session_id)
+        if sess is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
 
+        cfg_policy = st.coding_policy_store.get()
+        skills_view = st.skill_registry.resolve_for_workspace(
+            getattr(sess, "workspace_path", None),
+            workspace_trusted=bool(getattr(sess, "workspace_trusted", True)),
+            protected_dirs=cfg_policy.protected_directories,
+            home_dir=st.policy._home_dir,
+            repo_root=st.policy._repo_root,
+        )
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw_slug in req.pinned_skills:
             try:
                 slug = validate_skill_slug(raw_slug)
-                st.skill_registry.get_skill(slug)
+                skills_view.get_skill(slug)
             except (SkillValidationError, SkillNotFoundError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if slug not in seen:
@@ -685,6 +697,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             coding_mode=coding_mode,  # type: ignore[arg-type]
             client_source=client_source,
             workspace_path=getattr(rec, "workspace_path", None),
+            workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
             permission_mode=permission_mode,
             auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
@@ -862,6 +875,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 attachments=req.attachments,
                 active_skills=req.active_skills,
                 connectors=req.connectors,
+                workspace_trusted=req.workspace_trusted,
                 on_event=on_event,
             )
 

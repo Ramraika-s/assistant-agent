@@ -481,7 +481,7 @@ DEFAULT_TOOL_RULES: tuple[ToolPolicyRule, ...] = (
     ToolPolicyRule(
         tool_name="skills.read_resource",
         tier=PolicyTier.TIER_0_READ_ONLY,
-        description="Read a reference file inside an enabled skill's references/ directory.",
+        description="Read a UTF-8 text resource file inside an enabled skill's directory.",
         requires_dry_run=False,
     ),
     # Phase 8: data (Tier 0 — Read-Only Personal Knowledge Vault)
