@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from . import tools
 
@@ -13,7 +14,7 @@ mcp = FastMCP("kde_wayland")
 
 @mcp.tool()
 def audio_status() -> dict[str, Any]:
-    """Inspect PipeWire default audio sink and source volume and mute state."""
+    """Inspect PipeWire default audio sink and source volume and mute state (read-only)."""
     return tools.audio_status()
 
 
@@ -25,10 +26,16 @@ def display_and_session_info() -> dict[str, Any]:
 
 @mcp.tool()
 def desktop_notify(
-    title: str,
-    body: str,
-    urgency: Literal["low", "normal", "critical"] = "normal",
-    timeout_ms: int = 5000,
+    title: Annotated[str, Field(description="Non-blank notification title (1..120 chars).")],
+    body: Annotated[str, Field(description="Non-blank notification body (1..500 chars).")],
+    urgency: Annotated[
+        Literal["low", "normal", "critical"],
+        Field(description="Notification urgency level: 'low', 'normal', or 'critical'."),
+    ] = "normal",
+    timeout_ms: Annotated[
+        int,
+        Field(description="Expire timeout in milliseconds (clamped to 1000..15000, default 5000)."),
+    ] = 5000,
 ) -> dict[str, Any]:
     """Send a local KDE desktop notification via notify-send."""
     return tools.desktop_notify(
@@ -40,22 +47,46 @@ def desktop_notify(
 
 
 @mcp.tool()
-def clipboard_read(dry_run: bool = True) -> dict[str, Any]:
+def clipboard_read(
+    dry_run: Annotated[
+        bool,
+        Field(
+            description="Return metadata-only preview without clipboard contents (default true)."
+        ),
+    ] = True,
+) -> dict[str, Any]:
     """Read the Wayland clipboard via wl-paste (metadata-only preview by default)."""
     return tools.clipboard_read(dry_run=dry_run)
 
 
 @mcp.tool()
-def clipboard_write(text: str, dry_run: bool = True) -> dict[str, Any]:
-    """Write text to the Wayland clipboard via wl-copy (preview by default)."""
+def clipboard_write(
+    text: Annotated[str, Field(description="UTF-8 text to copy to clipboard (1..16000 chars).")],
+    dry_run: Annotated[
+        bool,
+        Field(description="Preview clipboard write without modifying clipboard (default true)."),
+    ] = True,
+) -> dict[str, Any]:
+    """Write text to the Wayland clipboard via wl-copy (preview by default; Tier 1 approval)."""
     return tools.clipboard_write(text=text, dry_run=dry_run)
 
 
 @mcp.tool()
 def screenshot_capture(
-    mode: Literal["active_window", "fullscreen"] = "active_window",
-    delay_seconds: int = 0,
-    dry_run: bool = True,
+    mode: Annotated[
+        Literal["active_window", "fullscreen"],
+        Field(
+            description="Capture mode: 'active_window' or 'fullscreen' (default 'active_window')."
+        ),
+    ] = "active_window",
+    delay_seconds: Annotated[
+        int,
+        Field(description="Delay before capture in integer seconds (0..10, default 0)."),
+    ] = 0,
+    dry_run: Annotated[
+        bool,
+        Field(description="Preview screenshot command without capturing (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
     """Capture a Wayland screenshot via Spectacle into runtime/screenshots/ (preview by default)."""
     return tools.screenshot_capture(
@@ -67,13 +98,28 @@ def screenshot_capture(
 
 @mcp.tool()
 def audio_set_control(
-    action: Literal["set_volume", "toggle_mute", "set_mute"],
-    target: Literal["sink", "source"] = "sink",
-    volume_percent: int | None = None,
-    muted: bool | None = None,
-    dry_run: bool = True,
+    action: Annotated[
+        Literal["set_volume", "toggle_mute", "set_mute"],
+        Field(description="Audio control action: 'set_volume', 'toggle_mute', or 'set_mute'."),
+    ],
+    target: Annotated[
+        Literal["sink", "source"],
+        Field(description="PipeWire target: 'sink' (speakers) or 'source' (mic; default 'sink')."),
+    ] = "sink",
+    volume_percent: Annotated[
+        int | None,
+        Field(description="Target volume 0..100 (required when action='set_volume')."),
+    ] = None,
+    muted: Annotated[
+        bool | None,
+        Field(description="Mute state boolean (required when action='set_mute')."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        Field(description="Preview PipeWire change without executing (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
-    """Set PipeWire volume or mute state via wpctl (preview by default)."""
+    """Set PipeWire volume or mute state via wpctl (preview by default; Tier 1 approval)."""
     return tools.audio_set_control(
         action=action,
         target=target,
@@ -85,10 +131,16 @@ def audio_set_control(
 
 @mcp.tool()
 def power_profile_set(
-    profile: Literal["power-saver", "balanced", "performance"],
-    dry_run: bool = True,
+    profile: Annotated[
+        Literal["power-saver", "balanced", "performance"],
+        Field(description="Power profile: 'power-saver', 'balanced', or 'performance'."),
+    ],
+    dry_run: Annotated[
+        bool,
+        Field(description="Preview power profile change without executing (default true)."),
+    ] = True,
 ) -> dict[str, Any]:
-    """Set the active power profile via powerprofilesctl (preview by default)."""
+    """Set the active power profile via powerprofilesctl (preview by default; Tier 1 approval)."""
     return tools.power_profile_set(profile=profile, dry_run=dry_run)
 
 

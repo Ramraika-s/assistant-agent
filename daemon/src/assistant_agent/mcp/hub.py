@@ -22,6 +22,122 @@ logger = logging.getLogger(__name__)
 WIRE_SEPARATOR = "__"
 
 
+def normalize_tool_input_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize an MCP/built-in JSON Schema for strict local/cloud tool calling.
+
+    1. Inlines local `#/$defs/...` and `#/definitions/...` refs and drops `$defs`/`definitions`.
+    2. Flattens Pydantic v2 nullable `anyOf: [T, {"type": "null"}]` (in either order) into `T`,
+       preserving parent `description`, `default`, `title`, etc. without clobbering `T`'s core
+       schema keys (`type`, `enum`, `items`, `properties`).
+    3. Ensures every object schema (root and nested) has `type: "object"`, `properties` (default
+       `{}`), and `additionalProperties: false` when unset, while preserving explicit dict
+       `additionalProperties` maps (e.g. `{"type": "string"}`).
+    """
+    if not isinstance(schema, dict) or not schema:
+        return {"type": "object", "properties": {}, "additionalProperties": False}
+
+    defs: dict[str, dict[str, Any]] = {}
+    for defs_key in ("definitions", "$defs"):
+        raw_defs = schema.get(defs_key)
+        if isinstance(raw_defs, dict):
+            for name, target in raw_defs.items():
+                if isinstance(name, str) and isinstance(target, dict):
+                    defs[name] = target
+
+    def _is_null_branch(branch: Any) -> bool:
+        return (
+            isinstance(branch, dict)
+            and branch.get("type") == "null"
+            and set(branch.keys()) <= {"type", "title", "description"}
+        )
+
+    def _resolve_ref_name(ref: str) -> str | None:
+        if ref.startswith("#/$defs/"):
+            return ref.removeprefix("#/$defs/")
+        if ref.startswith("#/definitions/"):
+            return ref.removeprefix("#/definitions/")
+        return None
+
+    def _normalize_node(
+        node: Any,
+        seen_refs: frozenset[str] = frozenset(),
+        *,
+        is_root: bool = False,
+    ) -> Any:
+        if isinstance(node, list):
+            return [_normalize_node(item, seen_refs) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        cur: dict[str, Any] = dict(node)
+        cur.pop("$defs", None)
+        cur.pop("definitions", None)
+
+        ref = cur.get("$ref")
+        if isinstance(ref, str):
+            ref_name = _resolve_ref_name(ref)
+            if ref_name is not None and ref_name in defs and ref_name not in seen_refs:
+                merged_ref: dict[str, Any] = dict(defs[ref_name])
+                for key, val in cur.items():
+                    if key != "$ref":
+                        merged_ref[key] = val
+                return _normalize_node(
+                    merged_ref,
+                    seen_refs | {ref_name},
+                    is_root=is_root,
+                )
+
+        if isinstance(cur.get("anyOf"), list):
+            branches = [_normalize_node(branch, seen_refs) for branch in cur["anyOf"]]
+            null_branches = [b for b in branches if _is_null_branch(b)]
+            non_null = [b for b in branches if not _is_null_branch(b)]
+            if null_branches and len(non_null) == 1 and isinstance(non_null[0], dict):
+                merged: dict[str, Any] = dict(non_null[0])
+                for key, val in cur.items():
+                    if key == "anyOf":
+                        continue
+                    if key in {"type", "enum", "items", "properties"} and key in merged:
+                        continue
+                    merged[key] = val
+                cur = merged
+            else:
+                cur["anyOf"] = branches
+
+        for list_key in ("oneOf", "allOf", "prefixItems"):
+            if isinstance(cur.get(list_key), list):
+                cur[list_key] = [_normalize_node(item, seen_refs) for item in cur[list_key]]
+
+        if "items" in cur:
+            cur["items"] = _normalize_node(cur["items"], seen_refs)
+
+        is_object = is_root or cur.get("type") == "object" or "properties" in cur
+        if is_object:
+            cur["type"] = "object"
+            raw_props = cur.get("properties")
+            if isinstance(raw_props, dict):
+                cur["properties"] = {
+                    str(k): _normalize_node(v, seen_refs) for k, v in raw_props.items()
+                }
+
+            add_props = cur.get("additionalProperties")
+            if isinstance(add_props, dict):
+                cur["additionalProperties"] = _normalize_node(add_props, seen_refs)
+                if is_root and not isinstance(cur.get("properties"), dict):
+                    cur["properties"] = {}
+            else:
+                if not isinstance(cur.get("properties"), dict):
+                    cur["properties"] = {}
+                if "additionalProperties" not in cur or cur["additionalProperties"] is None:
+                    cur["additionalProperties"] = False
+
+        return cur
+
+    normalized = _normalize_node(schema, is_root=True)
+    if not isinstance(normalized, dict):
+        return {"type": "object", "properties": {}, "additionalProperties": False}
+    return normalized
+
+
 def canonical_to_wire_name(canonical_name: str) -> str:
     """Convert canonical policy name ('server.tool') to OpenAI wire name ('server__tool')."""
     if "." not in canonical_name:
@@ -337,10 +453,8 @@ class MCPHub:
                     canonical_name=canonical,
                     wire_name=wire,
                     description=tool.description or "",
-                    input_schema=(
-                        dict(tool.inputSchema)
-                        if isinstance(tool.inputSchema, dict)
-                        else {"type": "object", "properties": {}}
+                    input_schema=normalize_tool_input_schema(
+                        tool.inputSchema if isinstance(tool.inputSchema, dict) else None
                     ),
                 )
             )

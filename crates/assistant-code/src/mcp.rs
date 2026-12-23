@@ -14,7 +14,45 @@ use assistant_policy::{
     CodingPolicy, CommandDecision, PathOp, PathVerdict, evaluate_command, evaluate_path,
     resolve_canonical_path, resolve_home_dir,
 };
+use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Value, json};
+
+struct OrderedProperties(Vec<(&'static str, Value)>);
+
+impl Serialize for OrderedProperties {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+struct ToolInputSchema {
+    properties: OrderedProperties,
+    required: Vec<&'static str>,
+}
+
+impl Serialize for ToolInputSchema {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("type", "object")?;
+        map.serialize_entry("properties", &self.properties)?;
+        map.serialize_entry("required", &self.required)?;
+        map.serialize_entry("additionalProperties", &false)?;
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ToolDef {
+    name: &'static str,
+    description: &'static str,
+    #[serde(rename = "inputSchema")]
+    input_schema: ToolInputSchema,
+}
 
 use crate::sandbox::{
     BWRAP_BINARY, RunRequest, build_bwrap_args, build_sanitized_env, execute_command,
@@ -1830,138 +1868,241 @@ impl McpServer {
         self.bg.stop(proc_id)
     }
 
+    fn tool_defs() -> Vec<ToolDef> {
+        vec![
+            ToolDef {
+                name: "code_mkdir",
+                description: "Create a directory (including missing parents) inside the workspace after path-policy validation.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![(
+                        "path",
+                        json!({ "type": "string", "description": "Directory path (supports ~ and relative paths against active workspace)." }),
+                    )]),
+                    required: vec!["path"],
+                },
+            },
+            ToolDef {
+                name: "code_read",
+                description: "Read a line-numbered slice of a text file inside the workspace. Required before code_edit on existing files (re-read after compaction). Do NOT use code_run with cat/head/tail.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "path",
+                            json!({ "type": "string", "description": "File path to read (relative to workspace or absolute allowed path)." }),
+                        ),
+                        (
+                            "start_line",
+                            json!({ "type": "integer", "minimum": 1, "description": "1-based first line number to return (default 1)." }),
+                        ),
+                        (
+                            "end_line",
+                            json!({ "type": "integer", "minimum": 1, "description": "1-based inclusive last line number (capped at 500 lines per call)." }),
+                        ),
+                    ]),
+                    required: vec!["path"],
+                },
+            },
+            ToolDef {
+                name: "code_edit",
+                description: "Atomically apply an exact-match surgical replacement in an existing file. Precondition: read the file with code_read in this session. Fails if old_str is missing or ambiguous unless replace_all=true. Serialize edits—never call twice on the same file in one turn.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "path",
+                            json!({ "type": "string", "description": "Existing file path to edit (relative to workspace or absolute allowed path)." }),
+                        ),
+                        (
+                            "old_str",
+                            json!({ "type": "string", "description": "Exact existing text to replace (non-empty; include context if ambiguous)." }),
+                        ),
+                        (
+                            "new_str",
+                            json!({ "type": "string", "description": "Replacement text to write in place of old_str." }),
+                        ),
+                        (
+                            "replace_all",
+                            json!({ "type": "boolean", "description": "If true, replace all exact occurrences of old_str (default false)." }),
+                        ),
+                    ]),
+                    required: vec!["path", "old_str", "new_str"],
+                },
+            },
+            ToolDef {
+                name: "code_write",
+                description: "Atomically create a new file or intentionally overwrite a full file (creates missing parents). Prefer code_edit for modifying existing files.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "path",
+                            json!({ "type": "string", "description": "Target file path to create or overwrite." }),
+                        ),
+                        (
+                            "content",
+                            json!({ "type": "string", "description": "Complete UTF-8 file contents to write atomically." }),
+                        ),
+                    ]),
+                    required: vec!["path", "content"],
+                },
+            },
+            ToolDef {
+                name: "code_glob",
+                description: "Fast workspace file discovery by glob pattern (skips .git, node_modules, target, .venv, __pycache__). Do NOT use code_run with find.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "pattern",
+                            json!({ "type": "string", "description": "Glob pattern supporting *, ?, **, [abc], and {a,b} (e.g. 'src/**/*.ts')." }),
+                        ),
+                        (
+                            "cwd",
+                            json!({ "type": "string", "description": "Optional base directory to search (defaults to active workspace)." }),
+                        ),
+                        (
+                            "max_results",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum matching file paths to return (1..2000, default 200)." }),
+                        ),
+                    ]),
+                    required: vec!["pattern"],
+                },
+            },
+            ToolDef {
+                name: "code_grep",
+                description: "Fast literal or regex search across workspace files. Do NOT use code_run with grep/rg.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "pattern",
+                            json!({ "type": "string", "description": "Non-empty literal substring or regular expression to match per line." }),
+                        ),
+                        (
+                            "cwd",
+                            json!({ "type": "string", "description": "Optional base directory to search (defaults to active workspace)." }),
+                        ),
+                        (
+                            "glob",
+                            json!({ "type": "string", "description": "Optional glob filter limiting which files are searched (e.g. '*.rs')." }),
+                        ),
+                        (
+                            "max_matches",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum line matches to return (1..1000, default 100)." }),
+                        ),
+                    ]),
+                    required: vec!["pattern"],
+                },
+            },
+            ToolDef {
+                name: "code_run",
+                description: "Run a short-lived shell command in the bwrap sandbox (tests, builds, linters, package managers). Omit cwd or pass '.' (avoid cd chains); pass non-interactive flags (--yes, -y) and avoid pagers. Do NOT use for reading/searching files or long-running servers (use code_bg_start).",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "command",
+                            json!({ "type": "string", "description": "Short-lived shell command to run (use non-interactive flags; avoid pagers)." }),
+                        ),
+                        (
+                            "cwd",
+                            json!({ "type": "string", "description": "Optional working directory; omit or pass '.' to use active workspace." }),
+                        ),
+                        (
+                            "timeout_s",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 600, "description": "Command timeout in seconds (1..600, default 60)." }),
+                        ),
+                        (
+                            "allow_network",
+                            json!({ "type": "boolean", "description": "Default false. Set true only when internet is needed while sandbox_network is off; triggers one-shot user approval even in turbo." }),
+                        ),
+                    ]),
+                    required: vec!["command"],
+                },
+            },
+            ToolDef {
+                name: "code_bg_start",
+                description: "Start a long-running server/watcher in its own process group, optionally waiting for ready_port or ready_pattern. Inspect code_bg_logs on failure/stall before retrying; stop temporary servers with code_bg_stop after verification.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "command",
+                            json!({ "type": "string", "description": "Shell command for the long-running server or watcher." }),
+                        ),
+                        (
+                            "cwd",
+                            json!({ "type": "string", "description": "Optional working directory; omit or pass '.' to use active workspace." }),
+                        ),
+                        (
+                            "ready_port",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional loopback TCP port on 127.0.0.1 to wait for before returning." }),
+                        ),
+                        (
+                            "ready_pattern",
+                            json!({ "type": "string", "description": "Optional literal/regex log line pattern indicating readiness." }),
+                        ),
+                        (
+                            "ready_timeout_s",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 120, "description": "Seconds to wait for readiness (1..120, default 20)." }),
+                        ),
+                    ]),
+                    required: vec!["command"],
+                },
+            },
+            ToolDef {
+                name: "code_bg_logs",
+                description: "Read recent output lines from a background server/watcher started by code_bg_start. Inspect logs on startup failure or stall before retrying.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![
+                        (
+                            "proc_id",
+                            json!({ "type": "string", "description": "Background process ID returned by code_bg_start (e.g. 'bg-1')." }),
+                        ),
+                        (
+                            "tail_lines",
+                            json!({ "type": "integer", "minimum": 1, "maximum": 2000, "description": "Number of recent log lines to return (1..2000, default 100)." }),
+                        ),
+                    ]),
+                    required: vec!["proc_id"],
+                },
+            },
+            ToolDef {
+                name: "code_bg_stop",
+                description: "Stop a background server/watcher process group cleanly (SIGTERM -> SIGKILL). Stop temporary servers after verification unless asked to keep them running.",
+                input_schema: ToolInputSchema {
+                    properties: OrderedProperties(vec![(
+                        "proc_id",
+                        json!({ "type": "string", "description": "Background process ID returned by code_bg_start (e.g. 'bg-1')." }),
+                    )]),
+                    required: vec!["proc_id"],
+                },
+            },
+        ]
+    }
+
     pub fn tool_definitions() -> Value {
-        json!([
-            {
-                "name": "code_mkdir",
-                "description": "Create a directory (including missing parents) after path-policy validation.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Directory path (supports ~ and relative paths against active_workspace)." }
-                    },
-                    "required": ["path"]
-                }
-            },
-            {
-                "name": "code_read",
-                "description": "Read a line-numbered slice of a text file.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer", "minimum": 1 },
-                        "end_line": { "type": "integer", "minimum": 1 }
-                    },
-                    "required": ["path"]
-                }
-            },
-            {
-                "name": "code_edit",
-                "description": "Atomically apply an exact-match surgical replacement in a file. Fails if old_str is not found or ambiguous (unless replace_all=true).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "old_str": { "type": "string" },
-                        "new_str": { "type": "string" },
-                        "replace_all": { "type": "boolean" }
-                    },
-                    "required": ["path", "old_str", "new_str"]
-                }
-            },
-            {
-                "name": "code_write",
-                "description": "Atomically create or overwrite a file (creates missing parent directories).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["path", "content"]
-                }
-            },
-            {
-                "name": "code_glob",
-                "description": "Fast repo file discovery skipping .git, node_modules, target, .venv, and __pycache__ by default.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string" },
-                        "cwd": { "type": "string" },
-                        "max_results": { "type": "integer", "minimum": 1, "maximum": 2000 }
-                    },
-                    "required": ["pattern"]
-                }
-            },
-            {
-                "name": "code_grep",
-                "description": "Fast literal or regex text search across files.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "pattern": { "type": "string" },
-                        "cwd": { "type": "string" },
-                        "glob": { "type": "string" },
-                        "max_matches": { "type": "integer", "minimum": 1, "maximum": 1000 }
-                    },
-                    "required": ["pattern"]
-                }
-            },
-            {
-                "name": "code_run",
-                "description": "Run a shell command inside the configured bwrap sandbox respecting policy rules.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "cwd": { "type": "string" },
-                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 },
-                        "allow_network": { "type": "boolean", "description": "Optional one-shot network access override for this command (default false; requires explicit user approval when global sandbox network is disabled)." }
-                    },
-                    "required": ["command"]
-                }
-            },
-            {
-                "name": "code_bg_start",
-                "description": "Start a background process (e.g. dev server) in its own process group, optionally waiting for ready_port or ready_pattern.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "cwd": { "type": "string" },
-                        "ready_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                        "ready_pattern": { "type": "string" },
-                        "ready_timeout_s": { "type": "integer", "minimum": 1, "maximum": 120 }
-                    },
-                    "required": ["command"]
-                }
-            },
-            {
-                "name": "code_bg_logs",
-                "description": "Read recent output lines from a background process started by code_bg_start.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "proc_id": { "type": "string" },
-                        "tail_lines": { "type": "integer", "minimum": 1, "maximum": 2000 }
-                    },
-                    "required": ["proc_id"]
-                }
-            },
-            {
-                "name": "code_bg_stop",
-                "description": "Stop a background process group cleanly (SIGTERM -> SIGKILL).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "proc_id": { "type": "string" }
-                    },
-                    "required": ["proc_id"]
-                }
+        serde_json::to_value(Self::tool_defs()).unwrap_or_else(|_| json!([]))
+    }
+
+    pub fn handle_message_json(&mut self, msg: &Value) -> Option<String> {
+        let method = msg.get("method").and_then(Value::as_str)?;
+        if method == "tools/list" {
+            let id_val = msg.get("id").cloned()?;
+            #[derive(Serialize)]
+            struct ToolsListResult {
+                tools: Vec<ToolDef>,
             }
-        ])
+            #[derive(Serialize)]
+            struct ToolsListResponse {
+                jsonrpc: &'static str,
+                id: Value,
+                result: ToolsListResult,
+            }
+            let resp = ToolsListResponse {
+                jsonrpc: "2.0",
+                id: id_val,
+                result: ToolsListResult {
+                    tools: Self::tool_defs(),
+                },
+            };
+            return serde_json::to_string(&resp).ok();
+        }
+        self.handle_message(msg).map(|resp| resp.to_string())
     }
 
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
@@ -2081,7 +2222,7 @@ pub fn run_stdio_mcp(policy_path: PathBuf, repo_root: PathBuf) -> io::Result<()>
                 continue;
             }
         };
-        if let Some(resp) = server.handle_message(&msg) {
+        if let Some(resp) = server.handle_message_json(&msg) {
             writeln!(writer, "{resp}")?;
             writer.flush()?;
         }
@@ -2473,5 +2614,88 @@ mod tests {
             "Sandbox network is disabled. Retry coding__code_run with allow_network=true to request one-time user approval."
         );
         assert_eq!(fs::read(&env.policy_path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    fn tool_schemas_are_strict_and_ordered() {
+        let env = TestEnv::new("schemas");
+        let mut srv = env.server();
+
+        let defs = McpServer::tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions must be an array");
+        assert_eq!(arr.len(), 10, "expected exactly 10 coding tools");
+
+        for tool in arr {
+            let name = tool["name"].as_str().unwrap();
+            let desc = tool["description"].as_str().unwrap();
+            assert!(!desc.trim().is_empty(), "{name}: empty description");
+            assert!(
+                desc.len() <= 500,
+                "{name}: description too long ({} chars)",
+                desc.len()
+            );
+
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}: schema type must be object");
+            assert_eq!(
+                schema["additionalProperties"], false,
+                "{name}: additionalProperties must be false"
+            );
+
+            let props = schema["properties"].as_object().unwrap();
+            for (prop_name, prop_schema) in props {
+                let pdesc = prop_schema["description"].as_str().unwrap_or("");
+                assert!(
+                    !pdesc.trim().is_empty(),
+                    "{name}.{prop_name}: missing description"
+                );
+            }
+
+            if name == "code_run" {
+                assert_eq!(props["allow_network"]["type"], "boolean");
+            }
+        }
+
+        // Verify wire serialization order inside each tool's "properties" object.
+        let raw_list = srv
+            .handle_message_json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("tools/list must return JSON string");
+
+        let expected_first = [
+            ("code_mkdir", "path"),
+            ("code_read", "path"),
+            ("code_edit", "path"),
+            ("code_write", "path"),
+            ("code_glob", "pattern"),
+            ("code_grep", "pattern"),
+            ("code_run", "command"),
+            ("code_bg_start", "command"),
+            ("code_bg_logs", "proc_id"),
+            ("code_bg_stop", "proc_id"),
+        ];
+        for (tool_name, first_key) in expected_first {
+            let marker = format!("\"name\":\"{tool_name}\"");
+            let tool_start = raw_list
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing {marker} in wire JSON"));
+            let props_marker = "\"properties\":{\"";
+            let props_rel = raw_list[tool_start..]
+                .find(props_marker)
+                .unwrap_or_else(|| panic!("missing properties object for {tool_name}"));
+            let key_start = tool_start + props_rel + props_marker.len();
+            let key_end = raw_list[key_start..]
+                .find('"')
+                .unwrap_or_else(|| panic!("unterminated first key for {tool_name}"));
+            let actual_first = &raw_list[key_start..key_start + key_end];
+            assert_eq!(
+                actual_first, first_key,
+                "{tool_name}: expected first wire property '{first_key}', got '{actual_first}'"
+            );
+        }
     }
 }

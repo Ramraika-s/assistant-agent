@@ -57,7 +57,12 @@ from assistant_agent.llm import (
     LocalLLMClient,
 )
 from assistant_agent.llm.client import build_multimodal_user_content
-from assistant_agent.mcp import MCPHub, canonical_to_wire_name, wire_to_canonical_name
+from assistant_agent.mcp import (
+    MCPHub,
+    canonical_to_wire_name,
+    normalize_tool_input_schema,
+    wire_to_canonical_name,
+)
 from assistant_agent.mcp.custom_registry import RESERVED_SERVER_IDS, CustomMcpRegistry
 from assistant_agent.memory import (
     MemoryManager,
@@ -145,557 +150,631 @@ ALWAYS_ON_NAMESPACES: frozenset[str] = frozenset(
 COMPACT_MAX_ACTIVE_EXTERNAL_NAMESPACES = 2
 MAX_TOOLS_ACTIVATE_SERVERS = 3
 
-TOOLS_ACTIVATE_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "tools__activate",
-        "description": (
-            "Load full tool schemas for 1 to 3 toolsets from the catalog "
-            "(by server name or capability keyword) for the current turn."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "servers": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "1 to 3 server/namespace names from the catalog "
-                        "(e.g. ['google'], ['github', 'dev_ops'], ['data'], ['vision'])."
-                    ),
-                },
-                "query": {
-                    "type": "string",
-                    "description": (
-                        "Optional capability keyword (e.g. 'screenshot', 'email', 'git', 'disk') "
-                        "to match toolsets from the catalog."
-                    ),
-                },
-            },
-        },
-    },
-}
 
-VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "vision__inspect_image",
-        "description": (
-            "Inspect a local PNG, JPEG, or WEBP image (such as a captured screenshot) "
-            "using the local multimodal vision model."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Path to the local image file (.png, .jpg, .jpeg, .webp).",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Optional question or instruction for analyzing the image.",
-                },
+def _builtin_tool(
+    name: str,
+    description: str,
+    parameters: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a strict normalized OpenAI function schema for a daemon built-in tool."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": normalize_tool_input_schema(parameters),
+        },
+    }
+
+
+TOOLS_ACTIVATE_TOOL_SCHEMA: dict[str, Any] = _builtin_tool(
+    "tools__activate",
+    (
+        "Load executable toolsets (NOT skills) from the catalog for the current turn via "
+        '`servers=[...]` (exact namespace names) or `query="..."` (lexical search). '
+        "Never call for already-active servers."
+    ),
+    {
+        "type": "object",
+        "properties": {
+            "servers": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "1 to 3 exact server/namespace names from the catalog "
+                    "(e.g. ['google'], ['github', 'dev_ops'], ['data'], ['vision'])."
+                ),
             },
-            "required": ["path"],
+            "query": {
+                "type": "string",
+                "description": (
+                    "Optional lexical search keyword (e.g. 'screenshot', 'email', 'git', 'disk') "
+                    "to match inactive toolsets from the catalog."
+                ),
+            },
         },
     },
-}
+)
+
+VISION_INSPECT_TOOL_SCHEMA: dict[str, Any] = _builtin_tool(
+    "vision__inspect_image",
+    (
+        "Inspect a local PNG, JPEG, or WEBP image (such as a captured screenshot) "
+        "using the local multimodal vision model. Do NOT use for plain text or code files."
+    ),
+    {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Path to the local image file (.png, .jpg, .jpeg, .webp).",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Optional question or instruction for analyzing the image.",
+            },
+        },
+        "required": ["path"],
+    },
+)
 
 MEMORY_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "memory__search",
-            "description": (
-                "Search persisted local AI memories using hybrid keyword and vector similarity."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Search query text."},
-                    "memory_type": {
-                        "type": "string",
-                        "enum": ["core", "semantic", "episodic", "procedural"],
-                        "description": "Optional memory layer filter.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum results (1..10, default 5).",
-                    },
+    _builtin_tool(
+        "memory__search",
+        "Search persisted local AI memories using hybrid keyword and vector similarity.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query text."},
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["core", "semantic", "episodic", "procedural"],
+                    "description": "Optional memory layer filter.",
                 },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "memory__save",
-            "description": (
-                "Save a user preference, fact, or workflow rule into local AI memory "
-                "(secrets are blocked by DLP)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "content": {
-                        "type": "string",
-                        "description": "Concise 3..600 char fact, preference, or rule to remember.",
-                    },
-                    "memory_type": {
-                        "type": "string",
-                        "enum": ["core", "semantic", "procedural"],
-                        "description": "Memory layer (default 'semantic').",
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Optional short lowercase tags.",
-                    },
-                    "importance": {
-                        "type": "integer",
-                        "description": "Importance 1..5 (default 3).",
-                    },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum results (1..10, default 5).",
                 },
-                "required": ["content"],
             },
+            "required": ["query"],
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "memory__forget",
-            "description": "Forget persisted local AI memories matching a query.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Text or topic to forget."},
-                    "memory_type": {
-                        "type": "string",
-                        "enum": ["core", "semantic", "episodic", "procedural"],
-                        "description": "Optional memory layer filter.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum memories to remove (default 3).",
-                    },
+    ),
+    _builtin_tool(
+        "memory__save",
+        (
+            "Save a user preference, fact, or workflow rule into local AI memory "
+            "(secrets are blocked by DLP)."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "Concise 3..600 char fact, preference, or rule to remember.",
                 },
-                "required": ["query"],
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["core", "semantic", "procedural"],
+                    "description": "Memory layer (default 'semantic').",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional short lowercase tags.",
+                },
+                "importance": {
+                    "type": "integer",
+                    "description": "Importance 1..5 (default 3).",
+                },
             },
+            "required": ["content"],
         },
-    },
+    ),
+    _builtin_tool(
+        "memory__forget",
+        "Forget persisted local AI memories matching a query.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Text or topic to forget."},
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["core", "semantic", "episodic", "procedural"],
+                    "description": "Optional memory layer filter.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum memories to remove (default 3).",
+                },
+            },
+            "required": ["query"],
+        },
+    ),
 )
 
 SKILL_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "skills__load",
-            "description": (
-                "Load the full SKILL.md instructions for an enabled local skill by slug."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Kebab-case slug of the skill to load (e.g. 'fedora-ops').",
-                    },
+    _builtin_tool(
+        "skills__load",
+        (
+            "Load an optional specialized SKILL.md workflow guide by slug. "
+            "Never required to execute coding or desktop tools; use tools__activate for toolsets."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "description": "Kebab-case slug of the skill to load (e.g. 'fedora-ops').",
                 },
-                "required": ["slug"],
             },
+            "required": ["slug"],
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "skills__read_resource",
-            "description": (
-                "Read a UTF-8 reference file inside an enabled skill's references/ directory."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "slug": {
-                        "type": "string",
-                        "description": "Kebab-case slug of the skill.",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "Relative path inside references/ (e.g. 'guide.md').",
-                    },
+    ),
+    _builtin_tool(
+        "skills__read_resource",
+        (
+            "Read a UTF-8 reference file inside an optional skill's references/ directory. "
+            "Never required to execute coding or desktop tools."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "description": "Kebab-case slug of the skill.",
                 },
-                "required": ["slug", "path"],
+                "path": {
+                    "type": "string",
+                    "description": "Relative path inside references/ (e.g. 'guide.md').",
+                },
             },
+            "required": ["slug", "path"],
         },
-    },
+    ),
 )
 
 DATA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "data__list",
-            "description": "List indexed files in the local data/ personal knowledge vault.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "category": {
-                        "type": "string",
-                        "description": "Optional subfolder category (pdfs, docs, files, images).",
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Optional substring filter on filename or path.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum files to return (1..200, default 50).",
-                    },
+    _builtin_tool(
+        "data__list",
+        (
+            "List indexed files in the curated local data/ knowledge vault. "
+            "Do NOT use for coding workspaces (use coding__*) or ~/Documents (use files_rag__*)."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "Optional subfolder category (pdfs, docs, files, images).",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional substring filter on filename or path.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum files to return (1..200, default 50).",
                 },
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "data__search",
-            "description": (
-                "Search personal PDFs, DOCX, Excel, CSV, Markdown, and images in the data/ vault "
-                "using hybrid FTS5 and local vector similarity."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Search query text."},
-                    "category": {
-                        "type": "string",
-                        "description": "Optional subfolder category filter.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum hits to return (1..20, default 6).",
-                    },
+    ),
+    _builtin_tool(
+        "data__search",
+        (
+            "Search personal PDFs, DOCX, Excel, CSV, Markdown, and images in the data/ vault "
+            "using hybrid FTS5 and local vector similarity."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query text."},
+                "category": {
+                    "type": "string",
+                    "description": (
+                        "Optional subfolder category filter (pdfs, docs, files, images)."
+                    ),
                 },
-                "required": ["query"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "data__read",
-            "description": (
-                "Read bounded extracted Markdown text (or image metadata) for a file in data/."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "rel_path": {
-                        "type": "string",
-                        "description": "Relative path inside data/ (e.g. 'pdfs/manual.pdf').",
-                    },
-                    "offset": {
-                        "type": "integer",
-                        "description": "Character offset to start reading from (default 0).",
-                    },
-                    "max_chars": {
-                        "type": "integer",
-                        "description": "Maximum characters to return (default 12000).",
-                    },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum hits to return (1..20, default 6).",
                 },
-                "required": ["rel_path"],
             },
+            "required": ["query"],
         },
-    },
+    ),
+    _builtin_tool(
+        "data__read",
+        (
+            "Read bounded extracted Markdown text (or image metadata) for a file in the data/ "
+            "vault. Do NOT use for software project files (use coding__code_read)."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "rel_path": {
+                    "type": "string",
+                    "description": "Relative path inside data/ (e.g. 'pdfs/manual.pdf').",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Character offset to start reading from (default 0).",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters to return (default 12000).",
+                },
+            },
+            "required": ["rel_path"],
+        },
+    ),
 )
 
 BROWSER_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__run_task",
-            "description": (
-                "Run an autonomous isolated BrowserSubagent mission (navigation, snapshot, "
-                "click, fill, form submit, read, vision-on-demand) with domain allowlist "
-                "and sensitive-action guardrails."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "description": "Clear browser goal and expected result.",
-                    },
-                    "url": {
-                        "type": "string",
-                        "description": "Optional starting public http(s) URL.",
-                    },
-                    "max_steps": {
-                        "type": "integer",
-                        "description": "Optional step checkpoint override.",
-                    },
+    _builtin_tool(
+        "browser__run_task",
+        (
+            "Preferred for multi-step interactive or JS-rendered web tasks via the isolated "
+            "BrowserSubagent (domain allowlists, 25-step checkpoint, vision-on-demand). "
+            "Do NOT use for plain static lookups (use web_search)."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Clear browser goal and expected result.",
                 },
-                "required": ["task"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__open",
-            "description": (
-                "Open a public http(s) URL in the isolated browser "
-                "(defaults to wait_until='domcontentloaded')."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "Public http:// or https:// URL."},
-                    "wait_until": {
-                        "type": "string",
-                        "enum": ["domcontentloaded", "load"],
-                    },
+                "url": {
+                    "type": "string",
+                    "description": "Optional starting public http:// or https:// URL.",
                 },
-                "required": ["url"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__snapshot",
-            "description": "Capture an interactive accessibility snapshot (@eN refs) of the tab.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "interactive": {"type": "boolean"},
-                    "compact": {"type": "boolean"},
-                    "delta": {"type": "boolean"},
-                    "selector": {"type": "string"},
-                    "depth": {"type": "integer"},
+                "max_steps": {
+                    "type": "integer",
+                    "description": "Optional step checkpoint override (default 25).",
                 },
             },
+            "required": ["task"],
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__read",
-            "description": "Extract clean Markdown/text from the active tab or a public URL.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string"},
-                    "filter_text": {"type": "string"},
-                    "outline": {"type": "boolean"},
+    ),
+    _builtin_tool(
+        "browser__open",
+        (
+            "Open a public http(s) URL in the isolated browser "
+            "(defaults to wait_until='domcontentloaded'). "
+            "Use web_search__fetch_page for simple static pages."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public http:// or https:// URL."},
+                "wait_until": {
+                    "type": "string",
+                    "enum": ["domcontentloaded", "load"],
+                    "description": "Navigation readiness event (default 'domcontentloaded').",
+                },
+            },
+            "required": ["url"],
+        },
+    ),
+    _builtin_tool(
+        "browser__snapshot",
+        "Capture an interactive accessibility snapshot (@eN element refs) of the active tab.",
+        {
+            "type": "object",
+            "properties": {
+                "interactive": {
+                    "type": "boolean",
+                    "description": "If true, include only interactive elements (default true).",
+                },
+                "compact": {
+                    "type": "boolean",
+                    "description": "If true, omit verbose empty structural wrappers.",
+                },
+                "delta": {
+                    "type": "boolean",
+                    "description": "If true, return only changes since the previous snapshot.",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to scope the snapshot subtree.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Optional maximum accessibility tree depth.",
                 },
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__act",
-            "description": (
-                "Perform a single interactive browser action (click, fill, type, press, select, "
-                "hover, scroll, wait, upload, pdf, tabs). Requires Tier 1 approval."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "click",
-                            "fill",
-                            "type",
-                            "press",
-                            "select",
-                            "hover",
-                            "scroll",
-                            "wait",
-                            "upload",
-                            "pdf",
-                            "tabs",
-                        ],
-                    },
-                    "ref": {"type": "string"},
-                    "text": {"type": "string"},
-                    "key": {"type": "string"},
-                    "value": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}},
-                        ]
-                    },
-                    "submit": {"type": "boolean"},
-                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                    "pixels": {"type": "integer"},
-                    "files": {"type": "array", "items": {"type": "string"}},
-                    "path": {"type": "string"},
-                    "tab_action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
-                    "target": {"type": "string"},
-                    "url": {"type": "string"},
-                    "wait_ms": {"type": "integer"},
+    ),
+    _builtin_tool(
+        "browser__read",
+        "Extract clean Markdown/text from the active tab or a public http(s) URL.",
+        {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Optional public http(s) URL to open before reading.",
                 },
-                "required": ["action"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__inspect",
-            "description": (
-                "Inspect browser diagnostics (console, errors, network, a11y, vitals, url, title)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": ["console", "errors", "network", "a11y", "vitals", "url", "title"],
-                    },
-                    "clear": {"type": "boolean"},
-                    "filter_pattern": {"type": "string"},
+                "filter_text": {
+                    "type": "string",
+                    "description": "Optional substring filter to return matching sections only.",
                 },
-                "required": ["kind"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__screenshot",
-            "description": "Capture a screenshot (annotated with @eN refs by default).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "annotate": {"type": "boolean"},
-                    "full_page": {"type": "boolean"},
-                    "selector": {"type": "string"},
+                "outline": {
+                    "type": "boolean",
+                    "description": "If true, return heading outline instead of full body.",
                 },
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "browser__close",
-            "description": "Close the active isolated browser session cleanly.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "close_all": {"type": "boolean"},
+    ),
+    _builtin_tool(
+        "browser__act",
+        (
+            "Perform a single interactive browser action (click, fill, type, press, select, "
+            "hover, scroll, wait, upload, pdf, tabs). Requires Tier 1 approval."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "click",
+                        "fill",
+                        "type",
+                        "press",
+                        "select",
+                        "hover",
+                        "scroll",
+                        "wait",
+                        "upload",
+                        "pdf",
+                        "tabs",
+                    ],
+                    "description": "Interactive browser action to execute.",
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Target element ref from browser__snapshot (e.g. '@e3').",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to fill or type for 'fill'/'type' actions.",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Key name for 'press' (e.g. 'Enter', 'Tab', 'Escape').",
+                },
+                "value": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": "Option value (or list of values) for 'select'.",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "If true, press Enter to submit after 'fill'/'type'.",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "left", "right"],
+                    "description": "Scroll direction for 'scroll' action.",
+                },
+                "pixels": {
+                    "type": "integer",
+                    "description": "Scroll distance in pixels for 'scroll' action.",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Local file paths to upload for 'upload' action.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Output file path for 'pdf' export.",
+                },
+                "tab_action": {
+                    "type": "string",
+                    "enum": ["list", "new", "switch", "close"],
+                    "description": "Sub-action when action='tabs'.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Tab ID/index for 'tabs' switch/close operations.",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Public http(s) URL when opening a new tab.",
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "description": "Duration in milliseconds for 'wait' action.",
+                },
+            },
+            "required": ["action"],
+        },
+    ),
+    _builtin_tool(
+        "browser__inspect",
+        "Inspect browser diagnostics (console, errors, network, a11y, vitals, url, title).",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["console", "errors", "network", "a11y", "vitals", "url", "title"],
+                    "description": "Diagnostic category to inspect.",
+                },
+                "clear": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, clear buffered console/error/network entries after reading."
+                    ),
+                },
+                "filter_pattern": {
+                    "type": "string",
+                    "description": "Optional substring filter applied to diagnostic entries.",
+                },
+            },
+            "required": ["kind"],
+        },
+    ),
+    _builtin_tool(
+        "browser__screenshot",
+        "Capture a browser screenshot (annotated with @eN element refs by default).",
+        {
+            "type": "object",
+            "properties": {
+                "annotate": {
+                    "type": "boolean",
+                    "description": "If true, overlay @eN interactive element refs (default true).",
+                },
+                "full_page": {
+                    "type": "boolean",
+                    "description": "If true, capture full scrollable page instead of viewport.",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to capture a single element.",
                 },
             },
         },
-    },
+    ),
+    _builtin_tool(
+        "browser__close",
+        "Close the active isolated browser session cleanly.",
+        {
+            "type": "object",
+            "properties": {
+                "close_all": {
+                    "type": "boolean",
+                    "description": "If true, close all open isolated browser sessions.",
+                },
+            },
+        },
+    ),
 )
 
 CLOUD_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    {
-        "type": "function",
-        "function": {
-            "name": "cloud__consult",
-            "description": (
-                "Consult a configured cloud LLM for hard reasoning, coding, or synthesis tasks "
-                "(enforces secret DLP, Free-first -> Paid spillover, rate limits, and budgets)."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "description": "Clear statement of the question, problem, or task.",
-                    },
-                    "context": {
-                        "type": "string",
-                        "description": "Optional relevant code, logs, or context (DLP-scrubbed).",
-                    },
-                    "prefer_pool": {
-                        "type": "string",
-                        "enum": ["auto", "free", "paid"],
-                        "description": "Optional pool preference (default 'auto': free-first).",
-                    },
-                    "max_tokens": {
-                        "type": "integer",
-                        "description": "Optional max output tokens for the cloud reply.",
-                    },
-                },
-                "required": ["task"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "cloud__status",
-            "description": (
-                "Inspect configured cloud providers, model health/circuit-breaker states, "
-                "rate limits, and Free/Paid daily budget usage."
-            ),
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-)
-
-SUBAGENT_DELEGATE_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "subagent__delegate",
-        "description": (
-            "Delegate 1 to 8 independent subtasks to parallel bounded subagents (max_depth=1). "
-            "At most 4 run concurrently; specify exact connector namespaces for each task."
+    _builtin_tool(
+        "cloud__consult",
+        (
+            "Consult a configured cloud LLM for hard reasoning, coding, or synthesis tasks "
+            "(enforces secret DLP, Free-first -> Paid spillover, rate limits, and budgets)."
         ),
-        "parameters": {
+        {
             "type": "object",
             "properties": {
-                "tasks": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 8,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "role": {
-                                "type": "string",
-                                "description": "Short 2-5 word role title (e.g. 'Gmail Analyst').",
-                            },
-                            "goal": {
-                                "type": "string",
-                                "description": "Clear, self-contained goal and expected output.",
-                            },
-                            "context": {
-                                "type": "string",
-                                "description": "Optional relevant context for this subtask.",
-                            },
-                            "connectors": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": (
-                                    "Optional connector/toolset namespaces to pre-load "
-                                    "(e.g. ['google'], ['github'], ['browser'], ['dev_ops'])."
-                                ),
-                            },
-                            "require_vision": {
-                                "type": "boolean",
-                                "description": "True if subtask needs a vision-capable model.",
-                            },
-                            "prefer_cloud": {
-                                "type": "boolean",
-                                "description": "Prefer cloud workers when healthy (default true).",
-                            },
-                        },
-                        "required": ["role", "goal"],
-                    },
+                "task": {
+                    "type": "string",
+                    "description": "Clear statement of the question, problem, or task.",
+                },
+                "context": {
+                    "type": "string",
+                    "description": (
+                        "Optional concise, self-contained, secret-free context (code, logs, "
+                        "or facts; DLP-scrubbed before egress)."
+                    ),
+                },
+                "prefer_pool": {
+                    "type": "string",
+                    "enum": ["auto", "free", "paid"],
+                    "default": "auto",
+                    "description": (
+                        "Pool preference (default 'auto': free-first with paid spillover)."
+                    ),
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "description": "Optional max output tokens for the cloud reply.",
                 },
             },
-            "required": ["tasks"],
+            "required": ["task"],
         },
+    ),
+    _builtin_tool(
+        "cloud__status",
+        (
+            "Inspect configured cloud providers, model health/circuit-breaker states, "
+            "rate limits, and Free/Paid daily budget usage."
+        ),
+        {"type": "object", "properties": {}},
+    ),
+)
+
+SUBAGENT_DELEGATE_TOOL_SCHEMA: dict[str, Any] = _builtin_tool(
+    "subagent__delegate",
+    (
+        "Delegate 1 to 8 independent subtasks to parallel bounded subagents (max_depth=1). "
+        "At most 4 run concurrently; specify exact connector namespaces for each task."
+    ),
+    {
+        "type": "object",
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "description": "1 to 8 independent subtasks to run in parallel bounded subagents.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "role": {
+                            "type": "string",
+                            "description": "Short 2-5 word role title (e.g. 'Gmail Analyst').",
+                        },
+                        "goal": {
+                            "type": "string",
+                            "description": "Clear, self-contained goal and expected output.",
+                        },
+                        "context": {
+                            "type": "string",
+                            "description": "Optional relevant context for this subtask.",
+                        },
+                        "connectors": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "coding",
+                                    "google",
+                                    "github",
+                                    "browser",
+                                    "dev_ops",
+                                    "fedora_sys",
+                                    "web_search",
+                                    "files_rag",
+                                    "data",
+                                    "kde_wayland",
+                                ],
+                            },
+                            "description": (
+                                "Optional connector namespaces to pre-load "
+                                "(do NOT add 'vision' or 'cloud'; use require_vision/prefer_cloud)."
+                            ),
+                        },
+                        "require_vision": {
+                            "type": "boolean",
+                            "description": (
+                                "True to route to a vision-capable model automatically "
+                                "(do NOT add 'vision' to connectors)."
+                            ),
+                        },
+                        "prefer_cloud": {
+                            "type": "boolean",
+                            "description": (
+                                "Prefer cloud workers when healthy (default true; "
+                                "do NOT add 'cloud' to connectors)."
+                            ),
+                        },
+                    },
+                    "required": ["role", "goal"],
+                },
+            },
+        },
+        "required": ["tasks"],
     },
-}
+)
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
