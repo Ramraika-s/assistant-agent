@@ -37,6 +37,18 @@ export {
 } from "./components/SubagentBatchPanel";
 export { ThinkingDropdown } from "./components/ThinkingDropdown";
 export { ToolCallsDropdown } from "./components/ToolCallsDropdown";
+export {
+  AgentsMdPill,
+  deduplicateWorkspaceWarnings,
+  getWorkspaceWarningsFingerprint,
+  SkillSourceBadge,
+  WorkspaceWarningsBanner,
+} from "./components/WorkspaceContextBadges";
+export type {
+  AgentsMdPillProps,
+  SkillSourceBadgeProps,
+  WorkspaceWarningsBannerProps,
+} from "./components/WorkspaceContextBadges";
 
 export { ApprovalCard } from "./components/chat/ApprovalCard";
 export type { ApprovalCardProps } from "./components/chat/ApprovalCard";

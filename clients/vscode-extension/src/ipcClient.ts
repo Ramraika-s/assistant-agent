@@ -30,7 +30,7 @@ import type {
   SessionRunResponse,
   SessionSubagentsResponse,
   SessionWsEvent,
-  SkillSummaryResponse,
+  SkillListResponse,
   SlashCommandItem,
   StopRunResponse,
   ThinkingLevel,
@@ -488,8 +488,20 @@ export class DaemonIpcClient {
     );
   }
 
-  listSkills(): Promise<{ skills: SkillSummaryResponse[] }> {
-    return this.requestJson<{ skills: SkillSummaryResponse[] }>("/skills");
+  listSkills(options?: {
+    workspacePath?: string | null;
+    workspaceTrusted?: boolean;
+  }): Promise<SkillListResponse> {
+    const cleanWs = options?.workspacePath?.trim();
+    if (!cleanWs) {
+      return this.requestJson<SkillListResponse>("/skills");
+    }
+    const qs = new URLSearchParams();
+    qs.set("workspace_path", cleanWs);
+    if (typeof options?.workspaceTrusted === "boolean") {
+      qs.set("workspace_trusted", options.workspaceTrusted ? "true" : "false");
+    }
+    return this.requestJson<SkillListResponse>(`/skills?${qs.toString()}`);
   }
 
   getWebLlmStatus(): Promise<WebLlmStatusResponse> {

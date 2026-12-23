@@ -362,14 +362,6 @@ export interface SkillDetailResponse extends SkillSummaryResponse {
   frontmatter: Record<string, unknown>;
 }
 
-export interface SkillListResponse {
-  skills: SkillSummaryResponse[];
-  skills_dir: string;
-  revision: number;
-  total: number;
-  enabled_count: number;
-}
-
 export interface CreateSkillRequest {
   slug: string;
   description: string;

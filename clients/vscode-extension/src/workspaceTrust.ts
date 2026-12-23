@@ -209,7 +209,7 @@ export class WorkspaceTrustController implements vscode.Disposable {
   }
 
   get isTrusted(): boolean {
-    return Boolean(vscode.workspace.isTrusted);
+    return vscode.workspace.isTrusted !== false;
   }
 
   dispose(): void {

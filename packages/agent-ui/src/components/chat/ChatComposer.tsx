@@ -22,12 +22,14 @@ import {
 
 import { useSpeechRecognition } from "../../hooks/useSpeechRecognition";
 import type {
+  AgentsMdSummary,
   CodingMode,
   ConnectorItem,
   ModelProfileSummary,
   PermissionMode,
   SessionMode,
   SkillSummaryResponse,
+  SkillWarning,
   SlashCommandItem,
   ThinkingLevel,
   UploadImageRequest,
@@ -42,6 +44,11 @@ import {
   extractInlineFileConnectors,
   type AutocompleteOption,
 } from "../ComposerAutocomplete";
+import {
+  AgentsMdPill,
+  SkillSourceBadge,
+  WorkspaceWarningsBanner,
+} from "../WorkspaceContextBadges";
 import {
   detectWebLlmMention,
   formatSizeShort,
@@ -125,6 +132,8 @@ export interface ChatComposerProps {
   restrictAutoApply?: boolean;
   workspacePath?: string | null;
   workspaceBranch?: string | null;
+  agentsMd?: AgentsMdSummary | null;
+  workspaceWarnings?: SkillWarning[];
   onAttachFolder?: () => void;
   onClearWorkspaceFolder?: () => void;
   onNewChat?: () => Promise<void> | void;
@@ -188,6 +197,8 @@ export function ChatComposer({
   restrictAutoApply = false,
   workspacePath = null,
   workspaceBranch = null,
+  agentsMd = null,
+  workspaceWarnings = [],
   onAttachFolder,
   onClearWorkspaceFolder,
   onNewChat,
@@ -481,6 +492,8 @@ export function ChatComposer({
           kind: "skill",
           argumentHint: s.argument_hint,
           slug: s.slug,
+          skillSource: s.source ?? "system",
+          skillResources: s.resources ?? s.references ?? [],
         }));
       return [...cmdOpts, ...skillOpts];
     }
@@ -766,6 +779,10 @@ export function ChatComposer({
   };
 
   const cleanWorkspacePath = workspacePath?.trim() || null;
+  const skillsBySlug = useMemo(
+    () => new Map(availableSkills.map((s) => [s.slug, s])),
+    [availableSkills],
+  );
 
   return (
     <div className="chat-composer-dock">
@@ -791,6 +808,7 @@ export function ChatComposer({
                 <span>{workspaceBranch}</span>
               </span>
             )}
+            <AgentsMdPill agentsMd={agentsMd} />
             <div className="agent-workspace-shelf-actions">
               {onAttachFolder && (
                 <button
@@ -815,6 +833,10 @@ export function ChatComposer({
               )}
             </div>
           </div>
+        )}
+
+        {workspaceWarnings.length > 0 && (
+          <WorkspaceWarningsBanner warnings={workspaceWarnings} />
         )}
 
         <label className="sr-only" htmlFor="console-workspace-file-input">
@@ -1052,47 +1074,67 @@ export function ChatComposer({
                 )}
               </span>
             ))}
-            {pinnedSkills.map((slug) => (
-              <span key={`pinned:${slug}`} className="composer-chip composer-chip-pinned">
-                <span className="pill pill-ok">Pinned</span>
-                <code>/{slug}</code>
-                {onUpdatePinnedSkills && (
+            {pinnedSkills.map((slug) => {
+              const meta = skillsBySlug.get(slug);
+              const res = meta?.resources ?? meta?.references ?? [];
+              const chipTitle = res.length > 0 ? `Resources: ${res.join(", ")}` : meta?.description;
+              return (
+                <span
+                  key={`pinned:${slug}`}
+                  className="composer-chip composer-chip-pinned"
+                  title={chipTitle}
+                >
+                  <span className="pill pill-ok">Pinned</span>
+                  <code>/{slug}</code>
+                  <SkillSourceBadge source={meta?.source ?? "system"} resources={res} />
+                  {onUpdatePinnedSkills && (
+                    <button
+                      type="button"
+                      className="attachment-chip-remove"
+                      aria-label={`Unpin skill ${slug}`}
+                      disabled={pinningSlug === slug}
+                      onClick={() => void handleUnpinSkill(slug)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+
+            {activeSkills.map((slug) => {
+              const meta = skillsBySlug.get(slug);
+              const res = meta?.resources ?? meta?.references ?? [];
+              const chipTitle = res.length > 0 ? `Resources: ${res.join(", ")}` : meta?.description;
+              return (
+                <span
+                  key={`skill:${slug}`}
+                  className="composer-chip composer-chip-skill"
+                  title={chipTitle}
+                >
+                  <code>/{slug}</code>
+                  <SkillSourceBadge source={meta?.source ?? "system"} resources={res} />
+                  {onUpdatePinnedSkills && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      disabled={pinningSlug === slug}
+                      onClick={() => void handlePinSkill(slug)}
+                    >
+                      {pinningSlug === slug ? "Pinning..." : "Pin"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="attachment-chip-remove"
-                    aria-label={`Unpin skill ${slug}`}
-                    disabled={pinningSlug === slug}
-                    onClick={() => void handleUnpinSkill(slug)}
+                    aria-label={`Remove skill ${slug}`}
+                    onClick={() => setActiveSkills((prev) => prev.filter((item) => item !== slug))}
                   >
                     ×
                   </button>
-                )}
-              </span>
-            ))}
-
-            {activeSkills.map((slug) => (
-              <span key={`skill:${slug}`} className="composer-chip composer-chip-skill">
-                <code>/{slug}</code>
-                {onUpdatePinnedSkills && (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    disabled={pinningSlug === slug}
-                    onClick={() => void handlePinSkill(slug)}
-                  >
-                    {pinningSlug === slug ? "Pinning..." : "Pin"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="attachment-chip-remove"
-                  aria-label={`Remove skill ${slug}`}
-                  onClick={() => setActiveSkills((prev) => prev.filter((item) => item !== slug))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
+                </span>
+              );
+            })}
 
             {activeConnectors.map((conn) => (
               <span key={`conn:${conn}`} className="composer-chip composer-chip-connector">

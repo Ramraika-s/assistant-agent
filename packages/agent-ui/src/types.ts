@@ -87,6 +87,7 @@ export interface CreateSessionRequest {
   client_source?: SessionClientSource;
   cwd?: string | null;
   workspace_path?: string | null;
+  workspace_trusted?: boolean;
   permission_mode?: PermissionMode;
   auto_apply_edits?: boolean;
 }
@@ -100,6 +101,7 @@ export interface RenameSessionRequest {
   execution_mode?: ExecutionMode | null;
   coding_mode?: CodingMode | null;
   workspace_path?: string | null;
+  workspace_trusted?: boolean | null;
   permission_mode?: PermissionMode | null;
   auto_apply_edits?: boolean | null;
 }
@@ -121,6 +123,7 @@ export interface SessionResponse {
   coding_mode?: CodingMode | null;
   client_source?: SessionClientSource;
   workspace_path?: string | null;
+  workspace_trusted?: boolean;
   permission_mode?: PermissionMode;
   auto_apply_edits?: boolean;
   pinned_skills?: string[];
@@ -233,6 +236,7 @@ export interface ChatRequest {
   attachments?: string[];
   active_skills?: string[];
   connectors?: string[];
+  workspace_trusted?: boolean | null;
 }
 
 export interface ToolEventResponse {
@@ -484,6 +488,39 @@ export interface WorkspaceRepoResponse {
   updated_at: string;
 }
 
+export type SkillSource = "system" | "workspace";
+
+export interface SkillWarning {
+  code: string;
+  message: string;
+  skill_name?: string | null;
+  path?: string | null;
+}
+
+export type AgentsMdStatus =
+  | "loaded"
+  | "missing"
+  | "skipped_untrusted"
+  | "blocked_symlink"
+  | "blocked_protected"
+  | "invalid_encoding";
+
+export type AgentsMdMode = "full" | "heading_map";
+
+export interface AgentsMdSummary {
+  exists: boolean;
+  path: string;
+  status: AgentsMdStatus;
+  mode?: AgentsMdMode | null;
+  chars: number;
+  lines: number;
+  est_tokens: number;
+  budget_compact: number;
+  budget_full: number;
+  headings_count: number;
+  warning?: SkillWarning | null;
+}
+
 export interface SkillSummaryResponse {
   slug: string;
   name: string;
@@ -492,6 +529,8 @@ export interface SkillSummaryResponse {
   enabled: boolean;
   path: string;
   references: string[];
+  resources?: string[];
+  source?: SkillSource;
   updated_at: string;
   line_count: number;
   char_count: number;
@@ -500,6 +539,16 @@ export interface SkillSummaryResponse {
   compatibility: string;
   parse_error: string | null;
   revision: number;
+}
+
+export interface SkillListResponse {
+  skills: SkillSummaryResponse[];
+  skills_dir: string;
+  revision: number;
+  total: number;
+  enabled_count: number;
+  warnings?: SkillWarning[];
+  agents_md?: AgentsMdSummary | null;
 }
 
 export interface ConnectorItem {

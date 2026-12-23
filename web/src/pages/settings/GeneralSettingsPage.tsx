@@ -21,6 +21,8 @@ export interface GeneralSettingsPageProps {
   health: HealthResponse | null;
   userProfile: UserProfileResponse | null;
   activeSessionId: string | null;
+  workspacePath?: string | null;
+  workspaceTrusted?: boolean;
   initialTab?: GeneralSettingsTab;
   onProfileUpdated: (updated: UserProfileResponse) => void;
   onLocalProfileUpdated?: (updated: UserProfileResponse) => void;
@@ -44,6 +46,8 @@ export function GeneralSettingsPage({
   health,
   userProfile,
   activeSessionId,
+  workspacePath = null,
+  workspaceTrusted,
   initialTab = "defaults",
   onProfileUpdated,
   onLocalProfileUpdated,
@@ -82,7 +86,13 @@ export function GeneralSettingsPage({
           onWebLlmReset={onWebLlmReset}
         />
       )}
-      {activeTab === "skills" && <SkillsView client={client} />}
+      {activeTab === "skills" && (
+        <SkillsView
+          client={client}
+          workspacePath={workspacePath}
+          workspaceTrusted={workspaceTrusted}
+        />
+      )}
       {activeTab === "operations" && <OperationsView client={client} />}
       {activeTab === "system" && (
         <SystemView

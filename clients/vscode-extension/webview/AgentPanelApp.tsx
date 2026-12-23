@@ -18,6 +18,7 @@ import {
   MessageList,
   normalizeLiveSubagentBatches,
   reconcileThinkingLevel,
+  type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
   type CheckpointRecord,
@@ -38,6 +39,7 @@ import {
   type SessionResponse,
   type SessionWsEvent,
   type SkillSummaryResponse,
+  type SkillWarning,
   type SlashCommandItem,
   type SubagentBatchResponse,
   type ThinkingLevel,
@@ -121,6 +123,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [availableSkills, setAvailableSkills] = useState<SkillSummaryResponse[]>([]);
+  const [agentsMd, setAgentsMd] = useState<AgentsMdSummary | null>(null);
+  const [workspaceSkillWarnings, setWorkspaceSkillWarnings] = useState<SkillWarning[]>([]);
   const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
   const [liveBrowserRun, setLiveBrowserRun] = useState<LiveBrowserRunState | null>(null);
@@ -171,6 +175,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   modelsRef.current = models;
   const reasoningEffortRef = useRef<ThinkingLevel>(reasoningEffort);
   reasoningEffortRef.current = reasoningEffort;
+  const workspaceFolderRef = useRef<string | null>(workspaceFolder);
+  workspaceFolderRef.current = workspaceFolder;
   const workspaceTrustedRef = useRef<boolean>(workspaceTrusted);
   workspaceTrustedRef.current = workspaceTrusted;
   const lastReasoningStepRef = useRef<number | null>(null);
@@ -327,6 +333,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
       setSlashCommands(Array.isArray(data.slashCommands) ? data.slashCommands : []);
       setAvailableSkills(Array.isArray(data.availableSkills) ? data.availableSkills : []);
+      setAgentsMd(data.agentsMd ?? null);
+      setWorkspaceSkillWarnings(Array.isArray(data.skillWarnings) ? data.skillWarnings : []);
       setWebLlmStatus(data.webLlmStatus ?? null);
 
       let chosenModelId = selectedProfile;
@@ -462,12 +470,44 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setWorkspaceBranch(msg.branch);
         return;
       }
+      if (msg.type === "workspace_skills") {
+        setAvailableSkills(Array.isArray(msg.skills) ? msg.skills : []);
+        setAgentsMd(msg.agentsMd ?? null);
+        setWorkspaceSkillWarnings(Array.isArray(msg.warnings) ? msg.warnings : []);
+        return;
+      }
       if (msg.type === "workspace_trust") {
         setWorkspaceTrusted(msg.trusted);
         if (!msg.trusted) {
           setCodingMode((prev) => (prev === "code" ? "plan" : prev));
           setAutoApplyEdits(false);
         }
+        const currentSid = activeSessionIdRef.current;
+        if (currentSid) {
+          void bridge
+            .rpc("patchSession", {
+              sessionId: currentSid,
+              body: { workspace_trusted: msg.trusted },
+            })
+            .catch(() => {
+              /* ignore transient patch failure */
+            });
+        }
+        void bridge
+          .rpc("listSkills", {
+            workspacePath: workspaceFolderRef.current,
+            workspaceTrusted: msg.trusted,
+          })
+          .then((res) => {
+            if (res && Array.isArray(res.skills)) {
+              setAvailableSkills(res.skills);
+              setAgentsMd(res.agents_md ?? null);
+              setWorkspaceSkillWarnings(Array.isArray(res.warnings) ? res.warnings : []);
+            }
+          })
+          .catch(() => {
+            /* ignore when host pushes workspace_skills separately */
+          });
         return;
       }
       if (msg.type === "workspace_warning") {
@@ -1153,6 +1193,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           client_source: "ide",
           cwd: workspaceFolder ?? undefined,
           workspace_path: workspaceFolder ?? undefined,
+          workspace_trusted: workspaceTrusted,
         });
         setSessions((prev) =>
           prev.some((s) => s.id === created.id) ? prev : [created, ...prev],
@@ -1206,6 +1247,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           attachments,
           active_skills: options?.activeSkills ?? [],
           connectors: options?.connectors ?? [],
+          workspace_trusted: workspaceTrusted,
         },
       });
       if (res.pending_approvals?.length) {
@@ -1781,6 +1823,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           restrictAutoApply={!workspaceTrusted}
           workspacePath={workspaceFolder}
           workspaceBranch={workspaceBranch}
+          agentsMd={agentsMd}
+          workspaceWarnings={workspaceSkillWarnings}
           onNewChat={() => {
             applySessionSelection(null);
             setSessionMenuOpen(false);
@@ -1817,7 +1861,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           connectors={connectors}
           slashCommands={slashCommands}
           extraSlashCommands={extraSlashCommands}
-          pinnedSkills={[]}
+          pinnedSkills={activeSession?.pinned_skills ?? []}
           webLlmStatus={webLlmStatus}
           visionOpen={false}
           onToggleVision={() => { }}

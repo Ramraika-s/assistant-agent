@@ -1,3 +1,6 @@
+import type { SkillSource } from "../types";
+import { SkillSourceBadge } from "./WorkspaceContextBadges";
+
 export interface ActiveTrigger {
   trigger: "/" | "@";
   query: string;
@@ -18,6 +21,8 @@ export interface AutocompleteOption {
   command?: string;
   slug?: string;
   connectorId?: string;
+  skillSource?: SkillSource;
+  skillResources?: string[];
 }
 
 export function detectActiveTrigger(text: string, cursorPos: number): ActiveTrigger | null {
@@ -137,9 +142,27 @@ export function ComposerAutocomplete({
                     <span className="composer-autocomplete-hint"> {opt.argumentHint}</span>
                   ) : null}
                 </span>
-                <span className={badgeClass}>{opt.badge}</span>
+                {opt.kind === "skill" ? (
+                  <SkillSourceBadge
+                    source={opt.skillSource}
+                    resources={opt.skillResources}
+                  />
+                ) : (
+                  <span className={badgeClass}>{opt.badge}</span>
+                )}
               </div>
               <div className="composer-autocomplete-desc">{opt.description}</div>
+              {opt.kind === "skill" && opt.skillResources && opt.skillResources.length > 0 && (
+                <div
+                  className="composer-autocomplete-resources"
+                  title={opt.skillResources.join(", ")}
+                >
+                  {opt.skillResources.slice(0, 3).join(", ")}
+                  {opt.skillResources.length > 3
+                    ? ` (+${opt.skillResources.length - 3} more)`
+                    : ""}
+                </div>
+              )}
             </button>
           );
         })}

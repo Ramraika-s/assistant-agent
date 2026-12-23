@@ -104,6 +104,262 @@
   border-color: var(--agent-border);
 }
 
+/* ---------- Workspace Context Badges (AGENTS.md, Skill Sources, Warnings) ---------- */
+
+.agent-agents-md-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--agent-radius-pill);
+  border: 1px solid var(--agent-border);
+  background: var(--agent-surface);
+  color: var(--agent-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-agents-md-pill.is-loaded {
+  border-color: var(--agent-border-strong);
+  background: var(--agent-surface-elevated);
+  color: var(--agent-text-secondary);
+}
+
+.agent-agents-md-pill.is-warn,
+.agent-agents-md-pill.is-untrusted {
+  border-color: var(--agent-warn-border);
+  background: var(--agent-warn-bg);
+  color: var(--agent-warn);
+}
+
+.agent-skill-badge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.agent-skill-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--agent-radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.agent-skill-source-badge.is-system {
+  background: var(--agent-surface-elevated);
+  border: 1px solid var(--agent-border-strong);
+  color: var(--agent-text-muted);
+}
+
+.agent-skill-source-badge.is-workspace {
+  background: var(--agent-accent-soft);
+  border: 1px solid var(--agent-accent-border);
+  color: var(--agent-accent);
+}
+
+.agent-skill-resource-count {
+  font-size: 10px;
+  color: var(--agent-text-muted);
+  white-space: nowrap;
+}
+
+.agent-workspace-warnings-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin: 2px 0 4px;
+  border-radius: var(--agent-radius-sm);
+  border: 1px solid var(--agent-warn-border);
+  background: var(--agent-warn-bg);
+  color: var(--agent-warn);
+  font-size: 11.5px;
+  line-height: 1.4;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.agent-workspace-warnings-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.agent-workspace-warnings-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.agent-workspace-warnings-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.agent-workspace-warnings-item {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.agent-workspace-warnings-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--agent-radius-sm);
+  background: transparent;
+  color: var(--agent-warn);
+  cursor: pointer;
+  padding: 0;
+}
+
+.agent-workspace-warnings-dismiss:hover {
+  background: rgba(240, 184, 101, 0.2);
+}
+
+.composer-autocomplete-wrap {
+  position: relative;
+}
+
+.composer-autocomplete-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--agent-radius-md);
+  background: var(--agent-surface-elevated);
+  border: 1px solid var(--agent-border-strong);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.52);
+  overflow: hidden;
+  z-index: 80;
+}
+
+.composer-autocomplete-header {
+  padding: 6px 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--agent-text-muted);
+  border-bottom: 1px solid var(--agent-border);
+  flex-shrink: 0;
+}
+
+.composer-autocomplete-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
+}
+
+.composer-autocomplete-item {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: var(--agent-radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--agent-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-autocomplete-item.is-active,
+.composer-autocomplete-item:hover {
+  background: var(--agent-surface-hover, var(--agent-surface));
+}
+
+.composer-autocomplete-row {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-autocomplete-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-autocomplete-label code {
+  font-family: var(--agent-mono);
+  font-size: 12px;
+  color: var(--agent-text);
+  flex-shrink: 0;
+}
+
+.composer-autocomplete-hint {
+  color: var(--agent-text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-autocomplete-desc {
+  width: 100%;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--agent-text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.composer-autocomplete-resources {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin-top: 2px;
+  font-size: 10.5px;
+  font-family: var(--agent-mono);
+  color: var(--agent-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- Compact Composer Overrides (Single-Row, overflow: visible) ---------- */
 
 .chat-composer-dock {

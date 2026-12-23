@@ -1,5 +1,6 @@
 import type {
   ActiveRunResponse,
+  AgentsMdSummary,
   ApprovalDecision,
   ApprovalResponse,
   ChatRequest,
@@ -25,7 +26,9 @@ import type {
   SessionRunResponse,
   SessionSubagentsResponse,
   SessionWsEvent,
+  SkillListResponse,
   SkillSummaryResponse,
+  SkillWarning,
   SlashCommandItem,
   StopRunResponse,
   ThinkingLevel,
@@ -72,6 +75,8 @@ export interface HostBootstrapPayload {
   connectors: ConnectorItem[];
   slashCommands: SlashCommandItem[];
   availableSkills: SkillSummaryResponse[];
+  agentsMd?: AgentsMdSummary | null;
+  skillWarnings?: SkillWarning[];
   webLlmStatus: WebLlmStatusResponse | null;
 }
 
@@ -130,6 +135,10 @@ export interface RpcMethodMap {
   listModels: {
     params: Record<string, never>;
     result: ModelProfileSummary[];
+  };
+  listSkills: {
+    params: { workspacePath?: string | null; workspaceTrusted?: boolean };
+    result: SkillListResponse;
   };
   getCodingPolicy: {
     params: Record<string, never>;
@@ -301,6 +310,12 @@ export type HostToWebviewMessage =
   | {
     type: "workspace_warning";
     message: string | null;
+  }
+  | {
+    type: "workspace_skills";
+    skills: SkillSummaryResponse[];
+    agentsMd: AgentsMdSummary | null;
+    warnings: SkillWarning[];
   }
   | {
     type: "selection_context";

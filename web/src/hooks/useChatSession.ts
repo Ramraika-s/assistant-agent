@@ -12,6 +12,7 @@ import { DaemonApiError, LocalModelBusyError, type DaemonApiClient } from "../li
 import { useAppStore } from "../store/useAppStore";
 import type {
   ActiveRunResponse,
+  AgentsMdSummary,
   ChatResponse,
   CheckpointRecord,
   CodingMode,
@@ -25,6 +26,7 @@ import type {
   SessionMode,
   SessionWsEvent,
   SkillSummaryResponse,
+  SkillWarning,
   SlashCommandItem,
   SubagentBatchResponse,
   ThinkingLevel,
@@ -138,6 +140,8 @@ export function useChatSession(client: DaemonApiClient) {
   );
   const [workspaceRepos, setWorkspaceRepos] = useState<WorkspaceRepoResponse[]>([]);
   const [availableSkills, setAvailableSkills] = useState<SkillSummaryResponse[]>([]);
+  const [agentsMd, setAgentsMd] = useState<AgentsMdSummary | null>(null);
+  const [workspaceSkillWarnings, setWorkspaceSkillWarnings] = useState<SkillWarning[]>([]);
   const [connectors, setConnectors] = useState<ConnectorItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
@@ -145,6 +149,7 @@ export function useChatSession(client: DaemonApiClient) {
 
   const initialActiveRunAttachedRef = useRef(false);
   const wsEventSeqRef = useRef(0);
+  const skillsReqSeqRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
   const inFlightSessionsRef = useRef<Record<string, string>>({});
@@ -543,16 +548,29 @@ export function useChatSession(client: DaemonApiClient) {
   );
 
   const refreshComposerCatalog = useCallback(async () => {
+    const currentSid = activeSessionIdRef.current;
+    const currentSess = currentSid
+      ? (useAppStore.getState().sessions.find((s) => s.id === currentSid) ?? null)
+      : null;
+    const wsPath = currentSess?.workspace_path ?? null;
+    const wsTrusted = currentSess?.workspace_trusted ?? true;
+    const seq = (skillsReqSeqRef.current += 1);
     const [connRes, skillsRes] = await Promise.all([
       client.getConnectors().catch(() => null),
-      client.listSkills().catch(() => null),
+      client
+        .listSkills(
+          wsPath ? { workspacePath: wsPath, workspaceTrusted: wsTrusted } : undefined,
+        )
+        .catch(() => null),
     ]);
     if (connRes) {
       setConnectors(connRes.connectors);
       setSlashCommands(connRes.commands);
     }
-    if (skillsRes) {
+    if (skillsRes && seq === skillsReqSeqRef.current) {
       setAvailableSkills(skillsRes.skills);
+      setAgentsMd(wsPath ? (skillsRes.agents_md ?? null) : null);
+      setWorkspaceSkillWarnings(wsPath ? (skillsRes.warnings ?? []) : []);
     }
   }, [client]);
 
@@ -1183,6 +1201,35 @@ export function useChatSession(client: DaemonApiClient) {
     activeSession?.permission_mode ?? draftPermissionMode;
   const activeAutoApplyEdits: boolean = activeSession?.auto_apply_edits ?? draftAutoApplyEdits;
   const activeWorkspacePath: string | null = activeSession?.workspace_path ?? draftWorkspacePath;
+  const activeWorkspaceTrusted: boolean = activeSession?.workspace_trusted ?? true;
+
+  useEffect(() => {
+    if (!isOnChatRoute) {
+      return;
+    }
+    const seq = (skillsReqSeqRef.current += 1);
+    let cancelled = false;
+    void client
+      .listSkills(
+        activeWorkspacePath
+          ? { workspacePath: activeWorkspacePath, workspaceTrusted: activeWorkspaceTrusted }
+          : undefined,
+      )
+      .then((res) => {
+        if (cancelled || seq !== skillsReqSeqRef.current) {
+          return;
+        }
+        setAvailableSkills(res.skills);
+        setAgentsMd(activeWorkspacePath ? (res.agents_md ?? null) : null);
+        setWorkspaceSkillWarnings(activeWorkspacePath ? (res.warnings ?? []) : []);
+      })
+      .catch(() => {
+        /* ignore transient skills fetch failures */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspacePath, activeWorkspaceTrusted, client, isOnChatRoute]);
 
   const isCurrentSessionRunning = Boolean(
     activeSessionId &&
@@ -2156,7 +2203,10 @@ export function useChatSession(client: DaemonApiClient) {
     diagnosticError,
     workspaceAttachments,
     workspaceRepos,
+    activeWorkspaceTrusted,
     availableSkills,
+    agentsMd,
+    workspaceSkillWarnings,
     connectors,
     slashCommands,
     connectorWarnings,

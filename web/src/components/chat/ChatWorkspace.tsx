@@ -9,6 +9,7 @@ import {
   mergeBatchLists,
   MessageList,
   TurnCheckpointBar,
+  type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
   type CheckpointRecord,
@@ -27,6 +28,7 @@ import {
   type SessionClientSource,
   type SessionMode,
   type SkillSummaryResponse,
+  type SkillWarning,
   type SlashCommandItem,
   type SubagentBatchResponse,
   type ThinkingLevel,
@@ -65,6 +67,8 @@ export interface ChatWorkspaceProps {
   onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
   workspacePath?: string | null;
   workspaceBranch?: string | null;
+  agentsMd?: AgentsMdSummary | null;
+  workspaceWarnings?: SkillWarning[];
   onAttachFolder?: () => void;
   onClearWorkspaceFolder?: () => void;
   onNewChat?: () => Promise<void> | void;
@@ -185,6 +189,8 @@ export function ChatWorkspace({
   onChangeAutoApplyEdits,
   workspacePath = null,
   workspaceBranch = null,
+  agentsMd = null,
+  workspaceWarnings = [],
   onAttachFolder,
   onClearWorkspaceFolder,
   onNewChat,
@@ -815,6 +821,8 @@ export function ChatWorkspace({
         onChangeAutoApplyEdits={onChangeAutoApplyEdits}
         workspacePath={workspacePath}
         workspaceBranch={workspaceBranch}
+        agentsMd={agentsMd}
+        workspaceWarnings={workspaceWarnings}
         onAttachFolder={onAttachFolder}
         onClearWorkspaceFolder={onClearWorkspaceFolder}
         onNewChat={onNewChat}

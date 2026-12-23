@@ -58,6 +58,8 @@ export function App({ client: injectedClient }: AppProps) {
       autoApplyEdits={chat.activeAutoApplyEdits}
       onChangeAutoApplyEdits={chat.handleChangeAutoApplyEdits}
       workspacePath={chat.activeWorkspacePath}
+      agentsMd={chat.agentsMd}
+      workspaceWarnings={chat.workspaceSkillWarnings}
       onAttachFolder={() => void chat.handleAttachWorkspaceFolder()}
       onClearWorkspaceFolder={() => void chat.handleClearWorkspaceFolder()}
       onNewChat={chat.handleNewChat}
@@ -241,6 +243,8 @@ export function App({ client: injectedClient }: AppProps) {
                   health={chat.health}
                   userProfile={chat.userProfile}
                   activeSessionId={chat.activeSessionId}
+                  workspacePath={chat.activeWorkspacePath}
+                  workspaceTrusted={chat.activeWorkspaceTrusted}
                   onProfileUpdated={chat.applyProfileUpdated}
                   onLocalProfileUpdated={(updated) => chat.setUserProfile(updated)}
                   onWebLlmReset={() => void chat.refreshWebLlmStatus()}

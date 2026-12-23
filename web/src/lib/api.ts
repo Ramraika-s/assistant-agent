@@ -940,12 +940,40 @@ export class DaemonApiClient {
     return this.requestJson<SystemToolsResponse>("/system/tools");
   }
 
-  listSkills(): Promise<SkillListResponse> {
-    return this.requestJson<SkillListResponse>("/skills");
+  listSkills(options?: {
+    workspacePath?: string | null;
+    workspaceTrusted?: boolean;
+  }): Promise<SkillListResponse> {
+    const cleanWs = options?.workspacePath?.trim();
+    if (!cleanWs) {
+      return this.requestJson<SkillListResponse>("/skills");
+    }
+    const search = new URLSearchParams();
+    search.set("workspace_path", cleanWs);
+    if (typeof options?.workspaceTrusted === "boolean") {
+      search.set("workspace_trusted", options.workspaceTrusted ? "true" : "false");
+    }
+    return this.requestJson<SkillListResponse>(`/skills?${search.toString()}`);
   }
 
-  getSkill(slug: string): Promise<SkillDetailResponse> {
-    return this.requestJson<SkillDetailResponse>(`/skills/${encodeURIComponent(slug)}`);
+  getSkill(
+    slug: string,
+    options?: {
+      workspacePath?: string | null;
+      workspaceTrusted?: boolean;
+    },
+  ): Promise<SkillDetailResponse> {
+    const cleanWs = options?.workspacePath?.trim();
+    const base = `/skills/${encodeURIComponent(slug)}`;
+    if (!cleanWs) {
+      return this.requestJson<SkillDetailResponse>(base);
+    }
+    const search = new URLSearchParams();
+    search.set("workspace_path", cleanWs);
+    if (typeof options?.workspaceTrusted === "boolean") {
+      search.set("workspace_trusted", options.workspaceTrusted ? "true" : "false");
+    }
+    return this.requestJson<SkillDetailResponse>(`${base}?${search.toString()}`);
   }
 
   createSkill(payload: CreateSkillRequest): Promise<SkillDetailResponse> {

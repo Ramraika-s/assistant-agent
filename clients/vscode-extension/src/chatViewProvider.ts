@@ -128,13 +128,25 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         if (this.trustController.isTrusted && folder) {
           void this.ensureTrustedWorkspaceBound(folder);
         }
+        void this.refreshAndPushWorkspaceSkills(folder, this.trustController.isTrusted);
       }),
       this.trustController.onDidChange((trusted) => {
         this.logger?.info(`Workspace trust changed: trusted=${trusted}`);
         this.postMessage({ type: "workspace_trust", trusted });
         const folder = this.getActiveWorkspaceFolder();
         if (trusted && folder) {
-          void this.ensureTrustedWorkspaceBound(folder);
+          void this.ensureTrustedWorkspaceBound(folder).finally(() => {
+            void this.refreshAndPushWorkspaceSkills(folder, trusted);
+          });
+        } else {
+          if (this.activeSessionId) {
+            void this.getIpcClient()
+              .patchSession(this.activeSessionId, { workspace_trusted: trusted })
+              .catch(() => {
+                /* ignore transient patch failure */
+              });
+          }
+          void this.refreshAndPushWorkspaceSkills(folder, trusted);
         }
       }),
     );
@@ -192,7 +204,10 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     const sessionId = targetSessionId ?? this.activeSessionId;
     if (sessionId) {
       try {
-        await client.patchSession(sessionId, { workspace_path: folder });
+        await client.patchSession(sessionId, {
+          workspace_path: folder,
+          workspace_trusted: true,
+        });
       } catch (err) {
         if (!warning) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -398,6 +413,31 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     }
   }
 
+  private async refreshAndPushWorkspaceSkills(
+    folder: string | null,
+    trusted: boolean,
+  ): Promise<void> {
+    if (!this.webviewReady || !this.view) {
+      return;
+    }
+    try {
+      const client = this.getIpcClient();
+      const res = await client.listSkills(
+        folder ? { workspacePath: folder, workspaceTrusted: trusted } : undefined,
+      );
+      this.postMessage({
+        type: "workspace_skills",
+        skills: res.skills ?? [],
+        agentsMd: res.agents_md ?? null,
+        warnings: res.warnings ?? [],
+      });
+    } catch (err) {
+      this.logger?.warn(
+        `Failed to refresh workspace skills: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private async loadBootstrap(): Promise<HostBootstrapPayload> {
     const client = this.getIpcClient();
     const workspaceFolder = this.getActiveWorkspaceFolder();
@@ -432,6 +472,8 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         connectors: [],
         slashCommands: [],
         availableSkills: [],
+        agentsMd: null,
+        skillWarnings: [],
         webLlmStatus: null,
       };
     }
@@ -454,7 +496,19 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       client.getPendingChanges().catch(() => ({ changes: [] })),
       client.getActiveRuns().catch(() => []),
       client.getConnectors().catch(() => ({ connectors: [], commands: [] })),
-      client.listSkills().catch(() => ({ skills: [] })),
+      client
+        .listSkills(
+          workspaceFolder ? { workspacePath: workspaceFolder, workspaceTrusted } : undefined,
+        )
+        .catch(() => ({
+          skills: [],
+          skills_dir: "skills",
+          revision: 0,
+          total: 0,
+          enabled_count: 0,
+          warnings: [],
+          agents_md: null,
+        })),
       client.getWebLlmStatus().catch(() => null),
     ]);
 
@@ -512,6 +566,8 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       connectors: connectorsResp.connectors ?? [],
       slashCommands: connectorsResp.commands ?? [],
       availableSkills: skillsResp.skills ?? [],
+      agentsMd: skillsResp.agents_md ?? null,
+      skillWarnings: skillsResp.warnings ?? [],
       webLlmStatus,
     };
   }
@@ -528,6 +584,21 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         return client.getHealth();
       case "listModels":
         return client.listModels();
+      case "listSkills": {
+        const wsPath =
+          typeof params.workspacePath === "string"
+            ? params.workspacePath
+            : params.workspacePath === null
+              ? null
+              : this.getActiveWorkspaceFolder();
+        const wsTrusted =
+          typeof params.workspaceTrusted === "boolean"
+            ? params.workspaceTrusted
+            : this.trustController.isTrusted;
+        return client.listSkills(
+          wsPath ? { workspacePath: wsPath, workspaceTrusted: wsTrusted } : undefined,
+        );
+      }
       case "listSessions":
         return client.listSessions(
           typeof params.limit === "number" ? params.limit : 100,
@@ -561,6 +632,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
           ...req,
           coding_mode: safeCodingMode,
           auto_apply_edits: safeAutoApply,
+          workspace_trusted: trusted,
           client_source: "ide",
         });
         this.activeSessionId = created.id;
@@ -590,6 +662,9 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
               "Auto-apply edits are disabled in Restricted Mode. Trust this workspace first.",
               "workspace_untrusted",
             );
+          }
+          if (body.workspace_trusted === true) {
+            body.workspace_trusted = false;
           }
         }
         const updated = await client.patchSession(sessionId, body);
@@ -735,6 +810,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         const rawBody = { ...((params.body ?? {}) as Record<string, unknown>) };
         // BUG-01: Daemon ChatRequest forbids coding_mode (persisted via PATCH /sessions/{id}).
         delete rawBody.coding_mode;
+        rawBody.workspace_trusted = this.trustController.isTrusted;
         const body = rawBody as unknown as SendMessageParams;
         if (typeof body.model_profile === "string" && body.model_profile.trim()) {
           this.activeModelId = body.model_profile.trim();

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { SkillSourceBadge, WorkspaceWarningsBanner } from "@assistant-agent/ui";
 
 import { DaemonApiClient } from "../lib/api";
 import type { SkillListResponse, SkillSummaryResponse } from "../types";
 
 interface SkillsViewProps {
   client: DaemonApiClient;
+  workspacePath?: string | null;
+  workspaceTrusted?: boolean;
 }
 
 const STARTER_TEMPLATE_BODY = `# Skill Workflow
@@ -21,7 +24,11 @@ Describe the exact task, framework, or domain where the assistant should apply t
 All local writes and privileged actions remain governed by PolicyEngine approvals.
 `;
 
-export function SkillsView({ client }: SkillsViewProps) {
+export function SkillsView({
+  client,
+  workspacePath = null,
+  workspaceTrusted,
+}: SkillsViewProps) {
   const [data, setData] = useState<SkillListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [rescanning, setRescanning] = useState(false);
@@ -46,14 +53,16 @@ export function SkillsView({ client }: SkillsViewProps) {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await client.listSkills();
+      const res = await client.listSkills(
+        workspacePath ? { workspacePath, workspaceTrusted } : undefined,
+      );
       setData(res);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, workspacePath, workspaceTrusted]);
 
   useEffect(() => {
     void loadSkills();
@@ -242,6 +251,10 @@ export function SkillsView({ client }: SkillsViewProps) {
           </span>
           <span className="pill pill-neutral">Revision: {data.revision}</span>
         </section>
+      )}
+
+      {data?.warnings && data.warnings.length > 0 && (
+        <WorkspaceWarningsBanner warnings={data.warnings} />
       )}
 
       {notice && (
@@ -462,6 +475,8 @@ export function SkillsView({ client }: SkillsViewProps) {
             {filteredSkills.map((skill) => {
               const isBusy = busySlug === skill.slug;
               const isConfirmingDelete = confirmDeleteSlug === skill.slug;
+              const isWorkspaceSkill = skill.source === "workspace";
+              const resourceFiles = skill.resources ?? skill.references ?? [];
 
               return (
                 <article key={skill.slug} className="skill-card">
@@ -469,6 +484,10 @@ export function SkillsView({ client }: SkillsViewProps) {
                     <div className="skill-card-title-group">
                       <code className="tool-name">/{skill.slug}</code>
                       <strong>{skill.name}</strong>
+                      <SkillSourceBadge
+                        source={skill.source ?? "system"}
+                        resources={resourceFiles}
+                      />
                       {skill.parse_error ? (
                         <span className="pill pill-err">Parse Error</span>
                       ) : skill.enabled ? (
@@ -479,59 +498,65 @@ export function SkillsView({ client }: SkillsViewProps) {
                     </div>
 
                     <div className="skill-card-actions">
-                      {!skill.parse_error && (
-                        <label
-                          className="checkbox-row skill-toggle-label"
-                          htmlFor={`skill-toggle-${skill.slug}`}
-                        >
-                          <input
-                            id={`skill-toggle-${skill.slug}`}
-                            name={`skill_toggle_${skill.slug}`}
-                            type="checkbox"
-                            checked={skill.enabled}
-                            disabled={isBusy}
-                            onChange={(e) => void handleToggle(skill, e.target.checked)}
-                          />
-                          <span>{skill.enabled ? "On" : "Off"}</span>
-                        </label>
-                      )}
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        disabled={isBusy}
-                        onClick={() => void openEditEditor(skill)}
-                      >
-                        Edit
-                      </button>
-
-                      {isConfirmingDelete ? (
+                      {isWorkspaceSkill ? (
+                        <span className="pill pill-neutral">Repo Skill</span>
+                      ) : (
                         <>
-                          <button
-                            type="button"
-                            className="btn-deny btn-xs"
-                            disabled={isBusy}
-                            onClick={() => void handleConfirmDelete(skill.slug)}
-                          >
-                            Confirm
-                          </button>
+                          {!skill.parse_error && (
+                            <label
+                              className="checkbox-row skill-toggle-label"
+                              htmlFor={`skill-toggle-${skill.slug}`}
+                            >
+                              <input
+                                id={`skill-toggle-${skill.slug}`}
+                                name={`skill_toggle_${skill.slug}`}
+                                type="checkbox"
+                                checked={skill.enabled}
+                                disabled={isBusy}
+                                onChange={(e) => void handleToggle(skill, e.target.checked)}
+                              />
+                              <span>{skill.enabled ? "On" : "Off"}</span>
+                            </label>
+                          )}
                           <button
                             type="button"
                             className="btn-ghost btn-xs"
                             disabled={isBusy}
-                            onClick={() => setConfirmDeleteSlug(null)}
+                            onClick={() => void openEditEditor(skill)}
                           >
-                            Cancel
+                            Edit
                           </button>
+
+                          {isConfirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-deny btn-xs"
+                                disabled={isBusy}
+                                onClick={() => void handleConfirmDelete(skill.slug)}
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-xs"
+                                disabled={isBusy}
+                                onClick={() => setConfirmDeleteSlug(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-xs"
+                              disabled={isBusy}
+                              onClick={() => setConfirmDeleteSlug(skill.slug)}
+                            >
+                              Delete
+                            </button>
+                          )}
                         </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          disabled={isBusy}
-                          onClick={() => setConfirmDeleteSlug(skill.slug)}
-                        >
-                          Delete
-                        </button>
                       )}
                     </div>
                   </div>
@@ -556,8 +581,16 @@ export function SkillsView({ client }: SkillsViewProps) {
 
                   <div className="skill-card-meta">
                     <span>{skill.line_count} lines</span>
-                    <span>{skill.references.length} resource(s)</span>
+                    <span>{resourceFiles.length} resource(s)</span>
                     <code>{skill.path}</code>
+                    {resourceFiles.slice(0, 5).map((resPath) => (
+                      <code key={resPath}>{resPath}</code>
+                    ))}
+                    {resourceFiles.length > 5 && (
+                      <span className="pill pill-neutral" title={resourceFiles.join(", ")}>
+                        +{resourceFiles.length - 5} more
+                      </span>
+                    )}
                   </div>
                 </article>
               );
