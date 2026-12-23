@@ -123,6 +123,7 @@ export interface SessionResponse {
   coding_mode?: CodingMode | null;
   client_source?: SessionClientSource;
   workspace_path?: string | null;
+  workspace_exists?: boolean | null;
   workspace_trusted?: boolean;
   permission_mode?: PermissionMode;
   auto_apply_edits?: boolean;
@@ -980,6 +981,10 @@ export type SessionWsEvent =
   | {
       type: "session_updated";
       session: SessionResponse;
+    }
+  | {
+      type: "session_deleted";
+      session_id: string;
     }
   | {
       type: "orchestrator_settings_updated";

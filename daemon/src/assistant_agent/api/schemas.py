@@ -166,6 +166,7 @@ class SessionResponse(BaseModel):
     coding_mode: CodingMode | None = None
     client_source: SessionClientSource = "web"
     workspace_path: str | None = None
+    workspace_exists: bool | None = None
     workspace_trusted: bool = True
     permission_mode: PermissionMode = "request_review"
     auto_apply_edits: bool = False

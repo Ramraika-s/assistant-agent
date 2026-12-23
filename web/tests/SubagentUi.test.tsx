@@ -193,8 +193,10 @@ describe("SubagentUi — Mode Toggle, Live & Persisted Subagent Trace Cards & Ju
       readyState = 1;
       close = vi.fn();
       send = vi.fn();
-      constructor(_url: string) {
-        sockets.push(this);
+      constructor(url: string) {
+        if (url.includes("/ws/sessions/")) {
+          sockets.push(this);
+        }
       }
     }
     vi.stubGlobal("WebSocket", MockWebSocket);

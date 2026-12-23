@@ -369,6 +369,7 @@
 }
 
 .chat-composer-card {
+  position: relative;
   width: 100%;
   max-width: 820px;
   margin: 0 auto;
@@ -411,6 +412,7 @@
 }
 
 .chat-composer-bar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -429,7 +431,7 @@
   flex-wrap: nowrap;
 }
 
-.chat-composer-controls > * {
+.chat-composer-controls>* {
   flex-shrink: 0;
 }
 
@@ -1099,6 +1101,61 @@
   background: #1b1a19;
 }
 
+.agent-switch:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.agent-switch.is-locked {
+  opacity: 0.85;
+  cursor: not-allowed;
+}
+
+.agent-popover-clamped {
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+}
+
+@media (max-width: 640px) {
+  .chat-composer-controls {
+    flex-wrap: wrap;
+  }
+
+  .composer-plus-wrap,
+  .agent-mode-dropdown-wrap,
+  .model-picker-wrap,
+  .agent-perms-wrap {
+    position: static;
+  }
+
+  .composer-plus-menu,
+  .agent-mode-menu,
+  .model-picker-popover,
+  .agent-perms-popover {
+    left: 0;
+    right: auto;
+    min-width: 0;
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
+  }
+
+  .composer-plus-menu {
+    width: min(280px, calc(100vw - 16px));
+  }
+
+  .agent-mode-menu {
+    width: min(260px, calc(100vw - 16px));
+  }
+
+  .model-picker-popover {
+    width: min(340px, calc(100vw - 16px));
+  }
+
+  .agent-perms-popover {
+    width: min(330px, calc(100vw - 16px));
+  }
+}
+
 /* ---------- Send & Stop Terracotta Accent ---------- */
 
 .chat-send-btn {
@@ -1295,10 +1352,13 @@
 /* ---------- BUG-11: Restored Shared Message, Composer, Thinking & Tool Trace Styles ---------- */
 
 @keyframes agentPulse {
-  0%, 100% {
+
+  0%,
+  100% {
     opacity: 1;
     transform: scale(1);
   }
+
   50% {
     opacity: 0.4;
     transform: scale(0.82);
@@ -1546,7 +1606,8 @@
 }
 
 .composer-plus-attach-row {
-  min-width: 270px;
+  min-width: 0;
+  width: 100%;
 }
 
 .composer-plus-attach-row button {

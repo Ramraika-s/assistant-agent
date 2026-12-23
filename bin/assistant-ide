@@ -27,6 +27,38 @@ chmod 0700 "$USER_DATA_DIR" "$EXTENSIONS_DIR"
 
 python3 "$REPO_ROOT/scripts/install_ide.py" --seed-config >/dev/null
 
+# Fail loudly if an explicit positional path argument does not exist on disk.
+skip_next=0
+after_double_dash=0
+for arg in "$@"; do
+  if (( skip_next )); then
+    skip_next=0
+    continue
+  fi
+  if (( ! after_double_dash )); then
+    case "$arg" in
+      --)
+        after_double_dash=1
+        continue
+        ;;
+      -g|--goto|-d|--diff|-m|--merge|--folder-uri|--file-uri|--locale|--log|--install-extension|--uninstall-extension|--profile|--sync|--user-data-dir|--extensions-dir)
+        skip_next=1
+        continue
+        ;;
+      -*)
+        continue
+        ;;
+    esac
+  fi
+  if [[ "$arg" == "-" || "$arg" == *"://"* ]]; then
+    continue
+  fi
+  if [[ ! -e "$arg" ]]; then
+    echo "ERROR: Workspace/path does not exist on disk: $arg" >&2
+    exit 1
+  fi
+done
+
 export ASSISTANT_IPC_SOCK="$IPC_SOCK"
 
 exec "$CODIUM_BIN" \

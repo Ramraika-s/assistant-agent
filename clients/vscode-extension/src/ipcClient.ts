@@ -515,15 +515,14 @@ export class DaemonIpcClient {
     });
   }
 
-  connectSessionWs(
-    sessionId: string,
+  private connectWsPath(
+    wsPath: string,
     onEvent: (event: SessionWsEvent | Record<string, unknown>) => void,
     options?: SessionWsOptions,
   ): SessionWsHandle {
     const maxRetries = options?.maxRetries ?? 5;
     const baseDelayMs = options?.baseDelayMs ?? 300;
     const maxDelayMs = options?.maxDelayMs ?? 5_000;
-    const wsPath = `/ws/sessions/${encodeURIComponent(sessionId)}`;
     const url = `ws+unix://${this.socketPath}:${wsPath}`;
 
     let closed = false;
@@ -596,7 +595,7 @@ export class DaemonIpcClient {
         if (currentWs && currentWs.readyState === WebSocket.OPEN) {
           currentWs.send(JSON.stringify(payload));
         } else {
-          throw new Error("Session WebSocket is not connected");
+          throw new Error("WebSocket is not connected");
         }
       },
       close: () => {
@@ -621,6 +620,26 @@ export class DaemonIpcClient {
     this.openSockets.add(handle);
     connect();
     return handle;
+  }
+
+  connectSessionWs(
+    sessionId: string,
+    onEvent: (event: SessionWsEvent | Record<string, unknown>) => void,
+    options?: SessionWsOptions,
+  ): SessionWsHandle {
+    const wsPath = `/ws/sessions/${encodeURIComponent(sessionId)}`;
+    return this.connectWsPath(wsPath, onEvent, options);
+  }
+
+  connectGlobalEventsWs(
+    onEvent: (event: SessionWsEvent | Record<string, unknown>) => void,
+    options?: SessionWsOptions,
+  ): SessionWsHandle {
+    return this.connectWsPath("/ws/events", onEvent, {
+      baseDelayMs: 500,
+      maxDelayMs: 10_000,
+      ...options,
+    });
   }
 
   dispose(): void {

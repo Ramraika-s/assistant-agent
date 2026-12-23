@@ -1,9 +1,112 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
 export const NO_WORKSPACE_KEY = "__no_workspace__";
 export const WORKSPACE_SESSION_STATE_KEY = "assistantAgent.lastSessionByWorkspace";
+
+export async function checkDirectoryExists(dirPath: string | null | undefined): Promise<boolean> {
+  const trimmed = dirPath?.trim();
+  if (!trimmed) {
+    return false;
+  }
+  try {
+    const stat = await fs.promises.stat(trimmed);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isPathSameOrInside(candidate: string, baseDir: string): boolean {
+  const rel = path.relative(baseDir, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveDeepestExistingRealpath(targetPath: string): string {
+  const missingParts: string[] = [];
+  let cursor = path.resolve(targetPath);
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingParts.length > 0 ? path.join(real, ...missingParts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return path.resolve(targetPath);
+      }
+      missingParts.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+export function validateRecreateFolderPath(
+  targetPath: string,
+  options?: { homeDir?: string; protectedDirs?: readonly string[] },
+): { ok: true; resolved: string } | { ok: false; reason: string } {
+  const trimmed = targetPath?.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "Workspace path must not be empty." };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return { ok: false, reason: "Workspace path must be an absolute path inside your home directory." };
+  }
+
+  const rawHome = options?.homeDir?.trim() || os.homedir();
+  const homeResolved = path.resolve(rawHome);
+  const homeReal = resolveDeepestExistingRealpath(homeResolved);
+  const candidateResolved = path.resolve(trimmed);
+
+  if (candidateResolved === homeResolved || !isPathSameOrInside(candidateResolved, homeResolved)) {
+    return {
+      ok: false,
+      reason: `Refusing to recreate '${trimmed}': path must be strictly inside ${homeResolved}.`,
+    };
+  }
+
+  const candidateReal = resolveDeepestExistingRealpath(candidateResolved);
+  if (candidateReal === homeReal || !isPathSameOrInside(candidateReal, homeReal)) {
+    return {
+      ok: false,
+      reason: `Refusing to recreate '${trimmed}': resolved path escapes ${homeReal}.`,
+    };
+  }
+
+  const normalizedPosix = candidateReal.split(path.sep).join("/");
+  if (normalizedPosix.includes("/runtime/credentials") || normalizedPosix.endsWith("/runtime/credentials")) {
+    return {
+      ok: false,
+      reason: `Refusing to recreate '${trimmed}': path is inside protected credentials directory.`,
+    };
+  }
+
+  const builtinProtected = [
+    path.join(homeReal, ".ssh"),
+    path.join(homeReal, ".gnupg"),
+    path.join(homeReal, ".aws"),
+    path.join(homeReal, ".config"),
+  ];
+  const allProtected = [
+    ...builtinProtected,
+    ...(options?.protectedDirs ?? [])
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => resolveDeepestExistingRealpath(entry)),
+  ];
+
+  for (const protectedDir of allProtected) {
+    if (isPathSameOrInside(candidateReal, protectedDir) || isPathSameOrInside(candidateResolved, protectedDir)) {
+      return {
+        ok: false,
+        reason: `Refusing to recreate '${trimmed}': path is protected (${protectedDir}).`,
+      };
+    }
+  }
+
+  return { ok: true, resolved: candidateReal };
+}
 
 export interface MementoLike {
   get<T>(key: string): T | undefined;

@@ -60,6 +60,7 @@ export interface PromptContextPayload {
 export interface HostBootstrapPayload {
   socketPath: string;
   workspaceFolder: string | null;
+  workspaceExists?: boolean;
   workspaceBranch: string | null;
   workspaceTrusted: boolean;
   workspaceWarning: string | null;
@@ -184,6 +185,14 @@ export interface RpcMethodMap {
     params: Record<string, never>;
     result: { ok: boolean };
   };
+  openFolder: {
+    params: { currentPath?: string | null };
+    result: { ok: boolean };
+  };
+  recreateWorkspaceFolder: {
+    params: { path: string };
+    result: { ok: boolean; path: string; branch: string | null };
+  };
   setActiveSessionMemory: {
     params: { sessionId: string | null; modelId?: string | null; modelAvailable?: boolean };
     result: { ok: boolean };
@@ -285,8 +294,12 @@ export type HostToWebviewMessage =
   }
   | {
     type: "ws_event";
-    sessionId: string;
+    sessionId: string | null;
     event: SessionWsEvent | Record<string, unknown>;
+  }
+  | {
+    type: "sessions_synced";
+    sessions: SessionResponse[];
   }
   | {
     type: "ws_status";
@@ -298,6 +311,7 @@ export type HostToWebviewMessage =
     type: "workspace_folder";
     path: string | null;
     branch?: string | null;
+    exists?: boolean;
   }
   | {
     type: "workspace_trust";

@@ -66,6 +66,7 @@ export interface ChatWorkspaceProps {
   autoApplyEdits?: boolean;
   onChangeAutoApplyEdits?: (enabled: boolean) => Promise<void> | void;
   workspacePath?: string | null;
+  workspaceExists?: boolean | null;
   workspaceBranch?: string | null;
   agentsMd?: AgentsMdSummary | null;
   workspaceWarnings?: SkillWarning[];
@@ -188,6 +189,7 @@ export function ChatWorkspace({
   autoApplyEdits = false,
   onChangeAutoApplyEdits,
   workspacePath = null,
+  workspaceExists = null,
   workspaceBranch = null,
   agentsMd = null,
   workspaceWarnings = [],
@@ -276,6 +278,7 @@ export function ChatWorkspace({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [savingTitle, setSavingTitle] = useState(false);
+  const [dismissedMissingWsKey, setDismissedMissingWsKey] = useState<string | null>(null);
 
   const approvalDeckRef = useRef<HTMLDivElement | null>(null);
   const pendingChangesAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -283,7 +286,8 @@ export function ChatWorkspace({
   useEffect(() => {
     setEditingMessageId(null);
     setEditingTitle(false);
-  }, [activeSessionId]);
+    setDismissedMissingWsKey(null);
+  }, [activeSessionId, workspacePath]);
 
   const activeModel = models.find((m) => m.name === selectedProfile);
   const currentModelPool = activeModel
@@ -426,6 +430,11 @@ export function ChatWorkspace({
   const workspaceLabel = activeWorkspace
     ? activeWorkspace.split("/").filter(Boolean).pop() || activeWorkspace
     : null;
+  const isWorkspaceMissing = Boolean(workspacePath && workspaceExists === false);
+  const missingWsKey = isWorkspaceMissing ? `${activeSessionId ?? "draft"}:${workspacePath}` : null;
+  const showMissingWorkspaceBanner = Boolean(
+    isWorkspaceMissing && missingWsKey && dismissedMissingWsKey !== missingWsKey,
+  );
 
   const startTitleEdit = () => {
     if (!activeSessionId || !onRenameSession) return;
@@ -537,15 +546,27 @@ export function ChatWorkspace({
           <button
             type="button"
             className={
-              workspaceLabel
-                ? "chat-topbar-chip is-workspace composer-workspace-pill"
-                : "chat-topbar-chip composer-workspace-pill"
+              isWorkspaceMissing
+                ? "chat-topbar-chip is-missing composer-workspace-pill"
+                : workspaceLabel
+                  ? "chat-topbar-chip is-workspace composer-workspace-pill"
+                  : "chat-topbar-chip composer-workspace-pill"
             }
-            title={activeWorkspace ? `Active workspace: ${activeWorkspace}` : "Configure workspace"}
+            title={
+              isWorkspaceMissing
+                ? `Workspace missing on disk: ${workspacePath}`
+                : activeWorkspace
+                  ? `Active workspace: ${activeWorkspace}`
+                  : "Configure workspace"
+            }
             onClick={() => onOpenWorkspace?.()}
           >
             <FolderGit2 size={13} aria-hidden="true" />
-            <span>{workspaceLabel || "No workspace"}</span>
+            <span>
+              {isWorkspaceMissing && workspaceLabel
+                ? `${workspaceLabel} (missing)`
+                : workspaceLabel || "No workspace"}
+            </span>
           </button>
 
           {contextUsage && (
@@ -569,9 +590,55 @@ export function ChatWorkspace({
         </div>
       </header>
 
-      {(diagnosticError || compactionNotice || connectorWarnings.length > 0) && (
+      {(showMissingWorkspaceBanner ||
+        diagnosticError ||
+        compactionNotice ||
+        connectorWarnings.length > 0) && (
         <div className="chat-banners-stack">
           <div className="chat-banners-inner">
+            {showMissingWorkspaceBanner && workspacePath && (
+              <div
+                className="missing-workspace-banner"
+                role="region"
+                aria-label="Missing workspace folder"
+              >
+                <div className="missing-workspace-copy">
+                  <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>
+                    Original workspace <code>{workspacePath}</code> no longer exists on disk.
+                  </span>
+                </div>
+                <div className="missing-workspace-actions">
+                  {onAttachFolder && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={onAttachFolder}
+                    >
+                      Pick Folder
+                    </button>
+                  )}
+                  {onClearWorkspaceFolder && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      onClick={onClearWorkspaceFolder}
+                    >
+                      Detach Workspace
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    aria-label="Dismiss missing workspace banner"
+                    onClick={() => setDismissedMissingWsKey(missingWsKey)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
+
             {diagnosticError && (
               <div className="diagnostic-banner" role="alert">
                 <strong>Inference / Daemon Error:</strong> {diagnosticError}

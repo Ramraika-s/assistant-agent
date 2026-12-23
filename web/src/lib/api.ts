@@ -224,6 +224,18 @@ export function deriveWsUrl(baseUrl: string, sessionId: string, token?: string |
   return parsed.toString();
 }
 
+export function deriveGlobalEventsWsUrl(baseUrl: string, token?: string | null): string {
+  const safeBase = validateLoopbackBaseUrl(baseUrl);
+  const parsed = new URL(safeBase);
+  parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  parsed.pathname = `${parsed.pathname.replace(/\/+$/, "")}/ws/events`;
+  const cleanToken = token?.trim();
+  if (cleanToken) {
+    parsed.search = `?token=${encodeURIComponent(cleanToken)}`;
+  }
+  return parsed.toString();
+}
+
 export class DaemonApiError extends Error {
   readonly status: number;
   readonly detail: string;
@@ -1958,6 +1970,31 @@ export class DaemonApiClient {
       return null;
     }
     const wsUrl = deriveWsUrl(this.baseUrl, sessionId, this.token);
+    const socket = new WebSocket(wsUrl);
+    socket.onopen = () => handlers.onOpen?.();
+    socket.onclose = () => handlers.onClose?.();
+    socket.onerror = () => handlers.onError?.();
+    socket.onmessage = (message) => {
+      try {
+        const parsed = JSON.parse(String(message.data)) as SessionWsEvent;
+        handlers.onEvent(parsed);
+      } catch {
+        handlers.onEvent({ type: "error", detail: "Malformed WebSocket event payload" });
+      }
+    };
+    return socket;
+  }
+
+  connectGlobalEventsWebSocket(handlers: {
+    onEvent: (event: SessionWsEvent) => void;
+    onOpen?: () => void;
+    onClose?: () => void;
+    onError?: () => void;
+  }): WebSocket | null {
+    if (typeof WebSocket === "undefined") {
+      return null;
+    }
+    const wsUrl = deriveGlobalEventsWsUrl(this.baseUrl, this.token);
     const socket = new WebSocket(wsUrl);
     socket.onopen = () => handlers.onOpen?.();
     socket.onclose = () => handlers.onClose?.();

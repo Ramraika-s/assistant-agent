@@ -98,6 +98,16 @@ export async function openCheckpointDiffEditor(
   const hash = crypto.createHash("sha256").update(absPath).digest("hex").slice(0, 12);
   const targetUri = vscode.Uri.file(absPath);
   const existsOnDisk = fs.existsSync(absPath);
+  const isRegularFile = (() => {
+    if (!existsOnDisk) {
+      return false;
+    }
+    try {
+      return fs.statSync(absPath).isFile();
+    } catch {
+      return false;
+    }
+  })();
   const cwd = existsOnDisk ? path.dirname(absPath) : path.dirname(absPath);
 
   const topOut = await execGit(cwd, ["rev-parse", "--show-toplevel"]);
@@ -110,7 +120,7 @@ export async function openCheckpointDiffEditor(
         `${STAGED_DIFF_SCHEME}:/checkpoint/${hash}/${baseName}`,
       );
       provider.setContent(beforeUri, headContent ?? "");
-      if (existsOnDisk) {
+      if (isRegularFile) {
         const label = headContent !== null ? "HEAD ↔ Disk" : "New File ↔ Disk";
         await vscode.commands.executeCommand(
           "vscode.diff",
@@ -126,7 +136,7 @@ export async function openCheckpointDiffEditor(
     }
   }
 
-  if (existsOnDisk) {
+  if (isRegularFile) {
     const doc = await vscode.workspace.openTextDocument(targetUri);
     await vscode.window.showTextDocument(doc, { preview: true });
     vscode.window.showInformationMessage(

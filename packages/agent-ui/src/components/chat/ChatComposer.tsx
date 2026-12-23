@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 import { useSpeechRecognition } from "../../hooks/useSpeechRecognition";
+import { usePopoverClamp } from "../../hooks/usePopoverClamp";
 import type {
   AgentsMdSummary,
   CodingMode,
@@ -263,8 +264,13 @@ export function ChatComposer({
   const workspaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const plusImageInputRef = useRef<HTMLInputElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const plusPopoverRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const modePopoverRef = useRef<HTMLDivElement | null>(null);
   const dictationBaseDraftRef = useRef<string>("");
+
+  usePopoverClamp(plusPopoverRef, plusMenuOpen);
+  usePopoverClamp(modePopoverRef, modeMenuOpen);
 
   const stt = useSpeechRecognition({
     onTranscript: ({ combinedText }) => {
@@ -779,6 +785,8 @@ export function ChatComposer({
   };
 
   const cleanWorkspacePath = workspacePath?.trim() || null;
+  const hasImageAttachments =
+    attachments.length > 0 || workspaceAttachments.some((att) => att.is_image);
   const skillsBySlug = useMemo(
     () => new Map(availableSkills.map((s) => [s.slug, s])),
     [availableSkills],
@@ -1222,9 +1230,9 @@ export function ChatComposer({
             className="chat-composer-textarea"
             rows={1}
             placeholder={
-              supportsVision
+              hasImageAttachments
                 ? "Ask about the attached image, or type / for commands & @ for connectors..."
-                : "Message Assistant — / for commands & skills, @ for connectors..."
+                : "Ask anything, or type / for commands & @ for connectors..."
             }
             value={draft}
             onChange={(e) => {
@@ -1258,7 +1266,11 @@ export function ChatComposer({
                 {uploadingWorkspaceFile ? "…" : <Plus size={16} aria-hidden="true" />}
               </button>
               {plusMenuOpen && (
-                <div className="composer-plus-menu" role="menu">
+                <div
+                  ref={plusPopoverRef}
+                  className="composer-plus-menu agent-popover-clamped"
+                  role="menu"
+                >
                   {onUploadWorkspaceFile && (
                     <button
                       type="button"
@@ -1402,7 +1414,12 @@ export function ChatComposer({
                 <ChevronDown size={12} aria-hidden="true" />
               </button>
               {modeMenuOpen && (
-                <div className="agent-mode-menu" role="menu" aria-label="Coding mode">
+                <div
+                  ref={modePopoverRef}
+                  className="agent-mode-menu agent-popover-clamped"
+                  role="menu"
+                  aria-label="Coding mode"
+                >
                   {(["ask", "plan", "code"] as CodingMode[]).map((cm) => {
                     const isActive = codingMode === cm;
                     const isLocked = cm === "code" && restrictCodeMode;

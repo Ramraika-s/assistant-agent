@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Lock, Shield, ShieldAlert } from "lucide-react";
 
 import type { PermissionMode } from "../../types";
+import { usePopoverClamp } from "../../hooks/usePopoverClamp";
 
 export interface LocalPermissionsPopoverProps {
   permissionMode: PermissionMode;
@@ -62,9 +63,15 @@ export function LocalPermissionsPopover({
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const activeMeta = getPermissionMeta(permissionMode);
   const ActiveIcon = activeMeta.Icon;
+  const isTurboLocked = permissionMode === "turbo" && !restrictAutoApply;
+  const effectiveAutoApply = restrictAutoApply ? false : isTurboLocked ? true : autoApplyEdits;
+  const isSwitchDisabled = updating || disabled || restrictAutoApply || isTurboLocked;
+
+  usePopoverClamp(popoverRef, open, [permissionMode]);
 
   useEffect(() => {
     if (!open) {
@@ -119,7 +126,8 @@ export function LocalPermissionsPopover({
 
       {open && (
         <div
-          className="agent-perms-popover"
+          ref={popoverRef}
+          className="agent-perms-popover agent-popover-clamped"
           role="dialog"
           aria-label="Local Permissions"
         >
@@ -168,18 +176,20 @@ export function LocalPermissionsPopover({
               <span className="agent-perms-toggle-desc">
                 {restrictAutoApply
                   ? "Trust this workspace to enable auto-applied edits"
-                  : "Write edits directly with 1-click Turn Undo checkpoint"}
+                  : isTurboLocked
+                    ? "Always on in Turbo · 1-click Turn Checkpoints"
+                    : "Write edits directly with 1-click Turn Undo checkpoint"}
               </span>
             </div>
             <button
               type="button"
               role="switch"
-              aria-checked={restrictAutoApply ? false : autoApplyEdits}
+              aria-checked={effectiveAutoApply}
               aria-label="Auto-apply file edits"
-              className={`agent-switch ${!restrictAutoApply && autoApplyEdits ? "is-on" : ""}`}
-              disabled={updating || disabled || restrictAutoApply}
+              className={`agent-switch ${effectiveAutoApply ? "is-on" : ""} ${isTurboLocked ? "is-locked" : ""}`}
+              disabled={isSwitchDisabled}
               onClick={() => {
-                if (restrictAutoApply) {
+                if (restrictAutoApply || isTurboLocked) {
                   return;
                 }
                 void onChangeAutoApplyEdits?.(!autoApplyEdits);

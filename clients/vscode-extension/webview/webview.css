@@ -189,6 +189,12 @@ body,
   color: var(--agent-accent);
 }
 
+.ide-ws-chip.is-missing {
+  border-color: var(--agent-warn-border);
+  background: var(--agent-warn-bg);
+  color: var(--agent-warn);
+}
+
 .ide-ws-chip:hover:not(:disabled) {
   border-color: var(--agent-border-strong);
   color: var(--agent-text);
@@ -200,6 +206,8 @@ body,
   top: calc(100% + 4px);
   left: 8px;
   right: 8px;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
   max-height: 340px;
   display: flex;
   flex-direction: column;
@@ -369,6 +377,53 @@ body,
   font-size: 12px;
 }
 
+.ide-agent-shell .ide-missing-ws-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--agent-warn-bg);
+  border: 1px solid var(--agent-warn-border);
+  color: var(--agent-warn);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ide-agent-shell .ide-missing-ws-copy {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.ide-agent-shell .ide-missing-ws-copy code {
+  word-break: break-all;
+  font-family: var(--agent-mono);
+  font-size: 11px;
+  color: var(--agent-text);
+}
+
+.ide-agent-shell .ide-missing-ws-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ide-agent-shell .ide-notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--agent-surface-elevated);
+  border: 1px solid var(--agent-border-strong);
+  color: var(--agent-text-secondary);
+  font-size: 12px;
+}
+
 .ide-agent-shell .chat-composer-dock {
   padding: 6px 10px 10px;
 }
@@ -394,8 +449,38 @@ body,
   max-width: 96px;
 }
 
+.ide-agent-shell .composer-plus-wrap,
+.ide-agent-shell .agent-mode-dropdown-wrap,
+.ide-agent-shell .model-picker-wrap,
+.ide-agent-shell .agent-perms-wrap {
+  position: static;
+}
+
+.ide-agent-shell .composer-plus-menu,
+.ide-agent-shell .agent-mode-menu,
+.ide-agent-shell .model-picker-popover,
+.ide-agent-shell .agent-perms-popover {
+  left: 0;
+  right: auto;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+}
+
+.ide-agent-shell .composer-plus-menu {
+  width: min(280px, calc(100vw - 16px));
+}
+
+.ide-agent-shell .agent-mode-menu {
+  width: min(260px, calc(100vw - 16px));
+}
+
 .ide-agent-shell .model-picker-popover {
-  width: min(320px, calc(100vw - 20px));
+  width: min(340px, calc(100vw - 16px));
+}
+
+.ide-agent-shell .agent-perms-popover {
+  width: min(330px, calc(100vw - 16px));
 }
 
 .ide-agent-shell .orch-flyout-panel {

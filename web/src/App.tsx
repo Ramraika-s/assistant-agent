@@ -58,6 +58,7 @@ export function App({ client: injectedClient }: AppProps) {
       autoApplyEdits={chat.activeAutoApplyEdits}
       onChangeAutoApplyEdits={chat.handleChangeAutoApplyEdits}
       workspacePath={chat.activeWorkspacePath}
+      workspaceExists={chat.activeSession?.workspace_exists ?? null}
       agentsMd={chat.agentsMd}
       workspaceWarnings={chat.workspaceSkillWarnings}
       onAttachFolder={() => void chat.handleAttachWorkspaceFolder()}

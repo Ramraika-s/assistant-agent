@@ -65,6 +65,8 @@ interface OptimisticEntry {
  */
 export function useChatSession(client: DaemonApiClient) {
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const location = useLocation();
   const locationPathRef = useRef(location.pathname);
   locationPathRef.current = location.pathname;
@@ -94,6 +96,8 @@ export function useChatSession(client: DaemonApiClient) {
   const setWebLlmStatus = useAppStore((s) => s.setWebLlmStatus);
   const setPendingChanges = useAppStore((s) => s.setPendingChanges);
   const handleGlobalWsEvent = useAppStore((s) => s.handleGlobalWsEvent);
+  const handleGlobalWsEventRef = useRef(handleGlobalWsEvent);
+  handleGlobalWsEventRef.current = handleGlobalWsEvent;
 
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
@@ -399,6 +403,8 @@ export function useChatSession(client: DaemonApiClient) {
       /* ignore when /coding/changes is unavailable in minimal mocks */
     }
   }, [client, setPendingChanges]);
+  const refreshPendingChangesRef = useRef(refreshPendingChanges);
+  refreshPendingChangesRef.current = refreshPendingChanges;
 
   const syncActiveRuns = useCallback(
     async (clearStaleConflict = true): Promise<ActiveRunResponse[] | null> => {
@@ -500,6 +506,19 @@ export function useChatSession(client: DaemonApiClient) {
         }
         setMessages(reconcileMessagesWithOptimistic(sessionId, msgs));
       } catch (err) {
+        if (err instanceof DaemonApiError && err.status === 404) {
+          useAppStore.getState().setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+          if (activeSessionIdRef.current === sessionId) {
+            setActiveSessionId(null);
+            setMessages([]);
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
+            setLiveSubagentBatches([]);
+            navigateRef.current("/chat");
+          }
+          return;
+        }
         setDiagnosticError(err instanceof Error ? err.message : String(err));
       }
     },
@@ -751,10 +770,24 @@ export function useChatSession(client: DaemonApiClient) {
       if (
         event.type === "session_created" ||
         event.type === "session_updated" ||
+        event.type === "session_deleted" ||
         event.type === "approval_required" ||
         event.type === "approval_resolved"
       ) {
         handleGlobalWsEvent(event);
+      }
+
+      if (event.type === "session_deleted") {
+        if (activeSessionIdRef.current === event.session_id) {
+          setActiveSessionId(null);
+          setMessages([]);
+          setLiveContent("");
+          setLiveReasoning(null);
+          setLiveToolTrace([]);
+          setLiveSubagentBatches([]);
+          navigateRef.current("/chat");
+        }
+        return;
       }
 
       if (event.type === "run_snapshot") {
@@ -1124,6 +1157,97 @@ export function useChatSession(client: DaemonApiClient) {
     onOpen: handleWsOpen,
     onEvent: handleWsEvent,
   });
+
+  // Subscribe to daemon-wide global lifecycle events (/ws/events) for cross-client session sync.
+  useEffect(() => {
+    if (typeof client.connectGlobalEventsWebSocket !== "function") {
+      return;
+    }
+    let cleanedUp = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer: number | null = null;
+    let hadOpened = false;
+    let socket: WebSocket | null = null;
+
+    const clearTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const connect = () => {
+      if (cleanedUp) {
+        return;
+      }
+      socket = client.connectGlobalEventsWebSocket({
+        onOpen: () => {
+          if (cleanedUp) {
+            return;
+          }
+          hadOpened = true;
+          reconnectAttempt = 0;
+        },
+        onClose: () => {
+          if (cleanedUp) {
+            return;
+          }
+          if (hadOpened && reconnectAttempt < 5) {
+            const delay = Math.min(16000, 1000 * 2 ** reconnectAttempt);
+            reconnectAttempt += 1;
+            clearTimer();
+            reconnectTimer = window.setTimeout(connect, delay);
+          }
+        },
+        onEvent: (event) => {
+          if (cleanedUp) {
+            return;
+          }
+          if (
+            event.type === "session_created" ||
+            event.type === "session_updated" ||
+            event.type === "session_deleted" ||
+            event.type === "approval_required" ||
+            event.type === "approval_resolved"
+          ) {
+            handleGlobalWsEventRef.current(event);
+          }
+          if (event.type === "session_created" || event.type === "session_updated") {
+            const incoming = event.session;
+            const nextModelId = incoming?.last_model_id || incoming?.model_profile;
+            if (incoming && activeSessionIdRef.current === incoming.id && nextModelId) {
+              setSelectedProfile(nextModelId);
+            }
+          } else if (event.type === "session_deleted") {
+            if (activeSessionIdRef.current === event.session_id) {
+              setActiveSessionId(null);
+              setMessages([]);
+              setLiveContent("");
+              setLiveReasoning(null);
+              setLiveToolTrace([]);
+              setLiveSubagentBatches([]);
+              navigateRef.current("/chat");
+            }
+          } else if (event.type === "coding_pending_changes_updated") {
+            void refreshPendingChangesRef.current();
+          } else if (event.type === "orchestrator_settings_updated") {
+            if (activeSessionIdRef.current === null) {
+              setDraftSessionMode(
+                event.default_execution_mode === "orchestrator" ? "orchestrator" : "solo",
+              );
+            }
+          }
+        },
+      });
+    };
+
+    connect();
+    return () => {
+      cleanedUp = true;
+      clearTimer();
+      socket?.close();
+    };
+  }, [client]);
 
   const hasAnyActiveRun =
     Object.keys(inFlightSessions).length > 0 || activeRuns.some((r) => r.status === "running");

@@ -37,10 +37,12 @@ import {
 } from "./stagedDiff";
 import type { AgentStatusBar } from "./statusBar";
 import {
+  checkDirectoryExists,
   getWorkspaceSessionId,
   isDirectoryCoveredByAllowlist,
   resolveGitBranch,
   setWorkspaceSessionId,
+  validateRecreateFolderPath,
   type MementoLike,
   type WorkspaceTrustController,
 } from "./workspaceTrust";
@@ -92,6 +94,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
   private view: vscode.WebviewView | null = null;
   private activeWs: SessionWsHandle | null = null;
   private activeWsSessionId: string | null = null;
+  private globalEventsWs: SessionWsHandle | null = null;
   private webviewReady = false;
   private pendingSelections: EditorSelectionContext[] = [];
   private pendingPrompts: PromptContextPayload[] = [];
@@ -118,36 +121,36 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     this.disposables.push(
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         const folder = this.getActiveWorkspaceFolder();
-        const branch = resolveGitBranch(folder);
         this.activeSessionId = getWorkspaceSessionId(this.workspaceState, folder);
-        this.postMessage({
-          type: "workspace_folder",
-          path: folder,
-          branch,
-        });
-        if (this.trustController.isTrusted && folder) {
-          void this.ensureTrustedWorkspaceBound(folder);
+        void this.syncWorkspaceFolderState(folder);
+      }),
+      vscode.window.onDidChangeWindowState((state) => {
+        if (state.focused && this.webviewReady && this.view) {
+          void this.syncWorkspaceFolderState(this.getActiveWorkspaceFolder(), {
+            refreshSessions: true,
+          });
         }
-        void this.refreshAndPushWorkspaceSkills(folder, this.trustController.isTrusted);
       }),
       this.trustController.onDidChange((trusted) => {
         this.logger?.info(`Workspace trust changed: trusted=${trusted}`);
         this.postMessage({ type: "workspace_trust", trusted });
         const folder = this.getActiveWorkspaceFolder();
-        if (trusted && folder) {
-          void this.ensureTrustedWorkspaceBound(folder).finally(() => {
-            void this.refreshAndPushWorkspaceSkills(folder, trusted);
-          });
-        } else {
-          if (this.activeSessionId) {
-            void this.getIpcClient()
-              .patchSession(this.activeSessionId, { workspace_trusted: trusted })
-              .catch(() => {
-                /* ignore transient patch failure */
-              });
+        void checkDirectoryExists(folder).then((exists) => {
+          if (trusted && folder && exists) {
+            void this.ensureTrustedWorkspaceBound(folder).finally(() => {
+              void this.refreshAndPushWorkspaceSkills(folder, trusted);
+            });
+          } else {
+            if (this.activeSessionId) {
+              void this.getIpcClient()
+                .patchSession(this.activeSessionId, { workspace_trusted: trusted })
+                .catch(() => {
+                  /* ignore transient patch failure */
+                });
+            }
+            void this.refreshAndPushWorkspaceSkills(exists ? folder : null, trusted);
           }
-          void this.refreshAndPushWorkspaceSkills(folder, trusted);
-        }
+        });
       }),
     );
   }
@@ -240,13 +243,26 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       void this.handleWebviewMessage(raw as WebviewToHostMessage);
     });
 
+    const visSub =
+      typeof webviewView.onDidChangeVisibility === "function"
+        ? webviewView.onDidChangeVisibility(() => {
+            if (webviewView.visible && this.webviewReady) {
+              void this.syncWorkspaceFolderState(this.getActiveWorkspaceFolder(), {
+                refreshSessions: true,
+              });
+            }
+          })
+        : null;
+
     const disposeSub = webviewView.onDidDispose(() => {
       if (this.view === webviewView) {
         this.view = null;
         this.webviewReady = false;
         this.closeActiveWs();
+        this.closeGlobalEventsWs();
       }
       msgSub.dispose();
+      visSub?.dispose();
       disposeSub.dispose();
     });
   }
@@ -282,12 +298,72 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     }
   }
 
+  private closeGlobalEventsWs(): void {
+    if (this.globalEventsWs) {
+      this.globalEventsWs.close();
+      this.globalEventsWs = null;
+    }
+  }
+
+  private ensureGlobalEventsWs(): void {
+    if (this.globalEventsWs) {
+      return;
+    }
+    const client = this.getIpcClient();
+    if (typeof client.connectGlobalEventsWs !== "function") {
+      return;
+    }
+    this.globalEventsWs = client.connectGlobalEventsWs(
+      (event) => {
+        if (this.webviewReady && this.view) {
+          this.postMessage({ type: "ws_event", sessionId: null, event });
+        }
+      },
+      {
+        onError: (err) => {
+          this.logger?.warn(`Global events WS error: ${err.message}`);
+        },
+      },
+    );
+  }
+
+  private async syncWorkspaceFolderState(
+    folder: string | null,
+    options?: { refreshSessions?: boolean },
+  ): Promise<void> {
+    const exists = folder ? await checkDirectoryExists(folder) : false;
+    const branch = exists ? resolveGitBranch(folder) : null;
+    if (this.webviewReady && this.view) {
+      this.postMessage({
+        type: "workspace_folder",
+        path: folder,
+        branch,
+        exists,
+      });
+    }
+    if (this.trustController.isTrusted && folder && exists) {
+      void this.ensureTrustedWorkspaceBound(folder);
+    }
+    void this.refreshAndPushWorkspaceSkills(exists ? folder : null, this.trustController.isTrusted);
+    if (options?.refreshSessions && this.webviewReady && this.view) {
+      try {
+        const sessions = await this.getIpcClient().listSessions(100);
+        this.postMessage({ type: "sessions_synced", sessions });
+      } catch {
+        /* ignore transient session refresh errors */
+      }
+    }
+  }
+
   private flushPendingUiEvents(): void {
     const folder = this.getActiveWorkspaceFolder();
-    this.postMessage({
-      type: "workspace_folder",
-      path: folder,
-      branch: resolveGitBranch(folder),
+    void checkDirectoryExists(folder).then((exists) => {
+      this.postMessage({
+        type: "workspace_folder",
+        path: folder,
+        branch: exists ? resolveGitBranch(folder) : null,
+        exists,
+      });
     });
     this.postMessage({
       type: "workspace_trust",
@@ -369,6 +445,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     }
     if (msg.type === "webview_ready") {
       this.webviewReady = true;
+      this.ensureGlobalEventsWs();
       this.flushPendingUiEvents();
       return;
     }
@@ -441,7 +518,8 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
   private async loadBootstrap(): Promise<HostBootstrapPayload> {
     const client = this.getIpcClient();
     const workspaceFolder = this.getActiveWorkspaceFolder();
-    const workspaceBranch = resolveGitBranch(workspaceFolder);
+    const workspaceExists = workspaceFolder ? await checkDirectoryExists(workspaceFolder) : false;
+    const workspaceBranch = workspaceExists ? resolveGitBranch(workspaceFolder) : null;
     const workspaceTrusted = this.trustController.isTrusted;
     const savedSessionId = getWorkspaceSessionId(this.workspaceState, workspaceFolder);
     let health = null;
@@ -457,6 +535,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       return {
         socketPath: client.socketPath,
         workspaceFolder,
+        workspaceExists,
         workspaceBranch,
         workspaceTrusted,
         workspaceWarning: null,
@@ -498,7 +577,9 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       client.getConnectors().catch(() => ({ connectors: [], commands: [] })),
       client
         .listSkills(
-          workspaceFolder ? { workspacePath: workspaceFolder, workspaceTrusted } : undefined,
+          workspaceFolder && workspaceExists
+            ? { workspacePath: workspaceFolder, workspaceTrusted }
+            : undefined,
         )
         .catch(() => ({
           skills: [],
@@ -531,7 +612,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
 
     let codingPolicy = fetchedPolicy;
     let workspaceWarning: string | null = null;
-    if (workspaceTrusted && workspaceFolder) {
+    if (workspaceTrusted && workspaceFolder && workspaceExists) {
       const bound = await this.ensureTrustedWorkspaceBound(
         workspaceFolder,
         fetchedPolicy,
@@ -551,6 +632,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
     return {
       socketPath: client.socketPath,
       workspaceFolder,
+      workspaceExists,
       workspaceBranch,
       workspaceTrusted,
       workspaceWarning,
@@ -626,7 +708,11 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       case "createSession": {
         const req = params as unknown as CreateIdeSessionRequest;
         const trusted = this.trustController.isTrusted;
-        const safeCodingMode = !trusted && req.coding_mode === "code" ? "plan" : req.coding_mode;
+        const activeFolder = req.workspace_path ?? this.getActiveWorkspaceFolder();
+        const wsExists = activeFolder ? await checkDirectoryExists(activeFolder) : false;
+        const defaultMode = trusted && wsExists ? "code" : trusted ? "ask" : "plan";
+        const requestedMode = req.coding_mode ?? defaultMode;
+        const safeCodingMode = !trusted && requestedMode === "code" ? "plan" : requestedMode;
         const safeAutoApply = !trusted ? false : req.auto_apply_edits;
         const created = await client.createSession({
           ...req,
@@ -742,6 +828,38 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
       case "manageWorkspaceTrust":
         await vscode.commands.executeCommand("workbench.action.manageTrust");
         return { ok: true };
+      case "openFolder":
+        await vscode.commands.executeCommand("vscode.openFolder");
+        return { ok: true };
+      case "recreateWorkspaceFolder": {
+        const targetPath = typeof params.path === "string" ? params.path : "";
+        let protectedDirs: string[] = [];
+        try {
+          const policy = await client.getCodingPolicy();
+          protectedDirs = policy.protected_directories ?? [];
+        } catch {
+          protectedDirs = [];
+        }
+        const validation = validateRecreateFolderPath(targetPath, { protectedDirs });
+        if (!validation.ok) {
+          throw new DaemonIpcError(403, validation.reason, "forbidden_path");
+        }
+        await fs.promises.mkdir(validation.resolved, { recursive: true });
+        const branch = resolveGitBranch(validation.resolved);
+        if (this.trustController.isTrusted) {
+          await this.ensureTrustedWorkspaceBound(validation.resolved);
+        }
+        if (this.webviewReady && this.view) {
+          this.postMessage({
+            type: "workspace_folder",
+            path: validation.resolved,
+            branch,
+            exists: true,
+          });
+        }
+        await this.refreshAndPushWorkspaceSkills(validation.resolved, this.trustController.isTrusted);
+        return { ok: true, path: validation.resolved, branch };
+      }
       case "setActiveSessionMemory": {
         const sessionId =
           typeof params.sessionId === "string" && params.sessionId.trim()
@@ -834,6 +952,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
 
   dispose(): void {
     this.closeActiveWs();
+    this.closeGlobalEventsWs();
     for (const d of this.disposables) {
       d.dispose();
     }

@@ -104,7 +104,7 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 176
+    assert len(flat) == 177
 
     expected = {
         # Coding router
@@ -149,6 +149,7 @@ def test_router_extraction_route_parity_and_no_duplicates(tmp_path: Path) -> Non
         ("HTTP", "GET", "/sessions"),
         ("HTTP", "POST", "/sessions"),
         ("HTTP", "GET", "/activity"),
+        ("WS", "WS", "/ws/events"),
         ("WS", "WS", "/ws/sessions/{session_id}"),
         ("MOUNT", "MOUNT", "/assets"),
         ("HTTP", "GET", "/"),

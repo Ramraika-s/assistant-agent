@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
@@ -20,9 +21,55 @@ from .sessions import _resolve_session_run_pool
 
 
 def build_ws_router(ctx: ApiContext) -> APIRouter:
-    """Build APIRouter serving /ws/sessions/{session_id}."""
+    """Build APIRouter serving /ws/events and /ws/sessions/{session_id}."""
     router = APIRouter()
     _state = ctx.get_state
+
+    @router.websocket("/ws/events")
+    async def global_events_websocket(websocket: WebSocket) -> None:
+        trusted_uds = is_trusted_uds_scope(websocket.scope)
+        if (
+            not trusted_uds and not is_allowed_host(websocket.headers.get("host"), ctx.daemon_port)
+        ) or not is_allowed_origin(websocket.headers.get("origin"), ctx.daemon_port):
+            await websocket.close(code=4403, reason="Forbidden host or origin")
+            return
+        if not trusted_uds:
+            candidate_token = websocket.query_params.get("token") or extract_bearer_token(
+                websocket.headers.get("authorization")
+            )
+            if not verify_token(candidate_token, ctx.api_token):
+                await websocket.close(code=4401, reason="Unauthorized")
+                return
+
+        await websocket.accept()
+        send_lock = asyncio.Lock()
+        sub = ctx.event_bus.subscribe(global_events=True)
+
+        async def _forward_bus() -> None:
+            try:
+                while True:
+                    event = await sub.queue.get()
+                    async with send_lock:
+                        await websocket.send_json(event.to_wire_dict())
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                return
+
+        forward_task = asyncio.create_task(_forward_bus(), name="ws-global-events")
+        try:
+            while True:
+                raw_msg = await websocket.receive_text()
+                with suppress(ValueError):
+                    parsed = json.loads(raw_msg)
+                    if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                        async with send_lock:
+                            await websocket.send_json({"type": "pong"})
+        except WebSocketDisconnect:
+            return
+        finally:
+            sub.close()
+            forward_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await forward_task
 
     @router.websocket("/ws/sessions/{session_id}")
     async def session_websocket(websocket: WebSocket, session_id: str) -> None:

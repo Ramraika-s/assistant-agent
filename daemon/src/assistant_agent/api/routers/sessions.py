@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
@@ -160,6 +161,15 @@ def _validate_session_workspace(st: AppState, raw_path: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _compute_workspace_exists(workspace_path: str | None) -> bool | None:
+    if not isinstance(workspace_path, str) or not workspace_path.strip():
+        return None
+    try:
+        return Path(workspace_path).expanduser().is_dir()
+    except OSError:
+        return False
+
+
 def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> SessionResponse:
     raw_mode = getattr(rec, "mode", "solo")
     mode: Literal["solo", "orchestrator"] = "orchestrator" if raw_mode == "orchestrator" else "solo"
@@ -175,6 +185,7 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
     last_model_available = (
         _is_model_id_available(st, effective_model_id) if st is not None else False
     )
+    ws_path = getattr(rec, "workspace_path", None)
     return SessionResponse(
         id=rec.id,
         title=rec.title,
@@ -184,7 +195,8 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
         mode=mode,
         coding_mode=coding_mode,  # type: ignore[arg-type]
         client_source=client_source,
-        workspace_path=getattr(rec, "workspace_path", None),
+        workspace_path=ws_path,
+        workspace_exists=_compute_workspace_exists(ws_path),
         workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
         permission_mode=permission_mode,
         auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
@@ -661,6 +673,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         if hasattr(st.browser_service, "clear_session_runs"):
             st.browser_service.clear_session_runs(session_id)
+        await _broadcast_global_event("session_deleted", {"session_id": session_id})
         return DeleteSessionResponse(deleted=True, session_id=session_id)
 
     @router.get(
@@ -687,6 +700,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         )
         client_source = _normalize_client_source(getattr(rec, "client_source", "web"))
         last_model_id = getattr(rec, "last_model_id", None)
+        ws_path = getattr(rec, "workspace_path", None)
         return SessionDetailResponse(
             id=rec.id,
             title=rec.title,
@@ -696,7 +710,8 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             mode=mode,
             coding_mode=coding_mode,  # type: ignore[arg-type]
             client_source=client_source,
-            workspace_path=getattr(rec, "workspace_path", None),
+            workspace_path=ws_path,
+            workspace_exists=_compute_workspace_exists(ws_path),
             workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
             permission_mode=permission_mode,
             auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),

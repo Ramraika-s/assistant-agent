@@ -378,6 +378,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
+    if (event.type === "session_deleted") {
+      const deletedId = event.session_id;
+      if (typeof deletedId === "string" && deletedId) {
+        set((state) => {
+          const nextApprovals = state.pendingApprovals.filter((a) => a.session_id !== deletedId);
+          return {
+            sessions: state.sessions.filter((s) => s.id !== deletedId),
+            pendingApprovals: nextApprovals,
+            pendingApprovalsCount: nextApprovals.length,
+            activeRuns: state.activeRuns.filter((r) => r.session_id !== deletedId),
+          };
+        });
+      }
+      return;
+    }
+
     if (event.type === "approval_required") {
       const nextApproval: ApprovalResponse = {
         id: event.approval_id,

@@ -3200,6 +3200,33 @@ class AgentOrchestrator:
         except Exception as exc:  # pragma: no cover - defensive logging
             logger.warning("Failed to record coding command history: %s", exc)
 
+    def _check_missing_session_workspace(self, session_id: str | None) -> dict[str, Any] | None:
+        """Fail fast when a session is bound to a workspace directory that no longer exists."""
+        if session_id is None:
+            return None
+        sess = self.db.get_session(session_id)
+        if sess is None:
+            return None
+        raw_ws = getattr(sess, "workspace_path", None)
+        if not isinstance(raw_ws, str) or not raw_ws.strip():
+            return None
+        clean_ws = raw_ws.strip()
+        resolved_ws = self._resolve_coding_path(clean_ws, session_id=None)
+        try:
+            exists = resolved_ws.is_dir()
+        except OSError:
+            exists = False
+        if exists:
+            return None
+        return {
+            "ok": False,
+            "error": (
+                f"Workspace directory '{clean_ws}' no longer exists on disk. "
+                "Open an existing folder, recreate the directory, or detach the workspace."
+            ),
+            "code": "workspace_missing",
+        }
+
     def _evaluate_coding_gate(
         self,
         canonical_name: str,
@@ -3212,6 +3239,10 @@ class AgentOrchestrator:
             is_path_within_allowed_dirs,
             is_path_within_protected_dirs,
         )
+
+        missing_ws = self._check_missing_session_workspace(session_id)
+        if missing_ws is not None:
+            return "deny", missing_ws, ""
 
         coding_mode = self.get_effective_coding_mode(session_id)
         permission_mode = self.get_effective_permission_mode(session_id)
@@ -3580,6 +3611,10 @@ class AgentOrchestrator:
         read_files_override: set[str] | None = None,
     ) -> str:
         """Execute a coding.* MCP tool with checkpoints (auto-apply) or staged diffs."""
+        missing_ws = self._check_missing_session_workspace(session_id)
+        if missing_ws is not None:
+            return json.dumps(missing_ws)
+
         cfg = self.coding_policy_store.get()
         permission_mode = self.get_effective_permission_mode(session_id)
         auto_apply = self.get_effective_auto_apply_edits(session_id)

@@ -204,6 +204,52 @@
   font-size: 12px;
 }
 
+.chat-topbar-chip.is-missing {
+  border-color: var(--obs-warn-border);
+  background: var(--obs-warn-bg);
+  color: #fde68a;
+}
+
+.missing-workspace-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--obs-warn-bg);
+  border: 1px solid var(--obs-warn-border);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.missing-workspace-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.missing-workspace-copy code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--obs-text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.missing-workspace-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* ---------- Scrollable Timeline & Centered 820px Column ---------- */
 
 .chat-timeline-scroll {

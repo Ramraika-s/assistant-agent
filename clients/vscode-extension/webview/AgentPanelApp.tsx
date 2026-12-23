@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ChevronDown,
   FolderGit2,
-  Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -68,6 +67,18 @@ function basename(fullPath: string): string {
   return parts[parts.length - 1] ?? fullPath;
 }
 
+function resolveDefaultIdeCodingMode(
+  folder: string | null,
+  exists: boolean,
+  trusted: boolean,
+  detached: boolean,
+): CodingMode {
+  if (folder && exists && !detached) {
+    return trusted ? "code" : "plan";
+  }
+  return "ask";
+}
+
 function formatPromptContexts(contexts: PromptContextPayload[], userPrompt: string): string {
   if (contexts.length === 0) {
     return userPrompt;
@@ -105,12 +116,17 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [socketPath, setSocketPath] = useState("");
   const [workspaceFolder, setWorkspaceFolder] = useState<string | null>(null);
+  const [workspaceExists, setWorkspaceExists] = useState(true);
+  const [workspaceDetached, setWorkspaceDetached] = useState(false);
+  const [dismissedMissingWsPath, setDismissedMissingWsPath] = useState<string | null>(null);
+  const [recreatingWorkspace, setRecreatingWorkspace] = useState(false);
   const [workspaceBranch, setWorkspaceBranch] = useState<string | null>(null);
   const [workspaceTrusted, setWorkspaceTrusted] = useState(true);
   const [workspaceWarning, setWorkspaceWarning] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [wsState, setWsState] = useState<"connected" | "reconnecting" | "disconnected">(
     "disconnected",
   );
@@ -141,7 +157,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
   const [sessionMode, setSessionMode] = useState<SessionMode>("solo");
-  const [codingMode, setCodingMode] = useState<CodingMode>("plan");
+  const [codingMode, setCodingMode] = useState<CodingMode>("code");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("request_review");
   const [autoApplyEdits, setAutoApplyEdits] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
@@ -177,8 +193,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   reasoningEffortRef.current = reasoningEffort;
   const workspaceFolderRef = useRef<string | null>(workspaceFolder);
   workspaceFolderRef.current = workspaceFolder;
+  const workspaceExistsRef = useRef<boolean>(workspaceExists);
+  workspaceExistsRef.current = workspaceExists;
+  const workspaceDetachedRef = useRef<boolean>(workspaceDetached);
+  workspaceDetachedRef.current = workspaceDetached;
   const workspaceTrustedRef = useRef<boolean>(workspaceTrusted);
   workspaceTrustedRef.current = workspaceTrusted;
+  const locallyDeletedSessionIdsRef = useRef<Set<string>>(new Set());
   const lastReasoningStepRef = useRef<number | null>(null);
   const reasoningStepClosedRef = useRef<boolean>(false);
 
@@ -245,6 +266,19 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setCheckpoints(Array.isArray(cps) ? cps : []);
       } catch (err) {
         if (activeSessionIdRef.current === sessionId) {
+          const rpcErr = err as RpcClientError;
+          if (rpcErr?.status === 404) {
+            setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+            setActiveSessionId(null);
+            activeSessionIdRef.current = null;
+            setMessages([]);
+            setSubagentBatches([]);
+            setCheckpoints([]);
+            setSending(false);
+            setActionError(null);
+            setSessionNotice("That chat was already deleted");
+            return;
+          }
           setActionError(err instanceof Error ? err.message : String(err));
         }
       }
@@ -272,9 +306,18 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setMessages([]);
         setSubagentBatches([]);
         setCheckpoints([]);
+        setCodingMode(
+          resolveDefaultIdeCodingMode(
+            workspaceFolderRef.current,
+            workspaceExistsRef.current,
+            workspaceTrustedRef.current,
+            workspaceDetachedRef.current,
+          ),
+        );
         return;
       }
 
+      setSessionNotice(null);
       setActiveSessionId(session.id);
       const restoredModel = session.last_model_id ?? session.model_profile;
       if (restoredModel) {
@@ -305,9 +348,15 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     try {
       const data = await bridge.rpc("bootstrap", {});
       const trusted = data.workspaceTrusted !== false;
+      const wsExists = data.workspaceFolder ? data.workspaceExists !== false : false;
       setSocketPath(data.socketPath);
       setWorkspaceFolder(data.workspaceFolder);
-      setWorkspaceBranch(data.workspaceBranch ?? null);
+      setWorkspaceExists(wsExists);
+      if (wsExists) {
+        setWorkspaceDetached(false);
+        setDismissedMissingWsPath(null);
+      }
+      setWorkspaceBranch(wsExists ? (data.workspaceBranch ?? null) : null);
       setWorkspaceTrusted(trusted);
       setWorkspaceWarning(data.workspaceWarning ?? null);
       setHealth(data.health);
@@ -315,13 +364,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setModels(data.models);
       setSessions(data.sessions);
       setCodingPolicy(data.codingPolicy);
-      if (data.codingPolicy?.default_coding_mode) {
-        setCodingMode(
-          !trusted && data.codingPolicy.default_coding_mode === "code"
-            ? "plan"
-            : data.codingPolicy.default_coding_mode,
-        );
-      }
+      setCodingMode(resolveDefaultIdeCodingMode(data.workspaceFolder, wsExists, trusted, false));
       if (data.codingPolicy?.default_permission_mode) {
         setPermissionMode(data.codingPolicy.default_permission_mode);
       }
@@ -460,9 +503,33 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   useEffect(() => {
     return bridge.onHostMessage((msg: HostToWebviewMessage) => {
       if (msg.type === "workspace_folder") {
+        const nextExists = msg.path ? msg.exists !== false : false;
         setWorkspaceFolder(msg.path);
+        setWorkspaceExists(nextExists);
+        if (nextExists) {
+          setWorkspaceDetached(false);
+          setDismissedMissingWsPath(null);
+        }
         if (msg.branch !== undefined) {
-          setWorkspaceBranch(msg.branch ?? null);
+          setWorkspaceBranch(nextExists ? (msg.branch ?? null) : null);
+        } else if (!nextExists) {
+          setWorkspaceBranch(null);
+        }
+        if (!activeSessionIdRef.current) {
+          setCodingMode(
+            resolveDefaultIdeCodingMode(
+              msg.path,
+              nextExists,
+              workspaceTrustedRef.current,
+              nextExists ? false : workspaceDetachedRef.current,
+            ),
+          );
+        }
+        return;
+      }
+      if (msg.type === "sessions_synced") {
+        if (Array.isArray(msg.sessions)) {
+          setSessions(msg.sessions);
         }
         return;
       }
@@ -495,7 +562,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         }
         void bridge
           .rpc("listSkills", {
-            workspacePath: workspaceFolderRef.current,
+            workspacePath: workspaceExistsRef.current ? workspaceFolderRef.current : null,
             workspaceTrusted: msg.trusted,
           })
           .then((res) => {
@@ -582,6 +649,24 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             }
             break;
           }
+          case "session_deleted": {
+            const deletedId = typeof ev.session_id === "string" ? ev.session_id : "";
+            if (!deletedId) {
+              break;
+            }
+            setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+            const wasLocalDelete = locallyDeletedSessionIdsRef.current.has(deletedId);
+            if (wasLocalDelete) {
+              locallyDeletedSessionIdsRef.current.delete(deletedId);
+            }
+            if (activeSessionIdRef.current === deletedId) {
+              applySessionSelection(null);
+              if (!wasLocalDelete) {
+                setSessionNotice("That chat was deleted in another window.");
+              }
+            }
+            break;
+          }
           case "orchestrator_settings_updated": {
             if (!activeSessionIdRef.current) {
               setSessionMode(ev.default_execution_mode === "orchestrator" ? "orchestrator" : "solo");
@@ -596,13 +681,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             break;
           }
           case "context_compacted": {
-            if (msg.sessionId === activeSessionIdRef.current) {
+            if (msg.sessionId && msg.sessionId === activeSessionIdRef.current) {
               void refreshSessionMessages(msg.sessionId);
             }
             break;
           }
           case "browser_subagent_step": {
-            if (msg.sessionId !== activeSessionIdRef.current) {
+            if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
             const stepNum = typeof ev.step === "number" ? ev.step : 0;
@@ -623,7 +708,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             break;
           }
           case "subagent_batch_started": {
-            if (msg.sessionId !== activeSessionIdRef.current) {
+            if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
             const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
@@ -632,9 +717,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             }
             const agents = Array.isArray(ev.agents) ? (ev.agents as Array<Record<string, unknown>>) : [];
             const nowIso = new Date().toISOString();
+            const targetSessionId = msg.sessionId;
             const startedBatch: SubagentBatchResponse = {
               id: batchId,
-              session_id: msg.sessionId,
+              session_id: targetSessionId,
               parent_turn_user_message_id: null,
               coordinator_tool_call_id: "",
               coordinator_model_profile: "",
@@ -644,7 +730,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               runs: agents.map((ag, idx) => ({
                 id: String(ag.subagent_id ?? `${batchId}-${idx}`),
                 batch_id: batchId,
-                session_id: msg.sessionId,
+                session_id: targetSessionId,
                 slot_index: typeof ag.slot_index === "number" ? ag.slot_index : idx,
                 role: String(ag.role ?? ag.role_label ?? ag.agent_name ?? "Subagent"),
                 goal: String(ag.goal ?? ""),
@@ -707,7 +793,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             break;
           }
           case "subagent_batch_completed": {
-            if (msg.sessionId !== activeSessionIdRef.current) {
+            if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
             const batchId = typeof ev.batch_id === "string" ? ev.batch_id : "";
@@ -757,7 +843,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               void refreshPendingState();
             }
             const evSessionId = typeof ev.session_id === "string" ? ev.session_id : msg.sessionId;
-            if (evSessionId === activeSessionIdRef.current) {
+            if (evSessionId && evSessionId === activeSessionIdRef.current) {
               setSending(false);
               setLiveContent("");
               void refreshSessionMessages(evSessionId);
@@ -925,7 +1011,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           }
           case "assistant_message":
           case "run_stopped": {
-            if (msg.sessionId !== activeSessionIdRef.current) {
+            if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
             lastReasoningStepRef.current = null;
@@ -1134,7 +1220,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   };
 
   const handleSyncWorkspace = async () => {
-    if (!workspaceFolder || syncingWorkspace || !workspaceTrusted) {
+    if (!workspaceFolder || !workspaceExists || syncingWorkspace || !workspaceTrusted) {
       return;
     }
     setSyncingWorkspace(true);
@@ -1181,6 +1267,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     let targetSessionId = activeSessionId;
     if (!targetSessionId) {
       const titleSource = content.trim().split("\n")[0].slice(0, 60) || "IDE Chat";
+      const bindWorkspace =
+        !workspaceDetached && workspaceFolder && workspaceExists ? workspaceFolder : undefined;
       try {
         const created = await bridge.rpc("createSession", {
           title: titleSource,
@@ -1191,8 +1279,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           permission_mode: permissionMode,
           auto_apply_edits: workspaceTrusted ? autoApplyEdits : false,
           client_source: "ide",
-          cwd: workspaceFolder ?? undefined,
-          workspace_path: workspaceFolder ?? undefined,
+          cwd: bindWorkspace,
+          workspace_path: bindWorkspace,
           workspace_trusted: workspaceTrusted,
         });
         setSessions((prev) =>
@@ -1404,6 +1492,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    locallyDeletedSessionIdsRef.current.add(sessionId);
     try {
       await bridge.rpc("deleteSession", { sessionId });
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
@@ -1411,8 +1500,94 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         applySessionSelection(null);
       }
     } catch (err) {
+      locallyDeletedSessionIdsRef.current.delete(sessionId);
+      const rpcErr = err as RpcClientError;
+      if (rpcErr?.status === 404) {
+        setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        if (activeSessionId === sessionId) {
+          applySessionSelection(null);
+        }
+        setSessionNotice("That chat was already deleted");
+        return;
+      }
       setActionError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleOpenFolder = async () => {
+    setActionError(null);
+    try {
+      await bridge.rpc("openFolder", { currentPath: missingWorkspacePath ?? workspaceFolder });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRecreateWorkspace = async (targetPath: string) => {
+    setActionError(null);
+    setRecreatingWorkspace(true);
+    try {
+      const res = await bridge.rpc("recreateWorkspaceFolder", { path: targetPath });
+      setWorkspaceFolder(res.path);
+      setWorkspaceExists(true);
+      setWorkspaceDetached(false);
+      setWorkspaceBranch(res.branch ?? null);
+      setDismissedMissingWsPath(null);
+      if (activeSessionId) {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSessionId
+              ? { ...s, workspace_path: res.path, workspace_exists: true }
+              : s,
+          ),
+        );
+      } else {
+        setCodingMode(workspaceTrustedRef.current ? "code" : "plan");
+      }
+      setSessionNotice(`Recreated workspace folder ${basename(res.path)}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRecreatingWorkspace(false);
+    }
+  };
+
+  const handleDetachWorkspace = async () => {
+    setActionError(null);
+    setWorkspaceDetached(true);
+    setDismissedMissingWsPath(null);
+    setCodingMode("ask");
+    if (!activeSessionId) {
+      return;
+    }
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { workspace_path: null, coding_mode: "ask" },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleSessionMenu = () => {
+    setSessionMenuOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        void bridge
+          .rpc("listSessions", { limit: 100 })
+          .then((fresh) => {
+            if (Array.isArray(fresh)) {
+              setSessions(fresh);
+            }
+          })
+          .catch(() => {
+            /* ignore transient refresh failure */
+          });
+      }
+      return next;
+    });
   };
 
   const timelineEntries = useMemo(() => buildTimelineEntries(messages), [messages]);
@@ -1515,8 +1690,34 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     [bridge],
   );
 
+  const missingWorkspacePath = useMemo(() => {
+    if (activeSession?.workspace_path && activeSession.workspace_exists === false) {
+      return activeSession.workspace_path;
+    }
+    if (!workspaceDetached && workspaceFolder && !workspaceExists) {
+      return workspaceFolder;
+    }
+    return null;
+  }, [activeSession, workspaceDetached, workspaceFolder, workspaceExists]);
+
+  const effectiveComposerWorkspacePath = useMemo(() => {
+    if (missingWorkspacePath || workspaceDetached) {
+      return null;
+    }
+    if (activeSession?.workspace_path) {
+      return activeSession.workspace_path;
+    }
+    return workspaceExists ? workspaceFolder : null;
+  }, [activeSession, missingWorkspacePath, workspaceDetached, workspaceExists, workspaceFolder]);
+
+  const showMissingWorkspaceBanner = Boolean(
+    missingWorkspacePath && dismissedMissingWsPath !== missingWorkspacePath,
+  );
+
   const workspaceSynced = Boolean(
+    !missingWorkspacePath &&
     workspaceFolder &&
+    workspaceExists &&
     activeSession?.workspace_path &&
     activeSession.workspace_path === workspaceFolder,
   );
@@ -1542,7 +1743,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             className="ide-session-trigger"
             aria-haspopup="listbox"
             aria-expanded={sessionMenuOpen}
-            onClick={() => setSessionMenuOpen((prev) => !prev)}
+            onClick={handleToggleSessionMenu}
           >
             <span className="ide-session-trigger-title">
               {activeSession ? activeSession.title : "New Chat"}
@@ -1555,20 +1756,36 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         </div>
 
         <div className="ide-topbar-right">
-          {workspaceFolder && (
+          {(missingWorkspacePath || workspaceFolder) && (
             <button
               type="button"
-              className={`ide-ws-chip ${workspaceSynced ? "is-synced" : ""}`}
+              className={`ide-ws-chip ${missingWorkspacePath ? "is-missing" : workspaceSynced ? "is-synced" : ""}`}
               disabled={syncingWorkspace || Boolean(daemonError)}
               title={
-                workspaceSynced
-                  ? `Session workspace bound: ${workspaceFolder}`
-                  : `Click to bind this session and allow ${workspaceFolder}`
+                missingWorkspacePath
+                  ? `Workspace missing on disk: ${missingWorkspacePath}`
+                  : workspaceSynced
+                    ? `Session workspace bound: ${workspaceFolder} (click to open another folder)`
+                    : `Click to bind this session and allow ${workspaceFolder}`
               }
-              onClick={() => void handleSyncWorkspace()}
+              onClick={() => {
+                if (missingWorkspacePath) {
+                  setDismissedMissingWsPath(null);
+                  return;
+                }
+                if (workspaceSynced) {
+                  void handleOpenFolder();
+                  return;
+                }
+                void handleSyncWorkspace();
+              }}
             >
               <FolderGit2 size={11} aria-hidden="true" />
-              <span>{basename(workspaceFolder)}</span>
+              <span>
+                {missingWorkspacePath
+                  ? `${basename(missingWorkspacePath)} (missing)`
+                  : basename(workspaceFolder!)}
+              </span>
             </button>
           )}
           <span className={statusDotClass} title={statusTitle} aria-label={statusTitle} />
@@ -1580,18 +1797,6 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             onClick={() => void loadBootstrap()}
           >
             <RefreshCw size={13} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="ide-icon-btn"
-            aria-label="New agent chat"
-            title="New Agent Chat"
-            onClick={() => {
-              applySessionSelection(null);
-              setSessionMenuOpen(false);
-            }}
-          >
-            <Plus size={14} aria-hidden="true" />
           </button>
         </div>
 
@@ -1657,7 +1862,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
       <main className="chat-workspace">
         {(!workspaceTrusted ||
+          showMissingWorkspaceBanner ||
           workspaceWarning ||
+          sessionNotice ||
           daemonError ||
           unavailableSavedModelId ||
           busyConflict ||
@@ -1665,6 +1872,65 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           actionError) && (
             <div className="chat-banners-stack">
               <div className="chat-banners-inner">
+                {showMissingWorkspaceBanner && missingWorkspacePath && (
+                  <div
+                    className="ide-missing-ws-banner"
+                    role="region"
+                    aria-label="Missing workspace folder"
+                  >
+                    <div className="ide-missing-ws-copy">
+                      <AlertTriangle size={14} aria-hidden="true" />
+                      <span>
+                        Workspace folder <code>{missingWorkspacePath}</code> no longer exists on disk.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        aria-label="Dismiss missing workspace banner"
+                        onClick={() => setDismissedMissingWsPath(missingWorkspacePath)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div className="ide-missing-ws-actions">
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => void handleOpenFolder()}
+                      >
+                        Open Folder…
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        disabled={recreatingWorkspace}
+                        onClick={() => void handleRecreateWorkspace(missingWorkspacePath)}
+                      >
+                        {recreatingWorkspace ? "Recreating…" : "Recreate Folder"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={() => void handleDetachWorkspace()}
+                      >
+                        Detach Workspace
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {sessionNotice && (
+                  <div className="ide-notice-banner" role="status">
+                    <span>{sessionNotice}</span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-label="Dismiss notice"
+                      onClick={() => setSessionNotice(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
                 {!workspaceTrusted && (
                   <div className="ide-trust-banner" role="region" aria-label="Workspace Restricted Mode">
                     <div className="ide-trust-banner-copy">
@@ -1821,8 +2087,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           onChangeAutoApplyEdits={handleChangeAutoApplyEdits}
           restrictCodeMode={!workspaceTrusted}
           restrictAutoApply={!workspaceTrusted}
-          workspacePath={workspaceFolder}
-          workspaceBranch={workspaceBranch}
+          workspacePath={effectiveComposerWorkspacePath}
+          workspaceBranch={effectiveComposerWorkspacePath ? workspaceBranch : null}
           agentsMd={agentsMd}
           workspaceWarnings={workspaceSkillWarnings}
           onNewChat={() => {

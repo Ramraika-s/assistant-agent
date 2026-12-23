@@ -8,6 +8,7 @@ import {
 import { ChevronDown, ChevronRight, ChevronUp, Network } from "lucide-react";
 
 import type { ModelProfileSummary, SessionMode } from "../../types";
+import { usePopoverClamp } from "../../hooks/usePopoverClamp";
 
 export interface ModelPickerPopoverProps {
   models: ModelProfileSummary[];
@@ -115,8 +116,11 @@ export function ModelPickerPopover({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const orchHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  usePopoverClamp(popoverRef, open, [orchFlyoutOpen]);
 
   const openOrchFlyout = () => {
     if (orchHoverTimerRef.current) {
@@ -460,7 +464,8 @@ export function ModelPickerPopover({
 
       {open && (
         <div
-          className="model-picker-popover"
+          ref={popoverRef}
+          className="model-picker-popover agent-popover-clamped"
           role="dialog"
           aria-label="Select model profile"
           onKeyDown={handlePopoverKeyDown}
