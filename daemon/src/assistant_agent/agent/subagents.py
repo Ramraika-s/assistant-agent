@@ -1165,6 +1165,12 @@ class SubagentExecutor:
                         )
                         continue
 
+                    args = self._orch._normalize_local_tool_args(
+                        canonical_name,
+                        args,
+                        session_id=session_id,
+                    )
+
                     if canonical_name in catalog_by_canonical:
                         tool_ns = canonical_name.split(".", 1)[0]
                         if (
@@ -1229,7 +1235,17 @@ class SubagentExecutor:
                     safe_args = _redact_audit_value(args, extra_secrets)
 
                     if evaluation.decision is PolicyDecision.DENY:
-                        safe_reason = redact_secrets(evaluation.reason, extra_secrets=extra_secrets)
+                        raw_reason = (
+                            self._orch._build_unregistered_tool_hint(
+                                tc.name,
+                                catalog_by_namespace=catalog_by_namespace,
+                                active_namespaces=active_namespaces,
+                                fallback_reason=evaluation.reason,
+                            )
+                            if evaluation.tier is None
+                            else evaluation.reason
+                        )
+                        safe_reason = redact_secrets(raw_reason, extra_secrets=extra_secrets)
                         db.record_audit_event(
                             session_id=session_id,
                             tool_name=canonical_name,

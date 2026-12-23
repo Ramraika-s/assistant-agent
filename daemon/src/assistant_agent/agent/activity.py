@@ -162,7 +162,7 @@ def _normalize_tier(tier: int | str | None) -> int | None:
     cleaned = tier.strip().lower()
     if cleaned in {"0", "tier_0", "tier_0_read_only"}:
         return 0
-    if cleaned in {"1", "tier_1", "tier_1_local_write"}:
+    if cleaned in {"1", "tier_1", "tier_1_local_write", "tier_1_network"}:
         return 1
     if cleaned in {"2", "tier_2", "tier_2_privileged"}:
         return 2

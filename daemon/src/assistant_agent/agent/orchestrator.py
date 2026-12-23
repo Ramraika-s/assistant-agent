@@ -65,7 +65,14 @@ from assistant_agent.memory import (
     MemoryValidationError,
 )
 from assistant_agent.memory.dlp import redact_secrets
-from assistant_agent.policy import PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyTier
+from assistant_agent.policy import (
+    PolicyDecision,
+    PolicyEngine,
+    PolicyEvaluation,
+    PolicyTier,
+    normalize_local_tool_path_args,
+    unredact_local_path,
+)
 from assistant_agent.security import (
     MAX_SEND_PIN_ATTEMPTS,
     SEND_PIN_LOCKOUT_SECONDS,
@@ -2826,8 +2833,108 @@ class AgentOrchestrator:
         fallback = (find_repo_root() / "bin" / "assistant-code").resolve(strict=False)
         return fallback
 
+    def _normalize_local_tool_args(
+        self,
+        canonical_name: str,
+        args: Mapping[str, Any],
+        *,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        sess = self.db.get_session(session_id) if session_id is not None else None
+        ws = (
+            sess.workspace_path
+            if (sess is not None and sess.workspace_path and sess.workspace_path.strip())
+            else None
+        )
+        return normalize_local_tool_path_args(
+            canonical_name,
+            args,
+            home_dir=self.policy._home_dir,
+            workspace_path=ws,
+        )
+
+    def _should_auto_activate_coding(
+        self,
+        session: Any | None,
+        session_id: str | None = None,
+    ) -> bool:
+        """Auto-activate ``coding`` on Turn 1 for IDE, attached workspace, or Code/Plan mode."""
+        sess = session
+        if sess is None and session_id is not None:
+            sess = self.db.get_session(session_id)
+        if sess is None:
+            return False
+        client_source = getattr(sess, "client_source", "web") or "web"
+        if client_source == "ide":
+            return True
+        ws = getattr(sess, "workspace_path", None)
+        if isinstance(ws, str) and ws.strip():
+            return True
+        coding_mode = getattr(sess, "coding_mode", None)
+        if coding_mode not in {"plan", "ask", "code"}:
+            coding_mode = self.coding_policy_store.get().default_coding_mode
+        return coding_mode in {"code", "plan"}
+
+    def _build_unregistered_tool_hint(
+        self,
+        requested_name: str,
+        *,
+        catalog_by_namespace: Mapping[str, Sequence[tuple[str, str, dict[str, Any]]]],
+        active_namespaces: set[str] | frozenset[str],
+        fallback_reason: str,
+    ) -> str:
+        """Return an actionable fail-closed hint when a tool name matches a known MCP tool."""
+        cleaned = requested_name.strip()
+        if not cleaned:
+            return fallback_reason
+        if "__" in cleaned:
+            basename = cleaned.rsplit("__", 1)[-1]
+        elif "." in cleaned:
+            basename = cleaned.rsplit(".", 1)[-1]
+        else:
+            basename = cleaned
+        base_low = basename.lower()
+        if not base_low:
+            return fallback_reason
+
+        matches: list[tuple[str, str]] = []
+        for ns in sorted(catalog_by_namespace.keys()):
+            for _canon, short, schema in catalog_by_namespace[ns]:
+                if short.lower() == base_low:
+                    wire = (schema.get("function") or {}).get("name")
+                    wire_name = wire if isinstance(wire, str) and wire else f"{ns}__{short}"
+                    matches.append((ns, wire_name))
+
+        if not matches:
+            return fallback_reason
+
+        active_matches = [pair for pair in matches if pair[0] in active_namespaces]
+        if active_matches:
+            if len(active_matches) == 1:
+                wire = active_matches[0][1]
+                return f"Tool '{cleaned}' is not registered; use the fully qualified name '{wire}'."
+            names = ", ".join(f"'{wire}'" for _, wire in active_matches)
+            return (
+                f"Tool '{cleaned}' is not registered; use one of the fully qualified names: "
+                f"{names}."
+            )
+
+        if len(matches) == 1:
+            ns, wire = matches[0]
+            return (
+                f"Tool '{cleaned}' is not active. Call tools__activate(servers=['{ns}']) "
+                f"and invoke '{wire}'."
+            )
+        namespaces = sorted({ns for ns, _ in matches})
+        ns_arg = ", ".join(f"'{ns}'" for ns in namespaces)
+        wires = ", ".join(f"'{wire}'" for _, wire in matches)
+        return (
+            f"Tool '{cleaned}' is not active. Call tools__activate(servers=[{ns_arg}]) "
+            f"and invoke one of: {wires}."
+        )
+
     def _resolve_coding_path(self, raw_path: str, *, session_id: str | None = None) -> Path:
-        cleaned = raw_path.strip()
+        cleaned = unredact_local_path(raw_path, home_dir=self.policy._home_dir).strip()
         home = self.policy._home_dir.resolve(strict=False)
         if cleaned == "~":
             return home
@@ -3117,6 +3224,52 @@ class AgentOrchestrator:
                     sandboxed=True if permission_mode == "turbo" else cfg.sandbox_enabled,
                 )
                 return "deny", {"ok": False, "blocked": True, "error": reason}, ""
+            allow_network = args.get("allow_network") is True
+            needs_one_shot_network_approval = (
+                canonical_name == "coding.code_run"
+                and allow_network
+                and not cfg.sandbox_network_enabled
+            )
+            if needs_one_shot_network_approval:
+                if coding_mode == "plan" and dec_kind != "allow":
+                    self._record_coding_history(
+                        command=command,
+                        cwd=str(cwd_path),
+                        exit_code=126,
+                        duration_ms=0,
+                        decision="plan_blocked",
+                        sandboxed=cfg.sandbox_enabled,
+                    )
+                    return (
+                        "deny",
+                        {
+                            "ok": False,
+                            "error": (
+                                f"Blocked in Plan mode: non-read-only command '{command}' "
+                                "is not allowed."
+                            ),
+                        },
+                        "",
+                    )
+                # Hard security ceiling: one-shot network override ALWAYS requires explicit
+                # approval when global sandbox_network_enabled is false, even in auto or turbo.
+                preview = {
+                    "kind": "coding_network",
+                    "tool_name": canonical_name,
+                    "summary": "Allow one-time network access for this sandboxed command",
+                    "command": command,
+                    "cwd": str(cwd_path),
+                    "allow_network": True,
+                    "sandboxed": True if permission_mode == "turbo" else cfg.sandbox_enabled,
+                    "coding_mode": coding_mode,
+                    "permission_mode": permission_mode,
+                    "choices": ["allow_once", "deny_once"],
+                }
+                return (
+                    "approve",
+                    preview,
+                    json.dumps(preview, indent=2),
+                )
             if dec_kind == "allow":
                 if canonical_name == "coding.code_bg_start" and coding_mode == "plan":
                     return (
@@ -4260,6 +4413,12 @@ class AgentOrchestrator:
         for ns in preloaded_connector_namespaces:
             if isinstance(ns, str) and ns.strip():
                 active_namespaces.add(ns.strip())
+        if profile.supports_tools and self._should_auto_activate_coding(session, session_id):
+            _, init_by_ns = self._discover_catalog_tools(
+                allow_subagent_delegate=effective_mode == "orchestrator"
+            )
+            if "coding" in init_by_ns:
+                active_namespaces.add("coding")
         turn_pinned_namespaces: set[str] = {
             ns.strip()
             for ns in (*priority_mcp_servers, *preloaded_connector_namespaces)
@@ -5049,6 +5208,8 @@ class AgentOrchestrator:
         _, catalog_by_namespace = self._discover_catalog_tools(
             allow_subagent_delegate=include_subagent
         )
+        if self._should_auto_activate_coding(None, session_id) and "coding" in catalog_by_namespace:
+            active.add("coding")
 
         msgs = self.db.get_messages(session_id)
         last_user_idx = 0
@@ -5509,6 +5670,12 @@ class AgentOrchestrator:
                     await _emit(on_event, "tool_event", asdict(event))
                     continue
 
+                args = self._normalize_local_tool_args(
+                    canonical_name,
+                    args,
+                    session_id=session_id,
+                )
+
                 if canonical_name in catalog_by_canonical:
                     tool_ns = canonical_name.split(".", 1)[0]
                     if tool_ns != "tools" and tool_ns not in active_namespaces:
@@ -5719,11 +5886,16 @@ class AgentOrchestrator:
                             continue
                     if gate_action == "approve" and gate_payload is not None:
                         approval_payload = {**gate_payload, "call_id": tc.id}
+                        approval_tier = (
+                            PolicyTier.TIER_1_NETWORK.value
+                            if gate_payload.get("kind") == "coding_network"
+                            else PolicyTier.TIER_1_LOCAL_WRITE.value
+                        )
                         ap_audit = self.db.record_audit_event(
                             session_id=session_id,
                             tool_name=canonical_name,
                             arguments=safe_args,
-                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            policy_tier=approval_tier,
                             decision=PolicyDecision.REQUIRE_APPROVAL.value,
                             dry_run_preview=gate_preview,
                             approval_status=ApprovalStatus.PENDING.value,
@@ -5741,7 +5913,7 @@ class AgentOrchestrator:
                             session_id=session_id,
                             tool_name=canonical_name,
                             arguments=args,
-                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            policy_tier=approval_tier,
                             dry_run_preview=gate_preview,
                             payload_preview=approval_payload,
                             requires_send_pin=False,
@@ -5765,7 +5937,7 @@ class AgentOrchestrator:
                         event = ToolEvent(
                             audit_id=ap_audit.id,
                             tool_name=canonical_name,
-                            policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            policy_tier=approval_tier,
                             decision=PolicyDecision.REQUIRE_APPROVAL.value,
                             approval_status=ApprovalStatus.PENDING.value,
                             result_summary=preview_summary,
@@ -5775,7 +5947,7 @@ class AgentOrchestrator:
                             "tool_name": canonical_name,
                             "arguments": safe_args,
                             "output": preview_summary,
-                            "tier": PolicyTier.TIER_1_LOCAL_WRITE.value,
+                            "tier": approval_tier,
                             "decision": PolicyDecision.REQUIRE_APPROVAL.value,
                             "duration_ms": None,
                             "status": "awaiting_approval",
@@ -5909,7 +6081,17 @@ class AgentOrchestrator:
                     continue
 
                 if evaluation.decision is PolicyDecision.DENY:
-                    safe_reason = redact_secrets(evaluation.reason, extra_secrets=extra_secrets)
+                    raw_reason = (
+                        self._build_unregistered_tool_hint(
+                            tc.name,
+                            catalog_by_namespace=catalog_by_namespace,
+                            active_namespaces=active_namespaces,
+                            fallback_reason=evaluation.reason,
+                        )
+                        if evaluation.tier is None
+                        else evaluation.reason
+                    )
+                    safe_reason = redact_secrets(raw_reason, extra_secrets=extra_secrets)
                     audit = self.db.record_audit_event(
                         session_id=session_id,
                         tool_name=canonical_name,
@@ -7134,6 +7316,12 @@ class AgentOrchestrator:
             norm = "deny_once"
 
         preview_kind = str(payload_preview.get("kind") or "coding_command")
+        if preview_kind == "coding_network":
+            # Hard ceiling: one-shot network approval NEVER mutates global coding_policy.json.
+            if norm == "always_allow":
+                norm = "allow_once"
+            elif norm == "block":
+                norm = "deny_once"
         raw_call_id = payload_preview.get("call_id")
         orig_call_id = (
             raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
@@ -7171,7 +7359,7 @@ class AgentOrchestrator:
                             confirm_protected_override=True,
                             protected_directories=cur_prot,
                         )
-            if preview_kind == "coding_command":
+            if preview_kind in {"coding_command", "coding_network"}:
                 self._record_coding_history(
                     command=cmd_text,
                     cwd=cwd_text,
@@ -7258,8 +7446,15 @@ class AgentOrchestrator:
                 parent_dir = str(self._resolve_coding_path(path_text).parent)
                 self.coding_policy_store.add_allowed_directory(parent_dir)
 
-        exec_args = dict(args)
-        if norm == "allow_once":
+        exec_args = self._normalize_local_tool_args(
+            existing.tool_name,
+            args,
+            session_id=existing.session_id,
+        )
+        if preview_kind == "coding_network":
+            exec_args["allow_network"] = True
+            exec_args["_approved_once"] = True
+        elif norm == "allow_once":
             exec_args["_approved_once"] = True
 
         t0 = time.perf_counter()
@@ -7421,7 +7616,7 @@ class AgentOrchestrator:
         except ValueError:
             payload_preview = {}
         preview_kind = payload_preview.get("kind") if isinstance(payload_preview, dict) else None
-        if preview_kind in {"coding_command", "coding_write"}:
+        if preview_kind in {"coding_command", "coding_write", "coding_network"}:
             return await self._resolve_coding_approval(
                 existing=existing,
                 payload_preview=payload_preview,

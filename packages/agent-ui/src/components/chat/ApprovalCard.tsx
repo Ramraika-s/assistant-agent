@@ -20,12 +20,14 @@ export interface ApprovalCardProps {
 
 interface CodingPayloadPreview {
   kind?: string;
+  summary?: string;
   command?: string;
   cwd?: string;
   path?: string;
   suggested_pattern?: string;
   sandboxed?: boolean;
   coding_mode?: string;
+  allow_network?: boolean;
   choices?: string[];
 }
 
@@ -41,6 +43,7 @@ function getCodingPreview(approval: ApprovalResponse): CodingPayloadPreview | nu
   const isCoding =
     obj.kind === "coding_command" ||
     obj.kind === "coding_write" ||
+    obj.kind === "coding_network" ||
     (choices.includes("allow_once") &&
       choices.includes("always_allow") &&
       choices.includes("deny_once") &&
@@ -50,6 +53,7 @@ function getCodingPreview(approval: ApprovalResponse): CodingPayloadPreview | nu
   }
   return {
     kind: typeof obj.kind === "string" ? obj.kind : undefined,
+    summary: typeof obj.summary === "string" ? obj.summary : undefined,
     command: typeof obj.command === "string" ? obj.command : undefined,
     cwd: typeof obj.cwd === "string" ? obj.cwd : undefined,
     path: typeof obj.path === "string" ? obj.path : undefined,
@@ -57,6 +61,7 @@ function getCodingPreview(approval: ApprovalResponse): CodingPayloadPreview | nu
       typeof obj.suggested_pattern === "string" ? obj.suggested_pattern : undefined,
     sandboxed: typeof obj.sandboxed === "boolean" ? obj.sandboxed : undefined,
     coding_mode: typeof obj.coding_mode === "string" ? obj.coding_mode : undefined,
+    allow_network: obj.allow_network === true,
     choices,
   };
 }
@@ -64,6 +69,7 @@ function getCodingPreview(approval: ApprovalResponse): CodingPayloadPreview | nu
 export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
   const [submitting, setSubmitting] = useState<string | null>(null);
   const codingInfo = getCodingPreview(approval);
+  const isNetwork = codingInfo?.kind === "coding_network";
   const isTier2 = approval.policy_tier === "tier_2_privileged";
 
   const handleAction = async (decision: ApprovalDecision) => {
@@ -86,11 +92,16 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
       <div className="obs-approval-head">
         <div className="obs-approval-title-group">
           <span className="obs-approval-kicker">
-            {codingInfo ? "Coding Approval Required" : "Approval Required"}
+            {isNetwork
+              ? "One-Time Network Access Approval"
+              : codingInfo
+                ? "Coding Approval Required"
+                : "Approval Required"}
           </span>
           <code className="tool-name">{approval.tool_name}</code>
         </div>
         <div className="obs-approval-badges">
+          {isNetwork && <span className="pill pill-amber">One-Time Network</span>}
           {codingInfo?.sandboxed !== undefined && (
             <span className={`pill ${codingInfo.sandboxed ? "pill-ok" : "pill-amber"}`}>
               {codingInfo.sandboxed ? (
@@ -119,6 +130,11 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
 
       {codingInfo ? (
         <div className="obs-approval-details">
+          {isNetwork && (
+            <p className="muted-note">
+              {codingInfo.summary || "Allow one-time network access for this sandboxed command"}
+            </p>
+          )}
           {codingInfo.command && (
             <div className="obs-approval-detail-row">
               <span className="obs-approval-detail-label">Command</span>
@@ -137,7 +153,7 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
               <code className="obs-approval-code">{codingInfo.cwd}</code>
             </div>
           )}
-          {codingInfo.suggested_pattern && (
+          {!isNetwork && codingInfo.suggested_pattern && (
             <div className="obs-approval-detail-row">
               <span className="obs-approval-detail-label">Rule</span>
               <code className="obs-approval-code">{codingInfo.suggested_pattern}</code>
@@ -162,30 +178,34 @@ export function ApprovalCard({ approval, onResolve }: ApprovalCardProps) {
           >
             {submitting === "allow_once" ? "Allowing..." : "Allow Once"}
           </button>
+          {!isNetwork && (
+            <button
+              type="button"
+              className="obs-btn obs-btn-accent"
+              disabled={Boolean(submitting)}
+              onClick={() => void handleAction("always_allow")}
+            >
+              {submitting === "always_allow" ? "Saving..." : "Always Allow"}
+            </button>
+          )}
           <button
             type="button"
-            className="obs-btn obs-btn-accent"
-            disabled={Boolean(submitting)}
-            onClick={() => void handleAction("always_allow")}
-          >
-            {submitting === "always_allow" ? "Saving..." : "Always Allow"}
-          </button>
-          <button
-            type="button"
-            className="obs-btn"
+            className={isNetwork ? "obs-btn obs-btn-deny" : "obs-btn"}
             disabled={Boolean(submitting)}
             onClick={() => void handleAction("deny_once")}
           >
-            {submitting === "deny_once" ? "Denying..." : "Deny Once"}
+            {submitting === "deny_once" ? "Denying..." : isNetwork ? "Deny" : "Deny Once"}
           </button>
-          <button
-            type="button"
-            className="obs-btn obs-btn-deny"
-            disabled={Boolean(submitting)}
-            onClick={() => void handleAction("block")}
-          >
-            {submitting === "block" ? "Blocking..." : "Block"}
-          </button>
+          {!isNetwork && (
+            <button
+              type="button"
+              className="obs-btn obs-btn-deny"
+              disabled={Boolean(submitting)}
+              onClick={() => void handleAction("block")}
+            >
+              {submitting === "block" ? "Blocking..." : "Block"}
+            </button>
+          )}
         </div>
       ) : (
         <div className="obs-approval-actions">

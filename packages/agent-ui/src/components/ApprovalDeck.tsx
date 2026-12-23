@@ -204,7 +204,9 @@ function getBrowserDomainPreview(approval: ApprovalResponse): {
 
 function getCodingApprovalInfo(approval: ApprovalResponse): {
   isCodingApproval: boolean;
+  isNetworkApproval: boolean;
   kind: string;
+  summary: string;
   command: string;
   cwd: string;
   path: string;
@@ -212,12 +214,15 @@ function getCodingApprovalInfo(approval: ApprovalResponse): {
   sandboxed: boolean | null;
   codingMode: string;
   insideWorkspace: boolean | null;
+  allowNetwork: boolean;
 } {
   const preview = approval.payload_preview;
   if (!preview || typeof preview !== "object" || Array.isArray(preview)) {
     return {
       isCodingApproval: false,
+      isNetworkApproval: false,
       kind: "",
+      summary: "",
       command: "",
       cwd: "",
       path: "",
@@ -225,6 +230,7 @@ function getCodingApprovalInfo(approval: ApprovalResponse): {
       sandboxed: null,
       codingMode: "",
       insideWorkspace: null,
+      allowNetwork: false,
     };
   }
   const rec = preview as Record<string, unknown>;
@@ -236,10 +242,14 @@ function getCodingApprovalInfo(approval: ApprovalResponse): {
     choices.includes("always_allow") &&
     choices.includes("deny_once") &&
     choices.includes("block");
-  const isCodingKind = rec.kind === "coding_command" || rec.kind === "coding_write";
+  const isNetworkApproval = rec.kind === "coding_network";
+  const isCodingKind =
+    rec.kind === "coding_command" || rec.kind === "coding_write" || isNetworkApproval;
   return {
     isCodingApproval: hasFourChoices || isCodingKind,
+    isNetworkApproval,
     kind: typeof rec.kind === "string" ? rec.kind : "",
+    summary: typeof rec.summary === "string" ? rec.summary : "",
     command: typeof rec.command === "string" ? rec.command : "",
     cwd: typeof rec.cwd === "string" ? rec.cwd : "",
     path: typeof rec.path === "string" ? rec.path : "",
@@ -247,6 +257,7 @@ function getCodingApprovalInfo(approval: ApprovalResponse): {
     sandboxed: typeof rec.sandboxed === "boolean" ? rec.sandboxed : null,
     codingMode: typeof rec.coding_mode === "string" ? rec.coding_mode : "",
     insideWorkspace: typeof rec.inside_workspace === "boolean" ? rec.inside_workspace : null,
+    allowNetwork: rec.allow_network === true,
   };
 }
 
@@ -287,18 +298,28 @@ function SingleApprovalCard({
   const shortModel = approval.subagent_model ? formatShortModel(approval.subagent_model) : "";
 
   if (codingInfo.isCodingApproval) {
-    const isCommand = codingInfo.kind === "coding_command" || Boolean(codingInfo.command);
+    const isNetwork = codingInfo.isNetworkApproval;
+    const isCommand = isNetwork || codingInfo.kind === "coding_command" || Boolean(codingInfo.command);
     return (
       <section
         className="approval-card approval-tier1 approval-coding"
-        aria-label={`Coding approval for ${codingInfo.command || codingInfo.path || approval.tool_name}`}
+        aria-label={
+          isNetwork
+            ? `One-time network access approval for ${codingInfo.command || approval.tool_name}`
+            : `Coding approval for ${codingInfo.command || codingInfo.path || approval.tool_name}`
+        }
       >
         <div className="approval-header">
           <div className="approval-title-group">
             <span className="approval-kicker">
-              {isCommand ? "Coding Command Approval" : "Coding File Write Approval"}
+              {isNetwork
+                ? "One-Time Network Access Approval"
+                : isCommand
+                  ? "Coding Command Approval"
+                  : "Coding File Write Approval"}
             </span>
             <code className="tool-name">{approval.tool_name}</code>
+            {isNetwork && <span className="pill pill-amber">One-Time Network</span>}
             {codingInfo.sandboxed !== null && (
               <span
                 className={codingInfo.sandboxed ? "pill pill-ok" : "pill pill-amber"}
@@ -319,6 +340,11 @@ function SingleApprovalCard({
         </div>
 
         <div className="coding-approval-body">
+          {isNetwork && (
+            <p className="muted-note">
+              {codingInfo.summary || "Allow one-time network access for this sandboxed command"}
+            </p>
+          )}
           <dl className="payload-preview-grid">
             {codingInfo.command && (
               <div className="payload-preview-row">
@@ -354,7 +380,7 @@ function SingleApprovalCard({
                 </dd>
               </div>
             )}
-            {codingInfo.suggestedPattern && (
+            {!isNetwork && codingInfo.suggestedPattern && (
               <div className="payload-preview-row">
                 <dt className="payload-preview-key">Always Allow Pattern</dt>
                 <dd className="payload-preview-val">
@@ -383,44 +409,48 @@ function SingleApprovalCard({
           >
             {submitting ? "Resolving..." : "Allow Once"}
           </button>
+          {!isNetwork && (
+            <button
+              type="button"
+              className="btn-primary btn-xs"
+              disabled={submitting}
+              title={
+                codingInfo.suggestedPattern
+                  ? `Persist pattern "${codingInfo.suggestedPattern}" to allowlist`
+                  : "Persist to allowlist"
+              }
+              onClick={() => {
+                onPatchState({ errorMsg: null });
+                void onSubmitAction("always_allow");
+              }}
+            >
+              Always Allow
+            </button>
+          )}
           <button
             type="button"
-            className="btn-primary btn-xs"
-            disabled={submitting}
-            title={
-              codingInfo.suggestedPattern
-                ? `Persist pattern "${codingInfo.suggestedPattern}" to allowlist`
-                : "Persist to allowlist"
-            }
-            onClick={() => {
-              onPatchState({ errorMsg: null });
-              void onSubmitAction("always_allow");
-            }}
-          >
-            Always Allow
-          </button>
-          <button
-            type="button"
-            className="btn-ghost"
+            className={isNetwork ? "btn-deny" : "btn-ghost"}
             disabled={submitting}
             onClick={() => {
               onPatchState({ errorMsg: null });
               void onSubmitAction("deny_once");
             }}
           >
-            Deny Once
+            {isNetwork ? "Deny" : "Deny Once"}
           </button>
-          <button
-            type="button"
-            className="btn-deny"
-            disabled={submitting}
-            onClick={() => {
-              onPatchState({ errorMsg: null });
-              void onSubmitAction("block");
-            }}
-          >
-            Block
-          </button>
+          {!isNetwork && (
+            <button
+              type="button"
+              className="btn-deny"
+              disabled={submitting}
+              onClick={() => {
+                onPatchState({ errorMsg: null });
+                void onSubmitAction("block");
+              }}
+            >
+              Block
+            </button>
+          )}
         </div>
       </section>
     );

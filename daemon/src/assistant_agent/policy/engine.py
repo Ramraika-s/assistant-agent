@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import getpass
 import ipaddress
 import os
 import pwd
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from assistant_agent.cloud.privacy import REDACTED_USER_PLACEHOLDER
 from assistant_agent.memory.dlp import contains_runtime_secret
 
 
@@ -23,6 +25,7 @@ class PolicyTier(StrEnum):
 
     TIER_0_READ_ONLY = "tier_0_read_only"
     TIER_1_LOCAL_WRITE = "tier_1_local_write"
+    TIER_1_NETWORK = "tier_1_network"
     TIER_2_PRIVILEGED = "tier_2_privileged"
     TIER_3_EXTERNAL_SEND_WRITE = "tier_3_external_send"
     TIER_4_FORBIDDEN = "tier_4_forbidden"
@@ -976,12 +979,113 @@ _FILES_RAG_PATH_KEYS = {
 _VISION_ALLOWED_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
+LOCAL_PATH_NORMALIZATION_NAMESPACES: frozenset[str] = frozenset(
+    {"coding", "files_rag", "dev_ops", "fedora_sys", "vision"}
+)
+_LOCAL_NORMALIZE_PATH_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "cwd",
+        "repo_path",
+        "directory",
+        "dir",
+        "file_path",
+        "filepath",
+        "workdir",
+        "root",
+    }
+)
+_DEFAULT_CWD_TOOLS: frozenset[str] = frozenset(
+    {"coding.code_run", "coding.code_bg_start", "coding.code_glob", "coding.code_grep"}
+)
+
+
+def unredact_local_path(
+    raw_path: str,
+    *,
+    home_dir: Path | None = None,
+    workspace_path: Path | str | None = None,
+) -> str:
+    """Safely un-redact ``[REDACTED_USER]`` and expand ``~`` strictly for local checks.
+
+    Returns a lexically normalized path string WITHOUT following symlinks so downstream
+    Protected Blocklist checks can inspect both lexical and symlink-resolved targets.
+    """
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return cleaned
+    home = (home_dir if home_dir is not None else Path.home()).resolve(strict=False)
+    username = home.name if home.parent == Path("/home") else (getpass.getuser() or home.name)
+    home_redacted_prefix = f"/home/{REDACTED_USER_PLACEHOLDER}"
+    if cleaned == home_redacted_prefix:
+        cleaned = str(home)
+    elif cleaned.startswith(f"{home_redacted_prefix}/"):
+        cleaned = str(home / cleaned[len(home_redacted_prefix) + 1 :])
+    if REDACTED_USER_PLACEHOLDER in cleaned:
+        cleaned = cleaned.replace(REDACTED_USER_PLACEHOLDER, username)
+    if cleaned == "~":
+        cleaned = str(home)
+    elif cleaned.startswith("~/"):
+        cleaned = str(home / cleaned[2:])
+    if (
+        workspace_path is not None
+        and str(workspace_path).strip()
+        and not Path(cleaned).is_absolute()
+    ):
+        ws_unredacted = unredact_local_path(
+            str(workspace_path),
+            home_dir=home,
+            workspace_path=None,
+        )
+        ws_base = Path(ws_unredacted).resolve(strict=False)
+        return os.path.normpath(str(ws_base / cleaned))
+    if Path(cleaned).is_absolute():
+        return os.path.normpath(cleaned)
+    return cleaned
+
+
+def normalize_local_tool_path_args(
+    canonical_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    home_dir: Path | None = None,
+    workspace_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Normalize local path arguments before policy validation, blocklist checks, and dispatch."""
+    normalized = dict(arguments)
+    namespace = canonical_name.split(".", 1)[0] if "." in canonical_name else ""
+    if namespace not in LOCAL_PATH_NORMALIZATION_NAMESPACES:
+        return normalized
+    for key in _LOCAL_NORMALIZE_PATH_KEYS:
+        val = normalized.get(key)
+        if isinstance(val, str) and val.strip():
+            normalized[key] = unredact_local_path(
+                val,
+                home_dir=home_dir,
+                workspace_path=workspace_path,
+            )
+    if (
+        canonical_name in _DEFAULT_CWD_TOOLS
+        and workspace_path is not None
+        and str(workspace_path).strip()
+    ):
+        raw_cwd = normalized.get("cwd")
+        if raw_cwd is None or (isinstance(raw_cwd, str) and raw_cwd.strip() in {"", "."}):
+            normalized["cwd"] = unredact_local_path(
+                ".",
+                home_dir=home_dir,
+                workspace_path=workspace_path,
+            )
+    return normalized
+
+
 def _resolve_for_policy(raw_path: str, home_dir: Path) -> Path:
-    if raw_path == "~" or raw_path.startswith("~/"):
-        rel = raw_path[2:] if raw_path.startswith("~/") else ""
+    unredacted = unredact_local_path(raw_path, home_dir=home_dir)
+    if unredacted == "~" or unredacted.startswith("~/"):
+        rel = unredacted[2:] if unredacted.startswith("~/") else ""
         candidate = home_dir / rel if rel else home_dir
     else:
-        candidate = Path(raw_path).expanduser()
+        candidate = Path(unredacted).expanduser()
     return candidate.resolve(strict=False)
 
 

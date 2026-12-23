@@ -1734,11 +1734,16 @@
 }
 
 .tool-status-pill.status-failed,
-.tool-status-pill.status-error,
-.tool-status-pill.status-denied {
+.tool-status-pill.status-error {
   background: var(--agent-err-bg);
   border-color: var(--agent-err-border);
   color: var(--agent-err);
+}
+
+.tool-status-pill.status-denied {
+  background: var(--agent-warn-bg);
+  border-color: var(--agent-warn-border);
+  color: var(--agent-warn);
 }
 
 .tool-status-pill.status-awaiting_approval,

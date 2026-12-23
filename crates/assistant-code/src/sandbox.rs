@@ -54,6 +54,37 @@ pub struct RunResult {
     pub duration_ms: u64,
     pub truncated: bool,
     pub sandboxed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+const OFFLINE_HINT_TEXT: &str = "Sandbox network is disabled. Retry coding__code_run with allow_network=true to request one-time user approval.";
+
+/// Return a self-correcting hint when a command fails due to offline/DNS errors while network is disabled.
+pub fn detect_offline_network_hint(
+    network_enabled: bool,
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    if network_enabled || exit_code == 0 {
+        return None;
+    }
+    const SIGNATURES: &[&str] = &[
+        "eai_again",
+        "enotfound",
+        "getaddrinfo",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "network is unreachable",
+        "econnrefused",
+    ];
+    let combined = format!("{}\n{}", stdout.to_ascii_lowercase(), stderr.to_ascii_lowercase());
+    if SIGNATURES.iter().any(|sig| combined.contains(sig)) {
+        Some(OFFLINE_HINT_TEXT.to_string())
+    } else {
+        None
+    }
 }
 
 /// Return true if a host environment variable name matches secret-stripping rules.
@@ -152,6 +183,11 @@ pub fn build_sanitized_env(
         "PIP_CACHE_DIR".to_string(),
         pip_cache.to_string_lossy().to_string(),
     );
+
+    // Non-interactive defaults so scaffolding CLIs never hang waiting on TTY prompts.
+    env.insert("CI".to_string(), "true".to_string());
+    env.insert("NPM_CONFIG_YES".to_string(), "true".to_string());
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
 
     env
 }
@@ -384,6 +420,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
             duration_ms: started.elapsed().as_millis() as u64,
             truncated: false,
             sandboxed: req.sandbox_enabled,
+            hint: None,
         };
     }
     for sub in ["npm", "pnpm", "uv", "pip"] {
@@ -437,6 +474,7 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
                 duration_ms: started.elapsed().as_millis() as u64,
                 truncated: false,
                 sandboxed: req.sandbox_enabled,
+                hint: None,
             };
         }
     };
@@ -488,15 +526,19 @@ pub fn execute_command(req: &RunRequest) -> RunResult {
         ));
     }
 
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let hint = detect_offline_network_hint(req.network_enabled, exit_code, &stdout, &stderr);
+
     RunResult {
         ok: exit_code == 0 && !timed_out,
         exit_code,
         cwd: cwd_display,
-        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stdout,
         stderr,
         duration_ms: started.elapsed().as_millis() as u64,
         truncated: out_trunc || err_trunc,
         sandboxed: req.sandbox_enabled,
+        hint,
     }
 }
 
@@ -694,5 +736,69 @@ mod tests {
             args.windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == bin_str && w[2] == bin_str)
         );
+    }
+
+    #[test]
+    fn sanitized_env_injects_non_interactive_defaults_and_bwrap_forwards_them() {
+        let tmp = TempDir::new("nonint");
+        let home = tmp.0.join("home");
+        let ws = tmp.0.join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let env = build_sanitized_env(vec![], &home, &sandbox_cache_dir(&ws), true);
+        assert_eq!(env.get("CI").map(String::as_str), Some("true"));
+        assert_eq!(env.get("NPM_CONFIG_YES").map(String::as_str), Some("true"));
+        assert_eq!(env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+
+        let req = RunRequest {
+            workspace: ws.clone(),
+            cwd: ws.clone(),
+            command: "true".to_string(),
+            timeout_secs: 10,
+            sandbox_enabled: true,
+            network_enabled: false,
+            repo_root: ws.clone(),
+            home_dir: home.clone(),
+            policy: CodingPolicy::default(),
+        };
+        let args = arg_strings(&build_bwrap_args(&req, &env));
+        for (k, v) in [
+            ("CI", "true"),
+            ("NPM_CONFIG_YES", "true"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ] {
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--setenv" && w[1] == k && w[2] == v),
+                "missing --setenv {k} {v} in {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_network_hint_triggers_only_when_disabled_and_nonzero() {
+        let signatures = [
+            "getaddrinfo EAI_AGAIN registry.npmjs.org",
+            "Error: ENOTFOUND example.com",
+            "fatal: unable to access: getaddrinfo failed",
+            "Temporary failure in name resolution",
+            "curl: (6) Could not resolve host: example.com",
+            "connect: Network is unreachable",
+            "Error: ECONNREFUSED 127.0.0.1:443",
+        ];
+        for sig in signatures {
+            let hint = detect_offline_network_hint(false, 1, "", sig);
+            assert_eq!(hint.as_deref(), Some(OFFLINE_HINT_TEXT), "missed {sig}");
+            let hint_stdout = detect_offline_network_hint(false, 2, sig, "");
+            assert_eq!(
+                hint_stdout.as_deref(),
+                Some(OFFLINE_HINT_TEXT),
+                "missed stdout {sig}"
+            );
+            assert!(detect_offline_network_hint(true, 1, "", sig).is_none());
+            assert!(detect_offline_network_hint(false, 0, "", sig).is_none());
+        }
+        assert!(detect_offline_network_hint(false, 1, "", "syntax error near token").is_none());
     }
 }

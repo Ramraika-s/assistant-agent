@@ -153,6 +153,7 @@ function SingleToolCallRow({ item }: SingleToolCallRowProps) {
   }
 
   const isRunning = item.status === "running";
+  const displayStatus = resolveToolItemDisplayStatus(item);
   const formattedOutput = item.output ? formatPrettyJson(item.output) : "";
   const outputLines = formattedOutput ? formattedOutput.split("\n") : [];
   const isLargeOutput =
@@ -191,7 +192,7 @@ function SingleToolCallRow({ item }: SingleToolCallRowProps) {
           {item.tier && item.tier !== "pending" && (
             <PolicyBadge tier={item.tier} decision={item.decision} />
           )}
-          <span className={`tool-status-pill status-${item.status}`}>{item.status}</span>
+          <span className={`tool-status-pill status-${displayStatus}`}>{displayStatus}</span>
           {item.duration_ms !== null && (
             <span className="duration-tag">{item.duration_ms} ms</span>
           )}
@@ -266,17 +267,40 @@ function SingleToolCallRow({ item }: SingleToolCallRowProps) {
   );
 }
 
-function isToolCallFailed(item: ToolTraceItem): boolean {
-  const outObj = parseObjectSafe(item.output);
-  if (outObj) {
-    if (outObj.ok === false) {
-      return true;
-    }
-    if (typeof outObj.exit_code === "number" && outObj.exit_code !== 0) {
-      return true;
-    }
+function resolveToolItemDisplayStatus(item: ToolTraceItem): string {
+  if (item.status === "running") {
+    return "running";
   }
-  return item.status === "failed" || item.status === "error";
+  if (item.status === "awaiting_approval" || item.status === "pending") {
+    return item.status;
+  }
+  const outObj = parseObjectSafe(item.output);
+  if (
+    item.status === "denied" ||
+    item.decision === "deny" ||
+    item.decision === "denied" ||
+    item.decision === "deny_once" ||
+    item.decision === "block" ||
+    outObj?.policy_denied === true ||
+    outObj?.blocked === true
+  ) {
+    return "denied";
+  }
+  if (
+    item.status === "failed" ||
+    item.status === "error" ||
+    outObj?.ok === false ||
+    (typeof outObj?.exit_code === "number" && outObj.exit_code !== 0) ||
+    (typeof outObj?.error === "string" && outObj.error.trim().length > 0)
+  ) {
+    return "failed";
+  }
+  return item.status || "completed";
+}
+
+function isToolCallFailed(item: ToolTraceItem): boolean {
+  const status = resolveToolItemDisplayStatus(item);
+  return status === "failed" || status === "denied" || status === "error";
 }
 
 export function ToolCallsDropdown({ toolTrace }: ToolCallsDropdownProps) {

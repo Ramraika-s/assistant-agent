@@ -1704,11 +1704,50 @@ impl McpServer {
         })
     }
 
+    fn build_code_run_request(
+        &self,
+        policy: &CodingPolicy,
+        args: &Value,
+        command: &str,
+        cwd: PathBuf,
+    ) -> RunRequest {
+        let allow_network = args
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let require_sandbox = args
+            .get("_require_sandbox")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let timeout_s = args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(60)
+            .clamp(1, 600);
+        let ws = self.active_workspace(policy);
+        RunRequest {
+            workspace: ws,
+            cwd,
+            command: command.to_string(),
+            timeout_secs: timeout_s,
+            sandbox_enabled: policy.sandbox_enabled || require_sandbox,
+            network_enabled: policy.sandbox_network_enabled || allow_network,
+            repo_root: self.repo_root.clone(),
+            home_dir: self.home_dir.clone(),
+            policy: policy.clone(),
+        }
+    }
+
     fn tool_run(&self, policy: &CodingPolicy, args: &Value, approved_once: bool) -> Value {
         let Some(command) = args.get("command").and_then(Value::as_str) else {
             return json!({ "ok": false, "error": "Missing required string argument 'command'" });
         };
-        let cwd = match args.get("cwd").and_then(Value::as_str) {
+        let cwd_raw = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cwd = match cwd_raw {
             Some(raw) => match self.check_path_allowed(policy, raw, PathOp::Read, approved_once) {
                 Ok(p) => p,
                 Err(err) => return err,
@@ -1718,23 +1757,18 @@ impl McpServer {
         if let Err(err) = self.check_command_allowed(policy, command, &cwd, approved_once) {
             return err;
         }
-        let timeout_s = args
-            .get("timeout_s")
-            .and_then(Value::as_u64)
-            .unwrap_or(60)
-            .clamp(1, 600);
-        let ws = self.active_workspace(policy);
-        let req = RunRequest {
-            workspace: ws,
-            cwd,
-            command: command.to_string(),
-            timeout_secs: timeout_s,
-            sandbox_enabled: policy.sandbox_enabled,
-            network_enabled: policy.sandbox_network_enabled,
-            repo_root: self.repo_root.clone(),
-            home_dir: self.home_dir.clone(),
-            policy: policy.clone(),
-        };
+        let allow_network = args
+            .get("allow_network")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if allow_network && !policy.sandbox_network_enabled && !approved_once {
+            return json!({
+                "ok": false,
+                "requires_approval": true,
+                "error": "One-shot network access requires explicit user approval.",
+            });
+        }
+        let req = self.build_code_run_request(policy, args, command, cwd);
         let res = execute_command(&req);
         serde_json::to_value(res).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
     }
@@ -1883,7 +1917,8 @@ impl McpServer {
                     "properties": {
                         "command": { "type": "string" },
                         "cwd": { "type": "string" },
-                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 }
+                        "timeout_s": { "type": "integer", "minimum": 1, "maximum": 600 },
+                        "allow_network": { "type": "boolean", "description": "Optional one-shot network access override for this command (default false; requires explicit user approval when global sandbox network is disabled)." }
                     },
                     "required": ["command"]
                 }
@@ -2352,5 +2387,91 @@ mod tests {
         let alive = unsafe { libc::kill(-pid, 0) } == 0;
         assert!(!alive, "process group {pid} still alive after stop");
         let _ = port;
+    }
+
+    #[test]
+    fn code_run_allow_network_per_invocation_and_offline_hint() {
+        let env = TestEnv::new("net");
+        let mut policy = CodingPolicy::load_from_path(&env.policy_path).unwrap();
+        policy.sandbox_network_enabled = false;
+        let policy_json = serde_json::to_string_pretty(&policy).unwrap();
+        fs::write(&env.policy_path, &policy_json).unwrap();
+        let before_bytes = fs::read(&env.policy_path).unwrap();
+
+        let defs = McpServer::tool_definitions();
+        let code_run_def = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "code_run")
+            .unwrap();
+        assert_eq!(
+            code_run_def["inputSchema"]["properties"]["allow_network"]["type"],
+            "boolean"
+        );
+
+        let mut srv = env.server();
+        let mut bwrap_policy = policy.clone();
+        bwrap_policy.sandbox_enabled = true;
+        let dummy_env = build_sanitized_env(vec![], &env.home, &sandbox_cache_dir(&env.root), true);
+
+        let req_default = srv.build_code_run_request(&bwrap_policy, &json!({}), "echo hi", env.ws.clone());
+        assert!(!req_default.network_enabled);
+        let args_default: Vec<String> = build_bwrap_args(&req_default, &dummy_env)
+            .into_iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args_default.contains(&"--unshare-net".to_string()));
+        assert!(!args_default.contains(&"--share-net".to_string()));
+
+        let req_allow = srv.build_code_run_request(
+            &bwrap_policy,
+            &json!({ "allow_network": true }),
+            "echo hi",
+            env.ws.clone(),
+        );
+        assert!(req_allow.network_enabled);
+        let args_allow: Vec<String> = build_bwrap_args(&req_allow, &dummy_env)
+            .into_iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!args_allow.contains(&"--unshare-net".to_string()));
+        assert!(args_allow.contains(&"--share-net".to_string()));
+
+        // Without _approved_once, allow_network=true fails closed requiring approval.
+        let unapproved = srv.call_tool(
+            "code_run",
+            &json!({ "command": "echo hi", "allow_network": true }),
+        );
+        assert_eq!(unapproved["ok"], false);
+        assert_eq!(unapproved["requires_approval"], true);
+
+        // With _approved_once=true, executes without mutating coding_policy.json.
+        let approved = srv.call_tool(
+            "code_run",
+            &json!({
+                "command": "echo NET_OK",
+                "allow_network": true,
+                "_approved_once": true
+            }),
+        );
+        assert_eq!(approved["ok"], true, "got {approved}");
+        assert!(approved["stdout"].as_str().unwrap().contains("NET_OK"));
+        assert_eq!(fs::read(&env.policy_path).unwrap(), before_bytes);
+
+        // Non-zero exit with offline DNS error while network is disabled includes self-correcting hint.
+        let offline_fail = srv.call_tool(
+            "code_run",
+            &json!({
+                "command": "echo 'getaddrinfo EAI_AGAIN registry.npmjs.org' >&2; exit 1",
+                "_approved_once": true
+            }),
+        );
+        assert_eq!(offline_fail["ok"], false);
+        assert_eq!(
+            offline_fail["hint"],
+            "Sandbox network is disabled. Retry coding__code_run with allow_network=true to request one-time user approval."
+        );
+        assert_eq!(fs::read(&env.policy_path).unwrap(), before_bytes);
     }
 }
