@@ -430,6 +430,12 @@ export function useChatSession(client: DaemonApiClient) {
         if (!codingModeInitializedRef.current && activeSessionIdRef.current === null) {
           codingModeInitializedRef.current = true;
           setDraftCodingMode(result.codingPolicy.default_coding_mode);
+          if (result.codingPolicy.default_permission_mode) {
+            setDraftPermissionMode(result.codingPolicy.default_permission_mode);
+          }
+          if (typeof result.codingPolicy.default_auto_apply_edits === "boolean") {
+            setDraftAutoApplyEdits(result.codingPolicy.default_auto_apply_edits);
+          }
         }
       }
       if (result.orchestratorConfig && activeSessionIdRef.current === null) {
@@ -605,6 +611,12 @@ export function useChatSession(client: DaemonApiClient) {
     const sess = currentSessions.find((s) => s.id === sessionId);
     setDraftSessionMode(sess?.mode ?? "solo");
     setDraftCodingMode(sess?.coding_mode ?? currentPolicy?.default_coding_mode ?? "ask");
+    setDraftPermissionMode(
+      sess?.permission_mode ?? currentPolicy?.default_permission_mode ?? "request_review",
+    );
+    setDraftAutoApplyEdits(
+      Boolean(sess?.auto_apply_edits ?? currentPolicy?.default_auto_apply_edits ?? false),
+    );
     const targetProfileId = sess?.last_model_id || sess?.model_profile;
     if (!targetProfileId) {
       return;
@@ -948,6 +960,7 @@ export function useChatSession(client: DaemonApiClient) {
       } else if (event.type === "approval_required") {
         clearSessionInFlight(event.session_id);
         setLiveContent("");
+        void loadSessionMessages(sessionId);
         void loadSessionSubagents(sessionId);
       } else if (event.type === "connectors_resolved") {
         setConnectorWarnings(event.warnings ?? []);
@@ -1186,13 +1199,26 @@ export function useChatSession(client: DaemonApiClient) {
         title: defaultTitle,
         model_profile: selectedProfile,
         mode: activeSessionMode,
+        coding_mode: activeCodingMode,
+        permission_mode: activePermissionMode,
+        auto_apply_edits: activeAutoApplyEdits,
+        ...(activeWorkspacePath ? { workspace_path: activeWorkspacePath } : {}),
       });
       setActiveSessionId(created.id);
       setDraftSessionMode(created.mode ?? activeSessionMode);
       navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
       return created.id;
     },
-    [activeSessionId, activeSessionMode, navigate, selectedProfile],
+    [
+      activeAutoApplyEdits,
+      activeCodingMode,
+      activePermissionMode,
+      activeSessionId,
+      activeSessionMode,
+      activeWorkspacePath,
+      navigate,
+      selectedProfile,
+    ],
   );
 
   const workspaceActions = useWorkspaceActions({

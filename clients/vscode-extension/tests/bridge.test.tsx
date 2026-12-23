@@ -739,4 +739,73 @@ describe("AgentPanelApp Webview bridge & UI", () => {
     await user.type(textarea, "@git");
     expect(await screen.findByText("@github")).toBeInTheDocument();
   });
+
+  it("handles approval_resolved -> turn_started -> chained approval_required without locking composer", async () => {
+    const { bridge, emit } = createMockBridge({
+      sessions: [
+        {
+          id: "sess-chain-18e",
+          title: "Chain Build",
+          model_profile: "primary",
+          last_model_id: "primary",
+          last_model_available: true,
+          mode: "solo",
+          coding_mode: "code",
+          permission_mode: "turbo",
+          auto_apply_edits: false,
+          created_at: "2026-12-23T00:00:00Z",
+          updated_at: "2026-12-23T00:00:00Z",
+        },
+      ],
+      lastSessionId: "sess-chain-18e",
+    });
+
+    render(<AgentPanelApp bridge={bridge} />);
+    await screen.findByRole("textbox");
+
+    act(() => {
+      emit({
+        type: "ws_event",
+        sessionId: "sess-chain-18e",
+        event: {
+          type: "approval_resolved",
+          approval_id: "ap-1",
+          session_id: "sess-chain-18e",
+          status: "approved",
+        } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-chain-18e",
+        event: {
+          type: "turn_started",
+          session_id: "sess-chain-18e",
+          model_profile: "primary",
+        } as never,
+      });
+      emit({
+        type: "ws_event",
+        sessionId: "sess-chain-18e",
+        event: {
+          type: "approval_required",
+          approval_id: "ap-2",
+          audit_id: "aud-2",
+          session_id: "sess-chain-18e",
+          tool_name: "coding.code_run",
+          policy_tier: "tier_1_network",
+          dry_run_preview: '{"command":"npm run build"}',
+          payload_sha256: "",
+          payload_preview: {
+            kind: "coding_network",
+            command: "npm run build",
+            choices: ["allow_once", "deny_once"],
+          },
+          requires_send_pin: false,
+        } as never,
+      });
+    });
+
+    expect(await screen.findByText(/npm run build/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("textbox")).not.toBeDisabled());
+  });
 });

@@ -171,6 +171,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   modelsRef.current = models;
   const reasoningEffortRef = useRef<ThinkingLevel>(reasoningEffort);
   reasoningEffortRef.current = reasoningEffort;
+  const workspaceTrustedRef = useRef<boolean>(workspaceTrusted);
+  workspaceTrustedRef.current = workspaceTrusted;
   const lastReasoningStepRef = useRef<number | null>(null);
   const reasoningStepClosedRef = useRef<boolean>(false);
 
@@ -515,10 +517,27 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
                 prev.map((s) => (s.id === updated.id ? updated : s)),
               );
               const nextModelId = updated.last_model_id || updated.model_profile;
-              if (activeSessionIdRef.current === updated.id && nextModelId) {
-                setSelectedProfile(nextModelId);
-                const modelObj = modelsRef.current.find((m) => m.name === nextModelId);
-                setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
+              if (activeSessionIdRef.current === updated.id) {
+                if (nextModelId) {
+                  setSelectedProfile(nextModelId);
+                  const modelObj = modelsRef.current.find((m) => m.name === nextModelId);
+                  setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
+                }
+                if (updated.permission_mode) {
+                  setPermissionMode(updated.permission_mode);
+                }
+                if (updated.coding_mode) {
+                  setCodingMode(
+                    !workspaceTrustedRef.current && updated.coding_mode === "code"
+                      ? "plan"
+                      : updated.coding_mode,
+                  );
+                }
+                if (typeof updated.auto_apply_edits === "boolean") {
+                  setAutoApplyEdits(
+                    workspaceTrustedRef.current ? updated.auto_apply_edits : false,
+                  );
+                }
               }
             }
             break;
@@ -663,12 +682,45 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           }
           case "approval_required": {
             const approval = ev.approval as ApprovalResponse | undefined;
+            const flatApprovalId = typeof ev.approval_id === "string" ? ev.approval_id : "";
             if (approval?.id) {
               setPendingApprovals((prev) =>
                 prev.some((a) => a.id === approval.id) ? prev : [...prev, approval],
               );
+            } else if (flatApprovalId) {
+              const built: ApprovalResponse = {
+                id: flatApprovalId,
+                audit_id: typeof ev.audit_id === "string" ? ev.audit_id : "",
+                session_id: typeof ev.session_id === "string" ? ev.session_id : null,
+                tool_name: typeof ev.tool_name === "string" ? ev.tool_name : "",
+                arguments_json: "{}",
+                policy_tier: typeof ev.policy_tier === "string" ? ev.policy_tier : "tier_1_local_write",
+                dry_run_preview: typeof ev.dry_run_preview === "string" ? ev.dry_run_preview : "",
+                status: "pending",
+                created_at: new Date().toISOString(),
+                resolved_at: null,
+                payload_sha256: typeof ev.payload_sha256 === "string" ? ev.payload_sha256 : "",
+                payload_preview:
+                  ev.payload_preview && typeof ev.payload_preview === "object"
+                    ? (ev.payload_preview as Record<string, unknown>)
+                    : null,
+                requires_send_pin: Boolean(ev.requires_send_pin),
+                batch_id: typeof ev.batch_id === "string" ? ev.batch_id : null,
+                subagent_id: typeof ev.subagent_id === "string" ? ev.subagent_id : null,
+                subagent_role: typeof ev.subagent_role === "string" ? ev.subagent_role : null,
+                subagent_model: typeof ev.subagent_model === "string" ? ev.subagent_model : null,
+              };
+              setPendingApprovals((prev) =>
+                prev.some((a) => a.id === built.id) ? prev : [...prev, built],
+              );
             } else {
               void refreshPendingState();
+            }
+            const evSessionId = typeof ev.session_id === "string" ? ev.session_id : msg.sessionId;
+            if (evSessionId === activeSessionIdRef.current) {
+              setSending(false);
+              setLiveContent("");
+              void refreshSessionMessages(evSessionId);
             }
             break;
           }
@@ -1249,8 +1301,24 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       if (activeSessionIdRef.current) {
         await refreshSessionMessages(activeSessionIdRef.current);
       }
+      if (
+        res.status === "completed" ||
+        res.status === "awaiting_approval" ||
+        res.status === "stopped"
+      ) {
+        setSending(false);
+        setStopping(false);
+        setLiveContent("");
+        setLiveReasoning(null);
+        setLiveToolTrace([]);
+      }
       await refreshPendingState();
     } catch (err) {
+      setSending(false);
+      setStopping(false);
+      setLiveContent("");
+      setLiveReasoning(null);
+      setLiveToolTrace([]);
       setActionError(err instanceof Error ? err.message : String(err));
     }
   };

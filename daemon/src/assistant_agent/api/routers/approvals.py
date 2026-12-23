@@ -8,12 +8,14 @@ import io
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse
 
+from assistant_agent.agent.runs import ResourcePoolBusyError
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.security import external_auth
@@ -28,6 +30,7 @@ from assistant_agent.security.external_auth import (
 )
 from assistant_agent.storage import ApprovalRecord, ApprovalStatus
 from assistant_agent.storage.db import ActivityRecord, ExternalSendSecurityState
+from assistant_agent.utils import is_web_llm_model_id
 
 from ..context import ApiContext
 from ..schemas import (
@@ -214,18 +217,101 @@ def build_approvals_router(ctx: ApiContext) -> APIRouter:
         approval_id: str,
         req: ResolveApprovalRequest,
     ) -> Response | ResolveApprovalResponse:
-        from .sessions import _to_message_response, _to_subagent_batch_response
+        from .sessions import (
+            _resolve_session_run_pool,
+            _to_message_response,
+            _to_subagent_batch_response,
+        )
 
         st = _state()
-        try:
-            res = await st.orchestrator.resolve_approval(
-                approval_id,
-                req.decision,
-                approved_by=req.approved_by,
-                send_pin=req.send_pin,
-                expected_payload_sha256=req.payload_sha256,
-                feedback=req.feedback,
+        ap = st.db.get_approval(approval_id)
+        use_run_manager = (
+            ap is not None
+            and ap.session_id is not None
+            and ap.status is ApprovalStatus.PENDING
+            and ap.consumed_at is None
+            and not ap.requires_send_pin
+            and req.decision
+            in {"approved", "approve", "allow_once", "always_allow", "request_changes"}
+        )
+
+        async def _bus_emit(event_type: str, payload: dict[str, Any]) -> None:
+            raw_sid = payload.get("session_id")
+            target_sid = (
+                raw_sid
+                if isinstance(raw_sid, str) and raw_sid
+                else (ap.session_id if ap is not None else None)
             )
+            ctx.event_bus.publish(event_type, payload, session_id=target_sid)
+
+        _bus_emit._publishes_to_event_bus = True  # type: ignore[attr-defined]
+
+        res = None
+        stopped_run = None
+        try:
+            if use_run_manager and ap is not None and ap.session_id is not None:
+                preview = _parse_payload_preview_json(ap.payload_preview_json)
+                raw_model = preview.get("model_profile")
+                requested_model: str | None = (
+                    raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+                )
+                if requested_model is None:
+                    sess = st.db.get_session(ap.session_id)
+                    if sess is not None:
+                        if sess.last_model_id and not is_web_llm_model_id(sess.last_model_id):
+                            requested_model = sess.last_model_id
+                        else:
+                            requested_model = sess.model_profile
+                resource_pool: str | None = None
+                try:
+                    resource_pool = _resolve_session_run_pool(st, ap.session_id, requested_model)
+                except HTTPException:
+                    resource_pool = None
+                if resource_pool is not None:
+
+                    async def _runner(
+                        on_event: Callable[[str, dict[str, Any]], Awaitable[None]],
+                    ) -> Any:
+                        return await st.orchestrator.resolve_approval(
+                            approval_id,
+                            req.decision,
+                            approved_by=req.approved_by,
+                            send_pin=req.send_pin,
+                            expected_payload_sha256=req.payload_sha256,
+                            feedback=req.feedback,
+                            on_event=on_event,
+                        )
+
+                    run = st.run_manager.start_run(
+                        session_id=ap.session_id,
+                        resource_pool=resource_pool,
+                        runner=_runner,
+                    )
+                    res = await st.run_manager.await_run(run)
+                    if res is None:
+                        stopped_run = run
+                else:
+                    res = await st.orchestrator.resolve_approval(
+                        approval_id,
+                        req.decision,
+                        approved_by=req.approved_by,
+                        send_pin=req.send_pin,
+                        expected_payload_sha256=req.payload_sha256,
+                        feedback=req.feedback,
+                        on_event=_bus_emit,
+                    )
+            else:
+                res = await st.orchestrator.resolve_approval(
+                    approval_id,
+                    req.decision,
+                    approved_by=req.approved_by,
+                    send_pin=req.send_pin,
+                    expected_payload_sha256=req.payload_sha256,
+                    feedback=req.feedback,
+                    on_event=_bus_emit,
+                )
+        except ResourcePoolBusyError as exc:
+            raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ExternalSendSecurityError as exc:
@@ -242,6 +328,22 @@ def build_approvals_router(ctx: ApiContext) -> APIRouter:
         except LocalLLMUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+        if stopped_run is not None:
+            reloaded = st.db.get_approval(approval_id) or ap
+            assert reloaded is not None
+            return ResolveApprovalResponse(
+                approval=_to_approval_response(reloaded),
+                assistant_message=(
+                    _to_message_response(stopped_run.stopped_message)
+                    if stopped_run.stopped_message is not None
+                    else None
+                ),
+                status="completed",
+                pending_approvals=[],
+                tool_trace=[ToolTraceItem(**entry) for entry in stopped_run.tool_trace],
+            )
+
+        assert res is not None
         return ResolveApprovalResponse(
             approval=_to_approval_response(res.approval),
             assistant_message=(

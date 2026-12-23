@@ -3240,12 +3240,13 @@ class AgentOrchestrator:
                 home_dir=self.policy._home_dir,
                 repo_root=self.policy._repo_root,
             )
-            if permission_mode == "turbo" and inside_scope:
-                return "allow", None, ""
-            if permission_mode == "auto" and inside_scope:
-                return "allow", None, ""
-            if permission_mode == "request_review" and coding_mode == "code" and inside_ws:
-                return "allow", None, ""
+            if coding_mode == "code":
+                if permission_mode == "turbo" and inside_scope:
+                    return "allow", None, ""
+                if permission_mode == "auto" and inside_scope:
+                    return "allow", None, ""
+                if permission_mode == "request_review" and inside_ws:
+                    return "allow", None, ""
             preview = {
                 "kind": "coding_write",
                 "tool_name": canonical_name,
@@ -3524,6 +3525,7 @@ class AgentOrchestrator:
         cfg = self.coding_policy_store.get()
         permission_mode = self.get_effective_permission_mode(session_id)
         auto_apply = self.get_effective_auto_apply_edits(session_id)
+        effective_auto_apply = auto_apply or (permission_mode == "turbo")
         pre_edit: tuple[bool, bytes | None, str | None] | None = None
         target_path: Path | None = None
         checkpoint_session_id = session_id or "default"
@@ -3532,7 +3534,7 @@ class AgentOrchestrator:
             if raw_path:
                 target_path = self._resolve_coding_path(raw_path, session_id=session_id)
                 pre_edit = self.coding_staging.capture_pre_edit(target_path)
-                if auto_apply:
+                if effective_auto_apply:
                     existed_pre, pre_bytes_pre, _sha_pre = pre_edit
                     self.coding_checkpoints.capture_pre_turn_file(
                         session_id=checkpoint_session_id,
@@ -3549,6 +3551,24 @@ class AgentOrchestrator:
             "coding.code_bg_start",
         }:
             exec_arguments["_require_sandbox"] = True
+        needs_one_shot_network_gate = (
+            canonical_name == "coding.code_run"
+            and exec_arguments.get("allow_network") is True
+            and not cfg.sandbox_network_enabled
+        )
+        if (
+            decision_label == "auto_allowed"
+            and not needs_one_shot_network_gate
+            and canonical_name
+            in {
+                "coding.code_mkdir",
+                "coding.code_write",
+                "coding.code_edit",
+                "coding.code_bg_start",
+                "coding.code_run",
+            }
+        ):
+            exec_arguments["_approved_once"] = True
 
         t0 = time.perf_counter()
         raw_output = await self.mcp_hub.call_tool(canonical_name, exec_arguments)
@@ -3586,7 +3606,7 @@ class AgentOrchestrator:
         ):
             resolved_out_path = parsed.get("path") or target_path
             sha_after = str(parsed.get("sha256_after") or "")
-            if auto_apply:
+            if effective_auto_apply:
                 cp = self.coding_checkpoints.record_post_write(
                     session_id=checkpoint_session_id,
                     turn_id=run_id,
@@ -5964,7 +5984,13 @@ class AgentOrchestrator:
                             )
                             continue
                     if gate_action == "approve" and gate_payload is not None:
-                        approval_payload = {**gate_payload, "call_id": tc.id}
+                        approval_payload = {
+                            **gate_payload,
+                            "call_id": tc.id,
+                            "model_profile": profile_name,
+                            "reasoning_effort": resolved_effort,
+                            "parent_turn_user_message_id": parent_turn_user_message_id,
+                        }
                         approval_tier = (
                             PolicyTier.TIER_1_NETWORK.value
                             if gate_payload.get("kind") == "coding_network"
@@ -7539,12 +7565,18 @@ class AgentOrchestrator:
         t0 = time.perf_counter()
         result_summary: str | None = None
         error_text: str | None = None
+        raw_parent_user_id = payload_preview.get("parent_turn_user_message_id")
+        parent_user_msg_id = (
+            raw_parent_user_id.strip()
+            if isinstance(raw_parent_user_id, str) and raw_parent_user_id.strip()
+            else None
+        )
         try:
             raw_output = await self._execute_coding_tool_tracked(
                 existing.tool_name,
                 exec_args,
                 session_id=existing.session_id,
-                run_id=existing.id,
+                run_id=parent_user_msg_id or existing.id,
                 decision_label=norm,
                 on_event=on_event,
             )
@@ -7583,6 +7615,26 @@ class AgentOrchestrator:
             error_text=error_text,
             duration_ms=elapsed_ms,
         )
+        if resolved.session_id is not None:
+            try:
+                wire_name = canonical_to_wire_name(resolved.tool_name)
+            except ValueError:
+                wire_name = resolved.tool_name
+            updated = bool(
+                orig_call_id
+                and self.db.update_tool_message_content_by_call_id(
+                    resolved.session_id,
+                    orig_call_id,
+                    tool_output,
+                )
+            )
+            if not updated:
+                self._append_tool_message(
+                    resolved.session_id,
+                    tool_call_id=f"approval_{resolved.id}",
+                    wire_name=wire_name,
+                    content=tool_output,
+                )
         await self._emit_with_global(
             on_event,
             "approval_resolved",
@@ -7616,32 +7668,108 @@ class AgentOrchestrator:
                 "status": tool_status,
             },
         )
+
+        assistant_msg: MessageRecord | None = None
+        resume_status: Literal["completed", "awaiting_approval"] = "completed"
+        resume_pending: tuple[ApprovalRecord, ...] = ()
+        resume_trace: tuple[dict[str, Any], ...] = ()
         if resolved.session_id is not None:
-            try:
-                wire_name = canonical_to_wire_name(resolved.tool_name)
-            except ValueError:
-                wire_name = resolved.tool_name
-            updated = bool(
-                orig_call_id
-                and self.db.update_tool_message_content_by_call_id(
-                    resolved.session_id,
-                    orig_call_id,
-                    tool_output,
+            remaining_pending = self.db.list_pending_approvals(session_id=resolved.session_id)
+            if remaining_pending:
+                return ApprovalResolutionResult(
+                    approval=resolved,
+                    assistant_message=None,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    status="awaiting_approval",
+                    pending_approvals=tuple(remaining_pending),
                 )
+            session = self._get_session(resolved.session_id)
+            user_profile = self.db.get_user_profile()
+            raw_saved_model = payload_preview.get("model_profile")
+            if isinstance(raw_saved_model, str) and raw_saved_model.strip():
+                resume_model_id = raw_saved_model.strip()
+            elif session.last_model_id and not is_web_llm_model_id(session.last_model_id):
+                resume_model_id = session.last_model_id
+            else:
+                resume_model_id = session.model_profile
+            raw_effort = payload_preview.get("reasoning_effort")
+            saved_effort: ThinkingLevel | None = (
+                raw_effort.strip()  # type: ignore[assignment]
+                if isinstance(raw_effort, str) and raw_effort.strip()
+                else None
             )
-            if not updated:
-                self._append_tool_message(
-                    resolved.session_id,
-                    tool_call_id=f"approval_{resolved.id}",
-                    wire_name=wire_name,
-                    content=tool_output,
-                )
+            profile, resolved_effort = self.resolve_model_profile(
+                resume_model_id,
+                reasoning_effort=saved_effort,
+                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+            )
+            session_mode = getattr(session, "mode", "solo")
+            active_namespaces = self._reconstruct_turn_active_namespaces(
+                resolved.session_id,
+                extra_tool_name=resolved.tool_name,
+                include_subagent=(session_mode == "orchestrator"),
+            )
+            turn_skills_context = self._build_active_skills_context(session)
+            turn_workspace_context = self._build_workspace_context(
+                resolved.session_id,
+                supports_vision=profile.supports_vision,
+            )
+            await _emit(
+                on_event,
+                "turn_started",
+                {
+                    "session_id": resolved.session_id,
+                    "model_profile": resume_model_id,
+                    "reasoning_effort": resolved_effort,
+                    "mode": session_mode,
+                },
+            )
+            turn_res = await self._run_turn_loop(
+                session_id=resolved.session_id,
+                mode=session_mode,
+                parent_turn_user_message_id=parent_user_msg_id,
+                profile=profile,
+                profile_name=resume_model_id,
+                resolved_effort=resolved_effort,
+                user_profile=user_profile,
+                clean_attachments=[],
+                multimodal_uris=[],
+                active_namespaces=active_namespaces,
+                turn_memory_context="",
+                turn_skills_context=turn_skills_context,
+                turn_workspace_context=turn_workspace_context,
+                turn_connectors_context="",
+                priority_connectors_block="",
+                connector_warnings=[],
+                tool_events=[],
+                tool_trace=[],
+                pending_approvals=[],
+                accumulated_reasoning=[],
+                sanity_retries_by_tool={},
+                active_batch_calls=[],
+                responded_call_ids=set(),
+                on_event=on_event,
+                ephemeral_step0_user_message=(
+                    f"The user approved `{resolved.tool_name}` ({norm}) and it finished "
+                    "executing. Continue the task if more tool calls are needed, or "
+                    "summarize the execution outcome clearly based on the tool result."
+                ),
+            )
+            assistant_msg = turn_res.assistant_message
+            resume_status = turn_res.status
+            resume_pending = turn_res.pending_approvals
+            resume_trace = turn_res.tool_trace
         return ApprovalResolutionResult(
             approval=resolved,
-            assistant_message=None,
+            assistant_message=assistant_msg,
             result_summary=result_summary,
             error_text=error_text,
             duration_ms=elapsed_ms,
+            status=resume_status,
+            pending_approvals=resume_pending,
+            tool_trace=resume_trace,
         )
 
     async def resolve_approval(

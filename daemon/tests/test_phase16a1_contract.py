@@ -454,7 +454,12 @@ def test_permission_modes_and_turbo_hard_ceilings(tmp_path: Path) -> None:
 
             # 2. auto: allows nested write & safe test command inside approved tree;
             # prompts on destructive command & outside write.
-            s_auto = db.create_session("auto", workspace_path=str(ws), permission_mode="auto")
+            s_auto = db.create_session(
+                "auto",
+                coding_mode="code",
+                workspace_path=str(ws),
+                permission_mode="auto",
+            )
             act, _p, _prev = orch._evaluate_coding_gate(
                 "coding.code_write", {"path": str(sub_file), "content": "b"}, session_id=s_auto.id
             )
@@ -474,10 +479,25 @@ def test_permission_modes_and_turbo_hard_ceilings(tmp_path: Path) -> None:
             )
             assert act_out == "approve"
 
+            # 2b. coding_mode='ask' NEVER auto-writes even in turbo.
+            s_ask_turbo = db.create_session(
+                "ask-turbo",
+                coding_mode="ask",
+                workspace_path=str(ws),
+                permission_mode="turbo",
+            )
+            act_ask_t, _p, _prev = orch._evaluate_coding_gate(
+                "coding.code_write",
+                {"path": str(sub_file), "content": "nope"},
+                session_id=s_ask_turbo.id,
+            )
+            assert act_ask_t == "approve"
+
             # 3. turbo: auto-approves command (even destructive in-scope) & write inside scope,
             # while STILL enforcing bwrap, Protected Blocklist, sudo deny, Tier 2, Tier 3!
             s_turbo = db.create_session(
                 "turbo",
+                coding_mode="code",
                 workspace_path=str(ws),
                 permission_mode="turbo",
                 auto_apply_edits=True,
@@ -543,7 +563,12 @@ def test_permission_modes_and_turbo_hard_ceilings(tmp_path: Path) -> None:
 
             # Effective workspace fallback: Web/Telegram session with workspace_path=None
             # works across recursive allowed_directories without requiring global active_workspace.
-            s_web = db.create_session("web-free", workspace_path=None, permission_mode="auto")
+            s_web = db.create_session(
+                "web-free",
+                coding_mode="code",
+                workspace_path=None,
+                permission_mode="auto",
+            )
             eff_ws = orch.get_effective_workspace(s_web.id, target_path=str(sub_file))
             assert eff_ws == sub_file.parent.resolve()
             act_web, _p, _prev = orch._evaluate_coding_gate(

@@ -1913,7 +1913,7 @@ impl McpServer {
                         ),
                         (
                             "old_str",
-                            json!({ "type": "string", "description": "Exact existing text to replace (non-empty; include context if ambiguous)." }),
+                            json!({ "type": "string", "description": "Exact verbatim file text to replace without code_read line-number prefixes (e.g. '12 | '); non-empty, include context if ambiguous." }),
                         ),
                         (
                             "new_str",

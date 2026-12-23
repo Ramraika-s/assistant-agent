@@ -441,7 +441,20 @@ def test_coding_approval_resolution_updates_original_tool_message_in_place(
         async def health_check(self) -> bool:
             return True
 
-        async def chat_completion(self, *_args: Any, **_kwargs: Any) -> LLMResponse:
+        async def chat_completion(
+            self, _profile: Any, messages: list[dict[str, Any]], **_kwargs: Any
+        ) -> LLMResponse:
+            last_role = messages[-1].get("role") if messages else ""
+            if last_role == "user" and str(messages[-1].get("content") or "").startswith(
+                "The user approved"
+            ):
+                return LLMResponse(
+                    content="Finished approved command.",
+                    reasoning_content=None,
+                    model="primary",
+                    usage={},
+                    tool_calls=(),
+                )
             self.calls += 1
             cmd = "npx demo-fail-pkg --check" if self.calls == 1 else "npx demo-deny-pkg --check"
             return LLMResponse(
