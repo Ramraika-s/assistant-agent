@@ -6,6 +6,7 @@ import contextlib
 import json
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -134,6 +135,7 @@ class MessageRecord:
     tool_trace_json: str | None = None
     attachments_json: str | None = None
     stopped: bool = False
+    duration_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +333,40 @@ class CodingCommandHistoryRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class UnreviewedFileChangeRecord:
+    """Tier 1 heavy earliest-baseline review tray row (deleted immediately on review)."""
+
+    session_id: str
+    canonical_path: str
+    rel_path: str
+    status: Literal["created", "modified", "deleted"]
+    existed_before: bool
+    content_before: str | None
+    sha256_before: str | None
+    additions: int
+    deletions: int
+    first_turn_id: str | None
+    last_turn_id: str | None
+    updated_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class TurnDiffSummaryRecord:
+    """Tier 2 lightweight per-turn inline diff summary row (30-day TTL)."""
+
+    id: str
+    session_id: str
+    message_id: str | None
+    turn_id: str
+    total_files: int
+    total_additions: int
+    total_deletions: int
+    files_json: str
+    created_at: float
+    expires_at: float
+
+
 def _serialize_json_arg(value: Mapping[str, Any] | str) -> str:
     if isinstance(value, str):
         return value
@@ -385,6 +421,7 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_trace_json TEXT,
     attachments_json TEXT,
     stopped INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -657,6 +694,45 @@ CREATE TABLE IF NOT EXISTS coding_command_history (
 
 CREATE INDEX IF NOT EXISTS idx_coding_command_history_created
     ON coding_command_history (created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS unreviewed_file_changes (
+    session_id TEXT NOT NULL,
+    canonical_path TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    existed_before INTEGER NOT NULL,
+    content_before TEXT,
+    sha256_before TEXT,
+    additions INTEGER NOT NULL DEFAULT 0,
+    deletions INTEGER NOT NULL DEFAULT 0,
+    first_turn_id TEXT,
+    last_turn_id TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (session_id, canonical_path),
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_unreviewed_file_changes_session_updated
+    ON unreviewed_file_changes (session_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS turn_diff_summaries (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    message_id TEXT,
+    turn_id TEXT NOT NULL,
+    total_files INTEGER NOT NULL,
+    total_additions INTEGER NOT NULL,
+    total_deletions INTEGER NOT NULL,
+    files_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_diff_summaries_session_created
+    ON turn_diff_summaries (session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_turn_diff_summaries_expires_at
+    ON turn_diff_summaries (expires_at);
 """
 
 
@@ -677,6 +753,7 @@ class Database:
         self._configure_connection()
         self._migrate()
         self.ensure_incremental_auto_vacuum()
+        self.register_ttl_table("turn_diff_summaries", "expires_at")
 
     def _configure_connection(self) -> None:
         page_count = int(self._conn.execute("PRAGMA page_count;").fetchone()[0])
@@ -801,13 +878,17 @@ class Database:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()
             }
+            now_epoch = now_dt.timestamp()
             for table_name, expires_col in self._ttl_tables:
                 if table_name not in existing_tables:
                     continue
                 t_cur = self._conn.execute(
                     f"DELETE FROM {table_name} "
-                    f"WHERE {expires_col} IS NOT NULL AND {expires_col} < ?",
-                    (now_iso,),
+                    f"WHERE {expires_col} IS NOT NULL AND ("
+                    f"(typeof({expires_col}) IN ('real', 'integer') AND {expires_col} <= ?) "
+                    f"OR (typeof({expires_col}) = 'text' AND {expires_col} < ?)"
+                    f")",
+                    (now_epoch, now_iso),
                 )
                 ttl_rows_pruned += max(0, int(t_cur.rowcount))
 
@@ -899,6 +980,8 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE messages ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;"
             )
+        if "duration_ms" not in cols:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN duration_ms INTEGER;")
         audit_cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(audit_log);").fetchall()
         }
@@ -1081,6 +1164,11 @@ class Database:
             tool_trace_json=row["tool_trace_json"],
             attachments_json=row["attachments_json"],
             stopped=bool(row["stopped"]) if "stopped" in keys else False,
+            duration_ms=(
+                int(row["duration_ms"])
+                if "duration_ms" in keys and row["duration_ms"] is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -1533,6 +1621,7 @@ class Database:
         attachments: list[str] | None = None,
         attachments_json: str | None = None,
         stopped: bool = False,
+        duration_ms: int | None = None,
         message_id: str | None = None,
     ) -> MessageRecord:
         """Append a message to a session and bump the session's updated_at timestamp."""
@@ -1564,9 +1653,10 @@ class Database:
                 """
                 INSERT INTO messages (
                     id, session_id, role, content, reasoning_content,
-                    tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
+                    tool_calls_json, tool_trace_json, attachments_json, stopped,
+                    duration_ms, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -1578,6 +1668,7 @@ class Database:
                     serialized_tool_trace,
                     serialized_attachments,
                     1 if stopped else 0,
+                    int(duration_ms) if duration_ms is not None else None,
                     now,
                 ),
             )
@@ -1596,6 +1687,7 @@ class Database:
             tool_trace_json=serialized_tool_trace,
             attachments_json=serialized_attachments,
             stopped=bool(stopped),
+            duration_ms=int(duration_ms) if duration_ms is not None else None,
         )
 
     def get_messages(self, session_id: str) -> list[MessageRecord]:
@@ -1603,7 +1695,8 @@ class Database:
         rows = self._conn.execute(
             """
             SELECT id, session_id, role, content, reasoning_content,
-                   tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
+                   tool_calls_json, tool_trace_json, attachments_json, stopped,
+                   duration_ms, created_at
             FROM messages
             WHERE session_id = ?
             ORDER BY created_at ASC, rowid ASC
@@ -1620,7 +1713,8 @@ class Database:
         row = self._conn.execute(
             """
             SELECT rowid AS _rowid, id, session_id, role, content, reasoning_content,
-                   tool_calls_json, tool_trace_json, attachments_json, stopped, created_at
+                   tool_calls_json, tool_trace_json, attachments_json, stopped,
+                   duration_ms, created_at
             FROM messages
             WHERE id = ? AND session_id = ?
             """,
@@ -4153,3 +4247,333 @@ class Database:
         cur = self._conn.execute("DELETE FROM coding_command_history")
         self._conn.commit()
         return int(cur.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Phase 20B — Two-tier changed-files review tray & 30-day TTL diffs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_unreviewed_file_change(row: sqlite3.Row) -> UnreviewedFileChangeRecord:
+        raw_status = str(row["status"] or "modified")
+        status: Literal["created", "modified", "deleted"] = (
+            raw_status
+            if raw_status in {"created", "modified", "deleted"}  # type: ignore[assignment]
+            else "modified"
+        )
+        return UnreviewedFileChangeRecord(
+            session_id=str(row["session_id"]),
+            canonical_path=str(row["canonical_path"]),
+            rel_path=str(row["rel_path"]),
+            status=status,
+            existed_before=bool(row["existed_before"]),
+            content_before=(
+                str(row["content_before"]) if row["content_before"] is not None else None
+            ),
+            sha256_before=(str(row["sha256_before"]) if row["sha256_before"] is not None else None),
+            additions=int(row["additions"] or 0),
+            deletions=int(row["deletions"] or 0),
+            first_turn_id=str(row["first_turn_id"]) if row["first_turn_id"] is not None else None,
+            last_turn_id=str(row["last_turn_id"]) if row["last_turn_id"] is not None else None,
+            updated_at=float(row["updated_at"]),
+        )
+
+    def upsert_unreviewed_file_change(
+        self,
+        *,
+        session_id: str,
+        canonical_path: str,
+        rel_path: str,
+        existed_before: bool,
+        content_before: str | None,
+        sha256_before: str | None,
+        after_text: str | None,
+        turn_id: str | None = None,
+    ) -> UnreviewedFileChangeRecord | None:
+        """Upsert an unreviewed tray entry preserving the earliest baseline.
+
+        Returns ``None`` if the net diff against the original baseline becomes empty
+        (in which case any existing row is deleted cleanly).
+        """
+        from assistant_agent.coding.diff_stats import compute_unified_diff_stats
+
+        now_ts = time.time()
+        with self._conn:
+            existing = self._conn.execute(
+                """
+                SELECT * FROM unreviewed_file_changes
+                WHERE session_id = ? AND canonical_path = ?
+                """,
+                (session_id, canonical_path),
+            ).fetchone()
+
+            if existing is not None:
+                base_existed = bool(existing["existed_before"])
+                base_content = (
+                    str(existing["content_before"])
+                    if existing["content_before"] is not None
+                    else None
+                )
+                base_sha = (
+                    str(existing["sha256_before"])
+                    if existing["sha256_before"] is not None
+                    else None
+                )
+                first_turn_id = (
+                    str(existing["first_turn_id"])
+                    if existing["first_turn_id"] is not None
+                    else turn_id
+                )
+            else:
+                base_existed = bool(existed_before)
+                base_content = content_before if base_existed else None
+                base_sha = sha256_before if base_existed else None
+                first_turn_id = turn_id
+
+            if not base_existed and after_text is None:
+                if existing is not None:
+                    self._conn.execute(
+                        "DELETE FROM unreviewed_file_changes "
+                        "WHERE session_id = ? AND canonical_path = ?",
+                        (session_id, canonical_path),
+                    )
+                return None
+
+            if base_existed and after_text is not None and base_content == after_text:
+                if existing is not None:
+                    self._conn.execute(
+                        "DELETE FROM unreviewed_file_changes "
+                        "WHERE session_id = ? AND canonical_path = ?",
+                        (session_id, canonical_path),
+                    )
+                return None
+
+            status: Literal["created", "modified", "deleted"]
+            if not base_existed:
+                status = "created"
+            elif after_text is None:
+                status = "deleted"
+            else:
+                status = "modified"
+
+            _diff, additions, deletions = compute_unified_diff_stats(
+                base_content if base_existed else None,
+                after_text,
+                rel_path,
+                max_diff_chars=0,
+            )
+
+            self._conn.execute(
+                """
+                INSERT INTO unreviewed_file_changes (
+                    session_id, canonical_path, rel_path, status,
+                    existed_before, content_before, sha256_before,
+                    additions, deletions, first_turn_id, last_turn_id, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, canonical_path) DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    status = excluded.status,
+                    additions = excluded.additions,
+                    deletions = excluded.deletions,
+                    last_turn_id = excluded.last_turn_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    session_id,
+                    canonical_path,
+                    rel_path,
+                    status,
+                    1 if base_existed else 0,
+                    base_content,
+                    base_sha,
+                    int(additions),
+                    int(deletions),
+                    first_turn_id,
+                    turn_id,
+                    now_ts,
+                ),
+            )
+            row = self._conn.execute(
+                """
+                SELECT * FROM unreviewed_file_changes
+                WHERE session_id = ? AND canonical_path = ?
+                """,
+                (session_id, canonical_path),
+            ).fetchone()
+        self._incremental_vacuum_safe(64)
+        assert row is not None
+        return self._row_to_unreviewed_file_change(row)
+
+    def list_unreviewed_file_changes(self, session_id: str) -> list[UnreviewedFileChangeRecord]:
+        """Return unreviewed tray rows for session_id ordered newest-updated first."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM unreviewed_file_changes
+            WHERE session_id = ?
+            ORDER BY updated_at DESC, rel_path ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        return [self._row_to_unreviewed_file_change(r) for r in rows]
+
+    def get_unreviewed_file_change(
+        self, session_id: str, path_or_rel: str
+    ) -> UnreviewedFileChangeRecord | None:
+        """Fetch a single unreviewed tray row by canonical_path or rel_path."""
+        row = self._conn.execute(
+            """
+            SELECT * FROM unreviewed_file_changes
+            WHERE session_id = ? AND (canonical_path = ? OR rel_path = ?)
+            LIMIT 1
+            """,
+            (session_id, path_or_rel, path_or_rel),
+        ).fetchone()
+        return self._row_to_unreviewed_file_change(row) if row is not None else None
+
+    def delete_unreviewed_file_changes(
+        self,
+        session_id: str,
+        paths: list[str] | None = None,
+    ) -> list[UnreviewedFileChangeRecord]:
+        """Delete matched (or all) unreviewed tray rows immediately and vacuum pages."""
+        all_rows = self.list_unreviewed_file_changes(session_id)
+        if not all_rows:
+            return []
+        if paths:
+            wanted = {p.strip() for p in paths if p and p.strip()}
+            targets = [r for r in all_rows if r.canonical_path in wanted or r.rel_path in wanted]
+        else:
+            targets = all_rows
+        if not targets:
+            return []
+        with self._conn:
+            for rec in targets:
+                self._conn.execute(
+                    """
+                    DELETE FROM unreviewed_file_changes
+                    WHERE session_id = ? AND canonical_path = ?
+                    """,
+                    (session_id, rec.canonical_path),
+                )
+        self._incremental_vacuum_safe(200)
+        return targets
+
+    @staticmethod
+    def _row_to_turn_diff_summary(row: sqlite3.Row) -> TurnDiffSummaryRecord:
+        return TurnDiffSummaryRecord(
+            id=str(row["id"]),
+            session_id=str(row["session_id"]),
+            message_id=str(row["message_id"]) if row["message_id"] is not None else None,
+            turn_id=str(row["turn_id"]),
+            total_files=int(row["total_files"] or 0),
+            total_additions=int(row["total_additions"] or 0),
+            total_deletions=int(row["total_deletions"] or 0),
+            files_json=str(row["files_json"] or "[]"),
+            created_at=float(row["created_at"]),
+            expires_at=float(row["expires_at"]),
+        )
+
+    def save_turn_diff_summary(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        files: list[dict[str, Any]],
+        message_id: str | None = None,
+        ttl_days: int = DEFAULT_SQLITE_HYGIENE_TTL_DAYS,
+    ) -> TurnDiffSummaryRecord:
+        """Persist a lightweight per-turn inline diff summary with a 30-day TTL."""
+        from assistant_agent.coding.diff_stats import DEFAULT_MAX_DIFF_PREVIEW_CHARS
+
+        normalized: list[dict[str, Any]] = []
+        total_add = 0
+        total_del = 0
+        for item in files:
+            add = int(item.get("additions") or 0)
+            rem = int(item.get("deletions") or 0)
+            preview = str(item.get("diff_preview") or "")
+            if len(preview) > DEFAULT_MAX_DIFF_PREVIEW_CHARS:
+                preview = preview[:DEFAULT_MAX_DIFF_PREVIEW_CHARS] + "\n... [diff truncated]"
+            status = str(item.get("status") or "modified")
+            if status not in {"created", "modified", "deleted"}:
+                status = "modified"
+            normalized.append(
+                {
+                    "path": str(item.get("path") or ""),
+                    "rel_path": str(item.get("rel_path") or ""),
+                    "status": status,
+                    "additions": add,
+                    "deletions": rem,
+                    "diff_preview": preview,
+                }
+            )
+            total_add += add
+            total_del += rem
+
+        summary_id = str(uuid.uuid4())
+        created_at = time.time()
+        expires_at = created_at + max(1, int(ttl_days)) * 86400.0
+        files_json = json.dumps(normalized, separators=(",", ":"))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO turn_diff_summaries (
+                    id, session_id, message_id, turn_id,
+                    total_files, total_additions, total_deletions,
+                    files_json, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    summary_id,
+                    session_id,
+                    message_id,
+                    turn_id,
+                    len(normalized),
+                    total_add,
+                    total_del,
+                    files_json,
+                    created_at,
+                    expires_at,
+                ),
+            )
+        return TurnDiffSummaryRecord(
+            id=summary_id,
+            session_id=session_id,
+            message_id=message_id,
+            turn_id=turn_id,
+            total_files=len(normalized),
+            total_additions=total_add,
+            total_deletions=total_del,
+            files_json=files_json,
+            created_at=created_at,
+            expires_at=expires_at,
+        )
+
+    def list_turn_diff_summaries(
+        self,
+        session_id: str,
+        *,
+        include_expired: bool = False,
+    ) -> list[TurnDiffSummaryRecord]:
+        """Return lightweight per-turn diff summaries ordered oldest-first."""
+        if include_expired:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM turn_diff_summaries
+                WHERE session_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        else:
+            now_epoch = time.time()
+            rows = self._conn.execute(
+                """
+                SELECT * FROM turn_diff_summaries
+                WHERE session_id = ? AND expires_at > ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (session_id, now_epoch),
+            ).fetchall()
+        return [self._row_to_turn_diff_summary(r) for r in rows]

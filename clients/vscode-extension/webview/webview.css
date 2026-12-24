@@ -502,3 +502,9 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.ide-changes-tray-dock {
+  padding: 0 10px;
+  flex-shrink: 0;
+  min-width: 0;
+}

@@ -23,6 +23,7 @@ GLOBAL_EVENT_TYPES: frozenset[str] = frozenset(
         "approval_required",
         "approval_resolved",
         "coding_pending_changes_updated",
+        "session_changes_updated",
         "orchestrator_settings_updated",
     }
 )

@@ -12,6 +12,8 @@ import type {
   SubagentBatchResponse,
   ToolEventResponse,
   ToolTraceItem,
+  TurnDiffFileItem,
+  TurnDiffSummary,
 } from "../../types";
 import { ApprovalDeck } from "../ApprovalDeck";
 import { MarkdownContent } from "../MarkdownContent";
@@ -23,6 +25,7 @@ import type { TimelineEntry } from "./chatUtils";
 import { MessageItem } from "./MessageItem";
 import { ToolStepGroup } from "./ToolStepGroup";
 import { TurnCheckpointBar, type CheckpointRestoreResult } from "./TurnCheckpointBar";
+import { TurnDurationBadge } from "./TurnDurationBadge";
 import { WelcomeHero } from "./WelcomeHero";
 
 export interface MessageListProps {
@@ -85,6 +88,10 @@ export interface MessageListProps {
   onBranchMessage?: (messageId: string) => Promise<void>;
   onFetchAttachmentPreview: (urlOrPath: string) => Promise<string>;
   onQuickPrompt?: (prompt: string) => void;
+  turnSummariesByMessageId?: Map<string, TurnDiffSummary>;
+  onReviewTurnDiff?: (summary: TurnDiffSummary, file?: TurnDiffFileItem) => void;
+  liveRunStartedAtMs?: number | null;
+  liveActivityLabel?: string | null;
 }
 
 export function MessageList({
@@ -132,6 +139,10 @@ export function MessageList({
   onBranchMessage,
   onFetchAttachmentPreview,
   onQuickPrompt,
+  turnSummariesByMessageId,
+  onReviewTurnDiff,
+  liveRunStartedAtMs = null,
+  liveActivityLabel = null,
 }: MessageListProps) {
   const showWelcome = !activeSessionId && timelineEntries.length === 0 && !sending;
 
@@ -210,6 +221,17 @@ export function MessageList({
                 onRegenerateMessage={onRegenerateMessage}
                 onBranchMessage={onBranchMessage}
                 onFetchAttachmentPreview={onFetchAttachmentPreview}
+                turnDiffSummary={
+                  entry.kind === "assistant"
+                    ? (turnSummariesByMessageId?.get(entry.message.id) ??
+                      entry.foldedMessageIds
+                        .map((fid) => turnSummariesByMessageId?.get(fid))
+                        .find((s): s is TurnDiffSummary => Boolean(s)) ??
+                      entry.message.turn_diff_summary ??
+                      null)
+                    : null
+                }
+                onReviewTurnDiff={onReviewTurnDiff}
               />
             );
           })
@@ -219,7 +241,11 @@ export function MessageList({
           <article className="chat-turn chat-turn-assistant msg-streaming" aria-live="polite">
             <div className="chat-turn-meta">
               <span className="msg-role">Assistant</span>
-              <span className="chat-streaming-indicator">Generating...</span>
+              <TurnDurationBadge
+                isRunning={true}
+                startedAtMs={liveRunStartedAtMs}
+                activityLabel={liveActivityLabel}
+              />
             </div>
             {showStreamingThinking && (
               <ThinkingDropdown reasoningContent={mergedLiveReasoning} isStreaming={true} />

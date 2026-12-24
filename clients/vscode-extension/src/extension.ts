@@ -12,6 +12,7 @@ import {
 import { DaemonIpcClient } from "./ipcClient";
 import { AgentLogger } from "./logger";
 import {
+  BASELINE_DIFF_SCHEME,
   openStagedDiffEditor,
   STAGED_DIFF_SCHEME,
   StagedDiffContentProvider,
@@ -133,6 +134,7 @@ export function activate(context: vscode.ExtensionContext): void {
     terminalFix,
     provider,
     vscode.workspace.registerTextDocumentContentProvider(STAGED_DIFF_SCHEME, stagedDiffProvider),
+    vscode.workspace.registerTextDocumentContentProvider(BASELINE_DIFF_SCHEME, stagedDiffProvider),
     vscode.languages.registerCodeActionsProvider(
       { scheme: "file" },
       new AssistantDiagnosticsCodeActionProvider(),

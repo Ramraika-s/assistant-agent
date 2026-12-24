@@ -104,7 +104,7 @@ def test_all_eight_routers_exact_175_route_parity(tmp_path: Path) -> None:
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 177
+    assert len(flat) == 181
     # Composition root only registers /health, /favicon.ico, /assets, /, /{full_path:path} directly.
     included = [r for r in app.routes if getattr(r, "original_router", None) is not None]
     assert len(included) == 8

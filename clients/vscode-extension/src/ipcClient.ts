@@ -24,6 +24,9 @@ import type {
   MessageResponse,
   ModelProfileSummary,
   ResolveApprovalResponse,
+  SessionChangeDiffResponse,
+  SessionChangesActionResponse,
+  SessionChangesResponse,
   SessionContextResponse,
   SessionMode,
   SessionResponse,
@@ -404,6 +407,38 @@ export class DaemonIpcClient {
   listCheckpoints(sessionId?: string | null): Promise<CheckpointsListResponse> {
     const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
     return this.requestJson<CheckpointsListResponse>(`/coding/checkpoints${qs}`);
+  }
+
+  getSessionChanges(sessionId: string): Promise<SessionChangesResponse> {
+    return this.requestJson<SessionChangesResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes`,
+    );
+  }
+
+  getChangeDiff(sessionId: string, filePath: string): Promise<SessionChangeDiffResponse> {
+    return this.requestJson<SessionChangeDiffResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/diff?path=${encodeURIComponent(filePath)}`,
+    );
+  }
+
+  keepChanges(sessionId: string, paths?: string[]): Promise<SessionChangesActionResponse> {
+    return this.requestJson<SessionChangesActionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/keep`,
+      {
+        method: "POST",
+        body: paths && paths.length > 0 ? { paths } : {},
+      },
+    );
+  }
+
+  undoChanges(sessionId: string, paths?: string[]): Promise<SessionChangesActionResponse> {
+    return this.requestJson<SessionChangesActionResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/undo`,
+      {
+        method: "POST",
+        body: paths && paths.length > 0 ? { paths } : {},
+      },
+    );
   }
 
   restoreCheckpoint(

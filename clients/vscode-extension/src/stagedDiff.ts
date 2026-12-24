@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import type { CodingStagedChange } from "@assistant-agent/ui/types";
+import type { CodingStagedChange, SessionChangeDiffResponse } from "@assistant-agent/ui/types";
 
 import { reverseApplyUnifiedDiff } from "./diffUtils";
 
@@ -28,6 +28,7 @@ function execGit(cwd: string, args: string[]): Promise<string | null> {
 }
 
 export const STAGED_DIFF_SCHEME = "assistant-staged";
+export const BASELINE_DIFF_SCHEME = "assistant-baseline";
 
 export class StagedDiffContentProvider implements vscode.TextDocumentContentProvider {
   private readonly onDidChangeEmitter = new vscode.EventEmitter<vscode.Uri>();
@@ -146,4 +147,60 @@ export async function openCheckpointDiffEditor(
   }
 
   vscode.window.showInformationMessage(`File no longer exists on disk: ${absPath}`);
+}
+
+export async function openSessionChangeDiffEditor(
+  provider: StagedDiffContentProvider,
+  diff: SessionChangeDiffResponse,
+): Promise<void> {
+  const absPath = path.resolve(diff.path);
+  const baseName = path.basename(diff.rel_path || absPath) || "file";
+  const hash = crypto.createHash("sha256").update(absPath).digest("hex").slice(0, 12);
+  const targetUri = vscode.Uri.file(absPath);
+  const isRegularFile = (() => {
+    try {
+      return fs.existsSync(absPath) && fs.statSync(absPath).isFile();
+    } catch {
+      return false;
+    }
+  })();
+
+  if (diff.source === "summary" && diff.content_before === null && diff.content_after === null) {
+    const patchUri = vscode.Uri.parse(`${BASELINE_DIFF_SCHEME}:/summary/${hash}/${baseName}.diff`);
+    provider.setContent(patchUri, diff.unified_diff || "(no diff recorded)");
+    const doc = await vscode.workspace.openTextDocument(patchUri);
+    await vscode.window.showTextDocument(doc, { preview: true });
+    return;
+  }
+
+  const beforeUri = vscode.Uri.parse(`${BASELINE_DIFF_SCHEME}:/before/${hash}/${baseName}`);
+  provider.setContent(beforeUri, diff.existed_before ? (diff.content_before ?? "") : "");
+
+  if (isRegularFile && diff.status !== "deleted") {
+    const label = diff.existed_before ? "Baseline ↔ Disk" : "New File ↔ Disk";
+    await vscode.commands.executeCommand(
+      "vscode.diff",
+      beforeUri,
+      targetUri,
+      `${baseName} (${label})`,
+    );
+    return;
+  }
+
+  if (diff.content_after !== null) {
+    const afterUri = vscode.Uri.parse(`${BASELINE_DIFF_SCHEME}:/after/${hash}/${baseName}`);
+    provider.setContent(afterUri, diff.content_after);
+    await vscode.commands.executeCommand(
+      "vscode.diff",
+      beforeUri,
+      afterUri,
+      `${baseName} (Baseline ↔ Proposed)`,
+    );
+    return;
+  }
+
+  const patchUri = vscode.Uri.parse(`${BASELINE_DIFF_SCHEME}:/patch/${hash}/${baseName}.diff`);
+  provider.setContent(patchUri, diff.unified_diff || "(file deleted)");
+  const doc = await vscode.workspace.openTextDocument(patchUri);
+  await vscode.window.showTextDocument(doc, { preview: true });
 }

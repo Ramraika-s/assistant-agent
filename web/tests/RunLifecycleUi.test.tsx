@@ -1013,7 +1013,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     // Immediately after sending on a new session, Operator message AND Generating appear;
     // BUG-17: no phantom Thinking... flashes before any reasoning_chunk arrives.
     expect(await within(timeline).findByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
-    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText(/Thinking…?\s*·\s*\d+m \d{2}s/)).toBeInTheDocument();
     expect(within(timeline).queryByText("Thinking...")).not.toBeInTheDocument();
 
     // Delayed getMessages() resolves with [] while stream is still active — Operator message MUST NOT disappear!
@@ -1023,7 +1023,7 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     });
 
     expect(within(timeline).getByText(/what is 2 x 6 \?/i)).toBeInTheDocument();
-    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText(/Thinking…?\s*·\s*\d+m \d{2}s/)).toBeInTheDocument();
     expect(within(timeline).queryByText("Thinking...")).not.toBeInTheDocument();
 
     // Now /chat completes and server returns persisted messages -> reconciled cleanly with no duplicate
@@ -1058,6 +1058,6 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     const existingInput = screen.getByLabelText("Message");
     await user.type(existingInput, "Follow-up prompt{Enter}");
     expect(await within(timeline).findByText("Follow-up prompt")).toBeInTheDocument();
-    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText(/Thinking…?\s*·\s*\d+m \d{2}s/)).toBeInTheDocument();
   });
 });

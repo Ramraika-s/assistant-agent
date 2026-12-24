@@ -71,6 +71,14 @@ export function App({ client: injectedClient }: AppProps) {
       webLlmMainActive={chat.webLlmMainActive}
       onSelectWebLlmMain={chat.setWebLlmMainActive}
       pendingChanges={chat.pendingChanges}
+      unreviewedFiles={chat.unreviewedFiles}
+      sessionStagedChanges={chat.sessionStagedChanges}
+      turnDiffSummaries={chat.turnDiffSummaries}
+      changesBusy={chat.changesBusy}
+      liveRunStartedAtMs={chat.liveRunStartedAtMs}
+      onKeepChanges={chat.handleKeepChanges}
+      onUndoChanges={chat.handleUndoChanges}
+      onFetchChangeDiff={chat.handleFetchChangeDiff}
       onAcceptChange={chat.handleAcceptChange}
       onRevertChange={chat.handleRevertChange}
       onAcceptAllChanges={chat.handleAcceptAllChanges}

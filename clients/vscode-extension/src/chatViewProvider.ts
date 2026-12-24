@@ -32,6 +32,7 @@ import type {
 } from "./protocol";
 import {
   openCheckpointDiffEditor,
+  openSessionChangeDiffEditor,
   openStagedDiffEditor,
   type StagedDiffContentProvider,
 } from "./stagedDiff";
@@ -821,6 +822,37 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
           throw new Error("Missing checkpoint filePath");
         }
         await openCheckpointDiffEditor(this.stagedDiffProvider, filePath);
+        return { ok: true };
+      }
+      case "getSessionChanges":
+        return client.getSessionChanges(String(params.sessionId ?? ""));
+      case "getChangeDiff":
+        return client.getChangeDiff(
+          String(params.sessionId ?? ""),
+          String(params.path ?? ""),
+        );
+      case "keepChanges":
+        return client.keepChanges(
+          String(params.sessionId ?? ""),
+          Array.isArray(params.paths)
+            ? params.paths.filter((p): p is string => typeof p === "string")
+            : undefined,
+        );
+      case "undoChanges":
+        return client.undoChanges(
+          String(params.sessionId ?? ""),
+          Array.isArray(params.paths)
+            ? params.paths.filter((p): p is string => typeof p === "string")
+            : undefined,
+        );
+      case "openChangeDiff": {
+        const sid = String(params.sessionId ?? "");
+        const filePath = String(params.path ?? "");
+        if (!sid || !filePath) {
+          throw new Error("Missing sessionId or path for openChangeDiff");
+        }
+        const diff = await client.getChangeDiff(sid, filePath);
+        await openSessionChangeDiffEditor(this.stagedDiffProvider, diff);
         return { ok: true };
       }
       case "getActiveDiagnostics":

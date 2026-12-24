@@ -6,6 +6,13 @@ from .checkpoints import (
     CheckpointRecord,
     CheckpointStore,
 )
+from .diff_stats import (
+    DEFAULT_MAX_DIFF_PREVIEW_CHARS,
+    compute_rel_path,
+    compute_unified_diff_stats,
+    count_unified_diff_stats,
+    decode_text_safe,
+)
 from .doctor import CodingDoctor
 from .history import CodingCommandHistoryRecord, CodingCommandHistoryStore
 from .orchestrator_policy import (
@@ -40,11 +47,16 @@ __all__ = [
     "CodingStagingManager",
     "DEFAULT_ALLOWED_COMMANDS",
     "DEFAULT_MAX_CHECKPOINTS_PER_SESSION",
+    "DEFAULT_MAX_DIFF_PREVIEW_CHARS",
     "ExecutionMode",
     "OrchestratorPolicyConfig",
     "OrchestratorPolicyStore",
     "PermissionMode",
     "StagedChangeRecord",
+    "compute_rel_path",
+    "compute_unified_diff_stats",
+    "count_unified_diff_stats",
+    "decode_text_safe",
     "is_path_within_allowed_dirs",
     "is_path_within_protected_dirs",
     "validate_workspace_path",

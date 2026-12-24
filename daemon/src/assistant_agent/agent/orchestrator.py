@@ -3769,6 +3769,7 @@ class AgentOrchestrator:
         decision_label: str,
         on_event: EventCallback | None,
         read_files_override: set[str] | None = None,
+        turn_file_edits: dict[str, dict[str, Any]] | None = None,
     ) -> str:
         """Execute a coding.* MCP tool with checkpoints (auto-apply) or staged diffs."""
         missing_ws = self._check_missing_session_workspace(session_id)
@@ -3858,7 +3859,38 @@ class AgentOrchestrator:
             and pre_edit is not None
         ):
             resolved_out_path = parsed.get("path") or target_path
+            canon_resolved_str = str(Path(resolved_out_path).expanduser().resolve(strict=False))
             sha_after = str(parsed.get("sha256_after") or "")
+            existed_before, pre_bytes, sha_before = pre_edit
+            from assistant_agent.coding.diff_stats import (
+                compute_rel_path,
+                decode_text_safe,
+            )
+
+            eff_ws = self.get_effective_workspace(session_id)
+            rel_path_str = compute_rel_path(canon_resolved_str, eff_ws)
+            before_text = decode_text_safe(pre_bytes) if existed_before else None
+            after_text: str | None = None
+            resolved_file_obj = Path(canon_resolved_str)
+            if resolved_file_obj.is_file() and not resolved_file_obj.is_symlink():
+                try:
+                    after_text = decode_text_safe(resolved_file_obj.read_bytes())
+                except OSError:
+                    after_text = None
+
+            if turn_file_edits is not None:
+                existing_edit = turn_file_edits.get(canon_resolved_str)
+                if existing_edit is None:
+                    turn_file_edits[canon_resolved_str] = {
+                        "path": canon_resolved_str,
+                        "rel_path": rel_path_str,
+                        "existed_before": bool(existed_before),
+                        "before_text": before_text,
+                        "after_text": after_text,
+                    }
+                else:
+                    existing_edit["after_text"] = after_text
+
             if effective_auto_apply:
                 cp = self.coding_checkpoints.record_post_write(
                     session_id=checkpoint_session_id,
@@ -3866,6 +3898,28 @@ class AgentOrchestrator:
                     target_path=resolved_out_path,
                     post_sha256=sha_after or None,
                 )
+                if session_id:
+                    self.db.upsert_unreviewed_file_change(
+                        session_id=session_id,
+                        canonical_path=canon_resolved_str,
+                        rel_path=rel_path_str,
+                        existed_before=bool(existed_before),
+                        content_before=before_text,
+                        sha256_before=sha_before,
+                        after_text=after_text,
+                        turn_id=run_id,
+                    )
+                    unrev_count = len(self.db.list_unreviewed_file_changes(session_id))
+                    await self._emit_with_global(
+                        on_event,
+                        "session_changes_updated",
+                        {
+                            "session_id": session_id,
+                            "action": "updated",
+                            "path": canon_resolved_str,
+                            "unreviewed_count": unrev_count,
+                        },
+                    )
                 await self._emit_with_global(
                     on_event,
                     "checkpoint_created",
@@ -3873,12 +3927,11 @@ class AgentOrchestrator:
                         "session_id": checkpoint_session_id,
                         "turn_id": cp.turn_id,
                         "created_at": cp.created_at,
-                        "path": str(Path(resolved_out_path).expanduser().resolve(strict=False)),
+                        "path": canon_resolved_str,
                         "files_count": len(cp.files),
                     },
                 )
             else:
-                existed_before, pre_bytes, sha_before = pre_edit
                 op_kind: Literal["create", "edit", "write"] = (
                     "edit"
                     if canonical_name == "coding.code_edit"
@@ -5733,6 +5786,8 @@ class AgentOrchestrator:
         ephemeral_nudge: str | None = None
         last_mid_compact_step = -999
         auto_compact_threshold = get_auto_compact_threshold(resolved_effort)
+        turn_started_mono = time.monotonic()
+        turn_file_edits: dict[str, dict[str, Any]] = {}
         _step = -1
         while True:
             _step += 1
@@ -5928,12 +5983,21 @@ class AgentOrchestrator:
                         {"session_id": session_id, "step": _step, "text": effective_content},
                     )
                 combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+                turn_duration_ms = max(0, int((time.monotonic() - turn_started_mono) * 1000))
                 assistant_msg = self.db.add_message(
                     session_id,
                     "assistant",
                     effective_content,
                     reasoning_content=combined_reasoning,
                     tool_trace=tool_trace or None,
+                    duration_ms=turn_duration_ms,
+                )
+                turn_diff_payload = await self._finalize_turn_diff_summary(
+                    session_id=session_id,
+                    turn_id=parent_turn_user_message_id or assistant_msg.id,
+                    message_id=assistant_msg.id,
+                    turn_file_edits=turn_file_edits,
+                    on_event=on_event,
                 )
                 await _emit(
                     on_event,
@@ -5944,6 +6008,8 @@ class AgentOrchestrator:
                         "content": assistant_msg.content,
                         "reasoning_content": assistant_msg.reasoning_content,
                         "tool_trace": tool_trace,
+                        "duration_ms": turn_duration_ms,
+                        "turn_diff_summary": turn_diff_payload,
                     },
                 )
                 self._schedule_episodic_summary(session_id, user_profile)
@@ -6440,6 +6506,7 @@ class AgentOrchestrator:
                             run_id=run_id,
                             decision_label="auto_allowed",
                             on_event=on_event,
+                            turn_file_edits=turn_file_edits,
                         )
                         tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -7214,6 +7281,7 @@ class AgentOrchestrator:
             if doom_stop_info is not None:
                 doom_tool, doom_err = doom_stop_info
                 combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+                turn_duration_ms = max(0, int((time.monotonic() - turn_started_mono) * 1000))
                 pause_text = (
                     f"Paused: detected repeated failing tool loop on `{doom_tool}` "
                     f"({doom_err}) with zero workspace progress. "
@@ -7226,6 +7294,14 @@ class AgentOrchestrator:
                     reasoning_content=combined_reasoning,
                     tool_trace=tool_trace or None,
                     stopped=True,
+                    duration_ms=turn_duration_ms,
+                )
+                turn_diff_payload = await self._finalize_turn_diff_summary(
+                    session_id=session_id,
+                    turn_id=parent_turn_user_message_id or pause_msg.id,
+                    message_id=pause_msg.id,
+                    turn_file_edits=turn_file_edits,
+                    on_event=on_event,
                 )
                 await _emit(
                     on_event,
@@ -7240,6 +7316,8 @@ class AgentOrchestrator:
                         "content": pause_msg.content,
                         "reasoning_content": combined_reasoning,
                         "tool_trace": tool_trace,
+                        "duration_ms": turn_duration_ms,
+                        "turn_diff_summary": turn_diff_payload,
                     },
                 )
                 await _emit(
@@ -7303,12 +7381,21 @@ class AgentOrchestrator:
                     )
 
         combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+        turn_duration_ms = max(0, int((time.monotonic() - turn_started_mono) * 1000))
         final_msg = self.db.add_message(
             session_id,
             "assistant",
             "Stopped after reaching the maximum tool-calling step limit.",
             reasoning_content=combined_reasoning,
             tool_trace=tool_trace or None,
+            duration_ms=turn_duration_ms,
+        )
+        turn_diff_payload = await self._finalize_turn_diff_summary(
+            session_id=session_id,
+            turn_id=parent_turn_user_message_id or final_msg.id,
+            message_id=final_msg.id,
+            turn_file_edits=turn_file_edits,
+            on_event=on_event,
         )
         await _emit(
             on_event,
@@ -7319,6 +7406,8 @@ class AgentOrchestrator:
                 "content": final_msg.content,
                 "reasoning_content": combined_reasoning,
                 "tool_trace": tool_trace,
+                "duration_ms": turn_duration_ms,
+                "turn_diff_summary": turn_diff_payload,
             },
         )
         return TurnResult(
@@ -7331,6 +7420,84 @@ class AgentOrchestrator:
             connector_warnings=tuple(connector_warnings),
             subagent_batches=tuple(batches_acc),
         )
+
+    async def _finalize_turn_diff_summary(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        message_id: str,
+        turn_file_edits: dict[str, dict[str, Any]],
+        on_event: EventCallback | None,
+    ) -> dict[str, Any] | None:
+        if not turn_file_edits:
+            return None
+        from assistant_agent.coding.diff_stats import (
+            DEFAULT_MAX_DIFF_PREVIEW_CHARS,
+            compute_unified_diff_stats,
+        )
+
+        files_payload: list[dict[str, Any]] = []
+        for entry in turn_file_edits.values():
+            existed_before = bool(entry.get("existed_before"))
+            before_text = entry.get("before_text") if existed_before else None
+            after_text = entry.get("after_text")
+            if existed_before and before_text == after_text:
+                continue
+            if not existed_before and after_text is None:
+                continue
+            rel_path = str(entry.get("rel_path") or "")
+            diff_preview, adds, dels = compute_unified_diff_stats(
+                before_text,
+                after_text,
+                rel_path,
+                max_diff_chars=DEFAULT_MAX_DIFF_PREVIEW_CHARS,
+            )
+            status_val: Literal["created", "modified", "deleted"] = (
+                "created"
+                if not existed_before
+                else ("deleted" if after_text is None else "modified")
+            )
+            files_payload.append(
+                {
+                    "path": str(entry.get("path") or ""),
+                    "rel_path": rel_path,
+                    "status": status_val,
+                    "additions": adds,
+                    "deletions": dels,
+                    "diff_preview": diff_preview,
+                }
+            )
+        if not files_payload:
+            return None
+        rec = self.db.save_turn_diff_summary(
+            session_id=session_id,
+            turn_id=turn_id,
+            message_id=message_id,
+            files=files_payload,
+        )
+        await self._emit_with_global(
+            on_event,
+            "session_changes_updated",
+            {
+                "session_id": session_id,
+                "action": "summary_saved",
+                "summary_id": rec.id,
+                "unreviewed_count": len(self.db.list_unreviewed_file_changes(session_id)),
+            },
+        )
+        return {
+            "id": rec.id,
+            "session_id": rec.session_id,
+            "message_id": rec.message_id,
+            "turn_id": rec.turn_id,
+            "total_files": rec.total_files,
+            "total_additions": rec.total_additions,
+            "total_deletions": rec.total_deletions,
+            "files": files_payload,
+            "created_at": rec.created_at,
+            "expires_at": rec.expires_at,
+        }
 
     def _get_approval_record(self, approval_id: str) -> ApprovalRecord:
         rec = self.db.get_approval(approval_id)

@@ -91,5 +91,16 @@ export type {
   CheckpointRestoreResult,
   TurnCheckpointBarProps,
 } from "./components/chat/TurnCheckpointBar";
+export { ChangedFilesTray } from "./components/chat/ChangedFilesTray";
+export type { ChangedFilesTrayProps, TrayFileItem } from "./components/chat/ChangedFilesTray";
+export { FileDiffDrawer } from "./components/chat/FileDiffDrawer";
+export type {
+  FileDiffDrawerFileRef,
+  FileDiffDrawerProps,
+} from "./components/chat/FileDiffDrawer";
+export { TurnChangesSummary } from "./components/chat/TurnChangesSummary";
+export type { TurnChangesSummaryProps } from "./components/chat/TurnChangesSummary";
+export { formatTurnDuration, TurnDurationBadge } from "./components/chat/TurnDurationBadge";
+export type { TurnDurationBadgeProps } from "./components/chat/TurnDurationBadge";
 export { WelcomeHero } from "./components/chat/WelcomeHero";
 export type { WelcomeHeroProps } from "./components/chat/WelcomeHero";

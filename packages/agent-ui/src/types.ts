@@ -226,6 +226,8 @@ export interface MessageResponse {
   attachments?: string[];
   subagent_batches?: SubagentBatchResponse[];
   stopped?: boolean;
+  duration_ms?: number | null;
+  turn_diff_summary?: TurnDiffSummary | null;
   created_at: string;
 }
 
@@ -681,12 +683,84 @@ export interface CodingStagedChange {
   run_id: string;
   session_id: string | null;
   path: string;
+  rel_path?: string;
   operation: "create" | "edit" | "write";
   existed_before: boolean;
   sha256_before: string | null;
   sha256_after: string;
   unified_diff: string;
+  additions?: number;
+  deletions?: number;
   created_at: string;
+}
+
+export type FileChangeStatus = "created" | "modified" | "deleted";
+
+export interface UnreviewedFileChange {
+  session_id: string;
+  path: string;
+  canonical_path: string;
+  rel_path: string;
+  status: FileChangeStatus;
+  existed_before: boolean;
+  sha256_before: string | null;
+  additions: number;
+  deletions: number;
+  first_turn_id: string | null;
+  last_turn_id: string | null;
+  updated_at: number;
+}
+
+export interface TurnDiffFileItem {
+  path: string;
+  rel_path: string;
+  status: FileChangeStatus;
+  additions: number;
+  deletions: number;
+  diff_preview: string;
+}
+
+export interface TurnDiffSummary {
+  id: string;
+  session_id: string;
+  message_id: string | null;
+  turn_id: string;
+  total_files: number;
+  total_additions: number;
+  total_deletions: number;
+  files: TurnDiffFileItem[];
+  created_at: number;
+  expires_at: number;
+}
+
+export interface SessionChangesResponse {
+  session_id: string;
+  unreviewed_files: UnreviewedFileChange[];
+  staged_changes: CodingStagedChange[];
+  turn_summaries: TurnDiffSummary[];
+}
+
+export interface SessionChangeDiffResponse {
+  session_id: string;
+  path: string;
+  rel_path: string;
+  source: "unreviewed" | "staged" | "summary";
+  status: FileChangeStatus;
+  existed_before: boolean;
+  content_before: string | null;
+  content_after: string | null;
+  unified_diff: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface SessionChangesActionResponse {
+  ok: boolean;
+  action: "keep" | "undo";
+  affected_paths: string[];
+  restored_paths: string[];
+  removed_paths: string[];
+  remaining_count: number;
 }
 
 export interface CodingChangesListResponse {
@@ -876,6 +950,8 @@ export type SessionWsEvent =
       reasoning_content: string | null;
       tool_trace?: ToolTraceItem[];
       connector_warnings?: string[];
+      duration_ms?: number | null;
+      turn_diff_summary?: TurnDiffSummary | null;
     }
   | {
       type: "run_heartbeat";
@@ -998,6 +1074,15 @@ export type SessionWsEvent =
       change_id?: string;
       session_id?: string | null;
       pending_count?: number;
+    }
+  | {
+      type: "session_changes_updated";
+      session_id: string;
+      action?: string;
+      path?: string;
+      summary_id?: string;
+      affected_paths?: string[];
+      unreviewed_count?: number;
     }
   | {
       type: "checkpoint_created";

@@ -2131,3 +2131,607 @@
   font-size: 12px;
   font-weight: 500;
 }
+
+/* --- Phase 20B: Two-Part Changed-Files & Diff UX + Elapsed Turn Timer --- */
+
+.diff-stat-add {
+  color: var(--agent-ok);
+  font-family: var(--agent-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.diff-stat-del {
+  color: var(--agent-err);
+  font-family: var(--agent-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.turn-duration-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border: none;
+  border-radius: var(--agent-radius-pill);
+  background: transparent;
+  color: var(--agent-text-muted);
+  font-family: var(--agent-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.turn-duration-badge.is-running {
+  color: var(--agent-text-secondary);
+}
+
+.turn-duration-badge.is-interactive {
+  cursor: pointer;
+  transition: color var(--agent-motion), background var(--agent-motion);
+}
+
+.turn-duration-badge.is-interactive:hover {
+  color: var(--agent-text);
+  background: var(--agent-surface-elevated);
+}
+
+.turn-duration-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--agent-accent);
+  flex-shrink: 0;
+  animation: agent-pulse 1.4s ease-in-out infinite;
+}
+
+.turn-duration-text {
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-duration-chevron {
+  transition: transform var(--agent-motion);
+}
+
+.turn-duration-badge.is-open .turn-duration-chevron {
+  transform: rotate(90deg);
+}
+
+.turn-changes-summary {
+  margin-top: 8px;
+  border: 1px solid var(--agent-border);
+  border-radius: var(--agent-radius-sm);
+  background: var(--agent-surface);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.turn-changes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.turn-changes-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--agent-text-secondary);
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.turn-changes-toggle:hover {
+  color: var(--agent-text);
+}
+
+.turn-changes-count {
+  white-space: nowrap;
+}
+
+.turn-changes-chevron {
+  color: var(--agent-text-muted);
+  transition: transform var(--agent-motion);
+  flex-shrink: 0;
+}
+
+.turn-changes-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.turn-changes-review-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--agent-border-strong);
+  border-radius: var(--agent-radius-sm);
+  background: var(--agent-surface-elevated);
+  color: var(--agent-text);
+  font-family: var(--agent-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--agent-motion), border-color var(--agent-motion);
+}
+
+.turn-changes-review-btn:hover {
+  background: var(--agent-bg);
+  border-color: var(--agent-text-muted);
+}
+
+.turn-changes-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 6px 6px;
+  border-top: 1px solid var(--agent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.turn-changes-file-row {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.turn-changes-file-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--agent-text-secondary);
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.turn-changes-file-btn:hover {
+  background: var(--agent-surface-elevated);
+  color: var(--agent-text);
+}
+
+.changed-file-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--agent-text-muted);
+  flex-shrink: 0;
+}
+
+.changed-file-dot.is-created {
+  background: var(--agent-ok);
+}
+
+.changed-file-dot.is-modified {
+  background: var(--agent-warn);
+}
+
+.changed-file-dot.is-deleted {
+  background: var(--agent-err);
+}
+
+.changed-file-name {
+  color: var(--agent-text);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.changed-file-dir {
+  color: var(--agent-text-muted);
+  font-family: var(--agent-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.changed-files-tray {
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--agent-border);
+  border-radius: var(--agent-radius-md);
+  background: var(--agent-surface);
+  overflow: hidden;
+  margin-bottom: 8px;
+  box-sizing: border-box;
+}
+
+.changed-files-tray-list {
+  max-height: 168px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.changed-files-tray-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  min-width: 0;
+  min-height: 36px;
+  transition: background var(--agent-motion);
+}
+
+.changed-files-tray-row:hover,
+.changed-files-tray-row:focus-within {
+  background: var(--agent-surface-elevated);
+}
+
+.changed-files-row-main {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border: none;
+  background: transparent;
+  color: var(--agent-text-secondary);
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.changed-files-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity var(--agent-motion);
+}
+
+.changed-files-tray-row:hover .changed-files-row-actions,
+.changed-files-tray-row:focus-within .changed-files-row-actions {
+  opacity: 1;
+}
+
+.changed-files-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--agent-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--agent-motion), color var(--agent-motion), border-color var(--agent-motion);
+}
+
+.changed-files-icon-btn:hover:not(:disabled) {
+  background: var(--agent-bg);
+  border-color: var(--agent-border);
+  color: var(--agent-text);
+}
+
+.changed-files-icon-btn.is-keep:hover:not(:disabled) {
+  color: var(--agent-ok);
+  border-color: var(--agent-ok-border);
+  background: var(--agent-ok-bg);
+}
+
+.changed-files-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.changed-files-tray-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--agent-border);
+  background: var(--agent-bg);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.changed-files-tray-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--agent-text-secondary);
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.changed-files-tray-title:hover {
+  color: var(--agent-text);
+}
+
+.changed-files-tray-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.changed-files-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--agent-border-strong);
+  border-radius: var(--agent-radius-sm);
+  background: transparent;
+  color: var(--agent-text-secondary);
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--agent-motion), color var(--agent-motion);
+}
+
+.changed-files-btn-ghost:hover:not(:disabled) {
+  background: var(--agent-surface-elevated);
+  color: var(--agent-text);
+}
+
+.changed-files-btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.changed-files-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border: 1px solid var(--agent-accent);
+  border-radius: var(--agent-radius-sm);
+  background: var(--agent-accent);
+  color: #1b1a19;
+  font-family: var(--agent-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--agent-motion), border-color var(--agent-motion);
+}
+
+.changed-files-btn-primary:hover:not(:disabled) {
+  background: var(--agent-accent-hover);
+  border-color: var(--agent-accent-hover);
+}
+
+.changed-files-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.file-diff-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.file-diff-drawer-panel {
+  width: min(860px, 100vw);
+  max-width: 100vw;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--agent-bg);
+  border-left: 1px solid var(--agent-border);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.45);
+}
+
+.file-diff-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--agent-surface);
+  border-bottom: 1px solid var(--agent-border);
+  flex-wrap: wrap;
+}
+
+.file-diff-drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.file-diff-drawer-path {
+  font-family: var(--agent-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--agent-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-diff-drawer-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.file-diff-drawer-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.file-diff-drawer-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+
+.file-diff-drawer-pos {
+  font-family: var(--agent-mono);
+  font-size: 11.5px;
+  color: var(--agent-text-muted);
+  white-space: nowrap;
+}
+
+.file-diff-drawer-body {
+  flex: 1;
+  overflow: auto;
+  background: var(--agent-bg);
+}
+
+.file-diff-drawer-empty {
+  padding: 24px;
+  color: var(--agent-text-muted);
+  font-size: 13px;
+}
+
+.file-diff-drawer-error {
+  margin: 14px;
+  padding: 10px 12px;
+  border-radius: var(--agent-radius-sm);
+  background: var(--agent-err-bg);
+  border: 1px solid var(--agent-err-border);
+  color: var(--agent-err);
+  font-size: 12.5px;
+}
+
+.file-diff-code-table {
+  font-family: var(--agent-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 0;
+  min-width: max-content;
+}
+
+.file-diff-line {
+  display: flex;
+  align-items: stretch;
+  padding: 0 12px 0 0;
+  white-space: pre;
+}
+
+.file-diff-line.is-meta {
+  color: var(--agent-text-muted);
+  background: var(--agent-surface);
+}
+
+.file-diff-line.is-hunk {
+  color: var(--agent-accent);
+  background: var(--agent-accent-soft);
+}
+
+.file-diff-line.is-add {
+  background: var(--agent-ok-bg);
+  color: var(--agent-text);
+}
+
+.file-diff-line.is-del {
+  background: var(--agent-err-bg);
+  color: var(--agent-text);
+}
+
+.file-diff-line.is-ctx {
+  color: var(--agent-text-secondary);
+}
+
+.file-diff-ln {
+  display: inline-block;
+  width: 42px;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--agent-text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.file-diff-gutter {
+  display: inline-block;
+  width: 16px;
+  text-align: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.file-diff-line.is-add .file-diff-gutter {
+  color: var(--agent-ok);
+}
+
+.file-diff-line.is-del .file-diff-gutter {
+  color: var(--agent-err);
+}
+
+.file-diff-text {
+  flex: 1;
+}
+
+.chat-changes-tray-dock {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  padding: 0 20px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.chat-changes-tray-inner {
+  width: 100%;
+  max-width: 780px;
+  min-width: 0;
+}

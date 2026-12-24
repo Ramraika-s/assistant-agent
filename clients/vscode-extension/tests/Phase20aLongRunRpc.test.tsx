@@ -228,7 +228,7 @@ describe("Task 20A — VSCodium fire-and-stream RPC, heartbeats, reconnect, and 
     });
 
     expect(screen.queryByText(/RPC timeout/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Running command/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Running command/i).length).toBeGreaterThanOrEqual(1);
 
     await act(async () => {
       emitHost({ type: "ws_status", sessionId: "sess-1", state: "reconnecting", attempt: 1 });

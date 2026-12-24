@@ -236,6 +236,8 @@ class MessageResponse(BaseModel):
     attachments: list[str] = Field(default_factory=list)
     subagent_batches: list[SubagentBatchResponse] = Field(default_factory=list)
     stopped: bool = False
+    duration_ms: int | None = None
+    turn_diff_summary: TurnDiffSummaryResponse | None = None
     created_at: str
 
 
@@ -2096,16 +2098,92 @@ class CodingStagedChangeResponse(BaseModel):
     run_id: str
     session_id: str | None = None
     path: str
+    rel_path: str = ""
     operation: Literal["create", "edit", "write"]
     existed_before: bool
     sha256_before: str | None = None
     sha256_after: str
     unified_diff: str
+    additions: int = 0
+    deletions: int = 0
     created_at: str
 
 
 class CodingChangesListResponse(BaseModel):
     changes: list[CodingStagedChangeResponse] = Field(default_factory=list)
+
+
+class UnreviewedFileChangeResponse(BaseModel):
+    session_id: str
+    path: str
+    canonical_path: str
+    rel_path: str
+    status: Literal["created", "modified", "deleted"]
+    existed_before: bool
+    sha256_before: str | None = None
+    additions: int = 0
+    deletions: int = 0
+    first_turn_id: str | None = None
+    last_turn_id: str | None = None
+    updated_at: float
+
+
+class TurnDiffFileItem(BaseModel):
+    path: str
+    rel_path: str
+    status: Literal["created", "modified", "deleted"]
+    additions: int = 0
+    deletions: int = 0
+    diff_preview: str = ""
+
+
+class TurnDiffSummaryResponse(BaseModel):
+    id: str
+    session_id: str
+    message_id: str | None = None
+    turn_id: str
+    total_files: int
+    total_additions: int
+    total_deletions: int
+    files: list[TurnDiffFileItem] = Field(default_factory=list)
+    created_at: float
+    expires_at: float
+
+
+class SessionChangesResponse(BaseModel):
+    session_id: str
+    unreviewed_files: list[UnreviewedFileChangeResponse] = Field(default_factory=list)
+    staged_changes: list[CodingStagedChangeResponse] = Field(default_factory=list)
+    turn_summaries: list[TurnDiffSummaryResponse] = Field(default_factory=list)
+
+
+class SessionChangeDiffResponse(BaseModel):
+    session_id: str
+    path: str
+    rel_path: str
+    source: Literal["unreviewed", "staged", "summary"]
+    status: Literal["created", "modified", "deleted"]
+    existed_before: bool
+    content_before: str | None = None
+    content_after: str | None = None
+    unified_diff: str
+    additions: int = 0
+    deletions: int = 0
+
+
+class SessionChangesActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paths: list[str] = Field(default_factory=list)
+
+
+class SessionChangesActionResponse(BaseModel):
+    ok: bool = True
+    action: Literal["keep", "undo"]
+    affected_paths: list[str] = Field(default_factory=list)
+    restored_paths: list[str] = Field(default_factory=list)
+    removed_paths: list[str] = Field(default_factory=list)
+    remaining_count: int = 0
 
 
 class CodingRevertRequest(BaseModel):

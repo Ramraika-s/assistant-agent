@@ -20,6 +20,9 @@ import type {
   MessageResponse,
   ModelProfileSummary,
   ResolveApprovalResponse,
+  SessionChangeDiffResponse,
+  SessionChangesActionResponse,
+  SessionChangesResponse,
   SessionContextResponse,
   SessionMode,
   SessionResponse,
@@ -175,6 +178,26 @@ export interface RpcMethodMap {
   };
   openCheckpointDiff: {
     params: { filePath: string };
+    result: { ok: boolean };
+  };
+  getSessionChanges: {
+    params: { sessionId: string };
+    result: SessionChangesResponse;
+  };
+  getChangeDiff: {
+    params: { sessionId: string; path: string };
+    result: SessionChangeDiffResponse;
+  };
+  keepChanges: {
+    params: { sessionId: string; paths?: string[] };
+    result: SessionChangesActionResponse;
+  };
+  undoChanges: {
+    params: { sessionId: string; paths?: string[] };
+    result: SessionChangesActionResponse;
+  };
+  openChangeDiff: {
+    params: { sessionId: string; path: string };
     result: { ok: boolean };
   };
   getActiveDiagnostics: {

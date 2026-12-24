@@ -317,7 +317,7 @@ describe("Task 17C — @assistant-agent/ui CSS coverage & streaming UX fixes", (
     const timeline = screen.getByLabelText("Conversation timeline");
     // Only ONE live Assistant article renders (no duplicate "Tool Step" stub above "Generating...")
     expect(within(timeline).queryByText("Tool Step")).not.toBeInTheDocument();
-    expect(within(timeline).getByText("Generating...")).toBeInTheDocument();
+    expect(within(timeline).getByText(/Thinking · \d+m \d{2}s/)).toBeInTheDocument();
     // Only one Tool Calls (1) toggle
     expect(within(timeline).getAllByText(/Tool Calls \(1\)/)).toHaveLength(1);
     // BUG-17: No phantom Thinking... when liveReasoning is null

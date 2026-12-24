@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useState } from "react";
 
-import type { CompactionRecord, EditImpactResponse } from "../../types";
+import type {
+  CompactionRecord,
+  EditImpactResponse,
+  TurnDiffFileItem,
+  TurnDiffSummary,
+} from "../../types";
 import { MarkdownContent } from "../MarkdownContent";
 import {
   AssistantMessageActions,
@@ -12,6 +17,8 @@ import { SubagentBatchPanel } from "../SubagentBatchPanel";
 import { ThinkingDropdown } from "../ThinkingDropdown";
 import { formatTokenShort, type TimelineEntry } from "./chatUtils";
 import { ToolStepGroup } from "./ToolStepGroup";
+import { TurnChangesSummary } from "./TurnChangesSummary";
+import { TurnDurationBadge } from "./TurnDurationBadge";
 
 function AttachmentThumbnail({
   attachmentPath,
@@ -19,6 +26,8 @@ function AttachmentThumbnail({
 }: {
   attachmentPath: string;
   onFetchAttachmentPreview: (urlOrPath: string) => Promise<string>;
+  turnDiffSummary?: TurnDiffSummary | null;
+  onReviewTurnDiff?: (summary: TurnDiffSummary, file?: TurnDiffFileItem) => void;
 }) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const isUpload =
@@ -139,6 +148,8 @@ export interface MessageItemProps {
   onRegenerateMessage?: (messageId: string) => Promise<void>;
   onBranchMessage?: (messageId: string) => Promise<void>;
   onFetchAttachmentPreview: (urlOrPath: string) => Promise<string>;
+  turnDiffSummary?: TurnDiffSummary | null;
+  onReviewTurnDiff?: (summary: TurnDiffSummary, file?: TurnDiffFileItem) => void;
 }
 
 export function MessageItem({
@@ -156,8 +167,12 @@ export function MessageItem({
   onRegenerateMessage,
   onBranchMessage,
   onFetchAttachmentPreview,
+  turnDiffSummary = null,
+  onReviewTurnDiff,
 }: MessageItemProps) {
   const msg = entry.message;
+  const effectiveSummary = turnDiffSummary ?? msg.turn_diff_summary ?? null;
+  const [detailsVisible, setDetailsVisible] = useState(true);
 
   return (
     <Fragment>
@@ -168,15 +183,22 @@ export function MessageItem({
       >
         <div className="chat-turn-meta">
           <span className="msg-role">{entry.kind === "user" ? "Operator" : "Assistant"}</span>
+          {entry.kind === "assistant" && !entry.isIntermediateOnly && typeof msg.duration_ms === "number" && (
+            <TurnDurationBadge
+              durationMs={msg.duration_ms}
+              expanded={detailsVisible}
+              onToggle={() => setDetailsVisible((prev) => !prev)}
+            />
+          )}
           {entry.kind === "assistant" && msg.stopped && <StoppedBadge />}
           {entry.isIntermediateOnly && <span className="pill pill-neutral">Tool Step</span>}
         </div>
 
-        {entry.kind === "assistant" && entry.reasoningContent && (
+        {detailsVisible && entry.kind === "assistant" && entry.reasoningContent && (
           <ThinkingDropdown reasoningContent={entry.reasoningContent} isStreaming={false} />
         )}
 
-        {entry.kind === "assistant" && entry.toolTrace.length > 0 && (
+        {detailsVisible && entry.kind === "assistant" && entry.toolTrace.length > 0 && (
           <ToolStepGroup toolTrace={entry.toolTrace} />
         )}
 
@@ -233,6 +255,13 @@ export function MessageItem({
             onStartEdit={onStartEdit}
           />
         )}
+
+        {entry.kind === "assistant" &&
+          !entry.isIntermediateOnly &&
+          effectiveSummary &&
+          effectiveSummary.total_files > 0 && (
+            <TurnChangesSummary summary={effectiveSummary} onReview={onReviewTurnDiff} />
+          )}
 
         {entry.kind === "assistant" &&
           !entry.isIntermediateOnly &&

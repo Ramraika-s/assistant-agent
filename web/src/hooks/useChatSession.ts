@@ -17,6 +17,7 @@ import type {
   CheckpointRecord,
   CodingMode,
   CodingPolicyResponse,
+  CodingStagedChange,
   CompactionRecord,
   ConnectorItem,
   ContextUsage,
@@ -32,6 +33,8 @@ import type {
   ThinkingLevel,
   ToolEventResponse,
   ToolTraceItem,
+  TurnDiffSummary,
+  UnreviewedFileChange,
   WebLlmSiteId,
   WebLlmStatusResponse,
   WorkspaceAttachmentResponse,
@@ -114,6 +117,11 @@ export function useChatSession(client: DaemonApiClient) {
   const [draftAutoApplyEdits, setDraftAutoApplyEdits] = useState(false);
   const [draftWorkspacePath, setDraftWorkspacePath] = useState<string | null>(null);
   const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [unreviewedFiles, setUnreviewedFiles] = useState<UnreviewedFileChange[]>([]);
+  const [sessionStagedChanges, setSessionStagedChanges] = useState<CodingStagedChange[]>([]);
+  const [turnDiffSummaries, setTurnDiffSummaries] = useState<TurnDiffSummary[]>([]);
+  const [changesBusy, setChangesBusy] = useState(false);
+  const [liveRunStartedAtMs, setLiveRunStartedAtMs] = useState<number | null>(null);
   const codingModeInitializedRef = useRef(false);
   const lastDefaultCodingModeRef = useRef<CodingMode | null>(null);
   const [webLlmMainActive, setWebLlmMainActive] = useState(false);
@@ -573,6 +581,24 @@ export function useChatSession(client: DaemonApiClient) {
     [client],
   );
 
+  const loadSessionChanges = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await client.getSessionChanges(sessionId);
+        if (activeSessionIdRef.current === sessionId) {
+          setUnreviewedFiles(Array.isArray(res?.unreviewed_files) ? res.unreviewed_files : []);
+          setSessionStagedChanges(Array.isArray(res?.staged_changes) ? res.staged_changes : []);
+          setTurnDiffSummaries(Array.isArray(res?.turn_summaries) ? res.turn_summaries : []);
+        }
+      } catch {
+        /* ignore when /sessions/{id}/changes is unavailable in minimal mocks */
+      }
+    },
+    [client],
+  );
+  const loadSessionChangesRef = useRef(loadSessionChanges);
+  loadSessionChangesRef.current = loadSessionChanges;
+
   const refreshComposerCatalog = useCallback(async () => {
     const currentSid = activeSessionIdRef.current;
     const currentSess = currentSid
@@ -725,6 +751,10 @@ export function useChatSession(client: DaemonApiClient) {
       setWorkspaceAttachments([]);
       setWorkspaceRepos([]);
       setCheckpoints([]);
+      setUnreviewedFiles([]);
+      setSessionStagedChanges([]);
+      setTurnDiffSummaries([]);
+      setLiveRunStartedAtMs(null);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -749,10 +779,12 @@ export function useChatSession(client: DaemonApiClient) {
     );
     void loadSessionWorkspace(activeSessionId);
     void loadSessionCheckpoints(activeSessionId);
+    void loadSessionChanges(activeSessionId);
     void reattachSessionRun(activeSessionId);
     void syncActiveRuns();
   }, [
     activeSessionId,
+    loadSessionChanges,
     loadSessionCheckpoints,
     loadSessionContext,
     loadSessionMessages,
@@ -836,6 +868,7 @@ export function useChatSession(client: DaemonApiClient) {
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
         setPauseHint(null);
+        setLiveRunStartedAtMs(Date.now());
         setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
         setLiveContent("");
         setLiveReasoning(null);
@@ -1042,6 +1075,7 @@ export function useChatSession(client: DaemonApiClient) {
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
         setLiveActivity(null);
+        setLiveRunStartedAtMs(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1064,6 +1098,7 @@ export function useChatSession(client: DaemonApiClient) {
         }
         void loadSessionMessages(sessionId);
         void loadSessionSubagents(sessionId);
+        void loadSessionChanges(sessionId);
         void loadSessionContext(
           sessionId,
           selectedProfileRef.current,
@@ -1075,6 +1110,7 @@ export function useChatSession(client: DaemonApiClient) {
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
         setLiveActivity(null);
+        setLiveRunStartedAtMs(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1127,6 +1163,13 @@ export function useChatSession(client: DaemonApiClient) {
         void refreshGlobalsRef.current();
       } else if (event.type === "coding_pending_changes_updated") {
         void refreshPendingChanges();
+        if (activeSessionIdRef.current) {
+          void loadSessionChanges(activeSessionIdRef.current);
+        }
+      } else if (event.type === "session_changes_updated") {
+        if (event.session_id === activeSessionIdRef.current) {
+          void loadSessionChanges(event.session_id);
+        }
       } else if (event.type === "checkpoint_created" || event.type === "checkpoint_restored") {
         if (activeSessionIdRef.current) {
           void loadSessionCheckpoints(activeSessionIdRef.current);
@@ -1172,6 +1215,7 @@ export function useChatSession(client: DaemonApiClient) {
       loadSessionContext,
       loadSessionMessages,
       loadSessionSubagents,
+      loadSessionChanges,
       markSessionInFlight,
       refreshPendingChanges,
       refreshWebLlmStatus,
@@ -1260,6 +1304,13 @@ export function useChatSession(client: DaemonApiClient) {
             }
           } else if (event.type === "coding_pending_changes_updated") {
             void refreshPendingChangesRef.current();
+            if (activeSessionIdRef.current) {
+              void loadSessionChangesRef.current(activeSessionIdRef.current);
+            }
+          } else if (event.type === "session_changes_updated") {
+            if (event.session_id === activeSessionIdRef.current) {
+              void loadSessionChangesRef.current(event.session_id);
+            }
           } else if (event.type === "orchestrator_settings_updated") {
             if (activeSessionIdRef.current === null) {
               setDraftSessionMode(
@@ -2325,6 +2376,55 @@ export function useChatSession(client: DaemonApiClient) {
     return `${base}${detail}${elapsed}`;
   }, [liveActivity]);
 
+  const handleKeepChanges = useCallback(
+    async (paths?: string[]) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        return;
+      }
+      setChangesBusy(true);
+      try {
+        await client.keepSessionChanges(sid, paths);
+        await loadSessionChanges(sid);
+      } catch (err) {
+        setDiagnosticError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setChangesBusy(false);
+      }
+    },
+    [client, loadSessionChanges],
+  );
+
+  const handleUndoChanges = useCallback(
+    async (paths?: string[]) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        return;
+      }
+      setChangesBusy(true);
+      try {
+        await client.undoSessionChanges(sid, paths);
+        await loadSessionChanges(sid);
+      } catch (err) {
+        setDiagnosticError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setChangesBusy(false);
+      }
+    },
+    [client, loadSessionChanges],
+  );
+
+  const handleFetchChangeDiff = useCallback(
+    async (filePath: string) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        throw new Error("No active session selected");
+      }
+      return client.getSessionChangeDiff(sid, filePath);
+    },
+    [client],
+  );
+
   const applyProfileUpdated = useCallback(
     (updated: typeof userProfile) => {
       if (!updated) return;
@@ -2388,6 +2488,11 @@ export function useChatSession(client: DaemonApiClient) {
     setLiveBrowserRun,
     browserRunBusy,
     checkpoints,
+    unreviewedFiles,
+    sessionStagedChanges,
+    turnDiffSummaries,
+    changesBusy,
+    liveRunStartedAtMs,
     localGpuBusyNotice,
     diagnosticError,
     workspaceAttachments,
@@ -2428,6 +2533,9 @@ export function useChatSession(client: DaemonApiClient) {
     handleChangeAutoApplyEdits,
     handleCompactSession,
     handleRestoreCheckpoint,
+    handleKeepChanges,
+    handleUndoChanges,
+    handleFetchChangeDiff,
     handleSendMessage,
     handleStopRun,
     handleContinueBrowserRun,

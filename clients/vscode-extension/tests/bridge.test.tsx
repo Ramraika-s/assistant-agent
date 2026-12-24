@@ -322,7 +322,7 @@ describe("AgentPanelApp Webview bridge & UI", () => {
     });
     render(<AgentPanelApp bridge={bridge} />);
 
-    await user.click(await screen.findByRole("button", { name: "View Diff" }));
+    await user.click(await screen.findByText("main.rs"));
     await waitFor(() => {
       expect(calls).toContainEqual({
         method: "openStagedDiff",
@@ -429,9 +429,24 @@ describe("AgentPanelApp Webview bridge & UI", () => {
     expect(await screen.findByText("Problems: app.ts (1)")).toBeInTheDocument();
   });
 
-  it("handles TurnCheckpointBar 409 drift conflict and native openCheckpointDiff RPC", async () => {
+  it("hydrates ChangedFilesTray, opens native openChangeDiff RPC, and runs Undo/Keep", async () => {
     const user = userEvent.setup();
-    let restoreAttempts = 0;
+    let unreviewed = [
+      {
+        session_id: "sess-cp-1",
+        path: "/home/user/repo/src/lib.ts",
+        canonical_path: "/home/user/repo/src/lib.ts",
+        rel_path: "src/lib.ts",
+        status: "modified" as const,
+        existed_before: true,
+        sha256_before: "111",
+        additions: 4,
+        deletions: 1,
+        first_turn_id: "turn-42",
+        last_turn_id: "turn-42",
+        updated_at: 1700000000,
+      },
+    ];
     const { bridge, calls } = createMockBridge(
       {
         lastSessionId: "sess-cp-1",
@@ -451,38 +466,21 @@ describe("AgentPanelApp Webview bridge & UI", () => {
         ],
       },
       {
-        listCheckpoints: () => [
-          {
-            turn_id: "turn-42",
-            session_id: "sess-cp-1",
-            created_at: "2026-12-20T00:01:00Z",
-            restored_at: null,
-            files: [
-              {
-                path: "/home/user/repo/src/lib.ts",
-                existed: true,
-                pre_sha256: "111",
-                post_sha256: "222",
-              },
-            ],
-          },
-        ],
-        restoreCheckpoint: (params) => {
-          restoreAttempts += 1;
-          if (!params.force) {
-            const err = new Error("File modified on disk since checkpoint.") as Error & {
-              status: number;
-              drifted_files: string[];
-            };
-            err.status = 409;
-            err.drifted_files = ["/home/user/repo/src/lib.ts"];
-            throw err;
-          }
+        getSessionChanges: () => ({
+          session_id: "sess-cp-1",
+          unreviewed_files: unreviewed,
+          staged_changes: [],
+          turn_summaries: [],
+        }),
+        undoChanges: () => {
+          unreviewed = [];
           return {
             ok: true,
-            turn_id: params.turnId,
-            restored_files: ["/home/user/repo/src/lib.ts"],
-            removed_files: [],
+            action: "undo",
+            affected_paths: ["/home/user/repo/src/lib.ts"],
+            restored_paths: ["/home/user/repo/src/lib.ts"],
+            removed_paths: [],
+            remaining_count: 0,
           };
         },
       },
@@ -490,24 +488,28 @@ describe("AgentPanelApp Webview bridge & UI", () => {
 
     render(<AgentPanelApp bridge={bridge} />);
 
-    // First click triggers 409 conflict drift prompt.
-    await user.click(await screen.findByRole("button", { name: "Undo Turn" }));
-    expect(await screen.findByText(/File modified on disk since checkpoint/i)).toBeInTheDocument();
+    // Tray starts expanded with exact file row and +4 -1 stats.
+    expect(await screen.findByText("1 File With Changes")).toBeInTheDocument();
+    expect(screen.getByText("+4")).toBeInTheDocument();
+    expect(screen.getByText("-1")).toBeInTheDocument();
 
-    // Clicking View Diff inside drift prompt opens native vscode.diff via RPC.
-    await user.click(screen.getByRole("button", { name: "View Diff" }));
+    // Clicking the file row opens native vscode.diff via openChangeDiff RPC.
+    await user.click(screen.getByText("lib.ts"));
     await waitFor(() => {
       expect(calls).toContainEqual({
-        method: "openCheckpointDiff",
-        params: { filePath: "/home/user/repo/src/lib.ts" },
+        method: "openChangeDiff",
+        params: { sessionId: "sess-cp-1", path: "/home/user/repo/src/lib.ts" },
       });
     });
 
-    // Clicking Overwrite with Checkpoint forces restore.
-    await user.click(screen.getByRole("button", { name: "Overwrite with Checkpoint" }));
+    // Clicking Undo all calls undoChanges and clears the tray.
+    await user.click(screen.getByRole("button", { name: "Undo all" }));
     await waitFor(() => {
-      expect(restoreAttempts).toBe(2);
-      expect(screen.getByText(/Restored checkpoint/i)).toBeInTheDocument();
+      expect(calls).toContainEqual({
+        method: "undoChanges",
+        params: { sessionId: "sess-cp-1", paths: undefined },
+      });
+      expect(screen.queryByText("1 File With Changes")).not.toBeInTheDocument();
     });
   });
 

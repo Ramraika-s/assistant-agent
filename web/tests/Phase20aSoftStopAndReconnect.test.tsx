@@ -124,7 +124,7 @@ describe("Task 20A — Web UI reconnect banner, mid-turn compaction, and Soft St
       });
     });
 
-    expect(screen.getByText(/Reading file/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Reading file/i).length).toBeGreaterThanOrEqual(1);
 
     // Mid-turn auto-compaction must NOT unlock or stop the active run!
     act(() => {

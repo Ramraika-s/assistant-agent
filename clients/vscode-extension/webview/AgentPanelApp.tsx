@@ -11,6 +11,7 @@ import {
 import {
   appendReasoningDelta,
   buildTimelineEntries,
+  ChangedFilesTray,
   ChatComposer,
   getModelThinkingOptions,
   mergeBatchLists,
@@ -20,8 +21,6 @@ import {
   type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
-  type CheckpointRecord,
-  type CheckpointRestoreResult,
   type CodingChangeActionResponse,
   type CodingMode,
   type CodingPolicyResponse,
@@ -44,6 +43,10 @@ import {
   type ThinkingLevel,
   type ToolEventResponse,
   type ToolTraceItem,
+  type TrayFileItem,
+  type TurnDiffFileItem,
+  type TurnDiffSummary,
+  type UnreviewedFileChange,
   type WebLlmStatusResponse,
 } from "@assistant-agent/ui";
 
@@ -186,7 +189,11 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
   const [updatingPermissionMode, setUpdatingPermissionMode] = useState(false);
   const [webLlmMainActive, setWebLlmMainActive] = useState(false);
-  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [unreviewedFiles, setUnreviewedFiles] = useState<UnreviewedFileChange[]>([]);
+  const [sessionStagedChanges, setSessionStagedChanges] = useState<CodingStagedChange[]>([]);
+  const [turnDiffSummaries, setTurnDiffSummaries] = useState<TurnDiffSummary[]>([]);
+  const [changesBusy, setChangesBusy] = useState(false);
+  const [liveRunStartedAtMs, setLiveRunStartedAtMs] = useState<number | null>(null);
 
   const [draft, setDraft] = useState("");
   const [selections, setSelections] = useState<EditorSelectionContext[]>([]);
@@ -281,23 +288,50 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     }
   }, [bridge]);
 
+  const refreshSessionChanges = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await bridge.rpc("getSessionChanges", { sessionId });
+        if (activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        setUnreviewedFiles(Array.isArray(res?.unreviewed_files) ? res.unreviewed_files : []);
+        setSessionStagedChanges(Array.isArray(res?.staged_changes) ? res.staged_changes : []);
+        setTurnDiffSummaries(Array.isArray(res?.turn_summaries) ? res.turn_summaries : []);
+      } catch {
+        /* ignore when /sessions/{id}/changes is unavailable in minimal mocks */
+      }
+    },
+    [bridge],
+  );
+
   const refreshSessionMessages = useCallback(
     async (sessionId: string) => {
       try {
-        const [msgs, subagentsResp, cps] = await Promise.all([
+        const [msgs, subagentsResp, changesResp] = await Promise.all([
           bridge.rpc("getMessages", { sessionId }),
           bridge.rpc("getSessionSubagents", { sessionId }).catch(() => ({
             session_id: sessionId,
             batches: [],
           })),
-          bridge.rpc("listCheckpoints", { sessionId }).catch(() => [] as CheckpointRecord[]),
+          bridge.rpc("getSessionChanges", { sessionId }).catch(() => null),
         ]);
         if (activeSessionIdRef.current !== sessionId) {
           return;
         }
         setMessages(msgs);
         setSubagentBatches(subagentsResp.batches ?? []);
-        setCheckpoints(Array.isArray(cps) ? cps : []);
+        if (changesResp) {
+          setUnreviewedFiles(
+            Array.isArray(changesResp.unreviewed_files) ? changesResp.unreviewed_files : [],
+          );
+          setSessionStagedChanges(
+            Array.isArray(changesResp.staged_changes) ? changesResp.staged_changes : [],
+          );
+          setTurnDiffSummaries(
+            Array.isArray(changesResp.turn_summaries) ? changesResp.turn_summaries : [],
+          );
+        }
       } catch (err) {
         if (activeSessionIdRef.current === sessionId) {
           const rpcErr = err as RpcClientError;
@@ -307,7 +341,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             activeSessionIdRef.current = null;
             setMessages([]);
             setSubagentBatches([]);
-            setCheckpoints([]);
+            setUnreviewedFiles([]);
+            setSessionStagedChanges([]);
+            setTurnDiffSummaries([]);
             setSending(false);
             setActionError(null);
             setSessionNotice("That chat was already deleted");
@@ -332,6 +368,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setConnectorWarnings([]);
       setBusyConflict(null);
       setSending(false);
+      setLiveRunStartedAtMs(null);
       setLiveActivity(null);
       setPauseHint(null);
       setActionError(null);
@@ -341,7 +378,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setActiveSessionId(null);
         setMessages([]);
         setSubagentBatches([]);
-        setCheckpoints([]);
+        setUnreviewedFiles([]);
+        setSessionStagedChanges([]);
+        setTurnDiffSummaries([]);
         setCodingMode(
           resolveDefaultIdeCodingMode(
             workspaceFolderRef.current,
@@ -947,15 +986,22 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               .rpc("getPendingChanges", {})
               .then((changes) => setPendingChanges(changes))
               .catch(() => { });
+            if (activeSessionIdRef.current) {
+              void refreshSessionChanges(activeSessionIdRef.current);
+            }
+            break;
+          }
+          case "session_changes_updated": {
+            const evSid = typeof ev.session_id === "string" ? ev.session_id : msg.sessionId;
+            if (evSid && evSid === activeSessionIdRef.current) {
+              void refreshSessionChanges(evSid);
+            }
             break;
           }
           case "checkpoint_created":
           case "checkpoint_restored": {
             if (activeSessionIdRef.current) {
-              void bridge
-                .rpc("listCheckpoints", { sessionId: activeSessionIdRef.current })
-                .then((cps) => setCheckpoints(Array.isArray(cps) ? cps : []))
-                .catch(() => { });
+              void refreshSessionChanges(activeSessionIdRef.current);
             }
             break;
           }
@@ -984,6 +1030,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             setBusyConflict(null);
             setPauseHint(null);
             setSending(true);
+            setLiveRunStartedAtMs(Date.now());
             setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
             setLiveContent("");
             setLiveReasoning(null);
@@ -1111,12 +1158,14 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             reasoningStepClosedRef.current = false;
             setSending(false);
             setStopping(false);
+            setLiveRunStartedAtMs(null);
             setLiveActivity(null);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
             void refreshSessionMessages(msg.sessionId);
             void refreshPendingState();
+            void refreshSessionChanges(msg.sessionId);
             break;
           }
           case "run_paused":
@@ -1128,6 +1177,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             reasoningStepClosedRef.current = false;
             setSending(false);
             setStopping(false);
+            setLiveRunStartedAtMs(null);
             setLiveActivity(null);
             setLiveContent("");
             setLiveReasoning(null);
@@ -1142,6 +1192,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             );
             void refreshSessionMessages(msg.sessionId);
             void refreshPendingState();
+            void refreshSessionChanges(msg.sessionId);
             break;
           }
           case "error": {
@@ -1305,38 +1356,6 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     }
   };
 
-  const handleRestoreCheckpoint = async (
-    turnId: string,
-    opts?: { force?: boolean },
-  ): Promise<CheckpointRestoreResult> => {
-    if (!activeSessionId) {
-      throw new Error("No active session.");
-    }
-    try {
-      const res = await bridge.rpc("restoreCheckpoint", {
-        turnId,
-        sessionId: activeSessionId,
-        force: Boolean(opts?.force),
-      });
-      const updatedCps = await bridge
-        .rpc("listCheckpoints", { sessionId: activeSessionId })
-        .catch(() => [] as CheckpointRecord[]);
-      setCheckpoints(Array.isArray(updatedCps) ? updatedCps : []);
-      return res;
-    } catch (err) {
-      const rpcErr = err as RpcClientError;
-      if (rpcErr?.status === 409) {
-        return {
-          conflict: true,
-          detail: {
-            message: rpcErr.message,
-            drifted_files: rpcErr.drifted_files ?? [],
-          },
-        };
-      }
-      throw err;
-    }
-  };
 
   const handleSyncWorkspace = async () => {
     if (!workspaceFolder || !workspaceExists || syncingWorkspace || !workspaceTrusted) {
@@ -1642,6 +1661,74 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     });
   };
 
+  const handleOpenChangeDiff = useCallback(
+    (filePath: string) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        return;
+      }
+      void bridge.rpc("openChangeDiff", { sessionId: sid, path: filePath }).catch((err) => {
+        setActionError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [bridge],
+  );
+
+  const handleKeepChanges = useCallback(
+    async (paths?: string[]) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        return;
+      }
+      setChangesBusy(true);
+      try {
+        await bridge.rpc("keepChanges", { sessionId: sid, paths });
+        await refreshSessionChanges(sid);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setChangesBusy(false);
+      }
+    },
+    [bridge, refreshSessionChanges],
+  );
+
+  const handleUndoChanges = useCallback(
+    async (paths?: string[]) => {
+      const sid = activeSessionIdRef.current;
+      if (!sid) {
+        return;
+      }
+      setChangesBusy(true);
+      try {
+        await bridge.rpc("undoChanges", { sessionId: sid, paths });
+        await refreshSessionChanges(sid);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setChangesBusy(false);
+      }
+    },
+    [bridge, refreshSessionChanges],
+  );
+
+  const turnSummariesByMessageId = useMemo(() => {
+    const map = new Map<string, TurnDiffSummary>();
+    for (const s of turnDiffSummaries) {
+      if (s.message_id) {
+        map.set(s.message_id, s);
+      }
+    }
+    return map;
+  }, [turnDiffSummaries]);
+
+  const effectiveStagedChanges =
+    sessionStagedChanges.length > 0 ? sessionStagedChanges : pendingChanges;
+  const trayMode: "staged" | "unreviewed" =
+    effectiveStagedChanges.length > 0 ? "staged" : "unreviewed";
+  const showChangedFilesTray =
+    effectiveStagedChanges.length > 0 || unreviewedFiles.length > 0;
+
   const handleDeleteSession = async (sessionId: string) => {
     locallyDeletedSessionIdsRef.current.add(sessionId);
     try {
@@ -1829,15 +1916,6 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         },
       },
     ],
-    [bridge],
-  );
-
-  const handleViewCheckpointDiff = useCallback(
-    (filePath: string) => {
-      void bridge.rpc("openCheckpointDiff", { filePath }).catch((err) => {
-        setActionError(err instanceof Error ? err.message : String(err));
-      });
-    },
     [bridge],
   );
 
@@ -2203,15 +2281,17 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           unattachedBatches={unattachedBatches}
           hasStructuredToolTrace={hasStructuredToolTrace}
           toolEvents={toolEvents}
-          pendingChanges={pendingChanges}
-          onAcceptChange={handleAcceptChange}
-          onRevertChange={handleRevertChange}
-          onAcceptAllChanges={handleAcceptAllChanges}
-          onRevertAllChanges={handleRevertAllChanges}
-          onViewDiffChange={handleViewDiff}
-          checkpoints={checkpoints}
-          onRestoreCheckpoint={handleRestoreCheckpoint}
-          onViewCheckpointDiff={handleViewCheckpointDiff}
+          pendingChanges={[]}
+          checkpoints={[]}
+          turnSummariesByMessageId={turnSummariesByMessageId}
+          onReviewTurnDiff={(_summary: TurnDiffSummary, file?: TurnDiffFileItem) => {
+            const target = file?.path ?? file?.rel_path ?? _summary.files[0]?.path;
+            if (target) {
+              handleOpenChangeDiff(target);
+            }
+          }}
+          liveRunStartedAtMs={liveRunStartedAtMs}
+          liveActivityLabel={formatLiveStatusLabel(liveActivity)}
           pendingApprovals={sessionApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={handleResolveApproval}
@@ -2228,6 +2308,75 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           welcomeSubtitle=""
           welcomeCompact={true}
         />
+
+        {showChangedFilesTray && (
+          <div className="ide-changes-tray-dock">
+            <ChangedFilesTray
+              mode={trayMode}
+              unreviewedFiles={unreviewedFiles}
+              stagedChanges={effectiveStagedChanges}
+              busy={changesBusy}
+              onOpenFile={(item: TrayFileItem) => {
+                if (item.source === "staged" && item.change_id) {
+                  const found = effectiveStagedChanges.find((c) => c.change_id === item.change_id);
+                  if (found) {
+                    handleViewDiff(found);
+                    return;
+                  }
+                }
+                handleOpenChangeDiff(item.path);
+              }}
+              onUndoFile={(item: TrayFileItem) => handleUndoChanges([item.path])}
+              onKeepFile={(item: TrayFileItem) => handleKeepChanges([item.path])}
+              onUndoAll={() => handleUndoChanges()}
+              onKeepAll={() => handleKeepChanges()}
+              onRejectFile={async (changeId: string) => {
+                setChangesBusy(true);
+                try {
+                  await handleRevertChange(changeId);
+                  if (activeSessionId) {
+                    await refreshSessionChanges(activeSessionId);
+                  }
+                } finally {
+                  setChangesBusy(false);
+                }
+              }}
+              onAcceptFile={async (changeId: string) => {
+                setChangesBusy(true);
+                try {
+                  await handleAcceptChange(changeId);
+                  if (activeSessionId) {
+                    await refreshSessionChanges(activeSessionId);
+                  }
+                } finally {
+                  setChangesBusy(false);
+                }
+              }}
+              onRejectAll={async () => {
+                setChangesBusy(true);
+                try {
+                  await handleRevertAllChanges();
+                  if (activeSessionId) {
+                    await refreshSessionChanges(activeSessionId);
+                  }
+                } finally {
+                  setChangesBusy(false);
+                }
+              }}
+              onAcceptAll={async () => {
+                setChangesBusy(true);
+                try {
+                  await handleAcceptAllChanges();
+                  if (activeSessionId) {
+                    await refreshSessionChanges(activeSessionId);
+                  }
+                } finally {
+                  setChangesBusy(false);
+                }
+              }}
+            />
+          </div>
+        )}
 
         <ChatComposer
           draft={draft}

@@ -20,7 +20,14 @@ from fastapi.responses import JSONResponse
 
 from assistant_agent.agent.orchestrator import TurnResult
 from assistant_agent.agent.runs import ManagedRun, ResourcePoolBusyError
-from assistant_agent.coding import validate_workspace_path
+from assistant_agent.coding import (
+    compute_rel_path,
+    compute_unified_diff_stats,
+    count_unified_diff_stats,
+    decode_text_safe,
+    is_path_within_protected_dirs,
+    validate_workspace_path,
+)
 from assistant_agent.llm import LocalLLMUnavailableError
 from assistant_agent.memory import MemoryValidationError
 from assistant_agent.skills import SkillNotFoundError, SkillValidationError, validate_skill_slug
@@ -30,9 +37,16 @@ from assistant_agent.storage.db import (
     SessionAttachmentRecord,
     SubagentBatchRecord,
     SubagentRunRecord,
+    TurnDiffSummaryRecord,
+    UnreviewedFileChangeRecord,
     WorkspaceRepoRecord,
 )
-from assistant_agent.utils import is_cloud_model_id, is_web_llm_model_id, parse_web_llm_site
+from assistant_agent.utils import (
+    atomic_write_bytes,
+    is_cloud_model_id,
+    is_web_llm_model_id,
+    parse_web_llm_site,
+)
 from assistant_agent.vision import (
     MAX_IMAGE_BYTES,
     SUPPORTED_IMAGE_MIME_TYPES,
@@ -51,6 +65,7 @@ from ..schemas import (
     ChatRequest,
     ChatResponse,
     CloneWorkspaceRepoRequest,
+    CodingStagedChangeResponse,
     CompactionRecordResponse,
     CompactSessionRequest,
     CompactSessionResponse,
@@ -65,6 +80,10 @@ from ..schemas import (
     MessageResponse,
     RegenerateMessageRequest,
     RenameSessionRequest,
+    SessionChangeDiffResponse,
+    SessionChangesActionRequest,
+    SessionChangesActionResponse,
+    SessionChangesResponse,
     SessionContextResponse,
     SessionDetailResponse,
     SessionResponse,
@@ -78,6 +97,9 @@ from ..schemas import (
     SummarizeSessionResponse,
     ToolEventResponse,
     ToolTraceItem,
+    TurnDiffFileItem,
+    TurnDiffSummaryResponse,
+    UnreviewedFileChangeResponse,
     UpdateSessionSkillsRequest,
     UploadImageRequest,
     UploadImageResponse,
@@ -400,6 +422,62 @@ def _attach_subagent_batches_to_messages(
     return responses
 
 
+def _to_unreviewed_file_change_response(
+    rec: UnreviewedFileChangeRecord,
+) -> UnreviewedFileChangeResponse:
+    return UnreviewedFileChangeResponse(
+        session_id=rec.session_id,
+        path=rec.canonical_path,
+        canonical_path=rec.canonical_path,
+        rel_path=rec.rel_path,
+        status=rec.status,
+        existed_before=rec.existed_before,
+        sha256_before=rec.sha256_before,
+        additions=rec.additions,
+        deletions=rec.deletions,
+        first_turn_id=rec.first_turn_id,
+        last_turn_id=rec.last_turn_id,
+        updated_at=rec.updated_at,
+    )
+
+
+def _to_turn_diff_summary_response(rec: TurnDiffSummaryRecord) -> TurnDiffSummaryResponse:
+    try:
+        raw_files = json.loads(rec.files_json or "[]")
+    except ValueError:
+        raw_files = []
+    files: list[TurnDiffFileItem] = []
+    if isinstance(raw_files, list):
+        for item in raw_files:
+            if not isinstance(item, dict):
+                continue
+            status_val = str(item.get("status") or "modified")
+            if status_val not in {"created", "modified", "deleted"}:
+                status_val = "modified"
+            files.append(
+                TurnDiffFileItem(
+                    path=str(item.get("path") or ""),
+                    rel_path=str(item.get("rel_path") or ""),
+                    status=status_val,  # type: ignore[arg-type]
+                    additions=int(item.get("additions") or 0),
+                    deletions=int(item.get("deletions") or 0),
+                    diff_preview=str(item.get("diff_preview") or ""),
+                )
+            )
+    return TurnDiffSummaryResponse(
+        id=rec.id,
+        session_id=rec.session_id,
+        message_id=rec.message_id,
+        turn_id=rec.turn_id,
+        total_files=rec.total_files,
+        total_additions=rec.total_additions,
+        total_deletions=rec.total_deletions,
+        files=files,
+        created_at=rec.created_at,
+        expires_at=rec.expires_at,
+    )
+
+
 def _to_message_response(msg: MessageRecord) -> MessageResponse:
     return MessageResponse(
         id=msg.id,
@@ -411,6 +489,7 @@ def _to_message_response(msg: MessageRecord) -> MessageResponse:
         tool_trace=_parse_tool_trace(msg.tool_trace_json),
         attachments=_parse_attachments(msg.attachments_json),
         stopped=msg.stopped,
+        duration_ms=msg.duration_ms,
         created_at=msg.created_at,
     )
 
@@ -810,7 +889,16 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         msgs = st.db.get_messages(session_id)
         batches = _load_session_subagent_batches(st.db, session_id)
-        return _attach_subagent_batches_to_messages(msgs, batches)
+        responses = _attach_subagent_batches_to_messages(msgs, batches)
+        summaries = st.db.list_turn_diff_summaries(session_id)
+        if summaries:
+            by_msg_id = {
+                s.message_id: _to_turn_diff_summary_response(s) for s in summaries if s.message_id
+            }
+            for resp in responses:
+                if resp.id in by_msg_id:
+                    resp.turn_diff_summary = by_msg_id[resp.id]
+        return responses
 
     @router.get(
         "/sessions/{session_id}/subagents",
@@ -1522,5 +1610,282 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             duration_ms=elapsed_ms,
         )
         return DeleteWorkspaceRepoResponse(deleted=True, repo_id=rec.id, slug=rec.slug)
+
+    @router.get(
+        "/sessions/{session_id}/changes",
+        response_model=SessionChangesResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_changes(session_id: str) -> SessionChangesResponse:
+        st = _state()
+        sess = st.db.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        ws_path = getattr(sess, "workspace_path", None)
+        unreviewed = [
+            _to_unreviewed_file_change_response(r)
+            for r in st.db.list_unreviewed_file_changes(session_id)
+        ]
+        staged_raw = st.coding_staging.list_changes(session_id=session_id)
+        staged = []
+        for c in staged_raw:
+            adds, dels = count_unified_diff_stats(c.unified_diff)
+            staged.append(
+                CodingStagedChangeResponse(
+                    change_id=c.change_id,
+                    run_id=c.run_id,
+                    session_id=c.session_id,
+                    path=c.path,
+                    rel_path=compute_rel_path(c.path, ws_path),
+                    operation=c.operation,
+                    existed_before=c.existed_before,
+                    sha256_before=c.sha256_before,
+                    sha256_after=c.sha256_after,
+                    unified_diff=c.unified_diff,
+                    additions=adds,
+                    deletions=dels,
+                    created_at=c.created_at,
+                )
+            )
+        summaries = [
+            _to_turn_diff_summary_response(s) for s in st.db.list_turn_diff_summaries(session_id)
+        ]
+        return SessionChangesResponse(
+            session_id=session_id,
+            unreviewed_files=unreviewed,
+            staged_changes=staged,
+            turn_summaries=summaries,
+        )
+
+    @router.get(
+        "/sessions/{session_id}/changes/diff",
+        response_model=SessionChangeDiffResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def get_session_change_diff(
+        session_id: str,
+        path: str = Query(min_length=1),
+    ) -> SessionChangeDiffResponse:
+        st = _state()
+        sess = st.db.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        ws_path = getattr(sess, "workspace_path", None)
+        query_path = path.strip()
+
+        # 1. Check Tier 1 unreviewed earliest-baseline tray first.
+        unrev = st.db.get_unreviewed_file_change(session_id, query_path)
+        if unrev is not None:
+            target = Path(unrev.canonical_path)
+            after_text: str | None = None
+            if target.is_file() and not target.is_symlink():
+                with suppress(OSError):
+                    after_text = decode_text_safe(target.read_bytes())
+            before_text = unrev.content_before if unrev.existed_before else None
+            diff_text, adds, dels = compute_unified_diff_stats(
+                before_text, after_text, unrev.rel_path, max_diff_chars=0
+            )
+            return SessionChangeDiffResponse(
+                session_id=session_id,
+                path=unrev.canonical_path,
+                rel_path=unrev.rel_path,
+                source="unreviewed",
+                status=unrev.status,
+                existed_before=unrev.existed_before,
+                content_before=before_text,
+                content_after=after_text,
+                unified_diff=diff_text,
+                additions=adds,
+                deletions=dels,
+            )
+
+        # 2. Check Request Review staged changes.
+        for sc in reversed(st.coding_staging.list_changes(session_id=session_id)):
+            rel = compute_rel_path(sc.path, ws_path)
+            if sc.path == query_path or rel == query_path:
+                target = Path(sc.path)
+                after_text = None
+                if target.is_file() and not target.is_symlink():
+                    with suppress(OSError):
+                        after_text = decode_text_safe(target.read_bytes())
+                before_text = None
+                if sc.existed_before and sc.backup_path and Path(sc.backup_path).is_file():
+                    with suppress(OSError):
+                        before_text = decode_text_safe(Path(sc.backup_path).read_bytes())
+                diff_text, adds, dels = (
+                    compute_unified_diff_stats(before_text, after_text, rel, max_diff_chars=0)
+                    if (before_text is not None or after_text is not None)
+                    else (sc.unified_diff, *count_unified_diff_stats(sc.unified_diff))
+                )
+                op_status: Literal["created", "modified", "deleted"] = (
+                    "created" if (sc.operation == "create" or not sc.existed_before) else "modified"
+                )
+                return SessionChangeDiffResponse(
+                    session_id=session_id,
+                    path=sc.path,
+                    rel_path=rel,
+                    source="staged",
+                    status=op_status,
+                    existed_before=sc.existed_before,
+                    content_before=before_text,
+                    content_after=after_text,
+                    unified_diff=diff_text,
+                    additions=adds,
+                    deletions=dels,
+                )
+
+        # 3. Fallback to Tier 2 30-day TTL inline turn_diff_summaries after Keep All.
+        for summary in reversed(st.db.list_turn_diff_summaries(session_id)):
+            try:
+                raw_files = json.loads(summary.files_json or "[]")
+            except ValueError:
+                continue
+            if not isinstance(raw_files, list):
+                continue
+            for item in raw_files:
+                if not isinstance(item, dict):
+                    continue
+                ip = str(item.get("path") or "")
+                ir = str(item.get("rel_path") or "")
+                if ip == query_path or ir == query_path:
+                    status_val = str(item.get("status") or "modified")
+                    if status_val not in {"created", "modified", "deleted"}:
+                        status_val = "modified"
+                    return SessionChangeDiffResponse(
+                        session_id=session_id,
+                        path=ip,
+                        rel_path=ir or compute_rel_path(ip, ws_path),
+                        source="summary",
+                        status=status_val,  # type: ignore[arg-type]
+                        existed_before=status_val != "created",
+                        content_before=None,
+                        content_after=None,
+                        unified_diff=str(item.get("diff_preview") or ""),
+                        additions=int(item.get("additions") or 0),
+                        deletions=int(item.get("deletions") or 0),
+                    )
+
+        raise HTTPException(status_code=404, detail=f"Change diff not found for path: {path!r}")
+
+    @router.post(
+        "/sessions/{session_id}/changes/keep",
+        response_model=SessionChangesActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def keep_session_changes(
+        session_id: str,
+        req: SessionChangesActionRequest | None = None,
+    ) -> SessionChangesActionResponse:
+        st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        paths = req.paths if (req is not None and req.paths) else None
+        deleted = st.db.delete_unreviewed_file_changes(session_id, paths=paths)
+        remaining = len(st.db.list_unreviewed_file_changes(session_id))
+        affected = [r.canonical_path for r in deleted]
+        await _broadcast_global_event(
+            "session_changes_updated",
+            {
+                "session_id": session_id,
+                "action": "keep",
+                "affected_paths": affected,
+                "unreviewed_count": remaining,
+            },
+        )
+        return SessionChangesActionResponse(
+            ok=True,
+            action="keep",
+            affected_paths=affected,
+            remaining_count=remaining,
+        )
+
+    @router.post(
+        "/sessions/{session_id}/changes/undo",
+        response_model=SessionChangesActionResponse,
+        dependencies=[Depends(require_bearer_auth)],
+    )
+    async def undo_session_changes(
+        session_id: str,
+        req: SessionChangesActionRequest | None = None,
+    ) -> SessionChangesActionResponse:
+        st = _state()
+        sess = st.db.get_session(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        all_rows = st.db.list_unreviewed_file_changes(session_id)
+        if req is not None and req.paths:
+            wanted = {p.strip() for p in req.paths if p and p.strip()}
+            targets = [r for r in all_rows if r.canonical_path in wanted or r.rel_path in wanted]
+        else:
+            targets = all_rows
+
+        cfg = st.coding_policy_store.get()
+        ws_path = getattr(sess, "workspace_path", None)
+        ws_resolved = Path(ws_path).expanduser().resolve(strict=False) if ws_path else None
+
+        # Pre-validate ALL target paths against Protected Blocklist & workspace containment.
+        for rec in targets:
+            target = Path(rec.canonical_path).expanduser().resolve(strict=False)
+            if is_path_within_protected_dirs(
+                target,
+                cfg.protected_directories,
+                home_dir=st.policy._home_dir,
+                repo_root=st.policy._repo_root,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Refusing to undo protected path: {rec.canonical_path}",
+                )
+            if ws_resolved is not None:
+                try:
+                    target.relative_to(ws_resolved)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"Refusing to undo path outside session workspace: {rec.rel_path}",
+                    ) from exc
+
+        restored_paths: list[str] = []
+        removed_paths: list[str] = []
+        for rec in targets:
+            target = Path(rec.canonical_path)
+            if rec.existed_before:
+                if rec.content_before is not None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_bytes(
+                        target,
+                        rec.content_before.encode("utf-8"),
+                        preserve_mode=True,
+                    )
+                    restored_paths.append(rec.canonical_path)
+            else:
+                if target.exists() or target.is_symlink():
+                    target.unlink(missing_ok=True)
+                removed_paths.append(rec.canonical_path)
+
+        affected = [r.canonical_path for r in targets]
+        if affected:
+            st.db.delete_unreviewed_file_changes(session_id, paths=affected)
+            st.orchestrator.clear_read_files(session_id, paths=affected)
+        remaining = len(st.db.list_unreviewed_file_changes(session_id))
+        await _broadcast_global_event(
+            "session_changes_updated",
+            {
+                "session_id": session_id,
+                "action": "undo",
+                "affected_paths": affected,
+                "restored_paths": restored_paths,
+                "removed_paths": removed_paths,
+                "unreviewed_count": remaining,
+            },
+        )
+        return SessionChangesActionResponse(
+            ok=True,
+            action="undo",
+            affected_paths=affected,
+            restored_paths=restored_paths,
+            removed_paths=removed_paths,
+            remaining_count=remaining,
+        )
 
     return router

@@ -3,12 +3,13 @@ import { AlertTriangle, FileDiff, FolderGit2, Minimize2, Pencil } from "lucide-r
 
 import {
   buildTimelineEntries,
+  ChangedFilesTray,
   ChatComposer,
+  FileDiffDrawer,
   formatTokenShort,
   getWebLlmAlertFingerprint,
   mergeBatchLists,
   MessageList,
-  TurnCheckpointBar,
   type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
@@ -21,10 +22,12 @@ import {
   type ConnectorItem,
   type ContextUsage,
   type EditImpactResponse,
+  type FileDiffDrawerFileRef,
   type LiveBrowserRunState,
   type MessageResponse,
   type ModelProfileSummary,
   type PermissionMode,
+  type SessionChangeDiffResponse,
   type SessionClientSource,
   type SessionMode,
   type SkillSummaryResponse,
@@ -34,6 +37,10 @@ import {
   type ThinkingLevel,
   type ToolEventResponse,
   type ToolTraceItem,
+  type TrayFileItem,
+  type TurnDiffFileItem,
+  type TurnDiffSummary,
+  type UnreviewedFileChange,
   type UploadImageRequest,
   type UploadImageResponse,
   type WebLlmSiteId,
@@ -83,6 +90,14 @@ export interface ChatWorkspaceProps {
   webLlmMainActive?: boolean;
   onSelectWebLlmMain?: (active: boolean) => void;
   pendingChanges?: CodingStagedChange[];
+  unreviewedFiles?: UnreviewedFileChange[];
+  sessionStagedChanges?: CodingStagedChange[];
+  turnDiffSummaries?: TurnDiffSummary[];
+  changesBusy?: boolean;
+  liveRunStartedAtMs?: number | null;
+  onKeepChanges?: (paths?: string[]) => Promise<void>;
+  onUndoChanges?: (paths?: string[]) => Promise<void>;
+  onFetchChangeDiff?: (filePath: string) => Promise<SessionChangeDiffResponse>;
   onAcceptChange?: (changeId: string) => Promise<CodingChangeActionResponse>;
   onRevertChange?: (
     changeId: string,
@@ -201,13 +216,21 @@ export function ChatWorkspace({
   onAttachFolder,
   onClearWorkspaceFolder,
   onNewChat,
-  checkpoints = [],
-  onRestoreCheckpoint,
+  checkpoints: _checkpoints = [],
+  onRestoreCheckpoint: _onRestoreCheckpoint,
   activeWorkspace = null,
   onOpenWorkspace,
   webLlmMainActive = false,
   onSelectWebLlmMain,
   pendingChanges = [],
+  unreviewedFiles = [],
+  sessionStagedChanges = [],
+  turnDiffSummaries = [],
+  changesBusy = false,
+  liveRunStartedAtMs = null,
+  onKeepChanges,
+  onUndoChanges,
+  onFetchChangeDiff,
   onAcceptChange,
   onRevertChange,
   onAcceptAllChanges,
@@ -289,6 +312,14 @@ export function ChatWorkspace({
   const [titleDraft, setTitleDraft] = useState("");
   const [savingTitle, setSavingTitle] = useState(false);
   const [dismissedMissingWsKey, setDismissedMissingWsKey] = useState<string | null>(null);
+  const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
+  const [diffDrawerFiles, setDiffDrawerFiles] = useState<FileDiffDrawerFileRef[]>([]);
+  const [diffDrawerIndex, setDiffDrawerIndex] = useState(0);
+  const [diffDrawerContent, setDiffDrawerContent] = useState<SessionChangeDiffResponse | null>(
+    null,
+  );
+  const [diffDrawerLoading, setDiffDrawerLoading] = useState(false);
+  const [diffDrawerError, setDiffDrawerError] = useState<string | null>(null);
 
   const approvalDeckRef = useRef<HTMLDivElement | null>(null);
   const pendingChangesAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -297,7 +328,55 @@ export function ChatWorkspace({
     setEditingMessageId(null);
     setEditingTitle(false);
     setDismissedMissingWsKey(null);
+    setDiffDrawerOpen(false);
+    setDiffDrawerContent(null);
+    setDiffDrawerError(null);
   }, [activeSessionId, workspacePath]);
+
+  const turnSummariesByMessageId = useMemo(() => {
+    const map = new Map<string, TurnDiffSummary>();
+    for (const s of turnDiffSummaries) {
+      if (s.message_id) {
+        map.set(s.message_id, s);
+      }
+    }
+    return map;
+  }, [turnDiffSummaries]);
+
+  const effectiveStagedChanges =
+    sessionStagedChanges.length > 0 ? sessionStagedChanges : pendingChanges;
+  const trayMode: "staged" | "unreviewed" =
+    effectiveStagedChanges.length > 0 ? "staged" : "unreviewed";
+  const showChangedFilesTray =
+    effectiveStagedChanges.length > 0 || unreviewedFiles.length > 0;
+
+  const loadDiffAtIndex = async (files: FileDiffDrawerFileRef[], idx: number) => {
+    const target = files[idx];
+    if (!target || !onFetchChangeDiff) {
+      return;
+    }
+    setDiffDrawerIndex(idx);
+    setDiffDrawerLoading(true);
+    setDiffDrawerError(null);
+    try {
+      const resp = await onFetchChangeDiff(target.path);
+      setDiffDrawerContent(resp);
+    } catch (err) {
+      setDiffDrawerContent(null);
+      setDiffDrawerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiffDrawerLoading(false);
+    }
+  };
+
+  const openDiffDrawer = (files: FileDiffDrawerFileRef[], startIndex = 0) => {
+    if (files.length === 0) {
+      return;
+    }
+    setDiffDrawerFiles(files);
+    setDiffDrawerOpen(true);
+    void loadDiffAtIndex(files, Math.min(Math.max(0, startIndex), files.length - 1));
+  };
 
   useEffect(() => {
     if (composerFocusNonce > 0) {
@@ -610,93 +689,93 @@ export function ChatWorkspace({
         diagnosticError ||
         compactionNotice ||
         connectorWarnings.length > 0) && (
-        <div className="chat-banners-stack">
-          <div className="chat-banners-inner">
-            {showMissingWorkspaceBanner && workspacePath && (
-              <div
-                className="missing-workspace-banner"
-                role="region"
-                aria-label="Missing workspace folder"
-              >
-                <div className="missing-workspace-copy">
-                  <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
-                  <span>
-                    Original workspace <code>{workspacePath}</code> no longer exists on disk.
-                  </span>
-                </div>
-                <div className="missing-workspace-actions">
-                  {onAttachFolder && (
+          <div className="chat-banners-stack">
+            <div className="chat-banners-inner">
+              {showMissingWorkspaceBanner && workspacePath && (
+                <div
+                  className="missing-workspace-banner"
+                  role="region"
+                  aria-label="Missing workspace folder"
+                >
+                  <div className="missing-workspace-copy">
+                    <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>
+                      Original workspace <code>{workspacePath}</code> no longer exists on disk.
+                    </span>
+                  </div>
+                  <div className="missing-workspace-actions">
+                    {onAttachFolder && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={onAttachFolder}
+                      >
+                        Pick Folder
+                      </button>
+                    )}
+                    {onClearWorkspaceFolder && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
+                        onClick={onClearWorkspaceFolder}
+                      >
+                        Detach Workspace
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn-ghost btn-xs"
-                      onClick={onAttachFolder}
+                      aria-label="Dismiss missing workspace banner"
+                      onClick={() => setDismissedMissingWsKey(missingWsKey)}
                     >
-                      Pick Folder
+                      ×
                     </button>
-                  )}
-                  {onClearWorkspaceFolder && (
+                  </div>
+                </div>
+              )}
+
+              {diagnosticError && (
+                <div className="diagnostic-banner" role="alert">
+                  <strong>Inference / Daemon Error:</strong> {diagnosticError}
+                </div>
+              )}
+
+              {compactionNotice && (
+                <div className="compaction-notice-banner" role="status">
+                  <span>{compactionNotice}</span>
+                  {onDismissCompactionNotice && (
                     <button
                       type="button"
                       className="btn-ghost btn-xs"
-                      onClick={onClearWorkspaceFolder}
+                      aria-label="Dismiss compaction notice"
+                      onClick={onDismissCompactionNotice}
                     >
-                      Detach Workspace
+                      ×
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    aria-label="Dismiss missing workspace banner"
-                    onClick={() => setDismissedMissingWsKey(missingWsKey)}
-                  >
-                    ×
-                  </button>
                 </div>
-              </div>
-            )}
+              )}
 
-            {diagnosticError && (
-              <div className="diagnostic-banner" role="alert">
-                <strong>Inference / Daemon Error:</strong> {diagnosticError}
-              </div>
-            )}
-
-            {compactionNotice && (
-              <div className="compaction-notice-banner" role="status">
-                <span>{compactionNotice}</span>
-                {onDismissCompactionNotice && (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    aria-label="Dismiss compaction notice"
-                    onClick={onDismissCompactionNotice}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            )}
-
-            {connectorWarnings.length > 0 && (
-              <div className="connector-warnings-banner" role="status">
-                <div>
-                  <strong>Connector Notice:</strong> {connectorWarnings.join(" · ")}
+              {connectorWarnings.length > 0 && (
+                <div className="connector-warnings-banner" role="status">
+                  <div>
+                    <strong>Connector Notice:</strong> {connectorWarnings.join(" · ")}
+                  </div>
+                  {onDismissConnectorWarnings && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-xs"
+                      aria-label="Dismiss connector warnings"
+                      onClick={onDismissConnectorWarnings}
+                    >
+                      ×
+                    </button>
+                  )}
                 </div>
-                {onDismissConnectorWarnings && (
-                  <button
-                    type="button"
-                    className="btn-ghost btn-xs"
-                    aria-label="Dismiss connector warnings"
-                    onClick={onDismissConnectorWarnings}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       <div ref={pendingChangesAnchorRef} style={{ display: "contents" }}>
         <MessageList
@@ -719,12 +798,29 @@ export function ChatWorkspace({
           unattachedBatches={unattachedBatches}
           hasStructuredToolTrace={hasStructuredToolTrace}
           toolEvents={toolEvents}
-          pendingChanges={pendingChanges}
-          onAcceptChange={onAcceptChange}
-          onRevertChange={onRevertChange}
-          onAcceptAllChanges={onAcceptAllChanges}
-          onRevertAllChanges={onRevertAllChanges}
+          pendingChanges={[]}
           checkpoints={[]}
+          turnSummariesByMessageId={turnSummariesByMessageId}
+          onReviewTurnDiff={(summary: TurnDiffSummary, file?: TurnDiffFileItem) => {
+            const refs: FileDiffDrawerFileRef[] = summary.files.map((f) => ({
+              path: f.path,
+              rel_path: f.rel_path,
+              source: unreviewedFiles.some((u) => u.canonical_path === f.path)
+                ? "unreviewed"
+                : effectiveStagedChanges.some((s) => s.path === f.path)
+                  ? "staged"
+                  : "summary",
+            }));
+            const idx = file
+              ? Math.max(
+                0,
+                refs.findIndex((r) => r.path === file.path || r.rel_path === file.rel_path),
+              )
+              : 0;
+            openDiffDrawer(refs, idx);
+          }}
+          liveRunStartedAtMs={liveRunStartedAtMs}
+          liveActivityLabel={liveStatusLabel}
           pendingApprovals={pendingApprovals}
           pendingApprovalIdSet={pendingApprovalIdSet}
           onResolveApproval={onResolveApproval}
@@ -757,139 +853,176 @@ export function ChatWorkspace({
         showUnavailableBanner ||
         (webLlmStatus && onFocusWebLlm && onResumeWebLlm && blockedWebLlmProviders.length > 0) ||
         effectiveLocalGpuBusyNotice) && (
-        <div className="chat-banners-stack">
-          <div className="chat-banners-inner">
-            {wsState === "reconnecting" && (
-              <div className="ws-reconnecting-banner" role="status" aria-live="polite">
-                <span className="composer-live-dot" aria-hidden="true" />
-                <span>Connection interrupted — Reconnecting…</span>
-              </div>
-            )}
-            {showUnavailableBanner && (
-              <div className="chat-unavailable-banner" role="alert">
-                <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>
-                  Model <code>{unavailableModelId}</code> used in this chat is currently
-                  unavailable or disabled. Select an active model below to continue.
-                </span>
-              </div>
-            )}
+          <div className="chat-banners-stack">
+            <div className="chat-banners-inner">
+              {wsState === "reconnecting" && (
+                <div className="ws-reconnecting-banner" role="status" aria-live="polite">
+                  <span className="composer-live-dot" aria-hidden="true" />
+                  <span>Connection interrupted — Reconnecting…</span>
+                </div>
+              )}
+              {showUnavailableBanner && (
+                <div className="chat-unavailable-banner" role="alert">
+                  <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>
+                    Model <code>{unavailableModelId}</code> used in this chat is currently
+                    unavailable or disabled. Select an active model below to continue.
+                  </span>
+                </div>
+              )}
 
-            {webLlmStatus &&
-              onFocusWebLlm &&
-              onResumeWebLlm &&
-              blockedWebLlmProviders.length > 0 && (
-                <div className="web-llm-alert-banner is-compact" role="alert">
-                  <div className="web-llm-alert-text">
-                    <strong>Action Needed: Solve CAPTCHA / Sign in</strong>
-                    <span>
-                      {" "}
-                      ({blockedWebLlmProviders.map((p) => p.label).join(" & ")}) — complete login or
-                      verification in the Chrome window, then click Resume.
-                    </span>
-                  </div>
-                  <div className="web-llm-alert-actions">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      disabled={Boolean(webLlmAlertBusy)}
-                      onClick={() => {
-                        setWebLlmAlertBusy("focus");
-                        void Promise.resolve(onFocusWebLlm()).finally(() =>
-                          setWebLlmAlertBusy(null),
-                        );
-                      }}
-                    >
-                      {webLlmAlertBusy === "focus" ? "Focusing..." : "Bring Window to Front"}
-                    </button>
-                    {blockedWebLlmProviders.map((prov) => (
-                      <button
-                        key={prov.id}
-                        type="button"
-                        className="btn-primary btn-xs"
-                        disabled={Boolean(webLlmAlertBusy)}
-                        onClick={() => {
-                          setWebLlmAlertBusy(`resume:${prov.id}`);
-                          void Promise.resolve(onResumeWebLlm(prov.id)).finally(() =>
-                            setWebLlmAlertBusy(null),
-                          );
-                        }}
-                      >
-                        {webLlmAlertBusy === `resume:${prov.id}`
-                          ? "Resuming..."
-                          : blockedWebLlmProviders.length === 1
-                            ? "Resume / Mark Ready"
-                            : `Resume / Mark Ready (${prov.label})`}
-                      </button>
-                    ))}
-                    {onOpenBrowser && (
-                      <button type="button" className="btn-ghost btn-xs" onClick={onOpenBrowser}>
-                        Browser
-                      </button>
-                    )}
-                    {onDismissWebLlmAlerts && (
+              {webLlmStatus &&
+                onFocusWebLlm &&
+                onResumeWebLlm &&
+                blockedWebLlmProviders.length > 0 && (
+                  <div className="web-llm-alert-banner is-compact" role="alert">
+                    <div className="web-llm-alert-text">
+                      <strong>Action Needed: Solve CAPTCHA / Sign in</strong>
+                      <span>
+                        {" "}
+                        ({blockedWebLlmProviders.map((p) => p.label).join(" & ")}) — complete login or
+                        verification in the Chrome window, then click Resume.
+                      </span>
+                    </div>
+                    <div className="web-llm-alert-actions">
                       <button
                         type="button"
                         className="btn-ghost btn-xs"
                         disabled={Boolean(webLlmAlertBusy)}
+                        onClick={() => {
+                          setWebLlmAlertBusy("focus");
+                          void Promise.resolve(onFocusWebLlm()).finally(() =>
+                            setWebLlmAlertBusy(null),
+                          );
+                        }}
+                      >
+                        {webLlmAlertBusy === "focus" ? "Focusing..." : "Bring Window to Front"}
+                      </button>
+                      {blockedWebLlmProviders.map((prov) => (
+                        <button
+                          key={prov.id}
+                          type="button"
+                          className="btn-primary btn-xs"
+                          disabled={Boolean(webLlmAlertBusy)}
+                          onClick={() => {
+                            setWebLlmAlertBusy(`resume:${prov.id}`);
+                            void Promise.resolve(onResumeWebLlm(prov.id)).finally(() =>
+                              setWebLlmAlertBusy(null),
+                            );
+                          }}
+                        >
+                          {webLlmAlertBusy === `resume:${prov.id}`
+                            ? "Resuming..."
+                            : blockedWebLlmProviders.length === 1
+                              ? "Resume / Mark Ready"
+                              : `Resume / Mark Ready (${prov.label})`}
+                        </button>
+                      ))}
+                      {onOpenBrowser && (
+                        <button type="button" className="btn-ghost btn-xs" onClick={onOpenBrowser}>
+                          Browser
+                        </button>
+                      )}
+                      {onDismissWebLlmAlerts && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={Boolean(webLlmAlertBusy)}
+                          onClick={() =>
+                            onDismissWebLlmAlerts(
+                              blockedWebLlmProviders.map(getWebLlmAlertFingerprint),
+                            )
+                          }
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+              {effectiveLocalGpuBusyNotice && (
+                <div className="local-gpu-busy-banner" role="status">
+                  <div className="local-gpu-busy-text">
+                    <strong>Local model busy:</strong> Another chat
+                    {effectiveLocalGpuBusyNotice.activeSessionTitle
+                      ? ` (“${effectiveLocalGpuBusyNotice.activeSessionTitle}”)`
+                      : ""}{" "}
+                    is currently using the local model.
+                  </div>
+                  <div className="local-gpu-busy-actions">
+                    {onJumpToSession && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-xs"
                         onClick={() =>
-                          onDismissWebLlmAlerts(
-                            blockedWebLlmProviders.map(getWebLlmAlertFingerprint),
-                          )
+                          onJumpToSession(effectiveLocalGpuBusyNotice.activeSessionId)
                         }
                       >
-                        Dismiss
+                        Jump to Active Chat
+                      </button>
+                    )}
+                    {onStopRun && (
+                      <button
+                        type="button"
+                        className="btn-deny btn-xs"
+                        disabled={stopping}
+                        onClick={() => void onStopRun(effectiveLocalGpuBusyNotice.activeSessionId)}
+                      >
+                        {stopping ? "Stopping..." : "Stop Active Run"}
                       </button>
                     )}
                   </div>
                 </div>
               )}
-
-            {effectiveLocalGpuBusyNotice && (
-              <div className="local-gpu-busy-banner" role="status">
-                <div className="local-gpu-busy-text">
-                  <strong>Local model busy:</strong> Another chat
-                  {effectiveLocalGpuBusyNotice.activeSessionTitle
-                    ? ` (“${effectiveLocalGpuBusyNotice.activeSessionTitle}”)`
-                    : ""}{" "}
-                  is currently using the local model.
-                </div>
-                <div className="local-gpu-busy-actions">
-                  {onJumpToSession && (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() =>
-                        onJumpToSession(effectiveLocalGpuBusyNotice.activeSessionId)
-                      }
-                    >
-                      Jump to Active Chat
-                    </button>
-                  )}
-                  {onStopRun && (
-                    <button
-                      type="button"
-                      className="btn-deny btn-xs"
-                      disabled={stopping}
-                      onClick={() => void onStopRun(effectiveLocalGpuBusyNotice.activeSessionId)}
-                    >
-                      {stopping ? "Stopping..." : "Stop Active Run"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {onRestoreCheckpoint && checkpoints.length > 0 && (
-        <div className="chat-checkpoint-dock">
-          <div className="chat-checkpoint-inner">
-            <TurnCheckpointBar
-              checkpoints={checkpoints}
-              onRestoreCheckpoint={onRestoreCheckpoint}
-              disabled={actionLocked}
+      {showChangedFilesTray && (
+        <div className="chat-changes-tray-dock">
+          <div className="chat-changes-tray-inner">
+            <ChangedFilesTray
+              mode={trayMode}
+              unreviewedFiles={unreviewedFiles}
+              stagedChanges={effectiveStagedChanges}
+              busy={changesBusy}
+              onOpenFile={(item: TrayFileItem) => {
+                const refs: FileDiffDrawerFileRef[] =
+                  trayMode === "staged"
+                    ? effectiveStagedChanges.map((sc) => ({
+                      path: sc.path,
+                      rel_path: sc.rel_path || sc.path,
+                      source: "staged",
+                      change_id: sc.change_id,
+                    }))
+                    : unreviewedFiles.map((uf) => ({
+                      path: uf.canonical_path,
+                      rel_path: uf.rel_path || uf.canonical_path,
+                      source: "unreviewed",
+                    }));
+                const idx = Math.max(
+                  0,
+                  refs.findIndex((r) => r.path === item.path),
+                );
+                openDiffDrawer(refs, idx);
+              }}
+              onUndoFile={(item: TrayFileItem) => onUndoChanges?.([item.path])}
+              onKeepFile={(item: TrayFileItem) => onKeepChanges?.([item.path])}
+              onUndoAll={() => onUndoChanges?.()}
+              onKeepAll={() => onKeepChanges?.()}
+              onRejectFile={async (changeId: string) => {
+                await onRevertChange?.(changeId);
+              }}
+              onAcceptFile={async (changeId: string) => {
+                await onAcceptChange?.(changeId);
+              }}
+              onRejectAll={async () => {
+                await onRevertAllChanges?.();
+              }}
+              onAcceptAll={async () => {
+                await onAcceptAllChanges?.();
+              }}
             />
           </div>
         </div>
@@ -962,6 +1095,34 @@ export function ChatWorkspace({
           onConfirmClone={onCloneWorkspaceRepo}
         />
       )}
+
+      <FileDiffDrawer
+        open={diffDrawerOpen}
+        files={diffDrawerFiles}
+        activeIndex={diffDrawerIndex}
+        diff={diffDrawerContent}
+        loading={diffDrawerLoading}
+        error={diffDrawerError}
+        busy={changesBusy}
+        onSelectIndex={(idx) => void loadDiffAtIndex(diffDrawerFiles, idx)}
+        onClose={() => setDiffDrawerOpen(false)}
+        onUndo={async (file) => {
+          if (file.source === "staged" && file.change_id) {
+            await onRevertChange?.(file.change_id);
+          } else {
+            await onUndoChanges?.([file.path]);
+          }
+          setDiffDrawerOpen(false);
+        }}
+        onKeep={async (file) => {
+          if (file.source === "staged" && file.change_id) {
+            await onAcceptChange?.(file.change_id);
+          } else {
+            await onKeepChanges?.([file.path]);
+          }
+          setDiffDrawerOpen(false);
+        }}
+      />
     </div>
   );
 }

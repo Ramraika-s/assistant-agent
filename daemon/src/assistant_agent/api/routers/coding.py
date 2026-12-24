@@ -14,6 +14,8 @@ from assistant_agent.agent.prompts import resolve_prompt_target, resolve_worker_
 from assistant_agent.cloud import CloudUnavailableError
 from assistant_agent.coding import (
     CodingDoctor,
+    compute_rel_path,
+    count_unified_diff_stats,
     is_path_within_protected_dirs,
     validate_workspace_path,
 )
@@ -191,24 +193,36 @@ def build_coding_router(ctx: ApiContext) -> APIRouter:
     async def list_coding_changes(
         session_id: str | None = Query(default=None),
     ) -> CodingChangesListResponse:
-        changes = _state().coding_staging.list_changes(session_id=session_id)
-        return CodingChangesListResponse(
-            changes=[
+        st = _state()
+        changes = st.coding_staging.list_changes(session_id=session_id)
+        ws_cache: dict[str, str | None] = {}
+        items: list[CodingStagedChangeResponse] = []
+        for c in changes:
+            ws_path: str | None = None
+            if c.session_id:
+                if c.session_id not in ws_cache:
+                    sess = st.db.get_session(c.session_id)
+                    ws_cache[c.session_id] = getattr(sess, "workspace_path", None) if sess else None
+                ws_path = ws_cache[c.session_id]
+            adds, dels = count_unified_diff_stats(c.unified_diff)
+            items.append(
                 CodingStagedChangeResponse(
                     change_id=c.change_id,
                     run_id=c.run_id,
                     session_id=c.session_id,
                     path=c.path,
+                    rel_path=compute_rel_path(c.path, ws_path),
                     operation=c.operation,
                     existed_before=c.existed_before,
                     sha256_before=c.sha256_before,
                     sha256_after=c.sha256_after,
                     unified_diff=c.unified_diff,
+                    additions=adds,
+                    deletions=dels,
                     created_at=c.created_at,
                 )
-                for c in changes
-            ]
-        )
+            )
+        return CodingChangesListResponse(changes=items)
 
     @router.post(
         "/coding/changes/accept-all",
