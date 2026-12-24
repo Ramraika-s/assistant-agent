@@ -471,6 +471,9 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
             status: err.status,
             code: err.code,
             ...(err.active_session_id ? { active_session_id: err.active_session_id } : {}),
+            ...(err.active_session_title
+              ? { active_session_title: err.active_session_title }
+              : {}),
             ...(err.active_run_id ? { active_run_id: err.active_run_id } : {}),
             ...(err.resource_pool ? { resource_pool: err.resource_pool } : {}),
             ...(err.drifted_files.length > 0 ? { drifted_files: err.drifted_files } : {}),

@@ -191,9 +191,11 @@ async def test_run_manager_disconnect_resilience_active_endpoint_and_pool_lock(
             )
             assert conflict.status_code == 409
             detail = conflict.json()["detail"]
-            assert detail["code"] == "local_model_busy"
+            assert detail["code"] == "local_lane_busy"
             assert detail["active_session_id"] == s1
+            assert detail["active_session_title"] == "Local S1"
             assert detail["active_run_id"] == active[0]["run_id"]
+            assert detail["lane"] == "local"
 
             # Non-local pool (cloud:test) is NOT blocked by local_gpu
             cloud_resp = await client.post(

@@ -41,6 +41,7 @@ export interface RpcClientError extends Error {
   status?: number;
   code?: string | null;
   active_session_id?: string | null;
+  active_session_title?: string | null;
   active_run_id?: string | null;
   resource_pool?: string | null;
   drifted_files?: string[];
@@ -99,6 +100,7 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
         err.status = data.error.status;
         err.code = data.error.code;
         err.active_session_id = data.error.active_session_id;
+        err.active_session_title = data.error.active_session_title;
         err.active_run_id = data.error.active_run_id;
         err.resource_pool = data.error.resource_pool;
         err.drifted_files = data.error.drifted_files;

@@ -546,7 +546,10 @@ def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> Ses
         active=run.status == "running",
         run_id=run.run_id,
         session_id=run.session_id,
+        session_title=run.session_title,
         resource_pool=run.resource_pool,
+        lane=run.lane,
+        workspace_path=run.workspace_path,
         status=run.status,
         started_at=run.started_at,
         finished_at=run.finished_at,
@@ -759,6 +762,14 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
     )
     async def delete_session(session_id: str) -> DeleteSessionResponse:
         st = _state()
+        if st.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
+        if st.run_manager.get_active_run(session_id) is not None:
+            await st.run_manager.stop_run(
+                session_id,
+                reason="session_deleted",
+                persist_partial=False,
+            )
         deleted = st.db.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
@@ -939,7 +950,10 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             ActiveRunResponse(
                 run_id=r.run_id,
                 session_id=r.session_id,
+                session_title=r.session_title,
                 resource_pool=r.resource_pool,
+                lane=r.lane,
+                workspace_path=r.workspace_path,
                 status=r.status,
                 started_at=r.started_at,
                 phase=r.phase,

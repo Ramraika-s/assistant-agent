@@ -553,7 +553,8 @@ def test_websocket_emits_reasoning_and_tool_trace_events(tmp_path: Path) -> None
                 if ev["type"] == "assistant_message":
                     break
 
-        types = [e["type"] for e in events]
+        turn_events = [e for e in events if e["type"] not in {"run_started", "run_finished"}]
+        types = [e["type"] for e in turn_events]
         assert types == [
             "turn_started",
             "reasoning_chunk",
@@ -564,7 +565,7 @@ def test_websocket_emits_reasoning_and_tool_trace_events(tmp_path: Path) -> None
             "content_chunk",
             "assistant_message",
         ]
-        assert events[0]["reasoning_effort"] == "low"
-        assert events[1]["text"] == "Checking clock via WS."
-        assert events[-1]["reasoning_content"] == "Checking clock via WS."
-        assert len(events[-1]["tool_trace"]) == 1
+        assert turn_events[0]["reasoning_effort"] == "low"
+        assert turn_events[1]["text"] == "Checking clock via WS."
+        assert turn_events[-1]["reasoning_content"] == "Checking clock via WS."
+        assert len(turn_events[-1]["tool_trace"]) == 1

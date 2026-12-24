@@ -20,6 +20,8 @@ GLOBAL_EVENT_TYPES: frozenset[str] = frozenset(
         "session_created",
         "session_updated",
         "session_deleted",
+        "run_started",
+        "run_finished",
         "approval_required",
         "approval_resolved",
         "coding_pending_changes_updated",

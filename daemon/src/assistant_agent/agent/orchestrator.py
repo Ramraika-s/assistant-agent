@@ -56,6 +56,9 @@ from assistant_agent.llm import (
     LLMResponse,
     LLMToolCall,
     LocalLLMClient,
+    LocalToolCallJsonParseError,
+    sanitize_messages_tool_calls,
+    sanitize_tool_arguments_json,
 )
 from assistant_agent.llm.client import build_multimodal_user_content
 from assistant_agent.mcp import (
@@ -154,6 +157,7 @@ ALWAYS_ON_NAMESPACES: frozenset[str] = frozenset(
 )
 COMPACT_MAX_ACTIVE_EXTERNAL_NAMESPACES = 2
 MAX_TOOLS_ACTIVATE_SERVERS = 3
+MAX_LOCAL_TOOL_JSON_PARSE_RETRIES = 2
 
 
 def _builtin_tool(
@@ -1671,7 +1675,10 @@ def _serialize_openai_tool_calls(tool_calls: tuple[LLMToolCall, ...]) -> list[di
         {
             "id": tc.id,
             "type": "function",
-            "function": {"name": tc.name, "arguments": tc.arguments_raw},
+            "function": {
+                "name": tc.name,
+                "arguments": sanitize_tool_arguments_json(tc.arguments_raw),
+            },
         }
         for tc in tool_calls
     ]
@@ -2425,7 +2432,25 @@ class AgentOrchestrator:
             if msg.role == "assistant":
                 entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
                 if msg.tool_calls_json:
-                    entry["tool_calls"] = json.loads(msg.tool_calls_json)
+                    loaded_tcs = json.loads(msg.tool_calls_json)
+                    if isinstance(loaded_tcs, list):
+                        sanitized_tcs: list[Any] = []
+                        for tc in loaded_tcs:
+                            if isinstance(tc, Mapping):
+                                tc_copy = dict(tc)
+                                fn = tc_copy.get("function")
+                                if isinstance(fn, Mapping):
+                                    fn_copy = dict(fn)
+                                    fn_copy["arguments"] = sanitize_tool_arguments_json(
+                                        fn_copy.get("arguments")
+                                    )
+                                    tc_copy["function"] = fn_copy
+                                sanitized_tcs.append(tc_copy)
+                            else:
+                                sanitized_tcs.append(tc)
+                        entry["tool_calls"] = sanitized_tcs
+                    else:
+                        entry["tool_calls"] = loaded_tcs
                     has_later_final = any(
                         later.role == "assistant" and not later.tool_calls_json
                         for later in db_msgs[idx + 1 :]
@@ -4434,6 +4459,7 @@ class AgentOrchestrator:
         session_id: str | None = None,
         on_delta: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
+        messages = sanitize_messages_tool_calls(messages)
         if is_cloud_model_id(profile.model):
             cloud_params = inspect.signature(self.cloud_router.chat_completion).parameters
             cloud_kwargs: dict[str, Any] = {
@@ -5804,6 +5830,7 @@ class AgentOrchestrator:
         unlimited_steps = effective_coding_mode == "code"
         doom_tracker = _DoomLoopTracker()
         xml_recovery_count = 0
+        local_tool_json_retries = 0
         ephemeral_nudge: str | None = None
         last_mid_compact_step = -999
         auto_compact_threshold = get_auto_compact_threshold(resolved_effort)
@@ -5912,14 +5939,87 @@ class AgentOrchestrator:
                         {"session_id": session_id, "step": _cur_step, "text": text},
                     )
 
-            response: LLMResponse = await self._call_chat_completion(
-                profile,
-                messages,
-                tools=tools_schema or None,
-                reasoning_effort=resolved_effort,
-                session_id=session_id,
-                on_delta=_on_stream_delta if on_event is not None else None,
-            )
+            try:
+                response: LLMResponse = await self._call_chat_completion(
+                    profile,
+                    messages,
+                    tools=tools_schema or None,
+                    reasoning_effort=resolved_effort,
+                    session_id=session_id,
+                    on_delta=_on_stream_delta if on_event is not None else None,
+                )
+            except LocalToolCallJsonParseError as exc:
+                if local_tool_json_retries < MAX_LOCAL_TOOL_JSON_PARSE_RETRIES:
+                    local_tool_json_retries += 1
+                    logger.warning(
+                        "Recovering from local tool-call JSON parse error (session=%s, "
+                        "retry %d/%d): %s",
+                        session_id,
+                        local_tool_json_retries,
+                        MAX_LOCAL_TOOL_JSON_PARSE_RETRIES,
+                        exc.raw_error[:240] or str(exc)[:240],
+                    )
+                    ephemeral_nudge = (
+                        "Your previous tool call failed JSON parsing (likely truncated output "
+                        "or unescaped quotes in a large argument string). Retry with smaller, "
+                        "valid JSON tool calls: write smaller modular files, or scaffold the "
+                        "file cleanly with `coding__code_write` and expand it incrementally "
+                        "with `coding__code_edit`."
+                    )
+                    _step -= 1
+                    continue
+                graceful_text = (
+                    "I stopped after 2 automatic retries because the local model produced "
+                    "malformed or truncated tool-call JSON. All earlier completed steps were "
+                    "preserved. Try breaking the task into smaller incremental edits, or switch "
+                    "this chat to a cloud model."
+                )
+                await _emit(
+                    on_event,
+                    "content_chunk",
+                    {"session_id": session_id, "step": _step, "text": graceful_text},
+                )
+                combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+                turn_duration_ms = max(0, int((time.monotonic() - turn_started_mono) * 1000))
+                assistant_msg = self.db.add_message(
+                    session_id,
+                    "assistant",
+                    graceful_text,
+                    reasoning_content=combined_reasoning,
+                    tool_trace=tool_trace or None,
+                    duration_ms=turn_duration_ms,
+                )
+                turn_diff_payload = await self._finalize_turn_diff_summary(
+                    session_id=session_id,
+                    turn_id=parent_turn_user_message_id or assistant_msg.id,
+                    message_id=assistant_msg.id,
+                    turn_file_edits=turn_file_edits,
+                    on_event=on_event,
+                )
+                await _emit(
+                    on_event,
+                    "assistant_message",
+                    {
+                        "session_id": session_id,
+                        "message_id": assistant_msg.id,
+                        "content": assistant_msg.content,
+                        "reasoning_content": assistant_msg.reasoning_content,
+                        "tool_trace": tool_trace,
+                        "duration_ms": turn_duration_ms,
+                        "turn_diff_summary": turn_diff_payload,
+                    },
+                )
+                self._schedule_episodic_summary(session_id, user_profile)
+                return TurnResult(
+                    session_id=session_id,
+                    status="completed",
+                    assistant_message=assistant_msg,
+                    tool_events=tuple(tool_events),
+                    pending_approvals=tuple(pending_approvals),
+                    tool_trace=tuple(tool_trace),
+                    connector_warnings=tuple(connector_warnings),
+                    subagent_batches=tuple(batches_acc),
+                )
             raw_prompt_toks = getattr(response, "prompt_tokens", 0) or int(
                 (response.usage or {}).get("prompt_tokens") or 0
             )

@@ -260,47 +260,49 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     expect(stopBtn).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Send message" })).not.toBeInTheDocument();
 
-    // Switch to Idle Chat -> local_gpu busy banner appears with Jump to Active Chat & Stop Active Run
+    // Switch to Idle Chat -> Option A non-destructive local busy banner appears (no hard lock, no Stop button)
     await user.click(screen.getByText("Idle Chat"));
-    expect(await screen.findByText(/is currently using the local model/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(await screen.findByText(/A local model run is already active in/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop Active Run" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open running chat" })).toBeInTheDocument();
 
-    // Switching to non-local resource pool unblocks Send
+    // Switching to non-local resource pool hides local busy banner and allows Send
     await user.click(screen.getByRole("button", { name: "Active model selector" }));
     const listboxCloud = await screen.findByRole("listbox", { name: "Available models" });
     await user.click(listboxCloud.querySelector('[data-model-name="cloud_mock"]') as HTMLElement);
     await user.type(screen.getByLabelText("Message"), "Cloud prompt");
     expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Open running chat" })).not.toBeInTheDocument();
 
     // Switch back to local_gpu model -> busy banner returns
     await user.click(screen.getByRole("button", { name: "Active model selector" }));
     const listboxLocal = await screen.findByRole("listbox", { name: "Available models" });
     await user.click(listboxLocal.querySelector('[data-model-name="primary"]') as HTMLElement);
-    expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Open running chat" })).toBeInTheDocument();
 
-    // Jump to Active Chat -> returns to s-run and reattaches
-    await user.click(screen.getByRole("button", { name: "Jump to Active Chat" }));
+    // Open running chat -> returns to s-run and reattaches
+    await user.click(screen.getByRole("button", { name: "Open running chat" }));
     expect(await screen.findByRole("button", { name: "Stop generation" })).toBeInTheDocument();
     expect(screen.getByText("Buffered partial answer so far.")).toBeInTheDocument();
 
-    // Switch back to Idle Chat and click Stop Active Run -> stops s-run and clears banner
-    await user.click(screen.getByText("Idle Chat"));
-    await user.click(await screen.findByRole("button", { name: "Stop Active Run" }));
+    // Stopping directly inside s-run stops s-run and clears the running dot
+    await user.click(screen.getByRole("button", { name: "Stop generation" }));
 
     await waitFor(() => {
       expect(stopCalls).toEqual(["s-run"]);
-      expect(screen.queryByRole("button", { name: "Stop Active Run" })).not.toBeInTheDocument();
       expect(screen.queryByLabelText("Generating")).not.toBeInTheDocument();
     });
-    expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
-
-    // Jump to Running Chat and verify Stopped badge on saved partial message
-    await user.click(screen.getByText("Running Chat"));
     expect(await screen.findByText("Stopped")).toBeInTheDocument();
     expect(screen.getByText("Buffered partial answer so far.")).toBeInTheDocument();
+
+    // Switch back to Idle Chat -> busy banner is gone and Send is ready once typed
+    await user.click(screen.getByText("Idle Chat"));
+    expect(screen.queryByRole("button", { name: "Open running chat" })).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("Message"), "Ready again");
+    expect(screen.getByRole("button", { name: "Send message" })).not.toBeDisabled();
   });
 
-  it("shows local_gpu busy banner on HTTP 409 local_model_busy and lets user Stop from current session composer", async () => {
+  it("shows non-destructive local_lane_busy banner and preserves composer draft on HTTP 409", async () => {
     const user = userEvent.setup();
     const sessions: SessionResponse[] = [
       {
@@ -332,7 +334,9 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
               {
                 run_id: "r-owner",
                 session_id: "s-busy-owner",
+                session_title: "Owner Chat",
                 resource_pool: "local_gpu",
+                lane: "local",
                 status: "running",
                 started_at: "2026-12-17T09:05:00Z",
                 partial_content: "",
@@ -348,26 +352,18 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
         return jsonResponse(
           {
             detail: {
-              code: "local_model_busy",
+              code: "local_lane_busy",
               active_session_id: "s-busy-owner",
+              active_session_title: "Owner Chat",
               active_run_id: "r-owner",
               resource_pool: "local_gpu",
-              message: "Local model is busy in s-busy-owner",
+              lane: "local",
+              message:
+                "A local model run is already active in 'Owner Chat'. Please wait for it to finish before starting another local run, or switch this chat to a cloud model.",
             },
           },
           409,
         );
-      }
-      if (url.endsWith("/sessions/s-busy-owner/stop") && method === "POST") {
-        ownerRunning = false;
-        return jsonResponse({
-          ok: true,
-          session_id: "s-busy-owner",
-          stopped: true,
-          status: "stopped",
-          run_id: "r-owner",
-          assistant_message: null,
-        });
       }
       if (url.includes("/messages")) return jsonResponse([]);
       if (url.includes("/sessions/") && (init?.method ?? "GET").toUpperCase() === "PATCH") {
@@ -392,10 +388,11 @@ describe("RunLifecycleUi — Background Reattach, Stop, Sidebar Pulse & Local GP
     const input = screen.getByLabelText("Message");
     await user.type(input, "Trigger 409{Enter}");
 
-    expect(await screen.findByRole("button", { name: "Jump to Active Chat" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Stop Active Run" })).toBeInTheDocument();
-    const banner = within(document.querySelector(".local-gpu-busy-banner") as HTMLElement);
+    expect(await screen.findByRole("button", { name: "Open running chat" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop Active Run" })).not.toBeInTheDocument();
+    const banner = within(document.querySelector(".agent-local-busy-banner") as HTMLElement);
     expect(banner.getByText(/Owner Chat/i)).toBeInTheDocument();
+    expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe("Trigger 409");
   });
 
   it("handles WebSocket run_snapshot, live content_chunk, and direct composer Stop button", async () => {

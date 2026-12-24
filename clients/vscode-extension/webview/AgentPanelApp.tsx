@@ -13,12 +13,16 @@ import {
   buildTimelineEntries,
   ChangedFilesTray,
   ChatComposer,
+  findConcurrentWorkspaceRun,
   getModelThinkingOptions,
+  LocalLaneBusyBanner,
   mergeBatchLists,
   MessageList,
   normalizeLiveSubagentBatches,
   normalizeSessionReasoningEffort,
   reconcileThinkingLevel,
+  SameWorkspaceWarningBanner,
+  type ActiveRunResponse,
   type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
@@ -167,11 +171,16 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [webLlmStatus, setWebLlmStatus] = useState<WebLlmStatusResponse | null>(null);
   const [connectorWarnings, setConnectorWarnings] = useState<string[]>([]);
   const [liveBrowserRun, setLiveBrowserRun] = useState<LiveBrowserRunState | null>(null);
+  const [activeRuns, setActiveRuns] = useState<ActiveRunResponse[]>([]);
   const [busyConflict, setBusyConflict] = useState<{
     activeSessionId: string;
+    activeSessionTitle?: string | null;
     activeRunId: string;
     resourcePool: string;
   } | null>(null);
+  const [dismissedLocalBusyKey, setDismissedLocalBusyKey] = useState<string | null>(null);
+  const [dismissedWsRunId, setDismissedWsRunId] = useState<string | null>(null);
+  const lastSubmittedDraftRef = useRef<string>("");
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageResponse[]>([]);
@@ -446,6 +455,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
       setPendingApprovals(data.pendingApprovals);
       setPendingChanges(data.pendingChanges);
+      setActiveRuns(Array.isArray(data.activeRuns) ? data.activeRuns : []);
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
       setSlashCommands(Array.isArray(data.slashCommands) ? data.slashCommands : []);
       setAvailableSkills(Array.isArray(data.availableSkills) ? data.availableSkills : []);
@@ -551,12 +561,20 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     void bridge
       .rpc("reportStatus", {
         offline: Boolean(daemonError),
-        running: sending,
+        running: sending || activeRuns.length > 0,
         stagedCount: pendingChanges.length,
         approvalCount: pendingApprovals.length,
       })
       .catch(() => { });
-  }, [bridge, bootstrapping, daemonError, sending, pendingChanges.length, pendingApprovals.length]);
+  }, [
+    bridge,
+    bootstrapping,
+    daemonError,
+    sending,
+    activeRuns.length,
+    pendingChanges.length,
+    pendingApprovals.length,
+  ]);
 
   // Keep per-window session memory & active model context synchronized with extension host.
   useEffect(() => {
@@ -773,6 +791,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               break;
             }
             setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+            setActiveRuns((prev) => prev.filter((r) => r.session_id !== deletedId));
             const wasLocalDelete = locallyDeletedSessionIdsRef.current.has(deletedId);
             if (wasLocalDelete) {
               locallyDeletedSessionIdsRef.current.delete(deletedId);
@@ -782,6 +801,53 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               if (!wasLocalDelete) {
                 setSessionNotice("That chat was deleted in another window.");
               }
+            }
+            break;
+          }
+          case "run_started": {
+            const runSid = typeof ev.session_id === "string" ? ev.session_id : "";
+            const runId = typeof ev.run_id === "string" ? ev.run_id : "";
+            if (!runSid || !runId) {
+              break;
+            }
+            const nextRun: ActiveRunResponse = {
+              run_id: runId,
+              session_id: runSid,
+              session_title:
+                typeof ev.session_title === "string" ? ev.session_title : null,
+              resource_pool:
+                typeof ev.resource_pool === "string"
+                  ? ev.resource_pool
+                  : ev.lane === "cloud"
+                    ? "cloud_api"
+                    : "local_gpu",
+              lane: ev.lane === "cloud" ? "cloud" : "local",
+              workspace_path:
+                typeof ev.workspace_path === "string" ? ev.workspace_path : null,
+              status: "running",
+              started_at:
+                typeof ev.started_at === "string"
+                  ? ev.started_at
+                  : new Date().toISOString(),
+              partial_content: "",
+              partial_reasoning: "",
+              tool_trace: [],
+            };
+            setActiveRuns((prev) => [
+              ...prev.filter((r) => r.session_id !== runSid),
+              nextRun,
+            ]);
+            break;
+          }
+          case "run_finished": {
+            const runSid = typeof ev.session_id === "string" ? ev.session_id : "";
+            const runId = typeof ev.run_id === "string" ? ev.run_id : "";
+            if (runSid) {
+              setActiveRuns((prev) => prev.filter((r) => r.session_id !== runSid));
+              setBusyConflict((prev) => (prev?.activeSessionId === runSid ? null : prev));
+            }
+            if (runId) {
+              setDismissedWsRunId((prev) => (prev === runId ? null : prev));
             }
             break;
           }
@@ -1202,13 +1268,24 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             }
             lastReasoningStepRef.current = null;
             reasoningStepClosedRef.current = false;
-            if (ev.code === "local_model_busy" && typeof ev.active_session_id === "string") {
+            if (
+              (ev.code === "local_lane_busy" || ev.code === "local_model_busy") &&
+              typeof ev.active_session_id === "string"
+            ) {
+              setDismissedLocalBusyKey(null);
               setBusyConflict({
                 activeSessionId: ev.active_session_id,
+                activeSessionTitle:
+                  typeof ev.active_session_title === "string"
+                    ? ev.active_session_title
+                    : null,
                 activeRunId: typeof ev.active_run_id === "string" ? ev.active_run_id : "",
                 resourcePool:
                   typeof ev.resource_pool === "string" ? ev.resource_pool : "local_gpu",
               });
+              if (lastSubmittedDraftRef.current) {
+                setDraft(lastSubmittedDraftRef.current);
+              }
             } else {
               const detail =
                 typeof ev.detail === "string"
@@ -1413,13 +1490,14 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     content: string,
     attachments: string[] = [],
     options?: { activeSkills?: string[]; connectors?: string[] },
-  ) => {
+  ): Promise<boolean | void> => {
     if (selectedModelUnavailable) {
       setActionError(
         `Saved model "${unavailableSavedModelId}" is unavailable. Pick another model before sending.`,
       );
-      return;
+      return false;
     }
+    lastSubmittedDraftRef.current = content;
     setActionError(null);
     const activeSelections = [...selections];
     const activePrompts = [...promptContexts];
@@ -1541,9 +1619,17 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
     } catch (err) {
       const rpcErr = err as RpcClientError;
-      if (rpcErr?.code === "local_model_busy" && rpcErr.active_session_id) {
+      const isBusyErr =
+        (rpcErr?.code === "local_lane_busy" || rpcErr?.code === "local_model_busy") &&
+        Boolean(rpcErr.active_session_id);
+      if (isBusyErr && rpcErr.active_session_id) {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticMsg.id));
+        setSelections(activeSelections);
+        setPromptContexts(activePrompts);
+        setDismissedLocalBusyKey(null);
         setBusyConflict({
           activeSessionId: rpcErr.active_session_id,
+          activeSessionTitle: rpcErr.active_session_title ?? null,
           activeRunId: rpcErr.active_run_id ?? "",
           resourcePool: rpcErr.resource_pool ?? "local_gpu",
         });
@@ -1556,6 +1642,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
+      }
+      if (isBusyErr) {
+        return false;
       }
     }
   };
@@ -1982,6 +2071,69 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     activeSession.workspace_path === workspaceFolder,
   );
 
+  const activeRunSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of activeRuns) {
+      if (run.status === "running") {
+        ids.add(run.session_id);
+      }
+    }
+    if (sending && activeSessionId) {
+      ids.add(activeSessionId);
+    }
+    return ids;
+  }, [activeRuns, activeSessionId, sending]);
+
+  const effectiveLocalBusyNotice = useMemo(() => {
+    if (currentModelPool !== "local") {
+      return null;
+    }
+    const otherLocal = activeRuns.find(
+      (r) =>
+        r.status === "running" &&
+        r.resource_pool === "local_gpu" &&
+        r.session_id !== activeSessionId,
+    );
+    const activeId =
+      otherLocal?.session_id ??
+      (busyConflict &&
+      busyConflict.resourcePool === "local_gpu" &&
+      busyConflict.activeSessionId !== activeSessionId
+        ? busyConflict.activeSessionId
+        : null);
+    if (!activeId) {
+      return null;
+    }
+    const runId = otherLocal?.run_id ?? busyConflict?.activeRunId ?? null;
+    const key = runId || activeId;
+    if (dismissedLocalBusyKey && dismissedLocalBusyKey === key) {
+      return null;
+    }
+    const title =
+      otherLocal?.session_title ??
+      busyConflict?.activeSessionTitle ??
+      sessions.find((s) => s.id === activeId)?.title ??
+      null;
+    return { activeSessionId: activeId, activeSessionTitle: title, activeRunId: runId };
+  }, [activeRuns, activeSessionId, busyConflict, currentModelPool, dismissedLocalBusyKey, sessions]);
+
+  const sameWorkspaceWarning = useMemo(() => {
+    const match = findConcurrentWorkspaceRun(
+      activeRuns,
+      activeSessionId,
+      effectiveComposerWorkspacePath,
+    );
+    if (!match || (dismissedWsRunId && dismissedWsRunId === match.run_id)) {
+      return null;
+    }
+    return {
+      activeSessionId: match.session_id,
+      activeSessionTitle:
+        match.session_title ?? sessions.find((s) => s.id === match.session_id)?.title ?? null,
+      activeRunId: match.run_id,
+    };
+  }, [activeRuns, activeSessionId, dismissedWsRunId, effectiveComposerWorkspacePath, sessions]);
+
   const statusDotClass = daemonError
     ? "ide-status-dot is-err"
     : health?.llm_reachable
@@ -2079,6 +2231,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               ) : (
                 filteredSessions.map((session) => {
                   const isActive = session.id === activeSessionId;
+                  const isRunning = activeRunSessionIds.has(session.id);
                   return (
                     <div
                       key={session.id}
@@ -2095,6 +2248,14 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
                         }}
                       >
                         <span className="ide-session-row-title">{session.title}</span>
+                        {isRunning && (
+                          <span
+                            className="session-run-dot"
+                            role="status"
+                            aria-label="Running"
+                            title="Running"
+                          />
+                        )}
                         {session.client_source === "ide" && (
                           <span className="pill pill-client-source">IDE</span>
                         )}
@@ -2124,15 +2285,29 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         {(!workspaceTrusted ||
           wsState === "reconnecting" ||
           showMissingWorkspaceBanner ||
+          sameWorkspaceWarning ||
           workspaceWarning ||
           sessionNotice ||
           daemonError ||
           unavailableSavedModelId ||
-          busyConflict ||
+          effectiveLocalBusyNotice ||
           connectorWarnings.length > 0 ||
           actionError) && (
             <div className="chat-banners-stack">
               <div className="chat-banners-inner">
+                {sameWorkspaceWarning && (
+                  <SameWorkspaceWarningBanner
+                    activeSessionId={sameWorkspaceWarning.activeSessionId}
+                    activeSessionTitle={sameWorkspaceWarning.activeSessionTitle}
+                    onOpenChat={(targetId) => {
+                      const target = sessions.find((s) => s.id === targetId);
+                      if (target) {
+                        applySessionSelection(target);
+                      }
+                    }}
+                    onDismiss={() => setDismissedWsRunId(sameWorkspaceWarning.activeRunId)}
+                  />
+                )}
                 {wsState === "reconnecting" && (
                   <div className="ws-reconnecting-banner" role="status" aria-live="polite">
                     <span className="composer-live-dot" aria-hidden="true" />
@@ -2245,25 +2420,24 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
                     </span>
                   </div>
                 )}
-                {busyConflict && (
-                  <div className="ide-warn-banner" role="status">
-                    <span>
-                      Local model is busy in another session ({busyConflict.resourcePool}).
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-xs"
-                      onClick={() => {
-                        const target = sessions.find((s) => s.id === busyConflict.activeSessionId);
-                        if (target) {
-                          applySessionSelection(target);
-                        }
-                        setBusyConflict(null);
-                      }}
-                    >
-                      Open Active Chat
-                    </button>
-                  </div>
+                {effectiveLocalBusyNotice && (
+                  <LocalLaneBusyBanner
+                    activeSessionId={effectiveLocalBusyNotice.activeSessionId}
+                    activeSessionTitle={effectiveLocalBusyNotice.activeSessionTitle}
+                    onOpenRunningChat={(targetId) => {
+                      const target = sessions.find((s) => s.id === targetId);
+                      if (target) {
+                        applySessionSelection(target);
+                      }
+                      setBusyConflict(null);
+                    }}
+                    onDismiss={() =>
+                      setDismissedLocalBusyKey(
+                        effectiveLocalBusyNotice.activeRunId ||
+                          effectiveLocalBusyNotice.activeSessionId,
+                      )
+                    }
+                  />
                 )}
                 {connectorWarnings.length > 0 && (
                   <div className="ide-warn-banner" role="status">

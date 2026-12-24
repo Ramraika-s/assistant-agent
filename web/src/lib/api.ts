@@ -246,6 +246,7 @@ export class DaemonApiError extends Error {
   readonly remaining_attempts: number | null;
   readonly retry_after_seconds: number | null;
   readonly active_session_id: string | null;
+  readonly active_session_title: string | null;
   readonly active_run_id: string | null;
   readonly resource_pool: string | null;
   readonly drifted_files: string[];
@@ -258,6 +259,7 @@ export class DaemonApiError extends Error {
       remaining_attempts?: number | null;
       retry_after_seconds?: number | null;
       active_session_id?: string | null;
+      active_session_title?: string | null;
       active_run_id?: string | null;
       resource_pool?: string | null;
       drifted_files?: string[];
@@ -271,6 +273,7 @@ export class DaemonApiError extends Error {
     this.remaining_attempts = options?.remaining_attempts ?? null;
     this.retry_after_seconds = options?.retry_after_seconds ?? null;
     this.active_session_id = options?.active_session_id ?? null;
+    this.active_session_title = options?.active_session_title ?? null;
     this.active_run_id = options?.active_run_id ?? null;
     this.resource_pool = options?.resource_pool ?? null;
     this.drifted_files = options?.drifted_files ?? [];
@@ -281,12 +284,16 @@ export class DaemonApiError extends Error {
   }
 
   get isLocalModelBusy(): boolean {
-    return this.status === 409 && this.code === "local_model_busy";
+    return (
+      this.status === 409 &&
+      (this.code === "local_lane_busy" || this.code === "local_model_busy")
+    );
   }
 }
 
 export class LocalModelBusyError extends DaemonApiError {
   declare readonly active_session_id: string;
+  declare readonly active_session_title: string | null;
   declare readonly active_run_id: string;
   declare readonly resource_pool: string;
 
@@ -294,12 +301,15 @@ export class LocalModelBusyError extends DaemonApiError {
     detail: string,
     options: {
       active_session_id: string;
+      active_session_title?: string | null;
       active_run_id: string;
       resource_pool?: string | null;
+      code?: string | null;
     },
   ) {
-    super(409, detail, "local_model_busy", {
+    super(409, detail, options.code ?? "local_lane_busy", {
       active_session_id: options.active_session_id,
+      active_session_title: options.active_session_title ?? null,
       active_run_id: options.active_run_id,
       resource_pool: options.resource_pool ?? "local_gpu",
     });
@@ -331,6 +341,7 @@ export class DaemonApiClient {
     let remainingAttempts: number | null = null;
     let retryAfterSeconds: number | null = null;
     let activeSessionId: string | null = null;
+    let activeSessionTitle: string | null = null;
     let activeRunId: string | null = null;
     let resourcePool: string | null = null;
     let driftedFiles: string[] = [];
@@ -342,6 +353,7 @@ export class DaemonApiClient {
         remaining_attempts?: unknown;
         retry_after_seconds?: unknown;
         active_session_id?: unknown;
+        active_session_title?: unknown;
         active_run_id?: unknown;
         resource_pool?: unknown;
       };
@@ -390,6 +402,10 @@ export class DaemonApiClient {
       if (typeof rawSessionId === "string" && rawSessionId.trim()) {
         activeSessionId = rawSessionId;
       }
+      const rawSessionTitle = detailObj?.active_session_title ?? body.active_session_title;
+      if (typeof rawSessionTitle === "string" && rawSessionTitle.trim()) {
+        activeSessionTitle = rawSessionTitle;
+      }
       const rawRunId = detailObj?.active_run_id ?? body.active_run_id;
       if (typeof rawRunId === "string" && rawRunId.trim()) {
         activeRunId = rawRunId;
@@ -409,17 +425,23 @@ export class DaemonApiClient {
         detail = text.slice(0, 300);
       }
     }
-    if (response.status === 409 && code === "local_model_busy") {
+    if (
+      response.status === 409 &&
+      (code === "local_lane_busy" || code === "local_model_busy")
+    ) {
       return new LocalModelBusyError(detail, {
         active_session_id: activeSessionId ?? "",
+        active_session_title: activeSessionTitle,
         active_run_id: activeRunId ?? "",
         resource_pool: resourcePool ?? "local_gpu",
+        code,
       });
     }
     return new DaemonApiError(response.status, detail, code, {
       remaining_attempts: remainingAttempts,
       retry_after_seconds: retryAfterSeconds,
       active_session_id: activeSessionId,
+      active_session_title: activeSessionTitle,
       active_run_id: activeRunId,
       resource_pool: resourcePool,
       drifted_files: driftedFiles,

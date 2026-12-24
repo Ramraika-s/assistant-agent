@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 
 import {
   appendReasoningDelta,
+  findConcurrentWorkspaceRun,
   getWebLlmAlertFingerprint,
   normalizeLiveSubagentBatches,
   normalizeSessionReasoningEffort,
@@ -148,9 +149,14 @@ export function useChatSession(client: DaemonApiClient) {
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [busyConflict, setBusyConflict] = useState<{
     activeSessionId: string;
+    activeSessionTitle?: string | null;
     activeRunId: string;
     resourcePool: string;
   } | null>(null);
+  const [dismissedLocalBusyKey, setDismissedLocalBusyKey] = useState<string | null>(null);
+  const [dismissedWsRunId, setDismissedWsRunId] = useState<string | null>(null);
+  const [restoredDraft, setRestoredDraft] = useState<{ nonce: number; text: string } | null>(null);
+  const lastSubmittedDraftRef = useRef<string>("");
   const [compacting, setCompacting] = useState(false);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [compactions, setCompactions] = useState<CompactionRecord[]>([]);
@@ -289,6 +295,8 @@ export function useChatSession(client: DaemonApiClient) {
   const markSessionInFlight = useCallback((sid: string, pool: string) => {
     setInFlightSessions((prev) => (prev[sid] === pool ? prev : { ...prev, [sid]: pool }));
   }, []);
+  const markSessionInFlightRef = useRef(markSessionInFlight);
+  markSessionInFlightRef.current = markSessionInFlight;
 
   const clearSessionInFlight = useCallback((sid: string) => {
     setInFlightSessions((prev) => {
@@ -300,6 +308,8 @@ export function useChatSession(client: DaemonApiClient) {
       return next;
     });
   }, []);
+  const clearSessionInFlightRef = useRef(clearSessionInFlight);
+  clearSessionInFlightRef.current = clearSessionInFlight;
 
   const applyWebLlmStatus = useCallback(
     (next: WebLlmStatusResponse, options?: { autoDismiss?: boolean }) => {
@@ -810,10 +820,27 @@ export function useChatSession(client: DaemonApiClient) {
         event.type === "session_created" ||
         event.type === "session_updated" ||
         event.type === "session_deleted" ||
+        event.type === "run_started" ||
+        event.type === "run_finished" ||
         event.type === "approval_required" ||
         event.type === "approval_resolved"
       ) {
         handleGlobalWsEvent(event);
+      }
+
+      if (event.type === "run_finished") {
+        clearSessionInFlight(event.session_id);
+        setBusyConflict((prev) => (prev?.activeSessionId === event.session_id ? null : prev));
+        setDismissedWsRunId((prev) => (prev === event.run_id ? null : prev));
+        return;
+      }
+
+      if (event.type === "run_started") {
+        markSessionInFlight(
+          event.session_id,
+          event.resource_pool ?? (event.lane === "cloud" ? "cloud_api" : "local_gpu"),
+        );
+        return;
       }
 
       if (event.type === "session_updated" && event.session?.id === activeSessionIdRef.current) {
@@ -1209,12 +1236,23 @@ export function useChatSession(client: DaemonApiClient) {
         setLiveReasoning(null);
         setLiveToolTrace([]);
         setLiveSubagentBatches([]);
-        if (event.code === "local_model_busy" && event.active_session_id) {
+        if (
+          (event.code === "local_lane_busy" || event.code === "local_model_busy") &&
+          event.active_session_id
+        ) {
+          setDismissedLocalBusyKey(null);
           setBusyConflict({
             activeSessionId: event.active_session_id,
+            activeSessionTitle: event.active_session_title ?? null,
             activeRunId: event.active_run_id ?? "",
             resourcePool: event.resource_pool ?? "local_gpu",
           });
+          if (lastSubmittedDraftRef.current) {
+            setRestoredDraft({
+              nonce: Date.now() + Math.random(),
+              text: lastSubmittedDraftRef.current,
+            });
+          }
           void syncActiveRuns(false);
         } else {
           setDiagnosticError(event.detail);
@@ -1295,10 +1333,22 @@ export function useChatSession(client: DaemonApiClient) {
             event.type === "session_created" ||
             event.type === "session_updated" ||
             event.type === "session_deleted" ||
+            event.type === "run_started" ||
+            event.type === "run_finished" ||
             event.type === "approval_required" ||
             event.type === "approval_resolved"
           ) {
             handleGlobalWsEventRef.current(event);
+          }
+          if (event.type === "run_finished") {
+            clearSessionInFlightRef.current(event.session_id);
+            setBusyConflict((prev) => (prev?.activeSessionId === event.session_id ? null : prev));
+            setDismissedWsRunId((prev) => (prev === event.run_id ? null : prev));
+          } else if (event.type === "run_started") {
+            markSessionInFlightRef.current(
+              event.session_id,
+              event.resource_pool ?? (event.lane === "cloud" ? "cloud_api" : "local_gpu"),
+            );
           }
           if (event.type === "session_created" || event.type === "session_updated") {
             const incoming = event.session;
@@ -1909,8 +1959,10 @@ export function useChatSession(client: DaemonApiClient) {
         (err instanceof DaemonApiError && err.isLocalModelBusy)
       ) {
         if (err.active_session_id) {
+          setDismissedLocalBusyKey(null);
           setBusyConflict({
             activeSessionId: err.active_session_id,
+            activeSessionTitle: err.active_session_title ?? null,
             activeRunId: err.active_run_id ?? "",
             resourcePool: err.resource_pool ?? "local_gpu",
           });
@@ -1932,7 +1984,7 @@ export function useChatSession(client: DaemonApiClient) {
       content: string,
       attachments: string[] = [],
       options?: { activeSkills?: string[]; connectors?: string[] },
-    ) => {
+    ): Promise<boolean | void> => {
       const currentSess = activeSessionId
         ? sessions.find((s) => s.id === activeSessionId)
         : undefined;
@@ -1945,8 +1997,9 @@ export function useChatSession(client: DaemonApiClient) {
         setDiagnosticError(
           `Model "${currentSess.last_model_id}" is currently unavailable or disabled. Select an active model to continue.`,
         );
-        return;
+        return false;
       }
+      lastSubmittedDraftRef.current = content;
       setDiagnosticError(null);
       setConnectorWarnings([]);
       setPauseHint(null);
@@ -2006,7 +2059,7 @@ export function useChatSession(client: DaemonApiClient) {
             ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
           })
         ) {
-          return;
+          return true;
         }
 
         localHttpSendCountRef.current[sid] = (localHttpSendCountRef.current[sid] ?? 0) + 1;
@@ -2022,6 +2075,7 @@ export function useChatSession(client: DaemonApiClient) {
             ...(activeConnectors.length > 0 ? { connectors: activeConnectors } : {}),
           });
           await applyCompletedChatResponse(sid, resp);
+          return true;
         } finally {
           if (trackingHttpSend && sid) {
             const nextCount = Math.max(0, (localHttpSendCountRef.current[sid] ?? 1) - 1);
@@ -2034,6 +2088,12 @@ export function useChatSession(client: DaemonApiClient) {
         }
       } catch (err) {
         handleRunError(err, sid ?? "", optimisticId);
+        if (
+          err instanceof LocalModelBusyError ||
+          (err instanceof DaemonApiError && err.isLocalModelBusy)
+        ) {
+          return false;
+        }
       }
     },
     [
@@ -2388,9 +2448,52 @@ export function useChatSession(client: DaemonApiClient) {
       return null;
     }
     const activeRunId = otherActive?.run_id ?? busyConflict?.activeRunId ?? null;
-    const activeSessionTitle = sessions.find((s) => s.id === activeId)?.title ?? null;
+    const noticeKey = activeRunId || activeId;
+    if (dismissedLocalBusyKey && dismissedLocalBusyKey === noticeKey) {
+      return null;
+    }
+    const activeSessionTitle =
+      otherActive?.session_title ??
+      busyConflict?.activeSessionTitle ??
+      sessions.find((s) => s.id === activeId)?.title ??
+      null;
     return { activeSessionId: activeId, activeSessionTitle, activeRunId };
-  }, [activeRuns, activeSessionId, busyConflict, currentModelPool, inFlightSessions, sessions]);
+  }, [
+    activeRuns,
+    activeSessionId,
+    busyConflict,
+    currentModelPool,
+    dismissedLocalBusyKey,
+    inFlightSessions,
+    sessions,
+  ]);
+
+  const dismissLocalBusyNotice = useCallback(() => {
+    if (!localGpuBusyNotice) {
+      return;
+    }
+    setDismissedLocalBusyKey(localGpuBusyNotice.activeRunId || localGpuBusyNotice.activeSessionId);
+  }, [localGpuBusyNotice]);
+
+  const sameWorkspaceWarning = useMemo(() => {
+    const match = findConcurrentWorkspaceRun(activeRuns, activeSessionId, activeWorkspacePath);
+    if (!match || (dismissedWsRunId && dismissedWsRunId === match.run_id)) {
+      return null;
+    }
+    return {
+      activeSessionId: match.session_id,
+      activeSessionTitle:
+        match.session_title ?? sessions.find((s) => s.id === match.session_id)?.title ?? null,
+      activeRunId: match.run_id,
+    };
+  }, [activeRuns, activeSessionId, activeWorkspacePath, dismissedWsRunId, sessions]);
+
+  const dismissSameWorkspaceWarning = useCallback(() => {
+    if (!sameWorkspaceWarning) {
+      return;
+    }
+    setDismissedWsRunId(sameWorkspaceWarning.activeRunId);
+  }, [sameWorkspaceWarning]);
 
   const unavailableModelId = useMemo(() => {
     if (
@@ -2539,6 +2642,10 @@ export function useChatSession(client: DaemonApiClient) {
     changesBusy,
     liveRunStartedAtMs,
     localGpuBusyNotice,
+    dismissLocalBusyNotice,
+    sameWorkspaceWarning,
+    dismissSameWorkspaceWarning,
+    restoredDraft,
     diagnosticError,
     workspaceAttachments,
     workspaceRepos,

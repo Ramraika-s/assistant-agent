@@ -27,10 +27,16 @@ from assistant_agent.cloud import (
     CloudBudgetExceededError,
     CloudModelRecord,
     CloudProviderRecord,
+    CloudUnavailableError,
 )
 from assistant_agent.cloud.registry import CloudApiKey
 from assistant_agent.config import ModelProfile
-from assistant_agent.llm import LLMResponse, LocalLLMUnavailableError
+from assistant_agent.llm import (
+    LLMResponse,
+    LocalLLMUnavailableError,
+    LocalToolCallJsonParseError,
+    sanitize_messages_tool_calls,
+)
 from assistant_agent.mcp import wire_to_canonical_name
 from assistant_agent.memory.dlp import redact_secrets
 from assistant_agent.policy import PolicyDecision, PolicyTier
@@ -390,6 +396,40 @@ class SubagentExecutor:
             )
         return resolved
 
+    def _resolve_parent_cloud_assignment(
+        self,
+        coordinator_profile_name: str,
+    ) -> WorkerAssignment | None:
+        """Resolve the parent orchestrator's active cloud model as a strict cloud worker."""
+        if not is_cloud_model_id(coordinator_profile_name):
+            return None
+        router = self._orch.cloud_router
+        parts = coordinator_profile_name.split(":", 2)
+        fallback_provider_id = parts[1] if len(parts) >= 2 else None
+        try:
+            model_rec = router.registry.get_model(coordinator_profile_name)
+            provider = router.registry.get_provider(model_rec.provider_id)
+            keys = [k for k in provider.keys if k.enabled]
+            if provider.enabled and model_rec.enabled and not model_rec.deprecated and keys:
+                key = keys[0]
+                return WorkerAssignment(
+                    is_cloud=True,
+                    model_profile=model_rec.id,
+                    provider=provider,
+                    key=key,
+                    model_record=model_rec,
+                    provider_id=provider.id,
+                    key_id=key.id,
+                    key_label=key.label,
+                )
+        except Exception:
+            pass
+        return WorkerAssignment(
+            is_cloud=True,
+            model_profile=coordinator_profile_name,
+            provider_id=fallback_provider_id,
+        )
+
     def _assign_workers(
         self,
         tasks: Sequence[SubagentTaskSpec],
@@ -398,17 +438,39 @@ class SubagentExecutor:
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
     ) -> list[WorkerAssignment]:
+        parent_is_cloud = is_cloud_model_id(coordinator_profile_name)
         assigned_pair_counts: dict[tuple[str, str], int] = {}
         assigned_model_counts: dict[str, int] = {}
         assignments: list[WorkerAssignment] = []
         custom_enabled, custom_pool = self._pool_entries()
         if custom_enabled:
             for task in tasks:
-                pool_candidates = self._resolve_custom_pool_assignments(
-                    custom_pool,
-                    require_vision=task.require_vision,
-                    assigned_pair_counts=assigned_pair_counts,
-                )
+                try:
+                    pool_candidates = self._resolve_custom_pool_assignments(
+                        custom_pool,
+                        require_vision=task.require_vision,
+                        assigned_pair_counts=assigned_pair_counts,
+                    )
+                except ValueError:
+                    if parent_is_cloud:
+                        parent_cloud = self._resolve_parent_cloud_assignment(
+                            coordinator_profile_name
+                        )
+                        if parent_cloud is not None:
+                            assignments.append(parent_cloud)
+                            continue
+                    raise
+
+                if parent_is_cloud:
+                    cloud_only = [cand for cand in pool_candidates if cand.is_cloud]
+                    if not cloud_only:
+                        parent_cloud = self._resolve_parent_cloud_assignment(
+                            coordinator_profile_name
+                        )
+                        assert parent_cloud is not None
+                        assignments.append(parent_cloud)
+                        continue
+                    pool_candidates = cloud_only
 
                 # Dynamically pick from the strict custom pool balancing load & fit.
                 def _pool_score(
@@ -435,7 +497,8 @@ class SubagentExecutor:
 
         for task in tasks:
             if (
-                prefer_web_llm
+                not parent_is_cloud
+                and prefer_web_llm
                 and web_llm_ready
                 and web_driver is not None
                 and len(task.connectors) == 0
@@ -461,7 +524,7 @@ class SubagentExecutor:
                 )
                 continue
 
-            if task.prefer_cloud:
+            if task.prefer_cloud or parent_is_cloud:
                 candidates = self._eligible_cloud_candidates(require_vision=task.require_vision)
                 if candidates:
                     candidates.sort(
@@ -490,6 +553,11 @@ class SubagentExecutor:
                             key_label=key.label,
                         )
                     )
+                    continue
+                if parent_is_cloud:
+                    parent_cloud = self._resolve_parent_cloud_assignment(coordinator_profile_name)
+                    assert parent_cloud is not None
+                    assignments.append(parent_cloud)
                     continue
 
             local_name, _ = self._resolve_local_fallback_profile(
@@ -729,8 +797,27 @@ class SubagentExecutor:
         session_id: str,
         reasoning_effort: str | None = None,
     ) -> tuple[LLMResponse, WorkerAssignment]:
+        messages = sanitize_messages_tool_calls(messages)
+        parent_is_cloud = is_cloud_model_id(coordinator_profile_name)
         custom_enabled, custom_pool = self._pool_entries()
         allowed_pool_set = {p.strip() for p in custom_pool if p.strip()} if custom_enabled else None
+
+        if parent_is_cloud and not assignment.is_cloud:
+            parent_cloud = self._resolve_parent_cloud_assignment(coordinator_profile_name)
+            if parent_cloud is not None:
+                assignment = parent_cloud
+
+        if assignment.is_cloud and not (
+            assignment.provider and assignment.key and assignment.model_record
+        ):
+            resp = await self._orch.cloud_router.chat_completion(
+                assignment.model_profile,
+                messages,
+                tools=tools,
+                session_id=session_id,
+                reasoning_effort=reasoning_effort,
+            )
+            return resp, assignment
 
         if (
             assignment.is_cloud
@@ -751,7 +838,31 @@ class SubagentExecutor:
                     seen_triples.add(triple)
                     ordered.append((p, k, m))
 
+            if parent_is_cloud:
+                parent_cloud = self._resolve_parent_cloud_assignment(coordinator_profile_name)
+                if (
+                    parent_cloud is not None
+                    and parent_cloud.provider
+                    and parent_cloud.key
+                    and parent_cloud.model_record
+                ):
+                    ptriple = (
+                        parent_cloud.provider.id,
+                        parent_cloud.key.id,
+                        parent_cloud.model_record.id,
+                    )
+                    if ptriple not in seen_triples:
+                        seen_triples.add(ptriple)
+                        ordered.append(
+                            (
+                                parent_cloud.provider,
+                                parent_cloud.key,
+                                parent_cloud.model_record,
+                            )
+                        )
+
             failed_models: set[str] = set()
+            last_cloud_exc: Exception | None = None
             for provider, key, model in ordered:
                 if model.id in failed_models:
                     continue
@@ -781,6 +892,7 @@ class SubagentExecutor:
                 except asyncio.CancelledError:
                     raise
                 except (CloudAdapterError, CloudBudgetExceededError) as exc:
+                    last_cloud_exc = exc
                     if (
                         isinstance(exc, CloudAdapterError)
                         and exc.status_code not in {401, 402, 403, 429}
@@ -788,6 +900,18 @@ class SubagentExecutor:
                     ):
                         failed_models.add(model.id)
                     continue
+
+            if parent_is_cloud:
+                raise CloudUnavailableError(
+                    "Cloud subagent worker failed; local fallback is disabled for cloud "
+                    f"orchestrator sessions ({coordinator_profile_name})."
+                ) from last_cloud_exc
+
+        if parent_is_cloud:
+            raise CloudUnavailableError(
+                "No healthy cloud worker available; local fallback is disabled for cloud "
+                f"orchestrator sessions ({coordinator_profile_name})."
+            )
 
         if custom_enabled:
             # Strict pool discipline: never fall back outside subagent_model_pool.
@@ -850,7 +974,8 @@ class SubagentExecutor:
             except KeyError:
                 pass
         if (
-            run.model_profile
+            not is_cloud_model_id(coordinator_profile_name)
+            and run.model_profile
             and not is_cloud_model_id(run.model_profile)
             and run.model_profile in self._orch.config.model_profiles
         ):
@@ -868,6 +993,10 @@ class SubagentExecutor:
                 key_id=key.id,
                 key_label=key.label,
             )
+        if is_cloud_model_id(coordinator_profile_name):
+            parent_cloud = self._resolve_parent_cloud_assignment(coordinator_profile_name)
+            if parent_cloud is not None:
+                return parent_cloud
         local_name, _ = self._resolve_local_fallback_profile(coordinator_profile_name)
         return WorkerAssignment(is_cloud=False, model_profile=local_name)
 
@@ -891,6 +1020,7 @@ class SubagentExecutor:
         turn_id: str | None = None,
     ) -> SubagentRunRecord:
         from assistant_agent.agent.orchestrator import (
+            MAX_LOCAL_TOOL_JSON_PARSE_RETRIES,
             MAX_XML_TOOL_RECOVERY_RETRIES,
             _emit,
             _parse_tool_arguments,
@@ -932,6 +1062,7 @@ class SubagentExecutor:
 
         steps_used = sum(1 for m in messages if m.get("role") == "assistant")
         xml_recovery_count = 0
+        local_tool_json_retries = 0
         sanity_retries_by_tool: dict[str, int] = {}
         ephemeral_nudge: str | None = None
         current_assignment = assignment
@@ -1000,23 +1131,47 @@ class SubagentExecutor:
                     )
                     return run
                 except (CloudUnavailableError, CloudBudgetExceededError) as exc:
-                    logger.warning(
-                        "Web-LLM subagent %s failed (%s); falling back to local model.",
-                        run.id,
-                        exc,
-                    )
-                    local_name, _ = self._resolve_local_fallback_profile(
-                        coordinator_profile_name,
-                        require_vision=require_vision,
-                    )
-                    current_assignment = WorkerAssignment(is_cloud=False, model_profile=local_name)
-                    run = db.update_subagent_run(
-                        run.id,
-                        model_profile=current_assignment.model_profile,
-                        provider_id=None,
-                        key_id=None,
-                        key_label=None,
-                    )
+                    if is_cloud_model_id(coordinator_profile_name):
+                        parent_cloud = self._resolve_parent_cloud_assignment(
+                            coordinator_profile_name
+                        )
+                        if parent_cloud is not None:
+                            logger.warning(
+                                "Web-LLM subagent %s failed (%s); routing to cloud model %s.",
+                                run.id,
+                                exc,
+                                parent_cloud.model_profile,
+                            )
+                            current_assignment = parent_cloud
+                            run = db.update_subagent_run(
+                                run.id,
+                                model_profile=current_assignment.model_profile,
+                                provider_id=current_assignment.provider_id,
+                                key_id=current_assignment.key_id,
+                                key_label=current_assignment.key_label,
+                            )
+                        else:
+                            raise
+                    else:
+                        logger.warning(
+                            "Web-LLM subagent %s failed (%s); falling back to local model.",
+                            run.id,
+                            exc,
+                        )
+                        local_name, _ = self._resolve_local_fallback_profile(
+                            coordinator_profile_name,
+                            require_vision=require_vision,
+                        )
+                        current_assignment = WorkerAssignment(
+                            is_cloud=False, model_profile=local_name
+                        )
+                        run = db.update_subagent_run(
+                            run.id,
+                            model_profile=current_assignment.model_profile,
+                            provider_id=None,
+                            key_id=None,
+                            key_label=None,
+                        )
 
             for step in range(steps_used, max_steps):
                 catalog_by_canonical, catalog_by_namespace = self._orch._discover_catalog_tools(
@@ -1079,16 +1234,57 @@ class SubagentExecutor:
                     call_messages.append({"role": "user", "content": ephemeral_nudge})
                     ephemeral_nudge = None
 
-                response, used_assignment = await self._call_worker_llm(
-                    run=run,
-                    assignment=current_assignment,
-                    coordinator_profile_name=coordinator_profile_name,
-                    require_vision=require_vision,
-                    messages=call_messages,
-                    tools=tools_schema or None,
-                    session_id=session_id,
-                    reasoning_effort=effective_reasoning_effort,
-                )
+                try:
+                    response, used_assignment = await self._call_worker_llm(
+                        run=run,
+                        assignment=current_assignment,
+                        coordinator_profile_name=coordinator_profile_name,
+                        require_vision=require_vision,
+                        messages=call_messages,
+                        tools=tools_schema or None,
+                        session_id=session_id,
+                        reasoning_effort=effective_reasoning_effort,
+                    )
+                except LocalToolCallJsonParseError as exc:
+                    if local_tool_json_retries < MAX_LOCAL_TOOL_JSON_PARSE_RETRIES:
+                        local_tool_json_retries += 1
+                        logger.warning(
+                            "Subagent %s recovering from local tool-call JSON parse error "
+                            "(retry %d/%d): %s",
+                            run.id,
+                            local_tool_json_retries,
+                            MAX_LOCAL_TOOL_JSON_PARSE_RETRIES,
+                            exc.raw_error[:240] or str(exc)[:240],
+                        )
+                        ephemeral_nudge = (
+                            "Your previous tool call failed JSON parsing (likely truncated "
+                            "output or unescaped quotes in a large argument string). Retry "
+                            "with smaller, valid JSON tool calls: write smaller modular files, "
+                            "or scaffold cleanly with `coding__code_write` and expand "
+                            "incrementally with `coding__code_edit`."
+                        )
+                        continue
+                    elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+                    clean_err = (
+                        "Subagent stopped after 2 automatic retries because the local model "
+                        "produced malformed or truncated tool-call JSON. Try smaller "
+                        "incremental edits or switch to a cloud model."
+                    )
+                    run = db.update_subagent_run(
+                        run.id,
+                        status="failed",
+                        clear_pending_approval_id=True,
+                        messages=messages,
+                        tool_trace=tool_trace,
+                        error=clean_err,
+                        duration_ms=elapsed_ms,
+                    )
+                    await _emit(
+                        on_event,
+                        "subagent_status",
+                        _subagent_status_payload(session_id=session_id, run=run),
+                    )
+                    return run
                 if used_assignment != current_assignment:
                     current_assignment = used_assignment
                     run = db.update_subagent_run(

@@ -55,6 +55,16 @@ export type { ApprovalCardProps } from "./components/chat/ApprovalCard";
 export { ChatComposer } from "./components/chat/ChatComposer";
 export type { ChatComposerProps, ExtraSlashCommand } from "./components/chat/ChatComposer";
 export {
+  findConcurrentWorkspaceRun,
+  LocalLaneBusyBanner,
+  normalizeWorkspacePath,
+  SameWorkspaceWarningBanner,
+} from "./components/chat/ConcurrencyNotices";
+export type {
+  LocalLaneBusyBannerProps,
+  SameWorkspaceWarningBannerProps,
+} from "./components/chat/ConcurrencyNotices";
+export {
   appendReasoningDelta,
   buildTimelineEntries,
   detectWebLlmMention,

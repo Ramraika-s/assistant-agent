@@ -100,6 +100,10 @@ export function App({ client: injectedClient }: AppProps) {
       onDismissPauseHint={() => chat.setPauseHint(null)}
       composerFocusNonce={chat.composerFocusNonce}
       localGpuBusyNotice={chat.localGpuBusyNotice}
+      onDismissLocalBusyNotice={chat.dismissLocalBusyNotice}
+      sameWorkspaceWarning={chat.sameWorkspaceWarning}
+      onDismissSameWorkspaceWarning={chat.dismissSameWorkspaceWarning}
+      restoredDraft={chat.restoredDraft}
       onJumpToSession={chat.handleJumpToSession}
       onFetchEditImpact={chat.handleFetchEditImpact}
       onEditMessage={chat.handleEditMessage}

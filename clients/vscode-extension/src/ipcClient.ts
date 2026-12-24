@@ -49,6 +49,7 @@ export class DaemonIpcError extends Error {
   readonly detail: string;
   readonly code: string | null;
   readonly active_session_id: string | null;
+  readonly active_session_title: string | null;
   readonly active_run_id: string | null;
   readonly resource_pool: string | null;
   readonly drifted_files: string[];
@@ -59,6 +60,7 @@ export class DaemonIpcError extends Error {
     code: string | null = null,
     options?: {
       active_session_id?: string | null;
+      active_session_title?: string | null;
       active_run_id?: string | null;
       resource_pool?: string | null;
       drifted_files?: string[];
@@ -70,6 +72,7 @@ export class DaemonIpcError extends Error {
     this.detail = detail;
     this.code = code;
     this.active_session_id = options?.active_session_id ?? null;
+    this.active_session_title = options?.active_session_title ?? null;
     this.active_run_id = options?.active_run_id ?? null;
     this.resource_pool = options?.resource_pool ?? null;
     this.drifted_files = options?.drifted_files ?? [];
@@ -255,6 +258,10 @@ export class DaemonIpcClient {
       return new DaemonIpcError(status, message, code, {
         active_session_id:
           typeof detailObj?.active_session_id === "string" ? detailObj.active_session_id : null,
+        active_session_title:
+          typeof detailObj?.active_session_title === "string"
+            ? detailObj.active_session_title
+            : null,
         active_run_id:
           typeof detailObj?.active_run_id === "string" ? detailObj.active_run_id : null,
         resource_pool:

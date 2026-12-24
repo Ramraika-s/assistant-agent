@@ -1244,5 +1244,43 @@ Device selected: `Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (25088 MiB, 2
     - **Observed delegation note:** For this minimal 4-file prompt, `nemotron-3-nano-omni-30b-a3b-reasoning` wrote the 4 files directly (`SUBAGENT_BATCH_EVENTS: []`, `TOOLS_CALLED: [code_mkdir, code_write, code_write, code_mkdir, code_write, code_write]`) rather than spawning `subagent__delegate`. `SubagentExecutor` effort inheritance, `_evaluate_coding_gate`, and `unreviewed_file_changes`/`turn_diff_summaries` recording are verified hermetically in `test_phase20c_reasoning_effort_and_delegation.py`.
   - **Cleanup & Hygiene:** `CONSOLE_ERRORS: []`, `CONSOLE_WARNINGS: []`, `PAGE_ERRORS: []`, `HTTP_4XX_5XX: []`, `DELETE_SESSION: HTTP 200`, `VERIFY_20C_DIR_DELETED: True`, `SESSIONS_DELTA: set()`, `ORPHAN_ROWS: {}`, `PENDING_APPROVALS: []`, `ACTIVE_RUNS: []`, `0` stray processes.
 
+---
+
+## Phase 21 — Local Tool-JSON Resilience & Lane-Based Multi-Session Concurrency
+
+### Task 21A — Local `llama-server` Tool-JSON Crash Recovery & Lane-Based Multi-Session Concurrency
+
+- **Scope:** `daemon/`, `prompts/modes/mode_code.md`, `prompts/workers/subagent_worker.md`, `packages/agent-ui/`, `web/`, `clients/vscode-extension/`, and `docs/`. Zero edits to `skills/`, `mcp_servers/`, `crates/`, `runtime/credentials/`, `runtime/vscode-data/User/settings.json`, or `runtime/coding_policy.json` (`sandbox_network_enabled: false`).
+- **Deliverables:**
+  1. **WP1 — 3-Layer Local Tool-JSON Crash Recovery (`daemon/`, `prompts/`):**
+     - Added `LocalToolCallJsonParseError`, `is_tool_call_json_parse_error`, `sanitize_tool_arguments_json`, and `sanitize_messages_tool_calls` in `llm/client.py` (exported from `llm/__init__.py`). Invalid/truncated `assistant.tool_calls[].function.arguments` are wrapped into valid JSON (`{"_malformed_json": true, "parse_error": ..., "raw_preview": ...}`) before SQLite persistence (`_serialize_openai_tool_calls`), history replay (`_build_openai_messages`), and outbound dispatch (`_call_chat_completion`, `LocalLLMClient.build_payload`) while preserving raw rejection feedback to the model.
+     - Classified local `llama-server` HTTP `500` tool-call JSON parse errors immediately (skipping blind identical retries while preserving single retry for generic `500`s) and added `MAX_LOCAL_TOOL_JSON_PARSE_RETRIES = 2` with concise chunked-write steering nudges and clean user-facing exhaustion handling preserving completed tool steps in both `orchestrator.py` and `subagents.py`.
+     - Raised local tool-turn `max_tokens` floor to `4096` (bounded by context window) while preserving the `2048` default for non-tool turns.
+     - Added compact-tier incremental `coding__code_write` / `coding__code_edit` guidance in `prompts/modes/mode_code.md` and `prompts/workers/subagent_worker.md` (strictly within `test_phase18a_prompt_registry.py` budgets).
+  2. **WP2 — Lane-Based `RunManager` & Global Run Events (`daemon/`):**
+     - Added `RunLane = Literal["local", "cloud"]`, `resolve_run_lane()`, `LocalLaneBusyError` (`code="local_lane_busy"`, `active_session_id`, `active_session_title`, `active_run_id`, `lane="local"`), exclusive local GPU lane (`max_concurrent_local_runs=1`), concurrent cloud lane (`max_concurrent_cloud_runs=8`), and extensible `acquire_lane()` / `start_run_with_lease(..., wait_if_busy=...)` queuing hook (for Phase 22 scheduled tasks).
+     - Enforced lane availability before persisting user messages (zero orphaned user messages on HTTP `409 local_lane_busy`). Updated `DELETE /sessions/{id}` to cancel active runs cleanly (`persist_partial=False`).
+     - Added `"run_started"` and `"run_finished"` to `EventBus.GLOBAL_EVENT_TYPES` and enriched `GET /runs/active` and `GET /sessions/{id}/run` with `lane`, `session_title`, and `workspace_path` (preserving exact `181`-route parity).
+  3. **WP3 — Cloud Orchestrator Cloud-Only Subagent Enforcement (`daemon/src/assistant_agent/agent/subagents.py`):**
+     - When a parent orchestrator runs on a `cloud:*` model, all spawned subagents resolve strictly to cloud models (filtering custom pools to cloud-only entries, ignoring `prefer_cloud=False`, and raising `CloudUnavailableError` instead of ever falling back to local `llama-server` or acquiring `_local_gpu_lock`).
+  4. **WP4 — Non-Destructive Busy UX, Same-Workspace Warning & Live Pulse Dots (`packages/agent-ui/`, `web/`, `clients/vscode-extension/`):**
+     - Added shared `ConcurrencyNotices.tsx` (`LocalLaneBusyBanner`, `SameWorkspaceWarningBanner`, `normalizeWorkspacePath`, `findConcurrentWorkspaceRun`) styled in `agent-ui.css` (`0` missing classes, `0` `@web/` imports).
+     - Updated `ChatComposer.tsx` to restore draft, active skills/connectors, and attachments if `onSendMessage` returns `false`.
+     - Replaced destructive local-busy composer lock / `Stop Active Run` UI with Option A's non-destructive amber `LocalLaneBusyBanner` (`Open running chat` + dismiss, auto-dismissing on `run_finished`) and added a non-blocking `SameWorkspaceWarningBanner` across both Web UI and VSCodium webview.
+     - Hydrated `activeRuns` from `GET /runs/active` + live `/ws/events` (`run_started`/`run_finished`) with terracotta pulsing `.session-run-dot` indicators in the Web UI sidebar and VSCodium `Recent Chats` dropdown; clicking `+ New Chat` or switching chats leaves all active runs executing uninterrupted.
+- **Stage 1 Verification (Hermetic):**
+  - Created `daemon/tests/test_phase21a_local_json_recovery_and_concurrency.py`, `packages/agent-ui/tests/Phase21aConcurrencyNotices.test.tsx`, `web/tests/Phase21aMultiChatConcurrency.test.tsx`, and `clients/vscode-extension/tests/Phase21aIdeMultiChat.test.tsx`; updated `test_run_lifecycle.py`, `RunLifecycleUi.test.tsx`, and 4 WS ordering tests (`test_api.py`, `test_auth.py`, `test_prompts_and_reasoning.py`, `test_vision_chat.py`).
+  - `ruff check daemon/` -> `All checks passed!`; `ruff format --check` -> `14 files already formatted`.
+  - `pytest daemon/tests/test_phase21a_local_json_recovery_and_concurrency.py daemon/tests/test_phase18a_prompt_registry.py -v` -> **`16 passed`**.
+  - `python3 scripts/verify_stack.py --hermetic` (host) -> **`PASSED: 12/12 checks passed.`**
+- **Stage 2 Verification (Reinstall, Restart, Live Dual-Concurrency & Chrome UI):**
+  - `python3 scripts/install_ide.py --rebuild-extension` -> `Installed local extension assistant-local.assistant-ide-agent`.
+  - `systemctl --user restart assistant-agent-daemon.service` -> `active`; `http://127.0.0.1:8787/` serves fresh bundle (`/assets/index-CBUoxh_N.js`, `/assets/index-CES5y50H.css`).
+  - `python3 scripts/verify_stack.py --live` -> **`PASSED: 3/3 checks passed.`** (`mcps=9`, `CodingDoctor ok=True, ide_ok=True`, UDS `mode=0o600`).
+  - **Dual Cloud Concurrency (`cloud:nvidia_nim:nemotron-3-nano-omni-30b-a3b-reasoning`, same throwaway workspace):** `GET /runs/active` reported **2 concurrent `lane: "cloud"` runs** with `session_title` and `workspace_path`; both completed cleanly (`session_a_reply_len: 2547`, `session_b_reply_len: 2236`).
+  - **Chrome UI (`1920×1057` & `380×900`):** At `1920×1057`: `dotCount: 2`, `bannerVisible: true` (`"Another chat (‘Verify 21A Cloud A’) is actively working in this workspace. Open chat"`), `rootOverflowX: false`, `paneOverflowX: false`; at `380×900`: `dotCount: 2`, `bannerVisible: true`, `rootOverflowX: false`, `paneOverflowX: true` (with 268px sidebar left expanded in the narrow viewport). `console_errors: []`, `console_warnings: []`, `page_errors: []`, `http_errors: []`.
+  - **Exclusive Local GPU Lane + Parallel Cloud:** Session C (`fast`, `lane: "local"`) running -> Session D (`fast`) returned HTTP **`409`** with `code: "local_lane_busy"`, `active_session_id == C`, `active_session_title == "Verify 21A Local C"`, `lane: "local"`, and `session_d_messages_count: 0`; Session E (`cloud:nvidia_nim:nemotron-3-nano-omni-30b-a3b-reasoning`, `lane: "cloud"`) ran simultaneously alongside Session C (`mixed_local_plus_cloud_active` showed both active) and both completed cleanly (`session_c_reply_len: 990`, `session_e_reply_len: 271`).
+  - **Cleanup & Hygiene:** `SESSIONS_DELTA: []`, `PENDING_APPROVALS: []`, `ACTIVE_RUNS: []`, `ORPHAN_ROWS: {}`, throwaway `runtime/test-artifacts/verify-21a/` deleted, `0` stray processes.
+
 ### Backlog / Deferred
 - **Rust `files_rag` Migration (Optional):** Only revisit if profiling shows Python file walking/chunking becoming a real bottleneck on large `~/Documents` libraries (SQLite FTS5 and `sqlite-vec` already run natively in C).

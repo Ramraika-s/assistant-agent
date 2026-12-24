@@ -358,7 +358,10 @@ export interface ChatResponse {
 export interface ActiveRunResponse {
   run_id: string;
   session_id: string;
+  session_title?: string | null;
   resource_pool: string;
+  lane?: "local" | "cloud";
+  workspace_path?: string | null;
   status: string;
   started_at: string;
   phase?: string | null;
@@ -373,7 +376,10 @@ export interface SessionRunResponse {
   active: boolean;
   run_id: string | null;
   session_id: string;
+  session_title?: string | null;
   resource_pool: string | null;
+  lane?: "local" | "cloud" | null;
+  workspace_path?: string | null;
   status: string;
   started_at: string | null;
   finished_at: string | null;
@@ -1118,6 +1124,28 @@ export type SessionWsEvent =
       session_id: string;
     }
   | {
+      type: "run_started";
+      session_id: string;
+      session_title?: string | null;
+      run_id: string;
+      lane?: "local" | "cloud";
+      resource_pool?: string;
+      workspace_path?: string | null;
+      status?: string;
+      started_at?: string;
+    }
+  | {
+      type: "run_finished";
+      session_id: string;
+      session_title?: string | null;
+      run_id: string;
+      lane?: "local" | "cloud";
+      resource_pool?: string;
+      workspace_path?: string | null;
+      status?: string;
+      finished_at?: string | null;
+    }
+  | {
       type: "orchestrator_settings_updated";
       default_execution_mode: ExecutionMode;
       custom_subagent_models_enabled: boolean;
@@ -1128,6 +1156,8 @@ export type SessionWsEvent =
       detail: string;
       code?: string;
       active_session_id?: string;
+      active_session_title?: string | null;
       active_run_id?: string;
       resource_pool?: string;
+      lane?: "local" | "cloud";
     };

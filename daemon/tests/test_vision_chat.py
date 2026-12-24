@@ -246,8 +246,9 @@ def test_direct_vision_chat_and_hard_deny_attachment_rejection(tmp_path: Path) -
                 events.append(ev)
                 if ev["type"] == "assistant_message":
                     break
-            assert events[0]["type"] == "turn_started"
-            assert any(e["type"] == "reasoning_chunk" for e in events)
+            turn_events = [e for e in events if e["type"] not in {"run_started", "run_finished"}]
+            assert turn_events[0]["type"] == "turn_started"
+            assert any(e["type"] == "reasoning_chunk" for e in turn_events)
             vision_calls = [c for c in llm.calls if c["profile"] == "vision"]
             assert len(vision_calls) == 2
             assert (

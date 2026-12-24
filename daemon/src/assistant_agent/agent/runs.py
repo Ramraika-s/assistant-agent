@@ -17,7 +17,24 @@ from assistant_agent.utils import utc_now_iso as _utc_now_iso
 if TYPE_CHECKING:
     from assistant_agent.api.event_bus import EventBus
 
+RunLane = Literal["local", "cloud"]
 RunStatus = Literal["running", "completed", "awaiting_approval", "paused", "stopped", "error"]
+DEFAULT_MAX_CONCURRENT_LOCAL_RUNS = 1
+DEFAULT_MAX_CONCURRENT_CLOUD_RUNS = 8
+
+
+def resolve_run_lane(resource_pool: str | None = None, *, model_id: str | None = None) -> RunLane:
+    """Deterministically map a model ID or resource pool to 'local' or 'cloud' lane."""
+    if isinstance(model_id, str):
+        cleaned_model = model_id.strip()
+        if cleaned_model.startswith("cloud:") or cleaned_model.startswith("web_llm"):
+            return "cloud"
+    cleaned_pool = (resource_pool or "").strip().lower()
+    if cleaned_pool in {"", "local_gpu", "local"}:
+        return "local"
+    return "cloud"
+
+
 RunPhase = Literal[
     "thinking",
     "reading_file",
@@ -93,7 +110,7 @@ def _extract_phase_detail(tool_name: str, arguments: Any) -> str:
 
 
 class ResourcePoolBusyError(RuntimeError):
-    """Raised when a session or shared resource pool already has an active run."""
+    """Raised when a session or shared resource pool/lane already has an active run."""
 
     def __init__(
         self,
@@ -103,12 +120,16 @@ class ResourcePoolBusyError(RuntimeError):
         active_run_id: str,
         resource_pool: str,
         message: str,
+        active_session_title: str | None = None,
+        lane: RunLane = "local",
     ) -> None:
         super().__init__(message)
         self.code = code
         self.active_session_id = active_session_id
+        self.active_session_title = active_session_title
         self.active_run_id = active_run_id
         self.resource_pool = resource_pool
+        self.lane = lane
         self.message = message
 
     def to_detail(self) -> dict[str, Any]:
@@ -116,10 +137,40 @@ class ResourcePoolBusyError(RuntimeError):
         return {
             "code": self.code,
             "active_session_id": self.active_session_id,
+            "active_session_title": self.active_session_title,
             "active_run_id": self.active_run_id,
             "resource_pool": self.resource_pool,
+            "lane": self.lane,
             "message": self.message,
         }
+
+
+class LocalLaneBusyError(ResourcePoolBusyError):
+    """Raised when a second session requests the exclusive local GPU lane."""
+
+    def __init__(
+        self,
+        *,
+        active_session_id: str,
+        active_session_title: str | None,
+        active_run_id: str,
+        resource_pool: str = "local_gpu",
+        message: str | None = None,
+    ) -> None:
+        title = (active_session_title or "").strip() or active_session_id
+        resolved_msg = message or (
+            f"A local model run is already active in '{title}'. Please wait for it to finish "
+            "before starting another local run, or switch this chat to a cloud model."
+        )
+        super().__init__(
+            code="local_lane_busy",
+            active_session_id=active_session_id,
+            active_session_title=active_session_title,
+            active_run_id=active_run_id,
+            resource_pool=resource_pool,
+            lane="local",
+            message=resolved_msg,
+        )
 
 
 @dataclass(slots=True)
@@ -129,6 +180,9 @@ class ManagedRun:
     run_id: str
     session_id: str
     resource_pool: str
+    lane: RunLane = "local"
+    session_title: str | None = None
+    workspace_path: str | None = None
     status: RunStatus = "running"
     started_at: str = field(default_factory=_utc_now_iso)
     finished_at: str | None = None
@@ -139,6 +193,7 @@ class ManagedRun:
     events: list[dict[str, Any]] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
+    _persist_partial: bool = True
     phase: RunPhase = "thinking"
     phase_detail: str = ""
     pause_reason: str | None = None
@@ -159,7 +214,10 @@ class ManagedRun:
         data: dict[str, Any] = {
             "run_id": self.run_id,
             "session_id": self.session_id,
+            "session_title": self.session_title,
             "resource_pool": self.resource_pool,
+            "lane": self.lane,
+            "workspace_path": self.workspace_path,
             "status": self.status,
             "phase": self.phase,
             "phase_detail": self.phase_detail,
@@ -357,7 +415,7 @@ class ManagedRun:
 
 
 class RunManager:
-    """Manages decoupled background chat runs with resource-pool locking and live reattach."""
+    """Manages decoupled background chat runs with lane-based locking and live reattach."""
 
     def __init__(
         self,
@@ -365,12 +423,17 @@ class RunManager:
         *,
         event_bus: EventBus | None = None,
         heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        max_concurrent_local_runs: int = DEFAULT_MAX_CONCURRENT_LOCAL_RUNS,
+        max_concurrent_cloud_runs: int = DEFAULT_MAX_CONCURRENT_CLOUD_RUNS,
     ) -> None:
         self._db = db
         self._event_bus = event_bus
         self._heartbeat_interval_seconds = max(0.01, float(heartbeat_interval_seconds))
+        self._max_concurrent_local_runs = max(1, int(max_concurrent_local_runs))
+        self._max_concurrent_cloud_runs = max(1, int(max_concurrent_cloud_runs))
         self._active_by_session: dict[str, ManagedRun] = {}
-        self._active_by_pool: dict[str, ManagedRun] = {}
+        self._active_by_lane: dict[RunLane, set[str]] = {"local": set(), "cloud": set()}
+        self._lane_waiters: dict[RunLane, list[asyncio.Future[None]]] = {"local": [], "cloud": []}
         self._latest_by_session: dict[str, ManagedRun] = {}
 
     def get_active_runs(self) -> list[ManagedRun]:
@@ -388,36 +451,132 @@ class RunManager:
         """Return the active or most recent ManagedRun for a session, if any."""
         return self._active_by_session.get(session_id) or self._latest_by_session.get(session_id)
 
-    def check_available(self, session_id: str, resource_pool: str) -> None:
-        """Raise ResourcePoolBusyError if the session or shared pool cannot start a run."""
+    def _wake_next_waiter(self, lane: RunLane) -> None:
+        waiters = self._lane_waiters[lane]
+        while waiters:
+            fut = waiters.pop(0)
+            if not fut.done():
+                fut.set_result(None)
+                return
+
+    def _lookup_session_meta(self, session_id: str) -> tuple[str | None, str | None]:
+        with suppress(Exception):
+            sess = self._db.get_session(session_id)
+            if sess is not None:
+                return getattr(sess, "title", None), getattr(sess, "workspace_path", None)
+        return None, None
+
+    def check_available(
+        self,
+        session_id: str,
+        resource_pool: str,
+        *,
+        lane: RunLane | None = None,
+    ) -> None:
+        """Raise ResourcePoolBusyError if the session or target lane cannot start a run."""
+        eff_lane: RunLane = lane or resolve_run_lane(resource_pool)
         active_sess = self.get_active_run(session_id)
         if active_sess is not None:
-            code = (
-                "local_model_busy"
-                if active_sess.resource_pool == "local_gpu"
-                else "session_run_active"
-            )
             raise ResourcePoolBusyError(
-                code=code,
+                code="session_run_active",
                 active_session_id=active_sess.session_id,
+                active_session_title=active_sess.session_title,
                 active_run_id=active_sess.run_id,
                 resource_pool=active_sess.resource_pool,
+                lane=active_sess.lane,
                 message=f"Session {session_id} already has an active run ({active_sess.run_id}).",
             )
 
-        if resource_pool == "local_gpu":
-            active_pool = self._active_by_pool.get(resource_pool)
-            if active_pool is not None and active_pool.status == "running":
-                raise ResourcePoolBusyError(
-                    code="local_model_busy",
-                    active_session_id=active_pool.session_id,
-                    active_run_id=active_pool.run_id,
-                    resource_pool=active_pool.resource_pool,
-                    message=(
-                        f"Local model is currently busy in session {active_pool.session_id} "
-                        f"(run {active_pool.run_id})."
-                    ),
-                )
+        active_lane_sids = [
+            sid
+            for sid in self._active_by_lane[eff_lane]
+            if (r := self._active_by_session.get(sid)) is not None and r.status == "running"
+        ]
+        if eff_lane == "local" and len(active_lane_sids) >= self._max_concurrent_local_runs:
+            owner = self._active_by_session[active_lane_sids[0]]
+            raise LocalLaneBusyError(
+                active_session_id=owner.session_id,
+                active_session_title=owner.session_title,
+                active_run_id=owner.run_id,
+                resource_pool=owner.resource_pool,
+            )
+        if eff_lane == "cloud" and len(active_lane_sids) >= self._max_concurrent_cloud_runs:
+            owner = self._active_by_session[active_lane_sids[0]]
+            raise ResourcePoolBusyError(
+                code="cloud_lane_busy",
+                active_session_id=owner.session_id,
+                active_session_title=owner.session_title,
+                active_run_id=owner.run_id,
+                resource_pool=owner.resource_pool,
+                lane="cloud",
+                message=(
+                    f"Maximum concurrent cloud runs ({self._max_concurrent_cloud_runs}) reached. "
+                    "Please wait for an active cloud run to finish."
+                ),
+            )
+
+    async def acquire_lane(
+        self,
+        *,
+        session_id: str,
+        resource_pool: str,
+        lane: RunLane | None = None,
+        wait_if_busy: bool = False,
+        timeout: float | None = None,
+    ) -> RunLane:
+        """Check or wait for lane capacity (used by Phase 22 scheduled tasks when wait_if_busy)."""
+        eff_lane: RunLane = lane or resolve_run_lane(resource_pool)
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            try:
+                self.check_available(session_id, resource_pool, lane=eff_lane)
+                return eff_lane
+            except ResourcePoolBusyError as exc:
+                if not wait_if_busy or exc.code == "session_run_active":
+                    raise
+                loop = asyncio.get_running_loop()
+                waiter: asyncio.Future[None] = loop.create_future()
+                self._lane_waiters[eff_lane].append(waiter)
+                try:
+                    if deadline is None:
+                        await waiter
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"Timed out waiting for {eff_lane} lane") from exc
+                        await asyncio.wait_for(waiter, timeout=remaining)
+                finally:
+                    if waiter in self._lane_waiters[eff_lane]:
+                        self._lane_waiters[eff_lane].remove(waiter)
+
+    async def start_run_with_lease(
+        self,
+        *,
+        session_id: str,
+        resource_pool: str,
+        runner: Callable[[Callable[[str, dict[str, Any]], Awaitable[None]]], Awaitable[Any]],
+        lane: RunLane | None = None,
+        wait_if_busy: bool = False,
+        timeout: float | None = None,
+        session_title: str | None = None,
+        workspace_path: str | None = None,
+    ) -> ManagedRun:
+        """Acquire a lane lease (optionally waiting) and start a background run."""
+        eff_lane = await self.acquire_lane(
+            session_id=session_id,
+            resource_pool=resource_pool,
+            lane=lane,
+            wait_if_busy=wait_if_busy,
+            timeout=timeout,
+        )
+        return self.start_run(
+            session_id=session_id,
+            resource_pool=resource_pool,
+            runner=runner,
+            lane=eff_lane,
+            session_title=session_title,
+            workspace_path=workspace_path,
+        )
 
     def start_run(
         self,
@@ -425,19 +584,48 @@ class RunManager:
         session_id: str,
         resource_pool: str,
         runner: Callable[[Callable[[str, dict[str, Any]], Awaitable[None]]], Awaitable[Any]],
+        lane: RunLane | None = None,
+        session_title: str | None = None,
+        workspace_path: str | None = None,
     ) -> ManagedRun:
-        """Acquire pool/session locks and launch a background asyncio.Task for the run."""
-        self.check_available(session_id, resource_pool)
+        """Acquire lane/session locks and launch a background asyncio.Task for the run."""
+        eff_lane: RunLane = lane or resolve_run_lane(resource_pool)
+        self.check_available(session_id, resource_pool, lane=eff_lane)
+
+        if session_title is None or workspace_path is None:
+            db_title, db_ws = self._lookup_session_meta(session_id)
+            if session_title is None:
+                session_title = db_title
+            if workspace_path is None:
+                workspace_path = db_ws
 
         run = ManagedRun(
             run_id=str(uuid.uuid4()),
             session_id=session_id,
             resource_pool=resource_pool,
+            lane=eff_lane,
+            session_title=session_title,
+            workspace_path=workspace_path,
         )
         self._active_by_session[session_id] = run
         self._latest_by_session[session_id] = run
-        if resource_pool == "local_gpu":
-            self._active_by_pool[resource_pool] = run
+        self._active_by_lane[eff_lane].add(session_id)
+
+        if self._event_bus is not None:
+            self._event_bus.publish(
+                "run_started",
+                {
+                    "session_id": session_id,
+                    "session_title": run.session_title,
+                    "run_id": run.run_id,
+                    "lane": run.lane,
+                    "resource_pool": run.resource_pool,
+                    "workspace_path": run.workspace_path,
+                    "status": "running",
+                    "started_at": run.started_at,
+                },
+                session_id=session_id,
+            )
 
         async def _on_event(event_type: str, payload: dict[str, Any]) -> None:
             event_id: int | None = None
@@ -498,7 +686,7 @@ class RunManager:
                 has_partial = bool(
                     run.partial_content.strip() or run.partial_reasoning.strip() or run.tool_trace
                 )
-                if has_partial:
+                if has_partial and run._persist_partial:
                     persisted_content = (
                         run.partial_content
                         if run.partial_content.strip()
@@ -528,7 +716,7 @@ class RunManager:
                             "stopped": True,
                         },
                     )
-                else:
+                elif run._persist_partial:
                     await _on_event(
                         "run_stopped",
                         {
@@ -582,8 +770,23 @@ class RunManager:
                         await hb_task
                 if self._active_by_session.get(session_id) is run:
                     del self._active_by_session[session_id]
-                if resource_pool == "local_gpu" and self._active_by_pool.get(resource_pool) is run:
-                    del self._active_by_pool[resource_pool]
+                self._active_by_lane[eff_lane].discard(session_id)
+                if self._event_bus is not None:
+                    self._event_bus.publish(
+                        "run_finished",
+                        {
+                            "session_id": session_id,
+                            "session_title": run.session_title,
+                            "run_id": run.run_id,
+                            "lane": run.lane,
+                            "resource_pool": run.resource_pool,
+                            "workspace_path": run.workspace_path,
+                            "status": run.status,
+                            "finished_at": run.finished_at,
+                        },
+                        session_id=session_id,
+                    )
+                self._wake_next_waiter(eff_lane)
                 run.finish_subscribers()
 
         run.task = asyncio.create_task(_execute(), name=f"chat-run-{run.run_id}")
@@ -636,7 +839,11 @@ class RunManager:
             raise
 
     async def stop_run(
-        self, session_id: str, *, reason: str = "user_stop"
+        self,
+        session_id: str,
+        *,
+        reason: str = "user_stop",
+        persist_partial: bool = True,
     ) -> tuple[bool, ManagedRun | None]:
         """Cancel the active run for session_id idempotently and wait for lock release."""
         run = self.get_active_run(session_id)
@@ -645,6 +852,7 @@ class RunManager:
 
         run.cancel_requested = True
         run.stop_reason = reason
+        run._persist_partial = persist_partial
         run.task.cancel()
         try:
             await run.task

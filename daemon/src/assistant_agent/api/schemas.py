@@ -365,7 +365,10 @@ class ChatResponse(BaseModel):
 class ActiveRunResponse(BaseModel):
     run_id: str
     session_id: str
+    session_title: str | None = None
     resource_pool: str
+    lane: Literal["local", "cloud"] = "local"
+    workspace_path: str | None = None
     status: str
     started_at: str
     phase: str | None = None
@@ -380,7 +383,10 @@ class SessionRunResponse(BaseModel):
     active: bool
     run_id: str | None = None
     session_id: str
+    session_title: str | None = None
     resource_pool: str | None = None
+    lane: Literal["local", "cloud"] | None = None
+    workspace_path: str | None = None
     status: str = "idle"
     started_at: str | None = None
     finished_at: str | None = None

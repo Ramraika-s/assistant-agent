@@ -157,7 +157,7 @@ export interface ChatComposerProps {
     content: string,
     attachments?: string[],
     options?: { activeSkills?: string[]; connectors?: string[] },
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onUploadImage: (payload: UploadImageRequest) => Promise<UploadImageResponse>;
   workspaceAttachments: WorkspaceAttachmentResponse[];
   workspaceRepos: WorkspaceRepoResponse[];
@@ -735,6 +735,11 @@ export function ChatComposer({
         outgoingConnectors.push(fc);
       }
     }
+    const previousDraft = draft;
+    const previousCursorPos = cursorPos;
+    const previousSkills = [...activeSkills];
+    const previousConnectors = [...activeConnectors];
+    const previousAttachments = [...attachments];
     const outgoingSkills = [...activeSkills];
     const outgoingAttachments = supportsVision ? [...attachments] : [];
     onChangeDraft("");
@@ -746,10 +751,19 @@ export function ChatComposer({
       setAttachments([]);
     }
     setUploadError(null);
-    await onSendMessage(cleanedText, outgoingAttachments, {
+    const sendResult = await onSendMessage(cleanedText, outgoingAttachments, {
       activeSkills: outgoingSkills,
       connectors: outgoingConnectors,
     });
+    if (sendResult === false) {
+      onChangeDraft(previousDraft);
+      setCursorPos(previousCursorPos);
+      setActiveSkills(previousSkills);
+      setActiveConnectors(previousConnectors);
+      if (supportsVision) {
+        setAttachments(previousAttachments);
+      }
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {

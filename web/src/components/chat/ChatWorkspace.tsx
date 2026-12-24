@@ -8,8 +8,10 @@ import {
   FileDiffDrawer,
   formatTokenShort,
   getWebLlmAlertFingerprint,
+  LocalLaneBusyBanner,
   mergeBatchLists,
   MessageList,
+  SameWorkspaceWarningBanner,
   type AgentsMdSummary,
   type ApprovalDecision,
   type ApprovalResponse,
@@ -142,6 +144,14 @@ export interface ChatWorkspaceProps {
     activeSessionTitle?: string | null;
     activeRunId?: string | null;
   } | null;
+  onDismissLocalBusyNotice?: () => void;
+  sameWorkspaceWarning?: {
+    activeSessionId: string;
+    activeSessionTitle?: string | null;
+    activeRunId?: string | null;
+  } | null;
+  onDismissSameWorkspaceWarning?: () => void;
+  restoredDraft?: { nonce: number; text: string } | null;
   onJumpToSession?: (sessionId: string) => void;
   onFetchEditImpact?: (messageId: string) => Promise<EditImpactResponse>;
   onEditMessage?: (messageId: string, content: string) => Promise<void>;
@@ -152,7 +162,7 @@ export interface ChatWorkspaceProps {
     content: string,
     attachments?: string[],
     options?: { activeSkills?: string[]; connectors?: string[] },
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onResolveApproval: (
     approvalId: string,
     decision: ApprovalDecision,
@@ -268,6 +278,10 @@ export function ChatWorkspace({
   onDismissPauseHint,
   composerFocusNonce = 0,
   localGpuBusyNotice = null,
+  onDismissLocalBusyNotice,
+  sameWorkspaceWarning = null,
+  onDismissSameWorkspaceWarning,
+  restoredDraft = null,
   onJumpToSession,
   onFetchEditImpact,
   onEditMessage,
@@ -384,6 +398,12 @@ export function ChatWorkspace({
     }
   }, [composerFocusNonce]);
 
+  useEffect(() => {
+    if (restoredDraft) {
+      setDraft(restoredDraft.text);
+    }
+  }, [restoredDraft]);
+
   const activeModel = models.find((m) => m.name === selectedProfile);
   const currentModelPool = activeModel
     ? (activeModel.resource_pool ?? (activeModel.is_cloud ? "cloud_api" : "local_gpu"))
@@ -392,8 +412,8 @@ export function ChatWorkspace({
       : "local_gpu";
   const effectiveLocalGpuBusyNotice =
     currentModelPool === "local_gpu" ? localGpuBusyNotice : null;
-  const localGpuLocked = Boolean(effectiveLocalGpuBusyNotice);
-  const actionLocked = sending || localGpuLocked;
+  const localGpuLocked = false;
+  const actionLocked = sending;
 
   const rawTimelineEntries = useMemo(() => buildTimelineEntries(messages), [messages]);
   const timelineEntries = useMemo(() => {
@@ -686,11 +706,20 @@ export function ChatWorkspace({
       </header>
 
       {(showMissingWorkspaceBanner ||
+        sameWorkspaceWarning ||
         diagnosticError ||
         compactionNotice ||
         connectorWarnings.length > 0) && (
           <div className="chat-banners-stack">
             <div className="chat-banners-inner">
+              {sameWorkspaceWarning && (
+                <SameWorkspaceWarningBanner
+                  activeSessionId={sameWorkspaceWarning.activeSessionId}
+                  activeSessionTitle={sameWorkspaceWarning.activeSessionTitle}
+                  onOpenChat={onJumpToSession}
+                  onDismiss={onDismissSameWorkspaceWarning}
+                />
+              )}
               {showMissingWorkspaceBanner && workspacePath && (
                 <div
                   className="missing-workspace-banner"
@@ -942,38 +971,12 @@ export function ChatWorkspace({
                 )}
 
               {effectiveLocalGpuBusyNotice && (
-                <div className="local-gpu-busy-banner" role="status">
-                  <div className="local-gpu-busy-text">
-                    <strong>Local model busy:</strong> Another chat
-                    {effectiveLocalGpuBusyNotice.activeSessionTitle
-                      ? ` (“${effectiveLocalGpuBusyNotice.activeSessionTitle}”)`
-                      : ""}{" "}
-                    is currently using the local model.
-                  </div>
-                  <div className="local-gpu-busy-actions">
-                    {onJumpToSession && (
-                      <button
-                        type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() =>
-                          onJumpToSession(effectiveLocalGpuBusyNotice.activeSessionId)
-                        }
-                      >
-                        Jump to Active Chat
-                      </button>
-                    )}
-                    {onStopRun && (
-                      <button
-                        type="button"
-                        className="btn-deny btn-xs"
-                        disabled={stopping}
-                        onClick={() => void onStopRun(effectiveLocalGpuBusyNotice.activeSessionId)}
-                      >
-                        {stopping ? "Stopping..." : "Stop Active Run"}
-                      </button>
-                    )}
-                  </div>
-                </div>
+                <LocalLaneBusyBanner
+                  activeSessionId={effectiveLocalGpuBusyNotice.activeSessionId}
+                  activeSessionTitle={effectiveLocalGpuBusyNotice.activeSessionTitle}
+                  onOpenRunningChat={onJumpToSession}
+                  onDismiss={onDismissLocalBusyNotice}
+                />
               )}
             </div>
           </div>

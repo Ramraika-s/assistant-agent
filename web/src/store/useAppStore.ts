@@ -427,6 +427,39 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return;
     }
 
+    if (event.type === "run_started") {
+      const runEntry: ActiveRunResponse = {
+        run_id: event.run_id,
+        session_id: event.session_id,
+        session_title:
+          event.session_title ??
+          get().sessions.find((s) => s.id === event.session_id)?.title ??
+          null,
+        resource_pool: event.resource_pool ?? (event.lane === "cloud" ? "cloud_api" : "local_gpu"),
+        lane: event.lane ?? (event.resource_pool === "local_gpu" ? "local" : "cloud"),
+        workspace_path: event.workspace_path ?? null,
+        status: "running",
+        started_at: event.started_at ?? new Date().toISOString(),
+        partial_content: "",
+        partial_reasoning: "",
+        tool_trace: [],
+      };
+      set((state) => ({
+        activeRuns: [
+          ...state.activeRuns.filter((r) => r.session_id !== event.session_id),
+          runEntry,
+        ],
+      }));
+      return;
+    }
+
+    if (event.type === "run_finished") {
+      set((state) => ({
+        activeRuns: state.activeRuns.filter((r) => r.session_id !== event.session_id),
+      }));
+      return;
+    }
+
     if (event.type === "approval_resolved") {
       set((state) => {
         const next = state.pendingApprovals.filter((a) => a.id !== event.approval_id);

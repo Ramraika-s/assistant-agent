@@ -310,6 +310,82 @@ class LocalLLMUnavailableError(RuntimeError):
     """Raised when local inference on 127.0.0.1 is unreachable, times out, or errors."""
 
 
+class LocalToolCallJsonParseError(LocalLLMUnavailableError):
+    """Raised when local llama-server HTTP 500 fails to parse tool call arguments as JSON."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        raw_error: str = "",
+        status_code: int = 500,
+    ) -> None:
+        super().__init__(message)
+        self.raw_error = raw_error
+        self.status_code = status_code
+
+
+def is_tool_call_json_parse_error(body: str) -> bool:
+    """Return True if an upstream HTTP 500 body indicates tool-call JSON parse failure."""
+    lower = (body or "").lower()
+    return (
+        "failed to parse tool call arguments as json" in lower
+        or "json.exception.parse_error" in lower
+    )
+
+
+def sanitize_tool_arguments_json(raw_args: Any) -> str:
+    """Guarantee an OpenAI tool_call function.arguments value is a valid JSON object string."""
+    if isinstance(raw_args, Mapping):
+        return json.dumps(dict(raw_args), separators=(",", ":"))
+    if not isinstance(raw_args, str) or not raw_args.strip():
+        return "{}"
+    try:
+        parsed = json.loads(raw_args)
+    except ValueError as exc:
+        return json.dumps(
+            {
+                "_malformed_json": True,
+                "parse_error": str(exc)[:240],
+                "raw_preview": raw_args[:240],
+            }
+        )
+    if isinstance(parsed, dict):
+        return raw_args
+    return json.dumps(
+        {
+            "_malformed_json": True,
+            "parse_error": f"Expected JSON object, got {type(parsed).__name__}",
+            "raw_preview": raw_args[:240],
+        }
+    )
+
+
+def sanitize_messages_tool_calls(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return a copy of messages with every assistant.tool_calls[].function.arguments valid JSON."""
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        copied = dict(msg)
+        if copied.get("role") == "assistant" and isinstance(copied.get("tool_calls"), list):
+            clean_tcs: list[Any] = []
+            for tc in copied["tool_calls"]:
+                if not isinstance(tc, Mapping):
+                    clean_tcs.append(tc)
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, Mapping):
+                    fn_copy = dict(fn)
+                    fn_copy["arguments"] = sanitize_tool_arguments_json(fn_copy.get("arguments"))
+                    tc_copy["function"] = fn_copy
+                clean_tcs.append(tc_copy)
+            copied["tool_calls"] = clean_tcs
+        sanitized.append(copied)
+    return sanitized
+
+
 @dataclass(frozen=True, slots=True)
 class LLMToolCall:
     """Normalized tool call returned by local OpenAI-compatible inference."""
@@ -442,9 +518,13 @@ class LocalLLMClient:
             if profile.reasoning_effort is not None:
                 payload_reasoning_effort = profile.reasoning_effort
 
+        if tools and max_tokens is None and effective_max_tokens < 4096:
+            effective_max_tokens = min(4096, max(2048, profile.context_window // 4))
+
+        sanitized_messages = sanitize_messages_tool_calls(messages)
         payload: dict[str, Any] = {
             "model": profile.model,
-            "messages": messages,
+            "messages": sanitized_messages,
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
@@ -521,6 +601,15 @@ class LocalLLMClient:
                                     attempt,
                                     body_preview,
                                 )
+                                if resp.status_code == 500 and is_tool_call_json_parse_error(
+                                    raw_err
+                                ):
+                                    raise LocalToolCallJsonParseError(
+                                        "Local LLM failed to parse tool call arguments as JSON: "
+                                        f"{body_preview[:400]}",
+                                        raw_error=body_preview,
+                                        status_code=500,
+                                    )
                                 if resp.status_code == 500 and attempt == 1:
                                     continue
                             raise LocalLLMUnavailableError(
@@ -587,6 +676,15 @@ class LocalLLMClient:
                     attempt,
                     body_preview,
                 )
+                if resp_nonstream.status_code == 500 and is_tool_call_json_parse_error(
+                    resp_nonstream.text
+                ):
+                    raise LocalToolCallJsonParseError(
+                        "Local LLM failed to parse tool call arguments as JSON: "
+                        f"{body_preview[:400]}",
+                        raw_error=body_preview,
+                        status_code=500,
+                    )
                 if resp_nonstream.status_code == 500 and attempt == 1:
                     continue
 

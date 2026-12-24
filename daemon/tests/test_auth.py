@@ -313,11 +313,17 @@ def test_bearer_auth_required_on_http_and_websocket(tmp_path: Path) -> None:
         # WebSocket accepts valid ?token=... query param or Authorization header.
         with client.websocket_connect(f"/ws/sessions/{sid}?token={token}") as ws_q:
             ws_q.send_json({"type": "chat", "content": "hello"})
-            assert ws_q.receive_json()["type"] == "turn_started"
+            ev = ws_q.receive_json()
+            if ev["type"] == "run_started":
+                ev = ws_q.receive_json()
+            assert ev["type"] == "turn_started"
 
         with client.websocket_connect(f"/ws/sessions/{sid}", headers=auth_headers) as ws_h:
             ws_h.send_json({"type": "chat", "content": "hello again"})
-            assert ws_h.receive_json()["type"] == "turn_started"
+            ev = ws_h.receive_json()
+            while ev["type"] in {"run_started", "run_finished"}:
+                ev = ws_h.receive_json()
+            assert ev["type"] == "turn_started"
 
 
 def test_host_origin_rebinding_guard_and_security_headers(tmp_path: Path) -> None:

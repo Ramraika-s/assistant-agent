@@ -278,18 +278,25 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
     with TestClient(app, headers=AUTH_HEADERS) as client:
         sid = client.post("/sessions", json={"title": "WS Test"}).json()["id"]
         with client.websocket_connect(f"/ws/sessions/{sid}?token={TEST_API_TOKEN}") as ws:
+
+            def _next_ev() -> dict[str, Any]:
+                while True:
+                    ev = ws.receive_json()
+                    if ev.get("type") not in {"run_started", "run_finished"}:
+                        return ev
+
             ws.send_json({"type": "chat", "content": "Commit via WS"})
-            ev1 = ws.receive_json()
+            ev1 = _next_ev()
             assert ev1["type"] == "turn_started"
-            ev_started = ws.receive_json()
+            ev_started = _next_ev()
             assert ev_started["type"] == "tool_call_started"
             assert ev_started["tool_name"] == "dev_ops.git_commit"
-            ev_finished = ws.receive_json()
+            ev_finished = _next_ev()
             assert ev_finished["type"] == "tool_call_finished"
             assert ev_finished["status"] == "awaiting_approval"
-            ev2 = ws.receive_json()
+            ev2 = _next_ev()
             assert ev2["type"] == "tool_event"
-            ev3 = ws.receive_json()
+            ev3 = _next_ev()
             assert ev3["type"] == "approval_required"
             ap_id = ev3["approval_id"]
 
@@ -301,14 +308,14 @@ def test_websocket_chat_and_approval_events(tmp_path: Path) -> None:
                     "approved_by": "ws-user",
                 }
             )
-            r1 = ws.receive_json()
+            r1 = _next_ev()
             assert r1["type"] == "approval_resolved"
             assert r1["status"] == "approved"
-            r2 = ws.receive_json()
+            r2 = _next_ev()
             streamed_chunks: list[str] = []
             while r2["type"] == "content_chunk":
                 streamed_chunks.append(r2["text"])
-                r2 = ws.receive_json()
+                r2 = _next_ev()
             assert streamed_chunks
             assert r2["type"] == "assistant_message"
             assert "WS commit done." in r2["content"]

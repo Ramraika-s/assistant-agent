@@ -310,6 +310,7 @@ export type HostToWebviewMessage =
       status?: number;
       code?: string | null;
       active_session_id?: string | null;
+      active_session_title?: string | null;
       active_run_id?: string | null;
       resource_pool?: string | null;
       drifted_files?: string[];
