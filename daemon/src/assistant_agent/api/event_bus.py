@@ -27,6 +27,10 @@ GLOBAL_EVENT_TYPES: frozenset[str] = frozenset(
         "coding_pending_changes_updated",
         "session_changes_updated",
         "orchestrator_settings_updated",
+        "automation_run_started",
+        "automation_step_updated",
+        "automation_run_finished",
+        "automation_approval_needed",
     }
 )
 

@@ -4556,6 +4556,10 @@ class AgentOrchestrator:
         active_skills: list[str] | None = None,
         connectors: list[str] | None = None,
         workspace_trusted: bool | None = None,
+        automation_approval_policy: Literal[
+            "read_only_safe", "pause_and_notify", "scoped_workspace_auto_apply"
+        ]
+        | None = None,
         on_event: EventCallback | None = None,
         skip_user_message_append: bool = False,
     ) -> TurnResult:
@@ -4953,6 +4957,7 @@ class AgentOrchestrator:
                 prefer_web_llm=prefer_web_llm,
                 preferred_web_llm_site=preferred_web_llm_site,
                 workspace_trusted_override=workspace_trusted,
+                automation_approval_policy=automation_approval_policy,
             )
         except asyncio.CancelledError:
             for call_id, wire_name in active_batch_calls:
@@ -5815,6 +5820,10 @@ class AgentOrchestrator:
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
         workspace_trusted_override: bool | None = None,
+        automation_approval_policy: Literal[
+            "read_only_safe", "pause_and_notify", "scoped_workspace_auto_apply"
+        ]
+        | None = None,
     ) -> TurnResult:
         batches_acc: list[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]]] = (
             list(turn_batches) if turn_batches is not None else []
@@ -6404,6 +6413,72 @@ class AgentOrchestrator:
                     canonical_name.startswith("coding.")
                     and evaluation.decision is not PolicyDecision.DENY
                 ):
+                    if automation_approval_policy == "read_only_safe" and canonical_name in {
+                        "coding.code_write",
+                        "coding.code_edit",
+                        "coding.code_mkdir",
+                        "coding.code_bg_start",
+                    }:
+                        deny_reason = "Denied by automation policy: read_only_safe"
+                        audit = self.db.record_audit_event(
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=safe_args,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.DENY.value,
+                            approval_status="denied",
+                            error_text=deny_reason,
+                            event_scope="agent_chat",
+                            action_type=activity_action,
+                            target_resource=target_res,
+                            model_profile=profile_name,
+                        )
+                        self._append_tool_message(
+                            session_id,
+                            tool_call_id=tc.id,
+                            wire_name=tc.name,
+                            content=json.dumps(
+                                {
+                                    "ok": False,
+                                    "policy_denied": True,
+                                    "reason": deny_reason,
+                                }
+                            ),
+                        )
+                        responded_call_ids.add(tc.id)
+                        event = ToolEvent(
+                            audit_id=audit.id,
+                            tool_name=canonical_name,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.DENY.value,
+                            approval_status="denied",
+                            error_text=deny_reason,
+                        )
+                        trace_entry = {
+                            "call_id": tc.id,
+                            "tool_name": canonical_name,
+                            "arguments": safe_args,
+                            "output": deny_reason,
+                            "tier": tier_label,
+                            "decision": PolicyDecision.DENY.value,
+                            "duration_ms": None,
+                            "status": "denied",
+                        }
+                        tool_events.append(event)
+                        tool_trace.append(trace_entry)
+                        await _emit(
+                            on_event,
+                            "tool_call_finished",
+                            {"session_id": session_id, **trace_entry},
+                        )
+                        await _emit(on_event, "tool_event", asdict(event))
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=True,
+                            err_sig=deny_reason,
+                        )
+                        continue
                     gate_action, gate_payload, gate_preview = self._evaluate_coding_gate(
                         canonical_name,
                         args,
@@ -6505,6 +6580,84 @@ class AgentOrchestrator:
                             )
                             continue
                     if gate_action == "approve" and gate_payload is not None:
+                        if automation_approval_policy in {
+                            "read_only_safe",
+                            "scoped_workspace_auto_apply",
+                        }:
+                            deny_reason = (
+                                "Denied by automation policy: read_only_safe"
+                                if automation_approval_policy == "read_only_safe"
+                                else "Denied by automation policy: action requires interactive "
+                                "approval outside scoped_workspace_auto_apply"
+                            )
+                            deny_tier = (
+                                PolicyTier.TIER_1_NETWORK.value
+                                if gate_payload.get("kind") == "coding_network"
+                                else PolicyTier.TIER_1_LOCAL_WRITE.value
+                            )
+                            audit = self.db.record_audit_event(
+                                session_id=session_id,
+                                tool_name=canonical_name,
+                                arguments=safe_args,
+                                policy_tier=deny_tier,
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=deny_reason,
+                                event_scope="agent_chat",
+                                action_type="local_write",
+                                target_resource=str(
+                                    gate_payload.get("path")
+                                    or gate_payload.get("command")
+                                    or target_res
+                                ),
+                                model_profile=profile_name,
+                            )
+                            self._append_tool_message(
+                                session_id,
+                                tool_call_id=tc.id,
+                                wire_name=tc.name,
+                                content=json.dumps(
+                                    {
+                                        "ok": False,
+                                        "policy_denied": True,
+                                        "reason": deny_reason,
+                                    }
+                                ),
+                            )
+                            responded_call_ids.add(tc.id)
+                            event = ToolEvent(
+                                audit_id=audit.id,
+                                tool_name=canonical_name,
+                                policy_tier=deny_tier,
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=deny_reason,
+                            )
+                            trace_entry = {
+                                "call_id": tc.id,
+                                "tool_name": canonical_name,
+                                "arguments": safe_args,
+                                "output": deny_reason,
+                                "tier": deny_tier,
+                                "decision": PolicyDecision.DENY.value,
+                                "duration_ms": None,
+                                "status": "denied",
+                            }
+                            tool_events.append(event)
+                            tool_trace.append(trace_entry)
+                            await _emit(
+                                on_event,
+                                "tool_call_finished",
+                                {"session_id": session_id, **trace_entry},
+                            )
+                            await _emit(on_event, "tool_event", asdict(event))
+                            await _record_doom_outcome(
+                                canonical_name,
+                                args,
+                                is_failure=True,
+                                err_sig=deny_reason,
+                            )
+                            continue
                         approval_payload = {
                             **gate_payload,
                             "call_id": tc.id,
@@ -6934,6 +7087,68 @@ class AgentOrchestrator:
                         }
                     except (_BrowserPauseRequired, _BrowserDirectDomainPauseRequired) as pause_exc:
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        if automation_approval_policy in {
+                            "read_only_safe",
+                            "scoped_workspace_auto_apply",
+                        }:
+                            deny_reason = (
+                                "Denied by automation policy: read_only_safe"
+                                if automation_approval_policy == "read_only_safe"
+                                else "Denied by automation policy: action requires interactive "
+                                "approval outside scoped_workspace_auto_apply"
+                            )
+                            self.db.update_audit_result(
+                                audit.id,
+                                error_text=deny_reason,
+                                duration_ms=elapsed_ms,
+                            )
+                            self._append_tool_message(
+                                session_id,
+                                tool_call_id=tc.id,
+                                wire_name=tc.name,
+                                content=json.dumps(
+                                    {
+                                        "ok": False,
+                                        "policy_denied": True,
+                                        "reason": deny_reason,
+                                    }
+                                ),
+                            )
+                            responded_call_ids.add(tc.id)
+                            event = ToolEvent(
+                                audit_id=audit.id,
+                                tool_name=canonical_name,
+                                policy_tier=PolicyTier.TIER_1_LOCAL_WRITE.value,
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=deny_reason,
+                                duration_ms=elapsed_ms,
+                            )
+                            trace_entry = {
+                                "call_id": tc.id,
+                                "tool_name": canonical_name,
+                                "arguments": safe_args,
+                                "output": deny_reason,
+                                "tier": PolicyTier.TIER_1_LOCAL_WRITE.value,
+                                "decision": PolicyDecision.DENY.value,
+                                "duration_ms": elapsed_ms,
+                                "status": "denied",
+                            }
+                            tool_events.append(event)
+                            tool_trace.append(trace_entry)
+                            await _emit(
+                                on_event,
+                                "tool_call_finished",
+                                {"session_id": session_id, **trace_entry},
+                            )
+                            await _emit(on_event, "tool_event", asdict(event))
+                            await _record_doom_outcome(
+                                canonical_name,
+                                args,
+                                is_failure=True,
+                                err_sig=deny_reason,
+                            )
+                            continue
                         payload_preview, ap_args, dry_run_preview = (
                             self._build_browser_pause_payload(
                                 canonical_name=canonical_name,
@@ -7149,6 +7364,77 @@ class AgentOrchestrator:
                         continue
                     abort_corrupted_tool = canonical_name
                     abort_corrupted_detail = safe_sanity
+                    continue
+
+                # Unattended automation policies that do not pause auto-deny approval-gated tools
+                if automation_approval_policy in {
+                    "read_only_safe",
+                    "scoped_workspace_auto_apply",
+                }:
+                    deny_reason = (
+                        "Denied by automation policy: read_only_safe"
+                        if automation_approval_policy == "read_only_safe"
+                        else "Denied by automation policy: action requires interactive "
+                        "approval outside scoped_workspace_auto_apply"
+                    )
+                    audit = self.db.record_audit_event(
+                        session_id=session_id,
+                        tool_name=canonical_name,
+                        arguments=safe_args,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=deny_reason,
+                        event_scope="agent_chat",
+                        action_type=activity_action,
+                        target_resource=target_res,
+                        model_profile=profile_name,
+                    )
+                    self._append_tool_message(
+                        session_id,
+                        tool_call_id=tc.id,
+                        wire_name=tc.name,
+                        content=json.dumps(
+                            {
+                                "ok": False,
+                                "policy_denied": True,
+                                "reason": deny_reason,
+                            }
+                        ),
+                    )
+                    responded_call_ids.add(tc.id)
+                    event = ToolEvent(
+                        audit_id=audit.id,
+                        tool_name=canonical_name,
+                        policy_tier=tier_label,
+                        decision=PolicyDecision.DENY.value,
+                        approval_status="denied",
+                        error_text=deny_reason,
+                    )
+                    trace_entry = {
+                        "call_id": tc.id,
+                        "tool_name": canonical_name,
+                        "arguments": safe_args,
+                        "output": deny_reason,
+                        "tier": tier_label,
+                        "decision": PolicyDecision.DENY.value,
+                        "duration_ms": None,
+                        "status": "denied",
+                    }
+                    tool_events.append(event)
+                    tool_trace.append(trace_entry)
+                    await _emit(
+                        on_event,
+                        "tool_call_finished",
+                        {"session_id": session_id, **trace_entry},
+                    )
+                    await _emit(on_event, "tool_event", asdict(event))
+                    await _record_doom_outcome(
+                        canonical_name,
+                        args,
+                        is_failure=True,
+                        err_sig=deny_reason,
+                    )
                     continue
 
                 # Pre-check Google/GitHub account write guards BEFORE creating approval

@@ -27,6 +27,7 @@ from assistant_agent.agent.orchestrator import (
 )
 from assistant_agent.agent.prompt_registry import PromptRegistry, resolve_default_prompts_dir
 from assistant_agent.agent.runs import RunManager
+from assistant_agent.automations import AutomationScheduler
 from assistant_agent.browser import (
     BrowserPolicyStore,
     BrowserService,
@@ -106,6 +107,7 @@ from .context import ApiContext
 from .event_bus import GLOBAL_EVENT_TYPES, EventBus
 from .routers import (
     build_approvals_router,
+    build_automations_router,
     build_coding_router,
     build_connectors_router,
     build_models_router,
@@ -155,6 +157,7 @@ class AppState:
     event_bus: EventBus
     telegram_store: TelegramConfigStore
     telegram_service: TelegramBotService
+    automation_scheduler: AutomationScheduler
     ops_service: OpsService
     api_token: str
     sync_google_mcp: Callable[[], Awaitable[None]] | None = None
@@ -184,7 +187,9 @@ _SPA_ASSET_EXTENSIONS: frozenset[str] = frozenset(
         ".txt",
     }
 )
-_SPA_COLLIDING_API_PATHS: frozenset[str] = frozenset({"/activity", "/settings/prompts"})
+_SPA_COLLIDING_API_PATHS: frozenset[str] = frozenset(
+    {"/activity", "/automations", "/settings/prompts"}
+)
 _NON_SPA_PREFIXES: tuple[str, ...] = ("assets", "api", "ws")
 
 
@@ -635,6 +640,15 @@ def create_app(
                 event_bus=event_bus,
             )
         )
+        automation_scheduler = AutomationScheduler(
+            db=db,
+            orchestrator=orchestrator,
+            run_manager=run_manager,
+            event_bus=event_bus,
+            telegram_service=resolved_telegram_service,
+            coding_policy_store=coding_policy_store,
+            policy_engine=resolved_policy,
+        )
         app.state.sync_google_mcp = sync_google_mcp
         app.state.sync_github_mcp = sync_github_mcp
         app.state.daemon = AppState(
@@ -670,6 +684,7 @@ def create_app(
             event_bus=event_bus,
             telegram_store=resolved_telegram_store,
             telegram_service=resolved_telegram_service,
+            automation_scheduler=automation_scheduler,
             ops_service=resolved_ops,
             api_token=resolved_token,
             sync_google_mcp=sync_google_mcp,
@@ -678,6 +693,7 @@ def create_app(
         if enable_cloud_auto_sync:
             resolved_cloud_discovery.start_auto_sync_loop()
         await resolved_telegram_service.start_if_enabled()
+        await automation_scheduler.start()
 
         async def _periodic_sqlite_hygiene() -> None:
             try:
@@ -696,6 +712,7 @@ def create_app(
             hygiene_task.cancel()
             with suppress(asyncio.CancelledError):
                 await hygiene_task
+            await automation_scheduler.stop()
             await resolved_telegram_service.stop()
             await resolved_cloud_discovery.stop_auto_sync_loop()
             await resolved_cloud_router.aclose()
@@ -822,6 +839,7 @@ def create_app(
     app.include_router(build_connectors_router(api_ctx))
     app.include_router(build_coding_router(api_ctx))
     app.include_router(build_sessions_router(api_ctx))
+    app.include_router(build_automations_router(api_ctx))
     app.include_router(build_approvals_router(api_ctx))
     app.include_router(build_settings_router(api_ctx))
     app.include_router(build_telegram_router(api_ctx))

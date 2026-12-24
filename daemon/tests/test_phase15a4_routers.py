@@ -104,10 +104,10 @@ def test_all_eight_routers_exact_175_route_parity(tmp_path: Path) -> None:
             seen.add(key)
 
     assert dups == [], f"Duplicate routes detected: {dups}"
-    assert len(flat) == 181
+    assert len(flat) == 192
     # Composition root only registers /health, /favicon.ico, /assets, /, /{full_path:path} directly.
     included = [r for r in app.routes if getattr(r, "original_router", None) is not None]
-    assert len(included) == 8
+    assert len(included) == 9
 
     # SPA fallback remains last in flattened route order.
     assert isinstance(flat[-1], Route)
@@ -121,6 +121,9 @@ def test_content_negotiation_and_router_smoke_after_full_split(tmp_path: Path) -
         for api_path in (
             "/health",
             "/sessions",
+            "/automations",
+            "/automations/templates",
+            "/automations/runs",
             "/approvals",
             "/activity",
             "/settings/prompts",
@@ -138,7 +141,7 @@ def test_content_negotiation_and_router_smoke_after_full_split(tmp_path: Path) -
             assert "application/json" in resp.headers["content-type"]
 
         # Unauthenticated JSON requests to colliding paths remain 401.
-        for colliding in ("/activity", "/settings/prompts"):
+        for colliding in ("/activity", "/automations", "/settings/prompts"):
             unauth = client.get(colliding, headers={"Accept": "application/json"})
             assert unauth.status_code == 401
             html = client.get(colliding, headers={"Accept": "text/html"})

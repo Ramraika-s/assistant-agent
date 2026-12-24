@@ -63,6 +63,116 @@ class SessionRecord:
     permission_mode: str = "request_review"
     auto_apply_edits: bool = False
     reasoning_effort: str = "high"
+    is_automation_hidden: bool = False
+    automation_run_id: str | None = None
+
+
+ALLOWED_AUTOMATION_KINDS: frozenset[str] = frozenset({"task", "workflow"})
+ALLOWED_AUTOMATION_SCHEDULE_TYPES: frozenset[str] = frozenset(
+    {"manual", "once", "interval", "cron"}
+)
+ALLOWED_AUTOMATION_APPROVAL_POLICIES: frozenset[str] = frozenset(
+    {"read_only_safe", "pause_and_notify", "scoped_workspace_auto_apply"}
+)
+ALLOWED_AUTOMATION_MODES: frozenset[str] = frozenset({"single", "orchestrator"})
+ALLOWED_AUTOMATION_TRIGGER_TYPES: frozenset[str] = frozenset(
+    {"manual", "schedule", "catch_up", "chain"}
+)
+ALLOWED_AUTOMATION_RUN_STATUSES: frozenset[str] = frozenset(
+    {
+        "queued",
+        "running",
+        "awaiting_approval",
+        "completed",
+        "failed",
+        "cancelled",
+        "timed_out",
+    }
+)
+ALLOWED_AUTOMATION_STEP_STATUSES: frozenset[str] = frozenset(
+    {
+        "pending",
+        "queued",
+        "running",
+        "awaiting_approval",
+        "completed",
+        "failed",
+        "skipped",
+        "cancelled",
+    }
+)
+DEFAULT_AUTOMATION_TIMEZONE = "Asia/Kolkata"
+DEFAULT_AUTOMATION_APPROVAL_TIMEOUT_S = 21600
+
+
+@dataclass(frozen=True, slots=True)
+class AutomationRecord:
+    """Persisted scheduled task or multi-step workflow definition (no TTL)."""
+
+    id: str
+    name: str
+    description: str
+    kind: str
+    enabled: bool
+    schedule_type: str
+    schedule_expr: str | None
+    timezone: str
+    catch_up_missed: bool
+    approval_policy: str
+    approval_timeout_s: int
+    default_model: str | None
+    default_reasoning_effort: str
+    default_mode: str
+    default_coding_mode: str
+    default_workspace_path: str | None
+    steps_json: str
+    save_to_history: bool
+    notify_telegram: bool
+    notify_desktop: bool
+    on_complete_automation_id: str | None
+    next_run_at: float | None
+    last_run_at: float | None
+    last_status: str | None
+    created_at: float
+    updated_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class AutomationRunRecord:
+    """Persisted execution record for an automation run (30-day TTL)."""
+
+    id: str
+    automation_id: str
+    trigger_type: str
+    status: str
+    session_id: str | None
+    promoted_to_chat: bool
+    summary: str
+    error: str | None
+    started_at: float
+    finished_at: float | None
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class AutomationStepRunRecord:
+    """Persisted execution record for a single step in an automation run (30-day TTL)."""
+
+    id: str
+    run_id: str
+    step_id: str
+    step_name: str
+    step_index: int
+    status: str
+    lane: str | None
+    model_used: str | None
+    attempt: int
+    rendered_prompt: str
+    output_text: str
+    error: str | None
+    started_at: float | None
+    finished_at: float | None
+    expires_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +504,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     permission_mode TEXT NOT NULL DEFAULT 'request_review',
     auto_apply_edits INTEGER NOT NULL DEFAULT 0,
     reasoning_effort TEXT NOT NULL DEFAULT 'high',
+    is_automation_hidden INTEGER NOT NULL DEFAULT 0,
+    automation_run_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -737,6 +849,93 @@ CREATE INDEX IF NOT EXISTS idx_turn_diff_summaries_session_created
     ON turn_diff_summaries (session_id, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_turn_diff_summaries_expires_at
     ON turn_diff_summaries (expires_at);
+
+CREATE TABLE IF NOT EXISTS automations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task', 'workflow')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_type TEXT NOT NULL DEFAULT 'manual'
+        CHECK (schedule_type IN ('manual', 'once', 'interval', 'cron')),
+    schedule_expr TEXT,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+    catch_up_missed INTEGER NOT NULL DEFAULT 0,
+    approval_policy TEXT NOT NULL DEFAULT 'read_only_safe'
+        CHECK (approval_policy IN (
+            'read_only_safe', 'pause_and_notify', 'scoped_workspace_auto_apply'
+        )),
+    approval_timeout_s INTEGER NOT NULL DEFAULT 21600,
+    default_model TEXT,
+    default_reasoning_effort TEXT NOT NULL DEFAULT 'high',
+    default_mode TEXT NOT NULL DEFAULT 'single' CHECK (default_mode IN ('single', 'orchestrator')),
+    default_coding_mode TEXT NOT NULL DEFAULT 'ask'
+        CHECK (default_coding_mode IN ('ask', 'plan', 'code')),
+    default_workspace_path TEXT,
+    steps_json TEXT NOT NULL,
+    save_to_history INTEGER NOT NULL DEFAULT 1,
+    notify_telegram INTEGER NOT NULL DEFAULT 1,
+    notify_desktop INTEGER NOT NULL DEFAULT 1,
+    on_complete_automation_id TEXT,
+    next_run_at REAL,
+    last_run_at REAL,
+    last_status TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automations_enabled_next_run
+    ON automations (enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    id TEXT PRIMARY KEY,
+    automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+    trigger_type TEXT NOT NULL CHECK (trigger_type IN ('manual', 'schedule', 'catch_up', 'chain')),
+    status TEXT NOT NULL CHECK (status IN (
+        'queued', 'running', 'awaiting_approval', 'completed',
+        'failed', 'cancelled', 'timed_out'
+    )),
+    session_id TEXT,
+    promoted_to_chat INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    expires_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_runs_automation_started
+    ON automation_runs (automation_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_status
+    ON automation_runs (status);
+CREATE INDEX IF NOT EXISTS idx_automation_runs_expires_at
+    ON automation_runs (expires_at);
+
+CREATE TABLE IF NOT EXISTS automation_step_runs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES automation_runs(id) ON DELETE CASCADE,
+    step_id TEXT NOT NULL,
+    step_name TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN (
+        'pending', 'queued', 'running', 'awaiting_approval',
+        'completed', 'failed', 'skipped', 'cancelled'
+    )),
+    lane TEXT,
+    model_used TEXT,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    rendered_prompt TEXT NOT NULL DEFAULT '',
+    output_text TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    started_at REAL,
+    finished_at REAL,
+    expires_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_step_runs_run_index
+    ON automation_step_runs (run_id, step_index ASC);
+CREATE INDEX IF NOT EXISTS idx_automation_step_runs_expires_at
+    ON automation_step_runs (expires_at);
 """
 
 
@@ -758,6 +957,8 @@ class Database:
         self._migrate()
         self.ensure_incremental_auto_vacuum()
         self.register_ttl_table("turn_diff_summaries", "expires_at")
+        self.register_ttl_table("automation_step_runs", "expires_at")
+        self.register_ttl_table("automation_runs", "expires_at")
 
     def _configure_connection(self) -> None:
         page_count = int(self._conn.execute("PRAGMA page_count;").fetchone()[0])
@@ -834,6 +1035,7 @@ class Database:
                                 "orphan_approvals_pruned": 0,
                                 "subagent_batches_pruned": 0,
                                 "ttl_rows_pruned": 0,
+                                "automation_sessions_pruned": 0,
                                 "freelist_before": freelist,
                                 "freelist_after": freelist,
                                 "auto_vacuum": auto_vac,
@@ -876,6 +1078,7 @@ class Database:
             subagent_batches_pruned = max(0, int(batch_cur.rowcount))
 
             ttl_rows_pruned = 0
+            automation_sessions_pruned = 0
             existing_tables = {
                 str(r["name"])
                 for r in self._conn.execute(
@@ -883,6 +1086,21 @@ class Database:
                 ).fetchall()
             }
             now_epoch = now_dt.timestamp()
+            expired_auto_sids: list[str] = []
+            if "automation_runs" in existing_tables:
+                expired_auto_sids = [
+                    str(r["session_id"])
+                    for r in self._conn.execute(
+                        """
+                        SELECT session_id
+                        FROM automation_runs
+                        WHERE expires_at <= ?
+                          AND promoted_to_chat = 0
+                          AND session_id IS NOT NULL
+                        """,
+                        (now_epoch,),
+                    ).fetchall()
+                ]
             for table_name, expires_col in self._ttl_tables:
                 if table_name not in existing_tables:
                     continue
@@ -896,6 +1114,38 @@ class Database:
                 )
                 ttl_rows_pruned += max(0, int(t_cur.rowcount))
 
+            if "automation_runs" in existing_tables:
+                if expired_auto_sids:
+                    placeholders = ",".join("?" for _ in expired_auto_sids)
+                    self._conn.execute(
+                        f"DELETE FROM approvals WHERE session_id IN ({placeholders})",
+                        expired_auto_sids,
+                    )
+                    s_cur = self._conn.execute(
+                        f"""
+                        DELETE FROM sessions
+                        WHERE is_automation_hidden = 1
+                          AND (
+                              id IN ({placeholders})
+                              OR (
+                                  automation_run_id IS NOT NULL
+                                  AND automation_run_id NOT IN (SELECT id FROM automation_runs)
+                              )
+                          )
+                        """,
+                        expired_auto_sids,
+                    )
+                else:
+                    s_cur = self._conn.execute(
+                        """
+                        DELETE FROM sessions
+                        WHERE is_automation_hidden = 1
+                          AND automation_run_id IS NOT NULL
+                          AND automation_run_id NOT IN (SELECT id FROM automation_runs)
+                        """
+                    )
+                automation_sessions_pruned = max(0, int(s_cur.rowcount))
+
             self._conn.execute(
                 """
                 INSERT INTO app_settings (key, value_json, updated_at)
@@ -908,7 +1158,11 @@ class Database:
             )
 
         total_deleted = (
-            approvals_pruned + orphan_approvals_pruned + subagent_batches_pruned + ttl_rows_pruned
+            approvals_pruned
+            + orphan_approvals_pruned
+            + subagent_batches_pruned
+            + ttl_rows_pruned
+            + automation_sessions_pruned
         )
         if total_deleted > 0 or freelist_before > 0:
             self._incremental_vacuum_safe(vacuum_pages)
@@ -921,6 +1175,7 @@ class Database:
             "orphan_approvals_pruned": orphan_approvals_pruned,
             "subagent_batches_pruned": subagent_batches_pruned,
             "ttl_rows_pruned": ttl_rows_pruned,
+            "automation_sessions_pruned": automation_sessions_pruned,
             "freelist_before": freelist_before,
             "freelist_after": freelist_after,
             "auto_vacuum": auto_vac,
@@ -975,6 +1230,12 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'high';"
             )
+        if "is_automation_hidden" not in session_cols:
+            self._conn.execute(
+                "ALTER TABLE sessions ADD COLUMN is_automation_hidden INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "automation_run_id" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN automation_run_id TEXT;")
         cols = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(messages);").fetchall()
         }
@@ -1146,6 +1407,14 @@ class Database:
                 and row["reasoning_effort"] in ALLOWED_REASONING_EFFORTS
                 else DEFAULT_SESSION_REASONING_EFFORT
             ),
+            is_automation_hidden=(
+                bool(row["is_automation_hidden"]) if "is_automation_hidden" in keys else False
+            ),
+            automation_run_id=(
+                str(row["automation_run_id"])
+                if "automation_run_id" in keys and row["automation_run_id"] is not None
+                else None
+            ),
         )
 
     @staticmethod
@@ -1258,6 +1527,8 @@ class Database:
         permission_mode: str = "request_review",
         auto_apply_edits: bool = False,
         reasoning_effort: str = DEFAULT_SESSION_REASONING_EFFORT,
+        is_automation_hidden: bool = False,
+        automation_run_id: str | None = None,
     ) -> SessionRecord:
         """Create and persist a new conversation session."""
         if mode not in ALLOWED_SESSION_MODES:
@@ -1278,9 +1549,10 @@ class Database:
                 INSERT INTO sessions (
                     id, title, model_profile, mode, coding_mode, client_source,
                     last_model_id, workspace_path, workspace_trusted, permission_mode,
-                    auto_apply_edits, reasoning_effort, created_at, updated_at
+                    auto_apply_edits, reasoning_effort, is_automation_hidden,
+                    automation_run_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sid,
@@ -1295,6 +1567,8 @@ class Database:
                     permission_mode,
                     1 if auto_apply_edits else 0,
                     reasoning_effort,
+                    1 if is_automation_hidden else 0,
+                    automation_run_id,
                     now,
                     now,
                 ),
@@ -1314,17 +1588,27 @@ class Database:
             permission_mode=permission_mode,
             auto_apply_edits=bool(auto_apply_edits),
             reasoning_effort=reasoning_effort,
+            is_automation_hidden=bool(is_automation_hidden),
+            automation_run_id=automation_run_id,
         )
 
-    def list_sessions(self, *, limit: int = 100) -> list[SessionRecord]:
+    def list_sessions(
+        self,
+        *,
+        limit: int = 100,
+        include_automation: bool = False,
+    ) -> list[SessionRecord]:
         """List sessions ordered by most recently updated first."""
+        where_clause = "" if include_automation else "WHERE is_automation_hidden = 0"
         rows = self._conn.execute(
-            """
+            f"""
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
                    last_context_window, last_model_id, workspace_path, workspace_trusted,
-                   permission_mode, auto_apply_edits, reasoning_effort, created_at, updated_at
+                   permission_mode, auto_apply_edits, reasoning_effort,
+                   is_automation_hidden, automation_run_id, created_at, updated_at
             FROM sessions
+            {where_clause}
             ORDER BY updated_at DESC, rowid DESC
             LIMIT ?
             """,
@@ -1339,7 +1623,8 @@ class Database:
             SELECT id, title, model_profile, mode, coding_mode, client_source,
                    pinned_skills_json, last_prompt_tokens, last_completion_tokens,
                    last_context_window, last_model_id, workspace_path, workspace_trusted,
-                   permission_mode, auto_apply_edits, reasoning_effort, created_at, updated_at
+                   permission_mode, auto_apply_edits, reasoning_effort,
+                   is_automation_hidden, automation_run_id, created_at, updated_at
             FROM sessions
             WHERE id = ?
             """,
@@ -1521,7 +1806,8 @@ class Database:
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
                        last_context_window, last_model_id, workspace_path, workspace_trusted,
-                       permission_mode, auto_apply_edits, reasoning_effort, created_at, updated_at
+                       permission_mode, auto_apply_edits, reasoning_effort,
+                       is_automation_hidden, automation_run_id, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -1547,6 +1833,8 @@ class Database:
         permission_mode: str | None = None,
         auto_apply_edits: bool | None = None,
         reasoning_effort: str | None = None,
+        is_automation_hidden: bool | None = None,
+        automation_run_id: Any = _UNSET,
     ) -> SessionRecord | None:
         """Update a session's title, modes, workspace scope, trust, permissions, and/or model ID."""
         updates: list[str] = []
@@ -1589,6 +1877,12 @@ class Database:
                 raise ValueError(f"Unsupported reasoning_effort: {reasoning_effort!r}")
             updates.append("reasoning_effort = ?")
             params.append(reasoning_effort)
+        if is_automation_hidden is not None:
+            updates.append("is_automation_hidden = ?")
+            params.append(1 if is_automation_hidden else 0)
+        if automation_run_id is not _UNSET:
+            updates.append("automation_run_id = ?")
+            params.append(automation_run_id)
         if not updates:
             return self.get_session(session_id)
         now = _utc_now_iso()
@@ -1607,7 +1901,8 @@ class Database:
                 SELECT id, title, model_profile, mode, coding_mode, client_source,
                        pinned_skills_json, last_prompt_tokens, last_completion_tokens,
                        last_context_window, last_model_id, workspace_path, workspace_trusted,
-                       permission_mode, auto_apply_edits, reasoning_effort, created_at, updated_at
+                       permission_mode, auto_apply_edits, reasoning_effort,
+                       is_automation_hidden, automation_run_id, created_at, updated_at
                 FROM sessions
                 WHERE id = ?
                 """,
@@ -4602,3 +4897,726 @@ class Database:
                 (session_id, now_epoch),
             ).fetchall()
         return [self._row_to_turn_diff_summary(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Automations, Runs & Step Runs (Task 22A)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_automation(row: sqlite3.Row) -> AutomationRecord:
+        return AutomationRecord(
+            id=str(row["id"]),
+            name=str(row["name"]),
+            description=str(row["description"] or ""),
+            kind=str(row["kind"]),
+            enabled=bool(row["enabled"]),
+            schedule_type=str(row["schedule_type"]),
+            schedule_expr=(str(row["schedule_expr"]) if row["schedule_expr"] is not None else None),
+            timezone=str(row["timezone"] or DEFAULT_AUTOMATION_TIMEZONE),
+            catch_up_missed=bool(row["catch_up_missed"]),
+            approval_policy=str(row["approval_policy"]),
+            approval_timeout_s=int(row["approval_timeout_s"] or 0),
+            default_model=(str(row["default_model"]) if row["default_model"] is not None else None),
+            default_reasoning_effort=str(row["default_reasoning_effort"] or "high"),
+            default_mode=str(row["default_mode"] or "single"),
+            default_coding_mode=str(row["default_coding_mode"] or "ask"),
+            default_workspace_path=(
+                str(row["default_workspace_path"])
+                if row["default_workspace_path"] is not None
+                else None
+            ),
+            steps_json=str(row["steps_json"]),
+            save_to_history=bool(row["save_to_history"]),
+            notify_telegram=bool(row["notify_telegram"]),
+            notify_desktop=bool(row["notify_desktop"]),
+            on_complete_automation_id=(
+                str(row["on_complete_automation_id"])
+                if row["on_complete_automation_id"] is not None
+                else None
+            ),
+            next_run_at=(float(row["next_run_at"]) if row["next_run_at"] is not None else None),
+            last_run_at=(float(row["last_run_at"]) if row["last_run_at"] is not None else None),
+            last_status=(str(row["last_status"]) if row["last_status"] is not None else None),
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_automation_run(row: sqlite3.Row) -> AutomationRunRecord:
+        return AutomationRunRecord(
+            id=str(row["id"]),
+            automation_id=str(row["automation_id"]),
+            trigger_type=str(row["trigger_type"]),
+            status=str(row["status"]),
+            session_id=(str(row["session_id"]) if row["session_id"] is not None else None),
+            promoted_to_chat=bool(row["promoted_to_chat"]),
+            summary=str(row["summary"] or ""),
+            error=(str(row["error"]) if row["error"] is not None else None),
+            started_at=float(row["started_at"]),
+            finished_at=(float(row["finished_at"]) if row["finished_at"] is not None else None),
+            expires_at=float(row["expires_at"]),
+        )
+
+    @staticmethod
+    def _row_to_automation_step_run(row: sqlite3.Row) -> AutomationStepRunRecord:
+        return AutomationStepRunRecord(
+            id=str(row["id"]),
+            run_id=str(row["run_id"]),
+            step_id=str(row["step_id"]),
+            step_name=str(row["step_name"]),
+            step_index=int(row["step_index"]),
+            status=str(row["status"]),
+            lane=(str(row["lane"]) if row["lane"] is not None else None),
+            model_used=(str(row["model_used"]) if row["model_used"] is not None else None),
+            attempt=int(row["attempt"] or 1),
+            rendered_prompt=str(row["rendered_prompt"] or ""),
+            output_text=str(row["output_text"] or ""),
+            error=(str(row["error"]) if row["error"] is not None else None),
+            started_at=(float(row["started_at"]) if row["started_at"] is not None else None),
+            finished_at=(float(row["finished_at"]) if row["finished_at"] is not None else None),
+            expires_at=float(row["expires_at"]),
+        )
+
+    def create_automation(
+        self,
+        *,
+        name: str,
+        steps_json: str,
+        automation_id: str | None = None,
+        description: str = "",
+        kind: str = "task",
+        enabled: bool = True,
+        schedule_type: str = "manual",
+        schedule_expr: str | None = None,
+        timezone: str = DEFAULT_AUTOMATION_TIMEZONE,
+        catch_up_missed: bool = False,
+        approval_policy: str = "read_only_safe",
+        approval_timeout_s: int = DEFAULT_AUTOMATION_APPROVAL_TIMEOUT_S,
+        default_model: str | None = None,
+        default_reasoning_effort: str = DEFAULT_SESSION_REASONING_EFFORT,
+        default_mode: str = "single",
+        default_coding_mode: str = "ask",
+        default_workspace_path: str | None = None,
+        save_to_history: bool = True,
+        notify_telegram: bool = True,
+        notify_desktop: bool = True,
+        on_complete_automation_id: str | None = None,
+        next_run_at: float | None = None,
+    ) -> AutomationRecord:
+        """Persist a new scheduled task or multi-step workflow definition."""
+        if kind not in ALLOWED_AUTOMATION_KINDS:
+            raise ValueError(f"Unsupported automation kind: {kind!r}")
+        if schedule_type not in ALLOWED_AUTOMATION_SCHEDULE_TYPES:
+            raise ValueError(f"Unsupported schedule_type: {schedule_type!r}")
+        if approval_policy not in ALLOWED_AUTOMATION_APPROVAL_POLICIES:
+            raise ValueError(f"Unsupported approval_policy: {approval_policy!r}")
+        if default_reasoning_effort not in ALLOWED_REASONING_EFFORTS:
+            raise ValueError(f"Unsupported default_reasoning_effort: {default_reasoning_effort!r}")
+        if default_mode not in ALLOWED_AUTOMATION_MODES:
+            raise ValueError(f"Unsupported default_mode: {default_mode!r}")
+        if default_coding_mode not in ALLOWED_CODING_MODES:
+            raise ValueError(f"Unsupported default_coding_mode: {default_coding_mode!r}")
+        aid = automation_id or str(uuid.uuid4())
+        now = time.time()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO automations (
+                    id, name, description, kind, enabled,
+                    schedule_type, schedule_expr, timezone, catch_up_missed,
+                    approval_policy, approval_timeout_s,
+                    default_model, default_reasoning_effort, default_mode,
+                    default_coding_mode, default_workspace_path, steps_json,
+                    save_to_history, notify_telegram, notify_desktop,
+                    on_complete_automation_id, next_run_at, last_run_at, last_status,
+                    created_at, updated_at
+                )
+                VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, NULL, NULL,
+                    ?, ?
+                )
+                """,
+                (
+                    aid,
+                    name,
+                    description,
+                    kind,
+                    1 if enabled else 0,
+                    schedule_type,
+                    schedule_expr,
+                    timezone,
+                    1 if catch_up_missed else 0,
+                    approval_policy,
+                    max(1, int(approval_timeout_s)),
+                    default_model,
+                    default_reasoning_effort,
+                    default_mode,
+                    default_coding_mode,
+                    default_workspace_path,
+                    steps_json,
+                    1 if save_to_history else 0,
+                    1 if notify_telegram else 0,
+                    1 if notify_desktop else 0,
+                    on_complete_automation_id,
+                    next_run_at,
+                    now,
+                    now,
+                ),
+            )
+        rec = self.get_automation(aid)
+        assert rec is not None
+        return rec
+
+    def get_automation(self, automation_id: str) -> AutomationRecord | None:
+        """Fetch a single automation definition by ID."""
+        row = self._conn.execute(
+            "SELECT * FROM automations WHERE id = ?",
+            (automation_id,),
+        ).fetchone()
+        return self._row_to_automation(row) if row is not None else None
+
+    def list_automations(self, *, enabled_only: bool = False) -> list[AutomationRecord]:
+        """List automation definitions ordered by newest created first."""
+        if enabled_only:
+            rows = self._conn.execute(
+                "SELECT * FROM automations WHERE enabled = 1 ORDER BY created_at DESC, id ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM automations ORDER BY created_at DESC, id ASC"
+            ).fetchall()
+        return [self._row_to_automation(r) for r in rows]
+
+    def update_automation(
+        self,
+        automation_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        kind: str | None = None,
+        enabled: bool | None = None,
+        schedule_type: str | None = None,
+        schedule_expr: Any = _UNSET,
+        timezone: str | None = None,
+        catch_up_missed: bool | None = None,
+        approval_policy: str | None = None,
+        approval_timeout_s: int | None = None,
+        default_model: Any = _UNSET,
+        default_reasoning_effort: str | None = None,
+        default_mode: str | None = None,
+        default_coding_mode: str | None = None,
+        default_workspace_path: Any = _UNSET,
+        steps_json: str | None = None,
+        save_to_history: bool | None = None,
+        notify_telegram: bool | None = None,
+        notify_desktop: bool | None = None,
+        on_complete_automation_id: Any = _UNSET,
+        next_run_at: Any = _UNSET,
+    ) -> AutomationRecord | None:
+        """Update fields on an existing automation definition."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if name is not None:
+            updates.append("name = ?")
+            params.append(name)
+        if description is not None:
+            updates.append("description = ?")
+            params.append(description)
+        if kind is not None:
+            if kind not in ALLOWED_AUTOMATION_KINDS:
+                raise ValueError(f"Unsupported automation kind: {kind!r}")
+            updates.append("kind = ?")
+            params.append(kind)
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if schedule_type is not None:
+            if schedule_type not in ALLOWED_AUTOMATION_SCHEDULE_TYPES:
+                raise ValueError(f"Unsupported schedule_type: {schedule_type!r}")
+            updates.append("schedule_type = ?")
+            params.append(schedule_type)
+        if schedule_expr is not _UNSET:
+            updates.append("schedule_expr = ?")
+            params.append(schedule_expr)
+        if timezone is not None:
+            updates.append("timezone = ?")
+            params.append(timezone)
+        if catch_up_missed is not None:
+            updates.append("catch_up_missed = ?")
+            params.append(1 if catch_up_missed else 0)
+        if approval_policy is not None:
+            if approval_policy not in ALLOWED_AUTOMATION_APPROVAL_POLICIES:
+                raise ValueError(f"Unsupported approval_policy: {approval_policy!r}")
+            updates.append("approval_policy = ?")
+            params.append(approval_policy)
+        if approval_timeout_s is not None:
+            updates.append("approval_timeout_s = ?")
+            params.append(max(1, int(approval_timeout_s)))
+        if default_model is not _UNSET:
+            updates.append("default_model = ?")
+            params.append(default_model)
+        if default_reasoning_effort is not None:
+            if default_reasoning_effort not in ALLOWED_REASONING_EFFORTS:
+                raise ValueError(
+                    f"Unsupported default_reasoning_effort: {default_reasoning_effort!r}"
+                )
+            updates.append("default_reasoning_effort = ?")
+            params.append(default_reasoning_effort)
+        if default_mode is not None:
+            if default_mode not in ALLOWED_AUTOMATION_MODES:
+                raise ValueError(f"Unsupported default_mode: {default_mode!r}")
+            updates.append("default_mode = ?")
+            params.append(default_mode)
+        if default_coding_mode is not None:
+            if default_coding_mode not in ALLOWED_CODING_MODES:
+                raise ValueError(f"Unsupported default_coding_mode: {default_coding_mode!r}")
+            updates.append("default_coding_mode = ?")
+            params.append(default_coding_mode)
+        if default_workspace_path is not _UNSET:
+            updates.append("default_workspace_path = ?")
+            params.append(default_workspace_path)
+        if steps_json is not None:
+            updates.append("steps_json = ?")
+            params.append(steps_json)
+        if save_to_history is not None:
+            updates.append("save_to_history = ?")
+            params.append(1 if save_to_history else 0)
+        if notify_telegram is not None:
+            updates.append("notify_telegram = ?")
+            params.append(1 if notify_telegram else 0)
+        if notify_desktop is not None:
+            updates.append("notify_desktop = ?")
+            params.append(1 if notify_desktop else 0)
+        if on_complete_automation_id is not _UNSET:
+            updates.append("on_complete_automation_id = ?")
+            params.append(on_complete_automation_id)
+        if next_run_at is not _UNSET:
+            updates.append("next_run_at = ?")
+            params.append(next_run_at)
+        if not updates:
+            return self.get_automation(automation_id)
+        updates.append("updated_at = ?")
+        params.append(time.time())
+        params.append(automation_id)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE automations SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_automation(automation_id)
+
+    def update_automation_schedule_state(
+        self,
+        automation_id: str,
+        *,
+        next_run_at: Any = _UNSET,
+        last_run_at: Any = _UNSET,
+        last_status: Any = _UNSET,
+        enabled: bool | None = None,
+    ) -> AutomationRecord | None:
+        """Update scheduler bookkeeping timestamps/status without touching user definitions."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if next_run_at is not _UNSET:
+            updates.append("next_run_at = ?")
+            params.append(next_run_at)
+        if last_run_at is not _UNSET:
+            updates.append("last_run_at = ?")
+            params.append(last_run_at)
+        if last_status is not _UNSET:
+            updates.append("last_status = ?")
+            params.append(last_status)
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if not updates:
+            return self.get_automation(automation_id)
+        updates.append("updated_at = ?")
+        params.append(time.time())
+        params.append(automation_id)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE automations SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_automation(automation_id)
+
+    def delete_automation(self, automation_id: str) -> bool:
+        """Delete an automation, cascading runs/step runs and unpromoted hidden backing sessions."""
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT 1 FROM automations WHERE id = ?",
+                (automation_id,),
+            ).fetchone()
+            if existing is None:
+                return False
+            hidden_sids = [
+                str(r["session_id"])
+                for r in self._conn.execute(
+                    """
+                    SELECT session_id
+                    FROM automation_runs
+                    WHERE automation_id = ?
+                      AND promoted_to_chat = 0
+                      AND session_id IS NOT NULL
+                    """,
+                    (automation_id,),
+                ).fetchall()
+            ]
+            run_ids = [
+                str(r["id"])
+                for r in self._conn.execute(
+                    "SELECT id FROM automation_runs WHERE automation_id = ?",
+                    (automation_id,),
+                ).fetchall()
+            ]
+            self._conn.execute(
+                "UPDATE automations SET on_complete_automation_id = NULL "
+                "WHERE on_complete_automation_id = ?",
+                (automation_id,),
+            )
+            self._conn.execute("DELETE FROM automations WHERE id = ?", (automation_id,))
+            if hidden_sids:
+                ph = ",".join("?" for _ in hidden_sids)
+                self._conn.execute(
+                    f"DELETE FROM approvals WHERE session_id IN ({ph})",
+                    hidden_sids,
+                )
+                self._conn.execute(
+                    f"DELETE FROM sessions WHERE is_automation_hidden = 1 AND id IN ({ph})",
+                    hidden_sids,
+                )
+            if run_ids:
+                rph = ",".join("?" for _ in run_ids)
+                self._conn.execute(
+                    f"DELETE FROM sessions WHERE is_automation_hidden = 1 "
+                    f"AND automation_run_id IN ({rph})",
+                    run_ids,
+                )
+        self._incremental_vacuum_safe(200)
+        return True
+
+    def create_automation_run(
+        self,
+        *,
+        automation_id: str,
+        trigger_type: str,
+        status: str = "queued",
+        run_id: str | None = None,
+        session_id: str | None = None,
+        summary: str = "",
+        error: str | None = None,
+        ttl_days: int = DEFAULT_SQLITE_HYGIENE_TTL_DAYS,
+    ) -> AutomationRunRecord:
+        """Create a new automation run row carrying a 30-day TTL."""
+        if trigger_type not in ALLOWED_AUTOMATION_TRIGGER_TYPES:
+            raise ValueError(f"Unsupported trigger_type: {trigger_type!r}")
+        if status not in ALLOWED_AUTOMATION_RUN_STATUSES:
+            raise ValueError(f"Unsupported run status: {status!r}")
+        rid = run_id or str(uuid.uuid4())
+        started_at = time.time()
+        expires_at = started_at + max(1, int(ttl_days)) * 86400.0
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO automation_runs (
+                    id, automation_id, trigger_type, status, session_id,
+                    promoted_to_chat, summary, error, started_at, finished_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    rid,
+                    automation_id,
+                    trigger_type,
+                    status,
+                    session_id,
+                    summary,
+                    error,
+                    started_at,
+                    expires_at,
+                ),
+            )
+        rec = self.get_automation_run(rid)
+        assert rec is not None
+        return rec
+
+    def get_automation_run(self, run_id: str) -> AutomationRunRecord | None:
+        """Fetch an automation run by ID."""
+        row = self._conn.execute(
+            "SELECT * FROM automation_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        return self._row_to_automation_run(row) if row is not None else None
+
+    def list_automation_runs(
+        self,
+        *,
+        automation_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[AutomationRunRecord]:
+        """List recent automation runs newest-first with optional filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if automation_id is not None:
+            clauses.append("automation_id = ?")
+            params.append(automation_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        rows = self._conn.execute(
+            f"SELECT * FROM automation_runs {where_sql} ORDER BY started_at DESC, id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [self._row_to_automation_run(r) for r in rows]
+
+    def update_automation_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        session_id: Any = _UNSET,
+        promoted_to_chat: bool | None = None,
+        summary: str | None = None,
+        error: Any = _UNSET,
+        finished_at: Any = _UNSET,
+    ) -> AutomationRunRecord | None:
+        """Update status/summary/session/timestamps on an automation run."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if status not in ALLOWED_AUTOMATION_RUN_STATUSES:
+                raise ValueError(f"Unsupported run status: {status!r}")
+            updates.append("status = ?")
+            params.append(status)
+        if session_id is not _UNSET:
+            updates.append("session_id = ?")
+            params.append(session_id)
+        if promoted_to_chat is not None:
+            updates.append("promoted_to_chat = ?")
+            params.append(1 if promoted_to_chat else 0)
+        if summary is not None:
+            updates.append("summary = ?")
+            params.append(summary)
+        if error is not _UNSET:
+            updates.append("error = ?")
+            params.append(error)
+        if finished_at is not _UNSET:
+            updates.append("finished_at = ?")
+            params.append(finished_at)
+        if not updates:
+            return self.get_automation_run(run_id)
+        params.append(run_id)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE automation_runs SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_automation_run(run_id)
+
+    def mark_orphaned_automation_runs_failed(
+        self,
+        error_message: str = "Daemon restarted during run",
+    ) -> int:
+        """Recover from unclean daemon shutdown by failing orphaned active runs and steps."""
+        now = time.time()
+        with self._conn:
+            active_run_ids = [
+                str(r["id"])
+                for r in self._conn.execute(
+                    """
+                    SELECT id FROM automation_runs
+                    WHERE status IN ('queued', 'running', 'awaiting_approval')
+                    """
+                ).fetchall()
+            ]
+            if not active_run_ids:
+                return 0
+            ph = ",".join("?" for _ in active_run_ids)
+            self._conn.execute(
+                f"""
+                UPDATE automation_step_runs
+                SET status = 'failed',
+                    error = COALESCE(error, ?),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE run_id IN ({ph})
+                  AND status IN ('pending', 'queued', 'running', 'awaiting_approval')
+                """,
+                [error_message, now, *active_run_ids],
+            )
+            cur = self._conn.execute(
+                f"""
+                UPDATE automation_runs
+                SET status = 'failed',
+                    error = COALESCE(error, ?),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE id IN ({ph})
+                """,
+                [error_message, now, *active_run_ids],
+            )
+        return max(0, int(cur.rowcount))
+
+    def create_automation_step_run(
+        self,
+        *,
+        run_id: str,
+        step_id: str,
+        step_name: str,
+        step_index: int,
+        status: str = "pending",
+        step_run_id: str | None = None,
+        lane: str | None = None,
+        model_used: str | None = None,
+        attempt: int = 1,
+        rendered_prompt: str = "",
+        output_text: str = "",
+        error: str | None = None,
+        ttl_days: int = DEFAULT_SQLITE_HYGIENE_TTL_DAYS,
+    ) -> AutomationStepRunRecord:
+        """Create a step execution record carrying a 30-day TTL."""
+        if status not in ALLOWED_AUTOMATION_STEP_STATUSES:
+            raise ValueError(f"Unsupported step status: {status!r}")
+        srid = step_run_id or str(uuid.uuid4())
+        expires_at = time.time() + max(1, int(ttl_days)) * 86400.0
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO automation_step_runs (
+                    id, run_id, step_id, step_name, step_index, status,
+                    lane, model_used, attempt, rendered_prompt, output_text,
+                    error, started_at, finished_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+                """,
+                (
+                    srid,
+                    run_id,
+                    step_id,
+                    step_name,
+                    int(step_index),
+                    status,
+                    lane,
+                    model_used,
+                    max(1, int(attempt)),
+                    rendered_prompt,
+                    output_text,
+                    error,
+                    expires_at,
+                ),
+            )
+        row = self._conn.execute(
+            "SELECT * FROM automation_step_runs WHERE id = ?",
+            (srid,),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_automation_step_run(row)
+
+    def list_automation_step_runs(self, run_id: str) -> list[AutomationStepRunRecord]:
+        """Return ordered step run rows for an automation run."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM automation_step_runs
+            WHERE run_id = ?
+            ORDER BY step_index ASC, rowid ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        return [self._row_to_automation_step_run(r) for r in rows]
+
+    def update_automation_step_run(
+        self,
+        step_run_id: str,
+        *,
+        status: str | None = None,
+        lane: Any = _UNSET,
+        model_used: Any = _UNSET,
+        attempt: int | None = None,
+        rendered_prompt: str | None = None,
+        output_text: str | None = None,
+        error: Any = _UNSET,
+        started_at: Any = _UNSET,
+        finished_at: Any = _UNSET,
+    ) -> AutomationStepRunRecord | None:
+        """Update status, output, lane, attempt, or timestamps on a step run."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if status not in ALLOWED_AUTOMATION_STEP_STATUSES:
+                raise ValueError(f"Unsupported step status: {status!r}")
+            updates.append("status = ?")
+            params.append(status)
+        if lane is not _UNSET:
+            updates.append("lane = ?")
+            params.append(lane)
+        if model_used is not _UNSET:
+            updates.append("model_used = ?")
+            params.append(model_used)
+        if attempt is not None:
+            updates.append("attempt = ?")
+            params.append(max(1, int(attempt)))
+        if rendered_prompt is not None:
+            updates.append("rendered_prompt = ?")
+            params.append(rendered_prompt)
+        if output_text is not None:
+            updates.append("output_text = ?")
+            params.append(output_text)
+        if error is not _UNSET:
+            updates.append("error = ?")
+            params.append(error)
+        if started_at is not _UNSET:
+            updates.append("started_at = ?")
+            params.append(started_at)
+        if finished_at is not _UNSET:
+            updates.append("finished_at = ?")
+            params.append(finished_at)
+        if not updates:
+            row = self._conn.execute(
+                "SELECT * FROM automation_step_runs WHERE id = ?",
+                (step_run_id,),
+            ).fetchone()
+            return self._row_to_automation_step_run(row) if row is not None else None
+        params.append(step_run_id)
+        with self._conn:
+            cur = self._conn.execute(
+                f"UPDATE automation_step_runs SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM automation_step_runs WHERE id = ?",
+                (step_run_id,),
+            ).fetchone()
+        return self._row_to_automation_step_run(row) if row is not None else None
+
+    def promote_automation_run_session(self, run_id: str) -> SessionRecord | None:
+        """Promote an automation run's hidden backing session into the interactive chat sidebar."""
+        run = self.get_automation_run(run_id)
+        if run is None or not run.session_id:
+            return None
+        now_iso = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET is_automation_hidden = 0, updated_at = ? WHERE id = ?",
+                (now_iso, run.session_id),
+            )
+            self._conn.execute(
+                "UPDATE automation_runs SET promoted_to_chat = 1 WHERE id = ?",
+                (run_id,),
+            )
+        return self.get_session(run.session_id)

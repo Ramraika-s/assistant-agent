@@ -651,9 +651,15 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         response_model=list[SessionResponse],
         dependencies=[Depends(require_bearer_auth)],
     )
-    async def list_sessions(limit: int = Query(default=100, ge=1, le=500)) -> list[SessionResponse]:
+    async def list_sessions(
+        limit: int = Query(default=100, ge=1, le=500),
+        include_automation: bool = Query(default=False),
+    ) -> list[SessionResponse]:
         st = _state()
-        return [_to_session_response(s, st) for s in st.db.list_sessions(limit=limit)]
+        return [
+            _to_session_response(s, st)
+            for s in st.db.list_sessions(limit=limit, include_automation=include_automation)
+        ]
 
     @router.patch(
         "/sessions/{session_id}",

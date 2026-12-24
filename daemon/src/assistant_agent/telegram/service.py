@@ -1124,6 +1124,34 @@ class TelegramBotService:
                 await self._send_chunked(chat_id, content)
 
     # ------------------------------------------------------------------
+    # Best-Effort Outbound Notifications (Task 22A Automations)
+    # ------------------------------------------------------------------
+
+    async def send_notification(self, text: str) -> bool:
+        """Send a best-effort plain/chunked alert to whitelisted Telegram user(s).
+
+        Returns True if delivered to at least one whitelisted chat, False when disabled,
+        unconfigured, or delivery fails. Never raises and never mutates credentials.
+        """
+        cfg = self.store.get()
+        if not cfg.enabled or not cfg.has_token or not cfg.bot_token or not cfg.allowed_user_ids:
+            return False
+        active_bot = (
+            getattr(self._application, "bot", None) if self._application is not None else None
+        )
+        bot = active_bot if active_bot is not None else self._build_bot(cfg.bot_token)
+        delivered = False
+        chunks = chunk_telegram_text(text)
+        for uid in cfg.allowed_user_ids:
+            try:
+                for chunk in chunks:
+                    await bot.send_message(chat_id=uid, text=chunk)
+                delivered = True
+            except Exception as exc:
+                logger.debug("Best-effort Telegram notification failed for chat=%d: %s", uid, exc)
+        return delivered
+
+    # ------------------------------------------------------------------
     # Test Ping
     # ------------------------------------------------------------------
 

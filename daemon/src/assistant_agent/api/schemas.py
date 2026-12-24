@@ -2270,3 +2270,183 @@ class UpdateOrchestratorSettingsRequest(BaseModel):
     default_execution_mode: ExecutionMode | None = None
     custom_subagent_models_enabled: bool | None = None
     subagent_model_pool: list[str] | None = None
+
+
+AutomationKind = Literal["task", "workflow"]
+AutomationScheduleType = Literal["manual", "once", "interval", "cron"]
+AutomationApprovalPolicy = Literal[
+    "read_only_safe", "pause_and_notify", "scoped_workspace_auto_apply"
+]
+AutomationMode = Literal["single", "orchestrator"]
+AutomationStepErrorPolicy = Literal["stop", "continue", "retry"]
+
+
+class AutomationStepSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    prompt: str = Field(min_length=1, max_length=32000)
+    depends_on: list[str] = Field(default_factory=list)
+    model: str | None = Field(default=None, max_length=256)
+    reasoning_effort: SessionReasoningEffort | None = None
+    mode: AutomationMode | None = None
+    coding_mode: CodingMode | None = None
+    workspace_path: str | None = Field(default=None, max_length=1024)
+    on_error: AutomationStepErrorPolicy = "stop"
+    max_retries: int = Field(default=0, ge=0, le=3)
+
+
+class CreateAutomationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    kind: AutomationKind = "task"
+    enabled: bool = True
+    schedule_type: AutomationScheduleType = "manual"
+    schedule_expr: str | None = Field(default=None, max_length=256)
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+    catch_up_missed: bool = False
+    approval_policy: AutomationApprovalPolicy = "read_only_safe"
+    approval_timeout_s: int = Field(default=21600, ge=1, le=604800)
+    default_model: str | None = Field(default=None, max_length=256)
+    default_reasoning_effort: SessionReasoningEffort = "high"
+    default_mode: AutomationMode = "single"
+    default_coding_mode: CodingMode = "ask"
+    default_workspace_path: str | None = Field(default=None, max_length=1024)
+    steps: list[AutomationStepSpec] = Field(min_length=1, max_length=32)
+    save_to_history: bool = True
+    notify_telegram: bool = True
+    notify_desktop: bool = True
+    on_complete_automation_id: str | None = Field(default=None, max_length=128)
+
+
+class UpdateAutomationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    kind: AutomationKind | None = None
+    enabled: bool | None = None
+    schedule_type: AutomationScheduleType | None = None
+    schedule_expr: str | None = Field(default=None, max_length=256)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
+    catch_up_missed: bool | None = None
+    approval_policy: AutomationApprovalPolicy | None = None
+    approval_timeout_s: int | None = Field(default=None, ge=1, le=604800)
+    default_model: str | None = Field(default=None, max_length=256)
+    default_reasoning_effort: SessionReasoningEffort | None = None
+    default_mode: AutomationMode | None = None
+    default_coding_mode: CodingMode | None = None
+    default_workspace_path: str | None = Field(default=None, max_length=1024)
+    steps: list[AutomationStepSpec] | None = Field(default=None, min_length=1, max_length=32)
+    save_to_history: bool | None = None
+    notify_telegram: bool | None = None
+    notify_desktop: bool | None = None
+    on_complete_automation_id: str | None = Field(default=None, max_length=128)
+
+
+class AutomationStepRunResponse(BaseModel):
+    id: str
+    run_id: str
+    step_id: str
+    step_name: str
+    step_index: int
+    status: str
+    lane: str | None = None
+    model_used: str | None = None
+    attempt: int = 1
+    rendered_prompt: str = ""
+    output_text: str = ""
+    error: str | None = None
+    started_at: float | None = None
+    finished_at: float | None = None
+    expires_at: float
+
+
+class AutomationRunResponse(BaseModel):
+    id: str
+    automation_id: str
+    trigger_type: str
+    status: str
+    session_id: str | None = None
+    promoted_to_chat: bool = False
+    summary: str = ""
+    error: str | None = None
+    started_at: float
+    finished_at: float | None = None
+    expires_at: float
+    steps: list[AutomationStepRunResponse] = Field(default_factory=list)
+
+
+class AutomationResponse(BaseModel):
+    id: str
+    name: str
+    description: str
+    kind: AutomationKind
+    enabled: bool
+    schedule_type: AutomationScheduleType
+    schedule_expr: str | None = None
+    timezone: str
+    catch_up_missed: bool
+    approval_policy: AutomationApprovalPolicy
+    approval_timeout_s: int
+    default_model: str | None = None
+    default_reasoning_effort: SessionReasoningEffort
+    default_mode: AutomationMode
+    default_coding_mode: CodingMode
+    default_workspace_path: str | None = None
+    steps: list[dict[str, Any]] = Field(default_factory=list)
+    save_to_history: bool
+    notify_telegram: bool
+    notify_desktop: bool
+    on_complete_automation_id: str | None = None
+    next_run_at: float | None = None
+    last_run_at: float | None = None
+    last_status: str | None = None
+    active_run_id: str | None = None
+    created_at: float
+    updated_at: float
+
+
+class AutomationDetailResponse(BaseModel):
+    automation: AutomationResponse
+    recent_runs: list[AutomationRunResponse] = Field(default_factory=list)
+
+
+class TriggerAutomationRunResponse(BaseModel):
+    run_id: str
+    automation_id: str
+    status: str
+    session_id: str | None = None
+
+
+class StopAutomationRunResponse(BaseModel):
+    stopped: bool
+    run_id: str
+    status: str
+
+
+class ContinueInChatResponse(BaseModel):
+    session_id: str
+    session: SessionResponse
+
+
+class DeleteAutomationResponse(BaseModel):
+    deleted: bool
+    automation_id: str
+
+
+class AutomationTemplateResponse(BaseModel):
+    id: str
+    name: str
+    description: str
+    kind: AutomationKind
+    schedule_type: AutomationScheduleType
+    schedule_expr: str | None = None
+    timezone: str
+    approval_policy: AutomationApprovalPolicy
+    default_coding_mode: CodingMode
+    default_reasoning_effort: SessionReasoningEffort
+    steps: list[dict[str, Any]] = Field(default_factory=list)
