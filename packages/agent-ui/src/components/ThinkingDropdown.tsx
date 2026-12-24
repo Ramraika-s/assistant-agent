@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { MarkdownContent } from "./MarkdownContent";
 
@@ -11,8 +11,36 @@ export function ThinkingDropdown({
   reasoningContent,
   isStreaming = false,
 }: ThinkingDropdownProps) {
-  // Closed by default even during live streaming.
-  const [expanded, setExpanded] = useState(false);
+  // Auto-expand while actively streaming so reasoning_chunk deltas are visible live,
+  // then collapse cleanly once streaming finishes.
+  const [expanded, setExpanded] = useState<boolean>(isStreaming);
+  const prevStreamingRef = useRef<boolean>(isStreaming);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    if (isStreaming && !prevStreamingRef.current) {
+      setExpanded(true);
+      pinnedToBottomRef.current = true;
+    } else if (!isStreaming && prevStreamingRef.current) {
+      setExpanded(false);
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming]);
+
+  useEffect(() => {
+    if (expanded && isStreaming && pinnedToBottomRef.current && bodyRef.current) {
+      bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+    }
+  }, [reasoningContent, expanded, isStreaming]);
+
+  const handleScroll = () => {
+    const el = bodyRef.current;
+    if (!el) {
+      return;
+    }
+    pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+  };
 
   const trimmed = reasoningContent?.trim() ?? "";
   if (!isStreaming && !trimmed) {
@@ -38,7 +66,11 @@ export function ThinkingDropdown({
       </button>
 
       {expanded && (
-        <div className="thinking-body">
+        <div
+          ref={bodyRef}
+          className={isStreaming ? "thinking-body is-streaming" : "thinking-body"}
+          onScroll={handleScroll}
+        >
           {trimmed ? (
             <MarkdownContent content={trimmed} variant="thinking" />
           ) : (

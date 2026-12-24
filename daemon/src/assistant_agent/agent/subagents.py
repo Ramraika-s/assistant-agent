@@ -16,6 +16,7 @@ from assistant_agent.agent.prompts import (
     PromptBlock,
     PromptTarget,
     format_jit_micro_rules_block,
+    format_runtime_context_block,
     render_prompt_blocks,
     resolve_prompt_block,
     resolve_prompt_target,
@@ -610,6 +611,7 @@ class SubagentExecutor:
         active_namespaces: Sequence[str] | set[str] = (),
         skills_index_body: str = "",
         workspace_instructions_body: str = "",
+        runtime_context_body: str = "",
     ) -> str:
         resolved_target = target or resolve_prompt_target(
             "primary", self._orch.config.model_profiles
@@ -650,6 +652,14 @@ class SubagentExecutor:
                     key="workspace_instructions",
                     title="Workspace Instructions (AGENTS.md)",
                     body=workspace_instructions_body.strip(),
+                )
+            )
+        if runtime_context_body.strip():
+            extra_blocks.append(
+                PromptBlock(
+                    key="runtime_context",
+                    title="Runtime Context",
+                    body=runtime_context_body.strip(),
                 )
             )
         if tool_catalog_block:
@@ -717,6 +727,7 @@ class SubagentExecutor:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         session_id: str,
+        reasoning_effort: str | None = None,
     ) -> tuple[LLMResponse, WorkerAssignment]:
         custom_enabled, custom_pool = self._pool_entries()
         allowed_pool_set = {p.strip() for p in custom_pool if p.strip()} if custom_enabled else None
@@ -754,6 +765,7 @@ class SubagentExecutor:
                         max_tokens=None,
                         caller="subagent",
                         session_id=session_id,
+                        reasoning_effort=reasoning_effort,
                     )
                     new_assign = WorkerAssignment(
                         is_cloud=True,
@@ -799,12 +811,16 @@ class SubagentExecutor:
                 coordinator_profile_name,
                 require_vision=require_vision,
             )
+        _, local_effort = self._orch.config.resolve_profile_and_effort(
+            local_name,
+            reasoning_effort,  # type: ignore[arg-type]
+        )
         async with self._local_gpu_lock:
             resp = await self._orch._call_chat_completion(
                 local_profile,
                 messages,
                 tools=tools,
-                reasoning_effort=None,
+                reasoning_effort=local_effort,
                 session_id=session_id,
             )
         return resp, WorkerAssignment(is_cloud=False, model_profile=local_name)
@@ -870,6 +886,9 @@ class SubagentExecutor:
         start_time: float,
         max_steps: int = MAX_STEPS_PER_SUBAGENT,
         workspace_trusted_override: bool | None = None,
+        reasoning_effort: str | None = None,
+        turn_file_edits: dict[str, dict[str, Any]] | None = None,
+        turn_id: str | None = None,
     ) -> SubagentRunRecord:
         from assistant_agent.agent.orchestrator import (
             MAX_XML_TOOL_RECOVERY_RETRIES,
@@ -886,6 +905,15 @@ class SubagentExecutor:
         db = self._orch.db
         session_id = run.session_id
         batch_id = run.batch_id
+        effective_turn_id = turn_id or batch_id
+        if reasoning_effort is None:
+            sess_for_eff = db.get_session(session_id)
+            raw_eff = getattr(sess_for_eff, "reasoning_effort", None)
+            effective_reasoning_effort: str | None = (
+                raw_eff if raw_eff in {"low", "medium", "high", "xhigh"} else "high"
+            )
+        else:
+            effective_reasoning_effort = reasoning_effort
 
         run = db.update_subagent_run(
             run.id,
@@ -1004,6 +1032,7 @@ class SubagentExecutor:
                 worker_target = self._resolve_worker_prompt_target(current_assignment)
                 sub_skills_body = ""
                 sub_ws_instructions = ""
+                sub_runtime_context = ""
                 try:
                     sub_view = self._orch._resolve_session_workspace_context(
                         session_id,
@@ -1016,6 +1045,18 @@ class SubagentExecutor:
                     )
                 except Exception as exc:  # pragma: no cover - defensive fallback
                     logger.warning("Subagent failed to load workspace context: %s", exc)
+                if "coding" in active_namespaces:
+                    try:
+                        cfg_pol = self._orch.coding_policy_store.get()
+                        eff_ws = self._orch.get_effective_workspace(session_id)
+                        sub_runtime_context = format_runtime_context_block(
+                            workspace_path=str(eff_ws) if eff_ws is not None else None,
+                            coding_mode=self._orch.get_effective_coding_mode(session_id),
+                            permission_mode=self._orch.get_effective_permission_mode(session_id),
+                            sandbox_network_enabled=bool(cfg_pol.sandbox_network_enabled),
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive fallback
+                        logger.warning("Subagent failed to load coding runtime context: %s", exc)
                 sys_content = self._compose_subagent_system_prompt(
                     role=run.role,
                     goal=run.goal,
@@ -1026,6 +1067,7 @@ class SubagentExecutor:
                     active_namespaces=active_namespaces,
                     skills_index_body=sub_skills_body,
                     workspace_instructions_body=sub_ws_instructions,
+                    runtime_context_body=sub_runtime_context,
                 )
                 if messages and messages[0].get("role") == "system":
                     messages[0]["content"] = sys_content
@@ -1045,6 +1087,7 @@ class SubagentExecutor:
                     messages=call_messages,
                     tools=tools_schema or None,
                     session_id=session_id,
+                    reasoning_effort=effective_reasoning_effort,
                 )
                 if used_assignment != current_assignment:
                     current_assignment = used_assignment
@@ -1269,6 +1312,294 @@ class SubagentExecutor:
                         extra_secrets=extra_secrets,
                     )
                     safe_args = _redact_audit_value(args, extra_secrets)
+
+                    if canonical_name.startswith("coding."):
+                        gate_action, gate_payload, gate_preview = self._orch._evaluate_coding_gate(
+                            canonical_name,
+                            args,
+                            session_id=session_id,
+                        )
+                        if gate_action == "deny":
+                            err_reason = str(
+                                (gate_payload or {}).get("error") or "Denied by coding policy."
+                            )
+                            safe_reason = redact_secrets(err_reason, extra_secrets=extra_secrets)
+                            db.record_audit_event(
+                                session_id=session_id,
+                                tool_name=canonical_name,
+                                arguments=safe_args,
+                                policy_tier=tier_label,
+                                decision=PolicyDecision.DENY.value,
+                                approval_status="denied",
+                                error_text=safe_reason,
+                                event_scope="agent_chat",
+                                action_type=activity_action,
+                                target_resource=target_res,
+                                model_profile=current_assignment.model_profile,
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps(
+                                        gate_payload or {"ok": False, "error": safe_reason}
+                                    ),
+                                }
+                            )
+                            tool_trace.append(
+                                {
+                                    "call_id": tc.id,
+                                    "tool_name": canonical_name,
+                                    "arguments": safe_args,
+                                    "output": safe_reason,
+                                    "tier": tier_label,
+                                    "decision": PolicyDecision.DENY.value,
+                                    "duration_ms": None,
+                                    "status": "denied",
+                                }
+                            )
+                            continue
+                        if canonical_name == "coding.code_edit" and gate_action in {
+                            "allow",
+                            "approve",
+                        }:
+                            rbe_err = self._orch.check_read_before_edit(
+                                str(args.get("path") or ""),
+                                session_id=session_id,
+                                read_files_override=subagent_read_files,
+                            )
+                            if rbe_err is not None:
+                                rbe_json = json.dumps(rbe_err)
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc.id,
+                                        "name": tc.name,
+                                        "content": rbe_json,
+                                    }
+                                )
+                                tool_trace.append(
+                                    {
+                                        "call_id": tc.id,
+                                        "tool_name": canonical_name,
+                                        "arguments": safe_args,
+                                        "output": rbe_err["message"],
+                                        "tier": tier_label,
+                                        "decision": "read_before_edit_required",
+                                        "duration_ms": None,
+                                        "status": "error",
+                                    }
+                                )
+                                continue
+                        if gate_action == "approve" and gate_payload is not None:
+                            approval_payload = {
+                                **gate_payload,
+                                "call_id": tc.id,
+                                "model_profile": current_assignment.model_profile,
+                                "reasoning_effort": effective_reasoning_effort,
+                                "parent_turn_user_message_id": effective_turn_id,
+                            }
+                            approval_tier = (
+                                PolicyTier.TIER_1_NETWORK.value
+                                if gate_payload.get("kind") == "coding_network"
+                                else PolicyTier.TIER_1_LOCAL_WRITE.value
+                            )
+                            audit = db.record_audit_event(
+                                session_id=session_id,
+                                tool_name=canonical_name,
+                                arguments=safe_args,
+                                policy_tier=approval_tier,
+                                decision=PolicyDecision.REQUIRE_APPROVAL.value,
+                                dry_run_preview=gate_preview,
+                                approval_status=ApprovalStatus.PENDING.value,
+                                event_scope="agent_chat",
+                                action_type="local_write",
+                                target_resource=str(
+                                    gate_payload.get("path")
+                                    or gate_payload.get("command")
+                                    or target_res
+                                ),
+                                model_profile=current_assignment.model_profile,
+                            )
+                            approval = db.create_approval(
+                                audit_id=audit.id,
+                                session_id=session_id,
+                                tool_name=canonical_name,
+                                arguments=args,
+                                policy_tier=approval_tier,
+                                dry_run_preview=gate_preview,
+                                payload_preview=approval_payload,
+                                requires_send_pin=False,
+                                batch_id=batch_id,
+                                subagent_id=run.id,
+                                subagent_role=run.role,
+                                subagent_model=current_assignment.model_profile,
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps(
+                                        {
+                                            "ok": True,
+                                            "status": "awaiting_approval",
+                                            "approval_id": approval.id,
+                                            **gate_payload,
+                                        }
+                                    ),
+                                }
+                            )
+                            for rem_tc in effective_tool_calls[tc_idx + 1 :]:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": rem_tc.id,
+                                        "name": rem_tc.name,
+                                        "content": json.dumps(
+                                            {
+                                                "ok": False,
+                                                "error": (
+                                                    "Deferred while awaiting user approval for "
+                                                    "prior tool call."
+                                                ),
+                                            }
+                                        ),
+                                    }
+                                )
+                            preview_summary = _truncate_summary(gate_preview)
+                            tool_trace.append(
+                                {
+                                    "call_id": tc.id,
+                                    "tool_name": canonical_name,
+                                    "arguments": safe_args,
+                                    "output": preview_summary,
+                                    "tier": approval_tier,
+                                    "decision": PolicyDecision.REQUIRE_APPROVAL.value,
+                                    "duration_ms": None,
+                                    "status": "awaiting_approval",
+                                }
+                            )
+                            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+                            run = db.update_subagent_run(
+                                run.id,
+                                status="awaiting_approval",
+                                pending_approval_id=approval.id,
+                                messages=messages,
+                                tool_trace=tool_trace,
+                                duration_ms=elapsed_ms,
+                            )
+                            await _emit(
+                                on_event,
+                                "subagent_status",
+                                _subagent_status_payload(session_id=session_id, run=run),
+                            )
+                            await _emit(
+                                on_event,
+                                "approval_required",
+                                {
+                                    "approval_id": approval.id,
+                                    "audit_id": approval.audit_id,
+                                    "session_id": session_id,
+                                    "call_id": tc.id,
+                                    "tool_name": approval.tool_name,
+                                    "arguments": safe_args,
+                                    "policy_tier": approval.policy_tier,
+                                    "dry_run_preview": approval.dry_run_preview,
+                                    "payload_sha256": approval.payload_sha256,
+                                    "payload_preview": approval_payload,
+                                    "requires_send_pin": False,
+                                    "batch_id": batch_id,
+                                    "subagent_id": run.id,
+                                    "subagent_role": run.role,
+                                    "subagent_model": current_assignment.model_profile,
+                                },
+                            )
+                            return run
+                        audit = db.record_audit_event(
+                            session_id=session_id,
+                            tool_name=canonical_name,
+                            arguments=safe_args,
+                            policy_tier=tier_label,
+                            decision=PolicyDecision.AUTO_ALLOW.value,
+                            approval_status="auto_allowed",
+                            event_scope="agent_chat",
+                            action_type=activity_action,
+                            target_resource=target_res,
+                            model_profile=current_assignment.model_profile,
+                        )
+                        t0 = time.perf_counter()
+                        try:
+                            raw_output = await self._orch._execute_coding_tool_tracked(
+                                canonical_name,
+                                dict(args),
+                                session_id=session_id,
+                                run_id=effective_turn_id,
+                                decision_label="auto_allowed",
+                                on_event=on_event,
+                                read_files_override=subagent_read_files,
+                                turn_file_edits=turn_file_edits,
+                            )
+                            tool_output = redact_secrets(raw_output, extra_secrets=extra_secrets)
+                            elapsed_tool_ms = int((time.perf_counter() - t0) * 1000)
+                            summary = _truncate_summary(tool_output)
+                            db.update_audit_result(
+                                audit.id,
+                                result_summary=summary,
+                                duration_ms=elapsed_tool_ms,
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": tool_output,
+                                }
+                            )
+                            tool_trace.append(
+                                {
+                                    "call_id": tc.id,
+                                    "tool_name": canonical_name,
+                                    "arguments": safe_args,
+                                    "output": summary,
+                                    "tier": tier_label,
+                                    "decision": PolicyDecision.AUTO_ALLOW.value,
+                                    "duration_ms": elapsed_tool_ms,
+                                    "status": "completed",
+                                }
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            elapsed_tool_ms = int((time.perf_counter() - t0) * 1000)
+                            err_text = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                            db.update_audit_result(
+                                audit.id,
+                                error_text=err_text,
+                                duration_ms=elapsed_tool_ms,
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps({"ok": False, "error": err_text}),
+                                }
+                            )
+                            tool_trace.append(
+                                {
+                                    "call_id": tc.id,
+                                    "tool_name": canonical_name,
+                                    "arguments": safe_args,
+                                    "output": _truncate_summary(err_text),
+                                    "tier": tier_label,
+                                    "decision": PolicyDecision.AUTO_ALLOW.value,
+                                    "duration_ms": elapsed_tool_ms,
+                                    "status": "error",
+                                }
+                            )
+                        continue
 
                     if evaluation.decision is PolicyDecision.DENY:
                         raw_reason = (
@@ -1859,6 +2190,8 @@ class SubagentExecutor:
         prefer_web_llm: bool = False,
         preferred_web_llm_site: WebLlmSiteId | None = None,
         workspace_trusted_override: bool | None = None,
+        reasoning_effort: str | None = None,
+        turn_file_edits: dict[str, dict[str, Any]] | None = None,
     ) -> SubagentBatchOutcome:
         """Launch 1..8 subtasks under max_parallel_subagents=4 and wait at the batch barrier."""
         from assistant_agent.agent.orchestrator import _emit
@@ -1956,6 +2289,9 @@ class SubagentExecutor:
                     on_event=on_event,
                     start_time=time.perf_counter(),
                     workspace_trusted_override=workspace_trusted_override,
+                    reasoning_effort=reasoning_effort,
+                    turn_file_edits=turn_file_edits,
+                    turn_id=parent_turn_user_message_id or batch.id,
                 )
 
         slot_tasks = [
@@ -2154,6 +2490,7 @@ class SubagentExecutor:
             tool_trace=tool_trace,
             on_event=on_event,
             start_time=time.perf_counter(),
+            turn_id=batch.parent_turn_user_message_id or batch.id,
         )
 
     async def finalize_after_denial(
@@ -2272,4 +2609,5 @@ class SubagentExecutor:
             on_event=on_event,
             start_time=time.perf_counter(),
             max_steps=effective_max_steps,
+            turn_id=batch.parent_turn_user_message_id or batch.id,
         )

@@ -17,6 +17,7 @@ import {
   mergeBatchLists,
   MessageList,
   normalizeLiveSubagentBatches,
+  normalizeSessionReasoningEffort,
   reconcileThinkingLevel,
   type AgentsMdSummary,
   type ApprovalDecision,
@@ -120,18 +121,16 @@ function formatLiveStatusLabel(
     return null;
   }
   const labels: Record<string, string> = {
-    thinking: "Thinking…",
-    reading_file: "Reading file…",
-    editing_file: "Editing file…",
-    running_command: "Running command…",
-    running_tool: "Running tool…",
+    thinking: "Thinking",
+    reading_file: "Reading file",
+    editing_file: "Editing file",
+    running_command: "Running command",
+    running_tool: "Running tool",
     awaiting_approval: "Awaiting approval",
   };
-  const base = labels[activity.phase] ?? "Working…";
+  const base = labels[activity.phase] ?? "Working";
   const detail = activity.detail ? ` · ${activity.detail}` : "";
-  const secs = Math.floor(activity.elapsedMs / 1000);
-  const elapsed = secs >= 1 ? ` (${secs}s)` : "";
-  return `${base}${detail}${elapsed}`;
+  return `${base}${detail}`;
 }
 
 export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
@@ -184,7 +183,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [codingMode, setCodingMode] = useState<CodingMode>("code");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("request_review");
   const [autoApplyEdits, setAutoApplyEdits] = useState(false);
-  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
+  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("high");
   const [updatingMode, setUpdatingMode] = useState(false);
   const [updatingCodingMode, setUpdatingCodingMode] = useState(false);
   const [updatingPermissionMode, setUpdatingPermissionMode] = useState(false);
@@ -394,12 +393,11 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
       setSessionNotice(null);
       setActiveSessionId(session.id);
+      setReasoningEffort(normalizeSessionReasoningEffort(session.reasoning_effort));
       const restoredModel = session.last_model_id ?? session.model_profile;
       if (restoredModel) {
         setSelectedProfile(restoredModel);
         setWebLlmMainActive(restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"));
-        const modelObj = modelsRef.current.find((m) => m.name === restoredModel);
-        setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
       }
       setSessionMode(session.mode === "orchestrator" ? "orchestrator" : "solo");
       if (session.coding_mode) {
@@ -455,7 +453,6 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setWorkspaceSkillWarnings(Array.isArray(data.skillWarnings) ? data.skillWarnings : []);
       setWebLlmStatus(data.webLlmStatus ?? null);
 
-      let chosenModelId = selectedProfile;
       if (!activeSessionIdRef.current && data.lastSessionId) {
         const restored = data.sessions.find((s) => s.id === data.lastSessionId) ?? null;
         if (restored) {
@@ -463,13 +460,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           activeSessionIdRef.current = restored.id;
           const restoredModel = restored.last_model_id ?? restored.model_profile;
           if (restoredModel) {
-            chosenModelId = restoredModel;
             setSelectedProfile(restoredModel);
             setWebLlmMainActive(
               restoredModel === "web_llm" || restoredModel.startsWith("web_llm:"),
             );
           }
           setSessionMode(restored.mode === "orchestrator" ? "orchestrator" : "solo");
+          setReasoningEffort(normalizeSessionReasoningEffort(restored.reasoning_effort));
           if (restored.coding_mode) {
             setCodingMode(
               !trusted && restored.coding_mode === "code" ? "plan" : restored.coding_mode,
@@ -488,12 +485,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         const defaultModel =
           data.models.find((m) => !m.is_cloud && !m.hidden_in_selector)?.name ??
           data.models[0].name;
-        chosenModelId = defaultModel;
         setSelectedProfile(defaultModel);
-      }
-      if (data.models.length > 0) {
-        const modelObj = data.models.find((m) => m.name === chosenModelId);
-        setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
       }
     } catch (err) {
       setDaemonError(err instanceof Error ? err.message : String(err));
@@ -523,6 +515,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           const isRunning = Boolean(run.active || run.status === "running");
           if (isRunning) {
             setSending(true);
+            if (typeof run.started_at === "string" && run.started_at) {
+              const parsedMs = Date.parse(run.started_at);
+              if (Number.isFinite(parsedMs)) {
+                setLiveRunStartedAtMs(parsedMs);
+              }
+            }
             setLiveContent(typeof run.partial_content === "string" ? run.partial_content : "");
             setLiveReasoning(
               typeof run.partial_reasoning === "string" && run.partial_reasoning
@@ -746,8 +744,9 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               if (activeSessionIdRef.current === updated.id) {
                 if (nextModelId) {
                   setSelectedProfile(nextModelId);
-                  const modelObj = modelsRef.current.find((m) => m.name === nextModelId);
-                  setReasoningEffort((prev) => reconcileThinkingLevel(modelObj, prev));
+                }
+                if (updated.reasoning_effort) {
+                  setReasoningEffort(normalizeSessionReasoningEffort(updated.reasoning_effort));
                 }
                 if (updated.permission_mode) {
                   setPermissionMode(updated.permission_mode);
@@ -1042,11 +1041,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             if (msg.sessionId && msg.sessionId !== activeSessionIdRef.current) {
               break;
             }
+            const hbElapsedMs = typeof ev.elapsed_ms === "number" ? ev.elapsed_ms : 0;
             setSending(true);
+            setLiveRunStartedAtMs((prev) => prev ?? Date.now() - hbElapsedMs);
             setLiveActivity({
               phase: typeof ev.phase === "string" ? ev.phase : "thinking",
               detail: typeof ev.detail === "string" ? ev.detail : "",
-              elapsedMs: typeof ev.elapsed_ms === "number" ? ev.elapsed_ms : 0,
+              elapsedMs: hbElapsedMs,
             });
             break;
           }
@@ -1256,8 +1257,6 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
   const handleSelectProfile = async (nextProfile: string) => {
     setSelectedProfile(nextProfile);
-    const nextModel = modelsRef.current.find((m) => m.name === nextProfile);
-    setReasoningEffort((prev) => reconcileThinkingLevel(nextModel, prev));
     if (!activeSessionId) {
       return;
     }
@@ -1265,6 +1264,31 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       const updated = await bridge.rpc("patchSession", {
         sessionId: activeSessionId,
         body: { last_model_id: nextProfile },
+      });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleChangeReasoningEffort = async (nextEffort: ThinkingLevel) => {
+    setReasoningEffort(nextEffort);
+    if (
+      !activeSessionId ||
+      (nextEffort !== "low" &&
+        nextEffort !== "medium" &&
+        nextEffort !== "high" &&
+        nextEffort !== "xhigh")
+    ) {
+      return;
+    }
+    setSessions((prev) =>
+      prev.map((s) => (s.id === activeSessionId ? { ...s, reasoning_effort: nextEffort } : s)),
+    );
+    try {
+      const updated = await bridge.rpc("patchSession", {
+        sessionId: activeSessionId,
+        body: { reasoning_effort: nextEffort },
       });
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
     } catch (err) {
@@ -1416,6 +1440,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           coding_mode: !workspaceTrusted && codingMode === "code" ? "plan" : codingMode,
           permission_mode: permissionMode,
           auto_apply_edits: workspaceTrusted ? autoApplyEdits : false,
+          reasoning_effort: normalizeSessionReasoningEffort(reasoningEffortRef.current),
           client_source: "ide",
           cwd: bindWorkspace,
           workspace_path: bindWorkspace,
@@ -1459,10 +1484,16 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     setLiveToolTrace([]);
 
     const thinkingOpts = getModelThinkingOptions(activeModelSummary);
+    const currentEff = reasoningEffortRef.current;
     const effectiveEffort =
-      thinkingOpts.length > 0
-        ? reconcileThinkingLevel(activeModelSummary, reasoningEffortRef.current)
-        : undefined;
+      currentEff === "low" ||
+        currentEff === "medium" ||
+        currentEff === "high" ||
+        currentEff === "xhigh"
+        ? currentEff
+        : thinkingOpts.length > 0
+          ? reconcileThinkingLevel(activeModelSummary, currentEff)
+          : undefined;
 
     try {
       const res = await bridge.rpc("sendMessage", {
@@ -2419,7 +2450,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           webLlmMainActive={webLlmMainActive}
           onSelectWebLlmMain={setWebLlmMainActive}
           reasoningEffort={reasoningEffort}
-          onChangeReasoningEffort={setReasoningEffort}
+          onChangeReasoningEffort={(effort) => void handleChangeReasoningEffort(effort)}
+          enableDictation={false}
           sending={sending}
           stopping={stopping}
           localGpuLocked={Boolean(daemonError)}

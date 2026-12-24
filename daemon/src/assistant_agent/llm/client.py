@@ -39,13 +39,14 @@ def build_streaming_llm_timeout(
 
 
 STREAMING_LLM_TIMEOUT = build_streaming_llm_timeout()
-_ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+_ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 _ALLOWED_TOGGLE_VALUES = frozenset({"off", "on"})
 _ALLOWED_THINKING_VALUES = _ALLOWED_REASONING_EFFORTS | _ALLOWED_TOGGLE_VALUES
 _EFFORT_DEFAULT_MAX_TOKENS: dict[str, int] = {
     "low": 2048,
     "medium": 4096,
     "high": 8192,
+    "xhigh": 12288,
 }
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>(.*)$", re.IGNORECASE | re.DOTALL)
@@ -394,6 +395,8 @@ class LocalLLMClient:
             )
             if reasoning_effort in valid_efforts:
                 resolved_effort = reasoning_effort
+            elif reasoning_effort == "xhigh" and "high" in valid_efforts:
+                resolved_effort = "high"
             else:
                 resolved_effort = (
                     profile.default_thinking

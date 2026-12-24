@@ -53,6 +53,7 @@ function getSpeechRecognitionCtor(): BrowserSpeechRecognitionConstructor | null 
 }
 
 export interface UseSpeechRecognitionOptions {
+  enabled?: boolean;
   lang?: string;
   onTranscript?: (transcript: {
     finalText: string;
@@ -66,6 +67,7 @@ export interface UseSpeechRecognitionResult {
   isListening: boolean;
   packInstallNeeded: boolean;
   installingPack: boolean;
+  statusNotice: string | null;
   error: string | null;
   start: () => Promise<void>;
   stop: () => void;
@@ -73,15 +75,35 @@ export interface UseSpeechRecognitionResult {
   clearError: () => void;
 }
 
+const LOCAL_SPEECH_UNAVAILABLE_MSG =
+  "On-device speech pack (en-IN / en-US) is unavailable in this Chrome build.";
+
+function mapSpeechError(code: string): string {
+  switch (code) {
+    case "not-allowed":
+    case "audio-capture":
+      return "Microphone permission denied or microphone unavailable.";
+    case "language-not-supported":
+      return LOCAL_SPEECH_UNAVAILABLE_MSG;
+    case "network":
+      return "On-device speech recognition could not run offline for the selected language pack.";
+    default:
+      return `Dictation error: ${code}`;
+  }
+}
+
 export function useSpeechRecognition(
   options: UseSpeechRecognitionOptions = {},
 ): UseSpeechRecognitionResult {
-  const { lang = "en-US", onTranscript } = options;
+  const { enabled = true, lang = "en-IN", onTranscript } = options;
 
-  const [supported, setSupported] = useState<boolean>(() => Boolean(getSpeechRecognitionCtor()));
+  const [supported, setSupported] = useState<boolean>(() =>
+    enabled ? Boolean(getSpeechRecognitionCtor()) : false,
+  );
   const [isListening, setIsListening] = useState(false);
   const [packInstallNeeded, setPackInstallNeeded] = useState(false);
   const [installingPack, setInstallingPack] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
@@ -91,7 +113,7 @@ export function useSpeechRecognition(
 
   useEffect(() => {
     mountedRef.current = true;
-    setSupported(Boolean(getSpeechRecognitionCtor()));
+    setSupported(enabled ? Boolean(getSpeechRecognitionCtor()) : false);
     return () => {
       mountedRef.current = false;
       if (recognitionRef.current) {
@@ -103,7 +125,7 @@ export function useSpeechRecognition(
         recognitionRef.current = null;
       }
     };
-  }, []);
+  }, [enabled]);
 
   const stop = useCallback(() => {
     if (recognitionRef.current) {
@@ -120,6 +142,9 @@ export function useSpeechRecognition(
   }, []);
 
   const start = useCallback(async () => {
+    if (!enabled) {
+      return;
+    }
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       if (mountedRef.current) {
@@ -140,26 +165,103 @@ export function useSpeechRecognition(
 
     setError(null);
     setPackInstallNeeded(false);
+    setStatusNotice(null);
+
+    let targetLang: string | null = null;
+    let fallbackNotice: string | null = null;
+
+    if (typeof Ctor.available === "function") {
+      try {
+        const primaryAvail = await Ctor.available({
+          langs: [lang],
+          processLocally: true,
+        });
+        if (primaryAvail === "available") {
+          targetLang = lang;
+        } else if (primaryAvail === "downloadable" || primaryAvail === "downloading") {
+          if (mountedRef.current) {
+            setStatusNotice(`Downloading ${lang} on-device speech pack…`);
+            setInstallingPack(true);
+          }
+          let installedPrimary = false;
+          try {
+            installedPrimary =
+              typeof Ctor.install === "function"
+                ? await Ctor.install({ langs: [lang], processLocally: true })
+                : false;
+          } catch {
+            installedPrimary = false;
+          } finally {
+            if (mountedRef.current) {
+              setInstallingPack(false);
+            }
+          }
+          if (installedPrimary) {
+            targetLang = lang;
+          }
+        }
+      } catch {
+        targetLang = null;
+      }
+
+      if (!targetLang && lang !== "en-US") {
+        try {
+          const fallbackAvail = await Ctor.available({
+            langs: ["en-US"],
+            processLocally: true,
+          });
+          if (fallbackAvail === "available") {
+            targetLang = "en-US";
+            fallbackNotice = "Using local en-US speech pack (en-IN unavailable on-device)";
+          } else if (fallbackAvail === "downloadable" || fallbackAvail === "downloading") {
+            if (mountedRef.current) {
+              setStatusNotice("Downloading en-US on-device speech pack…");
+              setInstallingPack(true);
+            }
+            let installedFallback = false;
+            try {
+              installedFallback =
+                typeof Ctor.install === "function"
+                  ? await Ctor.install({ langs: ["en-US"], processLocally: true })
+                  : false;
+            } catch {
+              installedFallback = false;
+            } finally {
+              if (mountedRef.current) {
+                setInstallingPack(false);
+              }
+            }
+            if (installedFallback) {
+              targetLang = "en-US";
+              fallbackNotice = "Using local en-US speech pack (en-IN unavailable on-device)";
+            }
+          }
+        } catch {
+          targetLang = null;
+        }
+      }
+
+      if (!targetLang) {
+        if (mountedRef.current) {
+          setStatusNotice(null);
+          setError(LOCAL_SPEECH_UNAVAILABLE_MSG);
+        }
+        return;
+      }
+    } else {
+      targetLang = lang;
+    }
+
+    if (!mountedRef.current) {
+      return;
+    }
+    setStatusNotice(fallbackNotice);
 
     const recognition = new Ctor();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = lang;
-
-    // Prefer on-device speech recognition when supported; fall back cleanly otherwise
-    if (typeof Ctor.available === "function") {
-      try {
-        const availability = await Ctor.available({
-          langs: [lang],
-          processLocally: true,
-        });
-        if (availability !== "unavailable") {
-          recognition.processLocally = true;
-        }
-      } catch {
-        // Fallback cleanly to standard browser speech recognition
-      }
-    } else if ("processLocally" in recognition) {
+    recognition.lang = targetLang;
+    if ("processLocally" in recognition || typeof Ctor.available === "function") {
       recognition.processLocally = true;
     }
 
@@ -195,16 +297,10 @@ export function useSpeechRecognition(
         setError(null);
         return;
       }
-      if (event.error === "not-allowed" || event.error === "audio-capture") {
-        recognitionRef.current = null;
-        setIsListening(false);
-        setError("Microphone permission denied or microphone unavailable.");
-        return;
-      }
       if (event.error !== "aborted" && event.error !== "no-speech") {
         recognitionRef.current = null;
         setIsListening(false);
-        setError(`Dictation error: ${event.error}`);
+        setError(mapSpeechError(event.error));
       }
     };
 
@@ -230,15 +326,19 @@ export function useSpeechRecognition(
         setError(err instanceof Error ? err.message : String(err));
       }
     }
-  }, [lang]);
+  }, [enabled, lang]);
 
   const installVoicePack = useCallback(async () => {
+    if (!enabled) {
+      return;
+    }
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor || typeof Ctor.install !== "function") {
       setError("On-device voice pack installation is unavailable in this browser.");
       return;
     }
     setInstallingPack(true);
+    setStatusNotice(`Downloading ${lang} on-device speech pack…`);
     setError(null);
     try {
       const installed = await Ctor.install({ langs: [lang], processLocally: true });
@@ -247,12 +347,15 @@ export function useSpeechRecognition(
       }
       if (installed) {
         setPackInstallNeeded(false);
+        setStatusNotice(null);
         await start();
       } else {
+        setStatusNotice(null);
         setError("Could not install the on-device voice pack.");
       }
     } catch (err) {
       if (mountedRef.current) {
+        setStatusNotice(null);
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -260,10 +363,11 @@ export function useSpeechRecognition(
         setInstallingPack(false);
       }
     }
-  }, [lang, start]);
+  }, [enabled, lang, start]);
 
   const clearError = useCallback(() => {
     setError(null);
+    setStatusNotice(null);
     setPackInstallNeeded(false);
   }, []);
 
@@ -272,6 +376,7 @@ export function useSpeechRecognition(
     isListening,
     packInstallNeeded,
     installingPack,
+    statusNotice,
     error,
     start,
     stop,

@@ -180,6 +180,7 @@ def build_models_router(ctx: ApiContext) -> APIRouter:
                 short_label=profile.short_label or (profile.display_name or name),
                 supports_reasoning_effort=profile.supports_reasoning_effort,
                 reasoning_efforts=list(profile.reasoning_efforts),
+                supported_reasoning_efforts=list(profile.reasoning_efforts),
                 default_reasoning_effort=profile.default_reasoning_effort,
                 thinking_mode=profile.thinking_mode,
                 thinking_options=list(profile.thinking_options),
@@ -226,6 +227,9 @@ def build_models_router(ctx: ApiContext) -> APIRouter:
                     short_label=cmodel.display_name,
                     supports_reasoning_effort=thinking_cfg["supports_reasoning_effort"],
                     reasoning_efforts=list(thinking_cfg["reasoning_efforts"]),
+                    supported_reasoning_efforts=list(
+                        thinking_cfg.get("supported_reasoning_efforts", ())
+                    ),
                     default_reasoning_effort=thinking_cfg["default_reasoning_effort"],
                     thinking_mode=thinking_cfg["thinking_mode"],
                     thinking_options=list(thinking_cfg["thinking_options"]),

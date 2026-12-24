@@ -13,7 +13,8 @@ ALLOWED_DAEMON_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
 ThinkingMode = Literal["effort", "toggle", "none"]
-ThinkingLevel = Literal["low", "medium", "high", "off", "on"]
+SessionReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+ThinkingLevel = Literal["low", "medium", "high", "xhigh", "off", "on"]
 PromptTier = Literal["compact", "full"]
 PromptFamily = Literal["flat", "markdown", "xml"]
 
@@ -248,7 +249,12 @@ class DaemonConfig(BaseModel):
         if key == "primary_deep" and "primary" in self.model_profiles:
             primary = self.model_profiles["primary"]
             valid_efforts = set(primary.thinking_options or ["low", "medium", "high"])
-            eff = reasoning_effort if reasoning_effort in valid_efforts else "high"
+            if reasoning_effort in valid_efforts:
+                eff: str = reasoning_effort
+            elif reasoning_effort == "xhigh" and "high" in valid_efforts:
+                eff = "high"
+            else:
+                eff = "high"
             return (primary, eff)
 
         profile = self.get_profile(key)
@@ -264,8 +270,12 @@ class DaemonConfig(BaseModel):
             )
             if reasoning_effort in valid:
                 return (profile, reasoning_effort)
+            if reasoning_effort == "xhigh" and "high" in valid:
+                return (profile, "high")
             if user_default_reasoning_effort in valid:
                 return (profile, user_default_reasoning_effort)
+            if user_default_reasoning_effort == "xhigh" and "high" in valid:
+                return (profile, "high")
             return (
                 profile,
                 profile.default_thinking

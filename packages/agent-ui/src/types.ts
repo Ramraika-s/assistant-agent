@@ -1,6 +1,7 @@
-export type ReasoningEffort = "low" | "medium" | "high";
+export type SessionReasoningEffort = "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort = SessionReasoningEffort;
 export type ThinkingMode = "effort" | "toggle" | "none";
-export type ThinkingLevel = "low" | "medium" | "high" | "off" | "on";
+export type ThinkingLevel = "low" | "medium" | "high" | "xhigh" | "off" | "on";
 
 export interface HealthResponse {
   status: string;
@@ -40,6 +41,7 @@ export interface ModelProfileSummary {
   short_label?: string;
   supports_reasoning_effort?: boolean;
   reasoning_efforts?: ReasoningEffort[];
+  supported_reasoning_efforts?: SessionReasoningEffort[];
   default_reasoning_effort?: ReasoningEffort | null;
   thinking_mode?: ThinkingMode;
   thinking_options?: ThinkingLevel[];
@@ -90,6 +92,7 @@ export interface CreateSessionRequest {
   workspace_trusted?: boolean;
   permission_mode?: PermissionMode;
   auto_apply_edits?: boolean;
+  reasoning_effort?: SessionReasoningEffort;
 }
 
 export interface RenameSessionRequest {
@@ -104,6 +107,7 @@ export interface RenameSessionRequest {
   workspace_trusted?: boolean | null;
   permission_mode?: PermissionMode | null;
   auto_apply_edits?: boolean | null;
+  reasoning_effort?: SessionReasoningEffort | null;
 }
 
 export type UpdateSessionRequest = RenameSessionRequest;
@@ -127,6 +131,7 @@ export interface SessionResponse {
   workspace_trusted?: boolean;
   permission_mode?: PermissionMode;
   auto_apply_edits?: boolean;
+  reasoning_effort?: SessionReasoningEffort;
   pinned_skills?: string[];
   created_at: string;
   updated_at: string;

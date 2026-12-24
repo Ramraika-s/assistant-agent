@@ -246,8 +246,9 @@ describe("Task 17C — Web UI streaming, workspace, session sync & Telegram UX",
     });
 
     const timeline = screen.getByLabelText("Conversation timeline");
-    await user.click(await within(timeline).findByRole("button", { name: /Thinking\.\.\./i }));
-    expect(within(timeline).getByText("Hello world.")).toBeInTheDocument();
+    expect(await within(timeline).findByText("Hello world.")).toBeInTheDocument();
+    await user.click(within(timeline).getByRole("button", { name: /Thinking\.\.\./i }));
+    expect(within(timeline).queryByText("Hello world.")).not.toBeInTheDocument();
 
     // BUG-12: session_updated prefers last_model_id over model_profile
     await act(async () => {

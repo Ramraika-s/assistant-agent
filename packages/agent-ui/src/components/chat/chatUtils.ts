@@ -1,6 +1,7 @@
 import type {
   MessageResponse,
   ModelProfileSummary,
+  SessionReasoningEffort,
   SubagentBatchResponse,
   ThinkingLevel,
   ToolTraceItem,
@@ -13,9 +14,24 @@ export const THINKING_OPTION_LABELS: Record<ThinkingLevel, string> = {
   low: "Thinking: Low",
   medium: "Thinking: Medium",
   high: "Thinking: High",
+  xhigh: "Thinking: XHigh",
   off: "Thinking: Off",
   on: "Thinking: On",
 };
+
+export const REASONING_EFFORT_PILL_LABELS: Record<SessionReasoningEffort, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+};
+
+export function normalizeSessionReasoningEffort(value: unknown): SessionReasoningEffort {
+  if (value === "low" || value === "medium" || value === "high" || value === "xhigh") {
+    return value;
+  }
+  return "high";
+}
 
 export const WEB_LLM_AUTOCOMPLETE_CONNECTORS: AutocompleteOption[] = [
   {

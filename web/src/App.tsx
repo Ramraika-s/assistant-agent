@@ -90,7 +90,7 @@ export function App({ client: injectedClient }: AppProps) {
       selectedProfile={chat.selectedProfile}
       onSelectProfile={chat.handleSelectProfile}
       reasoningEffort={chat.reasoningEffort}
-      onChangeReasoningEffort={chat.setReasoningEffort}
+      onChangeReasoningEffort={chat.handleChangeReasoningEffort}
       sending={chat.isCurrentSessionRunning}
       stopping={chat.stoppingRun}
       onStopRun={chat.handleStopRun}

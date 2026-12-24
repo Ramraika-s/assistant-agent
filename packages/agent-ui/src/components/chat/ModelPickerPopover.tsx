@@ -7,8 +7,16 @@ import {
 } from "react";
 import { ChevronDown, ChevronRight, ChevronUp, Network } from "lucide-react";
 
-import type { ModelProfileSummary, SessionMode } from "../../types";
+import type { ModelProfileSummary, SessionMode, SessionReasoningEffort } from "../../types";
 import { usePopoverClamp } from "../../hooks/usePopoverClamp";
+import { REASONING_EFFORT_PILL_LABELS } from "./chatUtils";
+
+const EFFORT_SEGMENTS: Array<{ value: SessionReasoningEffort; label: string }> = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Med" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+];
 
 export interface ModelPickerPopoverProps {
   models: ModelProfileSummary[];
@@ -16,6 +24,8 @@ export interface ModelPickerPopoverProps {
   onSelectProfile: (profile: string) => void;
   sessionMode?: SessionMode;
   onChangeSessionMode?: (mode: SessionMode) => Promise<void> | void;
+  reasoningEffort?: SessionReasoningEffort;
+  onChangeReasoningEffort?: (effort: SessionReasoningEffort) => Promise<void> | void;
   disabled?: boolean;
   includeWebLlm?: boolean;
   webLlmActive?: boolean;
@@ -103,6 +113,8 @@ export function ModelPickerPopover({
   onSelectProfile,
   sessionMode = "solo",
   onChangeSessionMode,
+  reasoningEffort = "high",
+  onChangeReasoningEffort,
   disabled = false,
   includeWebLlm = false,
   webLlmActive = false,
@@ -270,8 +282,11 @@ export function ModelPickerPopover({
       }
       return;
     }
-    // Let buttons inside the orchestrator flyout handle their own Enter key.
-    if (orchFlyoutOpen && (event.target as HTMLElement)?.closest?.(".orch-flyout-panel")) {
+    // Let buttons inside the orchestrator flyout or effort selector handle their own keys.
+    if (
+      (event.target as HTMLElement)?.closest?.(".model-picker-effort-section") ||
+      (orchFlyoutOpen && (event.target as HTMLElement)?.closest?.(".orch-flyout-panel"))
+    ) {
       return;
     }
     if ((event.target as HTMLElement)?.id === "console-orchestrator-flyout-trigger") {
@@ -311,6 +326,19 @@ export function ModelPickerPopover({
 
   const isOrchMode = sessionMode === "orchestrator";
   const triggerLabel = isOrchMode ? `Orch · ${baseModelLabel}` : baseModelLabel;
+  const activeEffort: SessionReasoningEffort =
+    reasoningEffort === "low" ||
+    reasoningEffort === "medium" ||
+    reasoningEffort === "high" ||
+    reasoningEffort === "xhigh"
+      ? reasoningEffort
+      : "high";
+  const effortPillLabel = REASONING_EFFORT_PILL_LABELS[activeEffort];
+  const modelSupportsXHigh = Boolean(
+    activeModel?.supported_reasoning_efforts?.includes("xhigh"),
+  );
+  const showXHighClampNote =
+    activeEffort === "xhigh" && Boolean(activeModel) && !modelSupportsXHigh;
 
   const isCloudSelected = Boolean(
     !webLlmActive && (activeModel?.is_cloud || selectedProfile.startsWith("cloud:")),
@@ -452,6 +480,9 @@ export function ModelPickerPopover({
         <span className="model-picker-trigger-name" title={`${triggerLabel} (${selectedPoolLabel})`}>
           {triggerLabel}
         </span>
+        <span className="model-picker-trigger-effort" aria-label={`Reasoning effort ${effortPillLabel}`}>
+          · {effortPillLabel}
+        </span>
         {selectedUnavailable && (
           <span className="pill pill-amber">Unavailable</span>
         )}
@@ -484,6 +515,47 @@ export function ModelPickerPopover({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+          </div>
+
+          <div className="model-picker-effort-section">
+            <div
+              className="model-picker-effort-header"
+              title="Default: High. XHigh automatically clamps to High on models capped at high effort."
+            >
+              <span className="model-picker-effort-label">Reasoning Effort</span>
+              {showXHighClampNote && (
+                <span className="model-picker-effort-hint">Clamps to High on this model</span>
+              )}
+            </div>
+            <div
+              className="model-picker-effort-segmented"
+              role="radiogroup"
+              aria-label="Reasoning effort"
+            >
+              {EFFORT_SEGMENTS.map((seg) => {
+                const isActive = activeEffort === seg.value;
+                return (
+                  <button
+                    key={seg.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={isActive}
+                    data-effort-value={seg.value}
+                    className={`model-picker-effort-btn ${isActive ? "is-active" : ""}`}
+                    title={
+                      seg.value === "xhigh"
+                        ? "XHigh (clamps to High on models capped at high)"
+                        : seg.value === "high"
+                          ? "High (default)"
+                          : `${REASONING_EFFORT_PILL_LABELS[seg.value]} reasoning effort`
+                    }
+                    onClick={() => void onChangeReasoningEffort?.(seg.value)}
+                  >
+                    {seg.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {showOrchEntry && (

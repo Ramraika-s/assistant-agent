@@ -53,7 +53,10 @@ export function TurnDurationBadge({
   }, [isRunning, startedAtMs]);
 
   if (isRunning) {
-    const label = activityLabel && activityLabel.trim() ? activityLabel.trim() : "Thinking";
+    const cleaned = activityLabel
+      ? activityLabel.replace(/\s*\(\d+s\)\s*$/i, "").replace(/…$/, "").trim()
+      : "";
+    const label = cleaned || "Thinking";
     const timeStr = typeof startedAtMs === "number" ? formatRunningTimer(elapsedMs) : "0m 00s";
     return (
       <span className="turn-duration-badge is-running" role="status" aria-live="polite">

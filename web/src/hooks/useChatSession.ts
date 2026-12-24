@@ -5,6 +5,7 @@ import {
   appendReasoningDelta,
   getWebLlmAlertFingerprint,
   normalizeLiveSubagentBatches,
+  normalizeSessionReasoningEffort,
   type CheckpointRestoreResult,
 } from "@assistant-agent/ui";
 import { getNeedsHumanLoginProviders } from "../components/WebLlmSection";
@@ -104,7 +105,7 @@ export function useChatSession(client: DaemonApiClient) {
 
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
   const [selectedProfile, setSelectedProfile] = useState<string>("primary");
-  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("medium");
+  const [reasoningEffort, setReasoningEffort] = useState<ThinkingLevel>("high");
   const profileInitializedRef = useRef(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [draftSessionMode, setDraftSessionMode] = useState<SessionMode>("solo");
@@ -479,12 +480,9 @@ export function useChatSession(client: DaemonApiClient) {
       if (result.profile && !profileInitializedRef.current) {
         profileInitializedRef.current = true;
         if (activeSessionIdRef.current === null) {
-          const prefModel = result.models.find(
-            (item) => item.name === result.profile?.preferred_model,
-          );
           setSelectedProfile(result.profile.preferred_model);
           setReasoningEffort(
-            reconcileThinkingLevel(prefModel, result.profile.default_reasoning_effort),
+            normalizeSessionReasoningEffort(result.profile.default_reasoning_effort ?? "high"),
           );
         }
       }
@@ -636,6 +634,12 @@ export function useChatSession(client: DaemonApiClient) {
         }
         if (run.active) {
           markSessionInFlight(sessionId, run.resource_pool || "local_gpu");
+          if (run.started_at) {
+            const parsedMs = Date.parse(run.started_at);
+            if (Number.isFinite(parsedMs)) {
+              setLiveRunStartedAtMs(parsedMs);
+            }
+          }
           setLiveContent(run.partial_content ?? "");
           setLiveReasoning(run.partial_reasoning || null);
           setLiveToolTrace(run.tool_trace ?? []);
@@ -676,7 +680,6 @@ export function useChatSession(client: DaemonApiClient) {
 
   const syncProfileForSession = useCallback((sessionId: string) => {
     const currentSessions = useAppStore.getState().sessions;
-    const currentModels = useAppStore.getState().models;
     const currentPolicy = useAppStore.getState().codingPolicy;
     const sess = currentSessions.find((s) => s.id === sessionId);
     setDraftSessionMode(sess?.mode ?? "solo");
@@ -687,6 +690,7 @@ export function useChatSession(client: DaemonApiClient) {
     setDraftAutoApplyEdits(
       Boolean(sess?.auto_apply_edits ?? currentPolicy?.default_auto_apply_edits ?? false),
     );
+    setReasoningEffort(normalizeSessionReasoningEffort(sess?.reasoning_effort));
     const targetProfileId = sess?.last_model_id || sess?.model_profile;
     if (!targetProfileId) {
       return;
@@ -697,11 +701,7 @@ export function useChatSession(client: DaemonApiClient) {
     }
     setWebLlmMainActive(false);
     // Always restore the chat's exact saved model ID (never silently swap when unavailable).
-    const targetModel = currentModels.find((m) => m.name === targetProfileId);
     setSelectedProfile(targetProfileId);
-    if (targetModel) {
-      setReasoningEffort((prev) => reconcileThinkingLevel(targetModel, prev));
-    }
   }, []);
 
   const handleSyncRouteSessionId = useCallback(
@@ -816,6 +816,12 @@ export function useChatSession(client: DaemonApiClient) {
         handleGlobalWsEvent(event);
       }
 
+      if (event.type === "session_updated" && event.session?.id === activeSessionIdRef.current) {
+        if (event.session.reasoning_effort) {
+          setReasoningEffort(normalizeSessionReasoningEffort(event.session.reasoning_effort));
+        }
+      }
+
       if (event.type === "session_deleted") {
         if (activeSessionIdRef.current === event.session_id) {
           setActiveSessionId(null);
@@ -832,6 +838,12 @@ export function useChatSession(client: DaemonApiClient) {
       if (event.type === "run_snapshot") {
         if (event.status === "running") {
           markSessionInFlight(event.session_id, event.resource_pool || "local_gpu");
+          if (event.started_at) {
+            const parsedMs = Date.parse(event.started_at);
+            if (Number.isFinite(parsedMs)) {
+              setLiveRunStartedAtMs(parsedMs);
+            }
+          }
           setLiveContent(event.partial_content ?? "");
           setLiveReasoning(event.partial_reasoning || null);
           setLiveToolTrace(event.tool_trace ?? []);
@@ -878,10 +890,12 @@ export function useChatSession(client: DaemonApiClient) {
         void syncActiveRuns();
       } else if (event.type === "run_heartbeat") {
         markSessionInFlight(event.session_id, inFlightSessionsRef.current[event.session_id] || "local_gpu");
+        const hbElapsedMs = typeof event.elapsed_ms === "number" ? event.elapsed_ms : 0;
+        setLiveRunStartedAtMs((prev) => prev ?? Date.now() - hbElapsedMs);
         setLiveActivity({
           phase: event.phase || "thinking",
           detail: event.detail || "",
-          elapsedMs: typeof event.elapsed_ms === "number" ? event.elapsed_ms : 0,
+          elapsedMs: hbElapsedMs,
         });
       } else if (event.type === "browser_subagent_step") {
         setLiveBrowserRun((prev) => browserRunStateFromStep(event, prev));
@@ -1688,9 +1702,7 @@ export function useChatSession(client: DaemonApiClient) {
   const handleSelectProfile = useCallback(
     (profileName: string) => {
       setSelectedProfile(profileName);
-      const nextModel = models.find((m) => m.name === profileName);
-      const nextEffort = reconcileThinkingLevel(nextModel, reasoningEffortRef.current);
-      setReasoningEffort(nextEffort);
+      const nextEffort = reasoningEffortRef.current;
       const sid = activeSessionIdRef.current;
       if (sid && !profileName.startsWith("web_llm")) {
         void loadSessionContext(sid, profileName, nextEffort);
@@ -1709,7 +1721,32 @@ export function useChatSession(client: DaemonApiClient) {
           });
       }
     },
-    [loadSessionContext, models, setSessions],
+    [loadSessionContext, setSessions],
+  );
+
+  const handleChangeReasoningEffort = useCallback(
+    async (nextEffort: ThinkingLevel) => {
+      setReasoningEffort(nextEffort);
+      const sid = activeSessionIdRef.current;
+      if (
+        sid &&
+        (nextEffort === "low" ||
+          nextEffort === "medium" ||
+          nextEffort === "high" ||
+          nextEffort === "xhigh")
+      ) {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === sid ? { ...s, reasoning_effort: nextEffort } : s)),
+        );
+        void loadSessionContext(sid, selectedProfileRef.current, nextEffort);
+        try {
+          await useAppStore.getState().updateSession(sid, { reasoning_effort: nextEffort });
+        } catch {
+          /* ignore when PATCH /sessions/{id} is unavailable in minimal mocks */
+        }
+      }
+    },
+    [loadSessionContext, setSessions],
   );
 
   const handleChangeSessionMode = useCallback(
@@ -1767,6 +1804,14 @@ export function useChatSession(client: DaemonApiClient) {
   }, [activeSessionId, client, compacting, isCurrentSessionRunning, refreshGlobals, selectedProfile]);
 
   const resolveEffectiveEffort = useCallback((): ThinkingLevel | undefined => {
+    if (
+      reasoningEffort === "low" ||
+      reasoningEffort === "medium" ||
+      reasoningEffort === "high" ||
+      reasoningEffort === "xhigh"
+    ) {
+      return reasoningEffort;
+    }
     const activeModel = models.find((m) => m.name === selectedProfile);
     const thinkingOptions = getModelThinkingOptions(activeModel);
     return thinkingOptions.length > 0
@@ -1928,6 +1973,7 @@ export function useChatSession(client: DaemonApiClient) {
             coding_mode: activeCodingMode,
             permission_mode: activePermissionMode,
             auto_apply_edits: activeAutoApplyEdits,
+            reasoning_effort: normalizeSessionReasoningEffort(reasoningEffortRef.current),
             ...(activeWorkspacePath ? { workspace_path: activeWorkspacePath } : {}),
           });
           sid = created.id;
@@ -2362,18 +2408,16 @@ export function useChatSession(client: DaemonApiClient) {
       return null;
     }
     const labels: Record<string, string> = {
-      thinking: "Thinking…",
-      reading_file: "Reading file…",
-      editing_file: "Editing file…",
-      running_command: "Running command…",
-      running_tool: "Running tool…",
+      thinking: "Thinking",
+      reading_file: "Reading file",
+      editing_file: "Editing file",
+      running_command: "Running command",
+      running_tool: "Running tool",
       awaiting_approval: "Awaiting approval",
     };
-    const base = labels[liveActivity.phase] ?? "Working…";
+    const base = labels[liveActivity.phase] ?? "Working";
     const detail = liveActivity.detail ? ` · ${liveActivity.detail}` : "";
-    const secs = Math.floor(liveActivity.elapsedMs / 1000);
-    const elapsed = secs >= 1 ? ` (${secs}s)` : "";
-    return `${base}${detail}${elapsed}`;
+    return `${base}${detail}`;
   }, [liveActivity]);
 
   const handleKeepChanges = useCallback(
@@ -2459,6 +2503,7 @@ export function useChatSession(client: DaemonApiClient) {
     selectedProfile,
     reasoningEffort,
     setReasoningEffort,
+    handleChangeReasoningEffort,
     webLlmMainActive,
     setWebLlmMainActive,
     updatingMode,

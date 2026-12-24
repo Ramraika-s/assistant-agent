@@ -376,7 +376,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
       onend: (() => void) | null = null;
       start = vi.fn();
       stop = vi.fn();
-      static available = vi.fn().mockResolvedValue("downloadable");
+      static available = vi.fn().mockResolvedValue("available");
       static install = installMock;
 
       constructor() {
@@ -400,7 +400,7 @@ describe("Browser-Native Live Transcription Mic Button (useSpeechRecognition)", 
     expect(screen.queryByText(/Microphone permission denied/i)).not.toBeInTheDocument();
 
     await user.click(downloadBtn);
-    expect(installMock).toHaveBeenCalledWith({ langs: ["en-US"], processLocally: true });
+    expect(installMock).toHaveBeenCalledWith({ langs: ["en-IN"], processLocally: true });
     expect(instances).toHaveLength(2);
     expect(instances[1]?.start).toHaveBeenCalled();
 

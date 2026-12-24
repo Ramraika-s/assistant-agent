@@ -162,6 +162,7 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                         "low",
                         "medium",
                         "high",
+                        "xhigh",
                         "off",
                         "on",
                     }:
@@ -170,7 +171,7 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                             {
                                 "detail": (
                                     "reasoning_effort must be 'low', 'medium', 'high', "
-                                    "'off', or 'on'"
+                                    "'xhigh', 'off', or 'on'"
                                 )
                             },
                         )

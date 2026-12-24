@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,8 @@ from assistant_agent.llm.client import (
 )
 from assistant_agent.memory.dlp import redact_secrets
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_CLOUD_READ_TIMEOUT_SECONDS = 300.0
 DEFAULT_CLOUD_TIMEOUT_SECONDS = DEFAULT_CLOUD_READ_TIMEOUT_SECONDS
 DEFAULT_PROBE_TIMEOUT_SECONDS = 20.0
@@ -45,12 +48,55 @@ def build_cloud_streaming_timeout(
 _HARD_ERROR_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422})
 _EFFORT_CLOUD_PRESETS = frozenset({"openai", "openrouter", "gemini", "anthropic"})
 _EFFORT_MODEL_MARKERS = ("gpt-5", "gpt-oss", "/o1", "/o3", "/o4", "o1-", "o3-", "o4-", "claude")
+_XHIGH_MODEL_MARKERS = (
+    "gpt-5.2",
+    "gpt-5.3",
+    "gpt-5.4",
+    "codex",
+    "o3-pro",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+)
 _ANTHROPIC_THINKING_BUDGETS: dict[str, int] = {
     "low": 2048,
     "medium": 4096,
     "on": 4096,
     "high": 8192,
+    "xhigh": 16384,
 }
+_REASONING_PARAM_TOKENS = (
+    "reasoning_effort",
+    "reasoning",
+    "thinking",
+    "budget_tokens",
+    "chat_template_kwargs",
+)
+_UNSUPPORTED_PARAM_CUES = (
+    "unsupported",
+    "not supported",
+    "unknown",
+    "unrecognized",
+    "invalid",
+    "extra",
+    "unexpected",
+    "not allowed",
+    "does not support",
+    "cannot use",
+    "must be one of",
+    "allowed values",
+)
+
+
+def _is_unsupported_reasoning_param_error(status_code: int, body_text: str) -> bool:
+    """Return True if an upstream 400/422 explicitly rejects a reasoning/thinking parameter."""
+    if status_code not in {400, 422}:
+        return False
+    lowered = (body_text or "").lower()
+    if not lowered:
+        return False
+    has_param = any(tok in lowered for tok in _REASONING_PARAM_TOKENS)
+    has_cue = any(cue in lowered for cue in _UNSUPPORTED_PARAM_CUES)
+    return has_param and has_cue
 
 
 def resolve_cloud_thinking_config(
@@ -65,6 +111,7 @@ def resolve_cloud_thinking_config(
             "default_thinking": None,
             "supports_reasoning_effort": False,
             "reasoning_efforts": [],
+            "supported_reasoning_efforts": [],
             "default_reasoning_effort": None,
         }
     model_lower = (model.model_id or "").lower()
@@ -74,12 +121,19 @@ def resolve_cloud_thinking_config(
         or any(marker in model_lower for marker in _EFFORT_MODEL_MARKERS)
     )
     if is_effort:
+        supports_xhigh = provider.adapter == "anthropic" or any(
+            marker in model_lower for marker in _XHIGH_MODEL_MARKERS
+        )
+        supported_efforts = (
+            ["low", "medium", "high", "xhigh"] if supports_xhigh else ["low", "medium", "high"]
+        )
         return {
             "thinking_mode": "effort",
             "thinking_options": ["low", "medium", "high"],
             "default_thinking": "medium",
             "supports_reasoning_effort": True,
             "reasoning_efforts": ["low", "medium", "high"],
+            "supported_reasoning_efforts": supported_efforts,
             "default_reasoning_effort": "medium",
         }
     return {
@@ -88,6 +142,7 @@ def resolve_cloud_thinking_config(
         "default_thinking": "on",
         "supports_reasoning_effort": False,
         "reasoning_efforts": [],
+        "supported_reasoning_efforts": [],
         "default_reasoning_effort": None,
     }
 
@@ -273,12 +328,21 @@ class OpenAICompatibleAdapter:
         if model.supports_reasoning and reasoning_effort is not None:
             if reasoning_effort in {"off", "on"}:
                 payload["chat_template_kwargs"] = {"enable_thinking": reasoning_effort == "on"}
-            elif reasoning_effort in {"low", "medium", "high"}:
+            elif reasoning_effort in {"low", "medium", "high", "xhigh"}:
                 thinking_cfg = (
                     resolve_cloud_thinking_config(provider, model) if provider is not None else None
                 )
                 if thinking_cfg is None or thinking_cfg["thinking_mode"] == "effort":
-                    payload["reasoning_effort"] = reasoning_effort
+                    supported_list = (
+                        list(thinking_cfg.get("supported_reasoning_efforts", ()))
+                        if thinking_cfg is not None
+                        else ["low", "medium", "high"]
+                    )
+                    effective_effort = reasoning_effort
+                    if effective_effort == "xhigh" and "xhigh" not in supported_list:
+                        effective_effort = "high"
+                    if effective_effort in supported_list:
+                        payload["reasoning_effort"] = effective_effort
         return payload
 
     @staticmethod
@@ -348,49 +412,92 @@ class OpenAICompatibleAdapter:
         ) as client:
             if on_delta is not None:
                 payload["stream"] = True
-                try:
-                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                        if resp.status_code != 200:
-                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-                            raise _classify_http_error(
-                                resp.status_code,
-                                raw_err,
-                                resp.headers,
-                                provider=provider,
-                                model=model,
-                                api_key=api_key,
-                            )
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if "application/json" in ctype:
-                            raw_body = await resp.aread()
-                            try:
-                                data = json.loads(raw_body.decode("utf-8", errors="replace"))
-                                choices = data.get("choices") or []
-                                if not choices:
-                                    raise ValueError(
-                                        "Missing choices in OpenAI-compatible response"
+                for attempt in (1, 2):
+                    try:
+                        async with client.stream(
+                            "POST", url, headers=headers, json=payload
+                        ) as resp:
+                            if resp.status_code != 200:
+                                raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                                has_reasoning_params = (
+                                    "reasoning_effort" in payload
+                                    or "chat_template_kwargs" in payload
+                                )
+                                if (
+                                    attempt == 1
+                                    and has_reasoning_params
+                                    and _is_unsupported_reasoning_param_error(
+                                        resp.status_code, raw_err
                                     )
-                                msg = choices[0].get("message") or {}
-                            except (ValueError, KeyError, IndexError, TypeError) as exc:
-                                raise CloudAdapterError(
-                                    f"Invalid JSON response from {provider.name} "
-                                    f"({model.model_id}): {exc}",
-                                    provider_id=provider.id,
-                                    model_slug=model.id,
-                                    status_code=resp.status_code,
-                                    retryable=True,
-                                ) from exc
-                            parsed = self._parse_nonstream_response(data, msg, model)
-                            if parsed.reasoning_content:
-                                await on_delta("reasoning", parsed.reasoning_content)
-                            if parsed.content:
-                                await on_delta("content", parsed.content)
-                            return parsed
-                        return await parse_openai_sse_stream(
-                            resp,
-                            on_delta=on_delta,
-                            default_model=model.model_id,
-                        )
+                                ):
+                                    logger.warning(
+                                        "Cloud model %s (%s) rejected reasoning parameter with "
+                                        "HTTP %d; retrying once without reasoning fields.",
+                                        provider.name,
+                                        model.model_id,
+                                        resp.status_code,
+                                    )
+                                    payload.pop("reasoning_effort", None)
+                                    payload.pop("chat_template_kwargs", None)
+                                    continue
+                                raise _classify_http_error(
+                                    resp.status_code,
+                                    raw_err,
+                                    resp.headers,
+                                    provider=provider,
+                                    model=model,
+                                    api_key=api_key,
+                                )
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            if "application/json" in ctype:
+                                raw_body = await resp.aread()
+                                try:
+                                    data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                    choices = data.get("choices") or []
+                                    if not choices:
+                                        raise ValueError(
+                                            "Missing choices in OpenAI-compatible response"
+                                        )
+                                    msg = choices[0].get("message") or {}
+                                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                                    raise CloudAdapterError(
+                                        f"Invalid JSON response from {provider.name} "
+                                        f"({model.model_id}): {exc}",
+                                        provider_id=provider.id,
+                                        model_slug=model.id,
+                                        status_code=resp.status_code,
+                                        retryable=True,
+                                    ) from exc
+                                parsed = self._parse_nonstream_response(data, msg, model)
+                                if parsed.reasoning_content:
+                                    await on_delta("reasoning", parsed.reasoning_content)
+                                if parsed.content:
+                                    await on_delta("content", parsed.content)
+                                return parsed
+                            return await parse_openai_sse_stream(
+                                resp,
+                                on_delta=on_delta,
+                                default_model=model.model_id,
+                            )
+                    except httpx.TimeoutException as exc:
+                        raise CloudAdapterError(
+                            f"{provider.name} ({model.model_id}) timed out: {exc}",
+                            provider_id=provider.id,
+                            model_slug=model.id,
+                            retryable=True,
+                        ) from exc
+                    except httpx.HTTPError as exc:
+                        raise CloudAdapterError(
+                            f"{provider.name} ({model.model_id}) network error: {exc}",
+                            provider_id=provider.id,
+                            model_slug=model.id,
+                            retryable=True,
+                        ) from exc
+
+            resp_ns: httpx.Response | None = None
+            for attempt in (1, 2):
+                try:
+                    resp_ns = await client.post(url, headers=headers, json=payload)
                 except httpx.TimeoutException as exc:
                     raise CloudAdapterError(
                         f"{provider.name} ({model.model_id}) timed out: {exc}",
@@ -405,24 +512,28 @@ class OpenAICompatibleAdapter:
                         model_slug=model.id,
                         retryable=True,
                     ) from exc
+                has_reasoning_params = (
+                    "reasoning_effort" in payload or "chat_template_kwargs" in payload
+                )
+                if (
+                    attempt == 1
+                    and resp_ns.status_code != 200
+                    and has_reasoning_params
+                    and _is_unsupported_reasoning_param_error(resp_ns.status_code, resp_ns.text)
+                ):
+                    logger.warning(
+                        "Cloud model %s (%s) rejected reasoning parameter with HTTP %d; "
+                        "retrying once without reasoning fields.",
+                        provider.name,
+                        model.model_id,
+                        resp_ns.status_code,
+                    )
+                    payload.pop("reasoning_effort", None)
+                    payload.pop("chat_template_kwargs", None)
+                    continue
+                break
 
-            try:
-                resp_ns = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) timed out: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) network error: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-
+        assert resp_ns is not None
         if resp_ns.status_code != 200:
             raise _classify_http_error(
                 resp_ns.status_code,
@@ -949,46 +1060,86 @@ class AnthropicMessagesAdapter:
         ) as client:
             if on_delta is not None:
                 payload["stream"] = True
-                try:
-                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                        if resp.status_code != 200:
-                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")
-                            raise _classify_http_error(
-                                resp.status_code,
-                                raw_err,
-                                resp.headers,
-                                provider=provider,
-                                model=model,
-                                api_key=api_key,
+                for attempt in (1, 2):
+                    try:
+                        async with client.stream(
+                            "POST", url, headers=headers, json=payload
+                        ) as resp:
+                            if resp.status_code != 200:
+                                raw_err = (await resp.aread()).decode("utf-8", errors="replace")
+                                if (
+                                    attempt == 1
+                                    and "thinking" in payload
+                                    and _is_unsupported_reasoning_param_error(
+                                        resp.status_code, raw_err
+                                    )
+                                ):
+                                    logger.warning(
+                                        "Anthropic model %s (%s) rejected thinking parameter "
+                                        "with HTTP %d; retrying once without thinking field.",
+                                        provider.name,
+                                        model.model_id,
+                                        resp.status_code,
+                                    )
+                                    payload.pop("thinking", None)
+                                    continue
+                                raise _classify_http_error(
+                                    resp.status_code,
+                                    raw_err,
+                                    resp.headers,
+                                    provider=provider,
+                                    model=model,
+                                    api_key=api_key,
+                                )
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            if "application/json" in ctype:
+                                raw_body = await resp.aread()
+                                try:
+                                    data = json.loads(raw_body.decode("utf-8", errors="replace"))
+                                    blocks = data.get("content")
+                                    if not isinstance(blocks, list):
+                                        raise ValueError(
+                                            "Missing content blocks in Anthropic response"
+                                        )
+                                except (ValueError, KeyError, TypeError) as exc:
+                                    raise CloudAdapterError(
+                                        f"Invalid JSON response from {provider.name} "
+                                        f"({model.model_id}): {exc}",
+                                        provider_id=provider.id,
+                                        model_slug=model.id,
+                                        status_code=resp.status_code,
+                                        retryable=True,
+                                    ) from exc
+                                parsed = self._parse_nonstream_response(data, blocks, model)
+                                if parsed.reasoning_content:
+                                    await on_delta("reasoning", parsed.reasoning_content)
+                                if parsed.content:
+                                    await on_delta("content", parsed.content)
+                                return parsed
+                            return await self._parse_sse_stream(
+                                resp,
+                                on_delta=on_delta,
+                                default_model=model.model_id,
                             )
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if "application/json" in ctype:
-                            raw_body = await resp.aread()
-                            try:
-                                data = json.loads(raw_body.decode("utf-8", errors="replace"))
-                                blocks = data.get("content")
-                                if not isinstance(blocks, list):
-                                    raise ValueError("Missing content blocks in Anthropic response")
-                            except (ValueError, KeyError, TypeError) as exc:
-                                raise CloudAdapterError(
-                                    f"Invalid JSON response from {provider.name} "
-                                    f"({model.model_id}): {exc}",
-                                    provider_id=provider.id,
-                                    model_slug=model.id,
-                                    status_code=resp.status_code,
-                                    retryable=True,
-                                ) from exc
-                            parsed = self._parse_nonstream_response(data, blocks, model)
-                            if parsed.reasoning_content:
-                                await on_delta("reasoning", parsed.reasoning_content)
-                            if parsed.content:
-                                await on_delta("content", parsed.content)
-                            return parsed
-                        return await self._parse_sse_stream(
-                            resp,
-                            on_delta=on_delta,
-                            default_model=model.model_id,
-                        )
+                    except httpx.TimeoutException as exc:
+                        raise CloudAdapterError(
+                            f"{provider.name} ({model.model_id}) timed out: {exc}",
+                            provider_id=provider.id,
+                            model_slug=model.id,
+                            retryable=True,
+                        ) from exc
+                    except httpx.HTTPError as exc:
+                        raise CloudAdapterError(
+                            f"{provider.name} ({model.model_id}) network error: {exc}",
+                            provider_id=provider.id,
+                            model_slug=model.id,
+                            retryable=True,
+                        ) from exc
+
+            resp_ns: httpx.Response | None = None
+            for attempt in (1, 2):
+                try:
+                    resp_ns = await client.post(url, headers=headers, json=payload)
                 except httpx.TimeoutException as exc:
                     raise CloudAdapterError(
                         f"{provider.name} ({model.model_id}) timed out: {exc}",
@@ -1003,24 +1154,24 @@ class AnthropicMessagesAdapter:
                         model_slug=model.id,
                         retryable=True,
                     ) from exc
+                if (
+                    attempt == 1
+                    and resp_ns.status_code != 200
+                    and "thinking" in payload
+                    and _is_unsupported_reasoning_param_error(resp_ns.status_code, resp_ns.text)
+                ):
+                    logger.warning(
+                        "Anthropic model %s (%s) rejected thinking parameter with HTTP %d; "
+                        "retrying once without thinking field.",
+                        provider.name,
+                        model.model_id,
+                        resp_ns.status_code,
+                    )
+                    payload.pop("thinking", None)
+                    continue
+                break
 
-            try:
-                resp_ns = await client.post(url, headers=headers, json=payload)
-            except httpx.TimeoutException as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) timed out: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise CloudAdapterError(
-                    f"{provider.name} ({model.model_id}) network error: {exc}",
-                    provider_id=provider.id,
-                    model_slug=model.id,
-                    retryable=True,
-                ) from exc
-
+        assert resp_ns is not None
         if resp_ns.status_code != 200:
             raise _classify_http_error(
                 resp_ns.status_code,

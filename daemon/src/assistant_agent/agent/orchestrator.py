@@ -2038,8 +2038,17 @@ class AgentOrchestrator:
                 default_reasoning_effort=thinking_cfg["default_reasoning_effort"],
             )
             valid_opts = set(thinking_cfg["thinking_options"])
-            if reasoning_effort is not None and reasoning_effort in valid_opts:
-                resolved_cloud_effort: str | None = reasoning_effort
+            supported_opts = set(thinking_cfg.get("supported_reasoning_efforts") or valid_opts)
+            if reasoning_effort == "xhigh" and "xhigh" in supported_opts:
+                resolved_cloud_effort: str | None = "xhigh"
+            elif reasoning_effort == "xhigh" and "high" in valid_opts:
+                resolved_cloud_effort = "high"
+            elif reasoning_effort is not None and reasoning_effort in valid_opts:
+                resolved_cloud_effort = reasoning_effort
+            elif user_default_reasoning_effort == "xhigh" and "xhigh" in supported_opts:
+                resolved_cloud_effort = "xhigh"
+            elif user_default_reasoning_effort == "xhigh" and "high" in valid_opts:
+                resolved_cloud_effort = "high"
             elif (
                 user_default_reasoning_effort is not None
                 and user_default_reasoning_effort in valid_opts
@@ -4540,9 +4549,19 @@ class AgentOrchestrator:
         profile_name = model_profile or session.model_profile
         user_profile = self.db.get_user_profile()
         user_default_effort = user_profile.get("default_reasoning_effort")
+        raw_session_effort = getattr(session, "reasoning_effort", None)
+        requested_effort: ThinkingLevel | None = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else (
+                raw_session_effort  # type: ignore[assignment]
+                if raw_session_effort in {"low", "medium", "high", "xhigh"}
+                else None
+            )
+        )
         profile, resolved_effort = self.resolve_model_profile(
             profile_name,
-            reasoning_effort,
+            requested_effort,
             user_default_reasoning_effort=user_default_effort,
         )
 
@@ -4884,6 +4903,7 @@ class AgentOrchestrator:
                 profile=profile,
                 profile_name=profile_name,
                 resolved_effort=resolved_effort,
+                session_reasoning_effort=requested_effort,
                 user_profile=user_profile,
                 clean_attachments=clean_attachments,
                 multimodal_uris=multimodal_uris,
@@ -5744,6 +5764,7 @@ class AgentOrchestrator:
         profile: ModelProfile,
         profile_name: str,
         resolved_effort: str | None,
+        session_reasoning_effort: str | None = None,
         user_profile: dict[str, Any],
         clean_attachments: list[str],
         multimodal_uris: list[str],
@@ -6705,6 +6726,8 @@ class AgentOrchestrator:
                                 prefer_web_llm=prefer_web_llm,
                                 preferred_web_llm_site=preferred_web_llm_site,
                                 workspace_trusted_override=workspace_trusted_override,
+                                reasoning_effort=session_reasoning_effort or resolved_effort,
+                                turn_file_edits=turn_file_edits,
                             )
                             batches_acc.append((batch_outcome.batch, batch_outcome.runs))
                             tool_output = batch_outcome.combined_output_json
@@ -7784,6 +7807,25 @@ class AgentOrchestrator:
                 duration_ms=elapsed_ms,
             )
 
+            if existing.subagent_id is not None and existing.batch_id is not None:
+                async with self.subagent_executor.get_batch_lock(existing.batch_id):
+                    await self.subagent_executor.resume_after_approval(
+                        approval=resolved,
+                        tool_output=tool_output,
+                        result_summary=summary,
+                        error_text=res.error,
+                        duration_ms=elapsed_ms,
+                        on_event=on_event,
+                    )
+                    return await self._finish_subagent_batch_after_approval(
+                        batch_id=existing.batch_id,
+                        resolved=resolved,
+                        result_summary=summary,
+                        error_text=res.error,
+                        duration_ms=elapsed_ms,
+                        on_event=on_event,
+                    )
+
             assistant_msg: MessageRecord | None = None
             resume_status: Literal["completed", "awaiting_approval"] = "completed"
             resume_pending: tuple[ApprovalRecord, ...] = ()
@@ -7823,8 +7865,15 @@ class AgentOrchestrator:
                 else:
                     session = self._get_session(resolved.session_id)
                     user_profile = self.db.get_user_profile()
+                    raw_sess_eff = getattr(session, "reasoning_effort", None)
+                    sess_eff: ThinkingLevel | None = (
+                        raw_sess_eff  # type: ignore[assignment]
+                        if raw_sess_eff in {"low", "medium", "high", "xhigh"}
+                        else None
+                    )
                     profile, resolved_effort = self.resolve_model_profile(
                         session.model_profile,
+                        sess_eff,
                         user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
                     )
                     active_namespaces = self._reconstruct_turn_active_namespaces(
@@ -7975,8 +8024,15 @@ class AgentOrchestrator:
             )
             session = self._get_session(resolved.session_id)
             user_profile = self.db.get_user_profile()
+            raw_sess_eff = getattr(session, "reasoning_effort", None)
+            sess_eff: ThinkingLevel | None = (
+                raw_sess_eff  # type: ignore[assignment]
+                if raw_sess_eff in {"low", "medium", "high", "xhigh"}
+                else None
+            )
             profile, resolved_effort = self.resolve_model_profile(
                 session.model_profile,
+                sess_eff,
                 user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
             )
             active_namespaces = self._reconstruct_turn_active_namespaces(
@@ -8167,6 +8223,21 @@ class AgentOrchestrator:
                         wire_name=wire_name,
                         content=deny_output,
                     )
+            if existing.subagent_id is not None and existing.batch_id is not None:
+                async with self.subagent_executor.get_batch_lock(existing.batch_id):
+                    await self.subagent_executor.finalize_after_denial(
+                        approval=resolved,
+                        approved_by=f"{approved_by}:{norm}",
+                        on_event=on_event,
+                    )
+                    return await self._finish_subagent_batch_after_approval(
+                        batch_id=existing.batch_id,
+                        resolved=resolved,
+                        result_summary=None,
+                        error_text=err_msg,
+                        duration_ms=0,
+                        on_event=on_event,
+                    )
             return ApprovalResolutionResult(
                 approval=resolved,
                 assistant_message=None,
@@ -8301,6 +8372,25 @@ class AgentOrchestrator:
             },
         )
 
+        if existing.subagent_id is not None and existing.batch_id is not None:
+            async with self.subagent_executor.get_batch_lock(existing.batch_id):
+                await self.subagent_executor.resume_after_approval(
+                    approval=resolved,
+                    tool_output=tool_output,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    on_event=on_event,
+                )
+                return await self._finish_subagent_batch_after_approval(
+                    batch_id=existing.batch_id,
+                    resolved=resolved,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    on_event=on_event,
+                )
+
         assistant_msg: MessageRecord | None = None
         resume_status: Literal["completed", "awaiting_approval"] = "completed"
         resume_pending: tuple[ApprovalRecord, ...] = ()
@@ -8326,7 +8416,9 @@ class AgentOrchestrator:
                 resume_model_id = session.last_model_id
             else:
                 resume_model_id = session.model_profile
-            raw_effort = payload_preview.get("reasoning_effort")
+            raw_effort = payload_preview.get("reasoning_effort") or getattr(
+                session, "reasoning_effort", None
+            )
             saved_effort: ThinkingLevel | None = (
                 raw_effort.strip()  # type: ignore[assignment]
                 if isinstance(raw_effort, str) and raw_effort.strip()
@@ -8548,6 +8640,22 @@ class AgentOrchestrator:
                     "tool_name": resolved.tool_name,
                 },
             )
+            if existing.subagent_id is not None and existing.batch_id is not None:
+                async with self.subagent_executor.get_batch_lock(existing.batch_id):
+                    await self.subagent_executor.resume_with_changes(
+                        approval=resolved,
+                        feedback=clean_fb,
+                        on_event=on_event,
+                    )
+                    return await self._finish_subagent_batch_after_approval(
+                        batch_id=existing.batch_id,
+                        resolved=resolved,
+                        result_summary=None,
+                        error_text=f"Changes requested by {approved_by}: {clean_fb}",
+                        duration_ms=0,
+                        on_event=on_event,
+                    )
+
             assistant_msg: MessageRecord | None = None
             resume_status: Literal["completed", "awaiting_approval"] = "completed"
             resume_pending: tuple[ApprovalRecord, ...] = ()
@@ -8708,6 +8816,25 @@ class AgentOrchestrator:
             },
         )
 
+        if existing.subagent_id is not None and existing.batch_id is not None:
+            async with self.subagent_executor.get_batch_lock(existing.batch_id):
+                await self.subagent_executor.resume_after_approval(
+                    approval=resolved,
+                    tool_output=tool_output,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    on_event=on_event,
+                )
+                return await self._finish_subagent_batch_after_approval(
+                    batch_id=existing.batch_id,
+                    resolved=resolved,
+                    result_summary=result_summary,
+                    error_text=error_text,
+                    duration_ms=elapsed_ms,
+                    on_event=on_event,
+                )
+
         assistant_msg: MessageRecord | None = None
         resume_status: Literal["completed", "awaiting_approval"] = "completed"
         resume_pending: tuple[ApprovalRecord, ...] = ()
@@ -8725,8 +8852,15 @@ class AgentOrchestrator:
             )
             session = self._get_session(resolved.session_id)
             user_profile = self.db.get_user_profile()
+            raw_sess_eff = getattr(session, "reasoning_effort", None)
+            sess_eff: ThinkingLevel | None = (
+                raw_sess_eff  # type: ignore[assignment]
+                if raw_sess_eff in {"low", "medium", "high", "xhigh"}
+                else None
+            )
             profile, resolved_effort = self.resolve_model_profile(
                 session.model_profile,
+                sess_eff,
                 user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
             )
             active_namespaces = self._reconstruct_turn_active_namespaces(
@@ -8778,6 +8912,123 @@ class AgentOrchestrator:
             tool_trace=resume_trace,
         )
 
+    async def _finish_subagent_batch_after_approval(
+        self,
+        *,
+        batch_id: str,
+        resolved: ApprovalRecord,
+        result_summary: str | None,
+        error_text: str | None,
+        duration_ms: int | None,
+        on_event: EventCallback | None,
+    ) -> ApprovalResolutionResult:
+        """Run the subagent batch barrier check and resume the coordinator when ready."""
+        from .subagents import build_batch_combined_output
+
+        pending_for_batch = self.db.list_pending_approvals_for_batch(batch_id)
+        runs = self.db.list_subagent_runs(batch_id)
+        remaining = len(pending_for_batch)
+        if remaining > 0 or any(
+            r.status in {"awaiting_approval", "running", "queued"} for r in runs
+        ):
+            batch = self.db.update_subagent_batch_status(batch_id, "awaiting_approval")
+            return ApprovalResolutionResult(
+                approval=resolved,
+                assistant_message=None,
+                result_summary=result_summary,
+                error_text=error_text,
+                duration_ms=duration_ms,
+                status="awaiting_approval",
+                pending_approvals=tuple(pending_for_batch),
+                batch_id=batch.id,
+                batch_status=batch.status,
+                batch_remaining_approvals=remaining,
+                subagent_batches=((batch, tuple(runs)),),
+            )
+
+        batch = self.db.update_subagent_batch_status(batch_id, "completed")
+        await _emit(
+            on_event,
+            "subagent_batch_completed",
+            {
+                "session_id": batch.session_id,
+                "batch_id": batch.id,
+                "status": "completed",
+            },
+        )
+        extra_secrets = self.memory_manager._extra_secrets()
+        combined_json = build_batch_combined_output(batch, runs, extra_secrets=extra_secrets)
+        self.db.update_tool_message_content_by_call_id(
+            batch.session_id,
+            batch.coordinator_tool_call_id,
+            combined_json,
+        )
+
+        session = self._get_session(batch.session_id)
+        user_profile = self.db.get_user_profile()
+        coord_profile_name = batch.coordinator_model_profile or session.model_profile
+        raw_sess_eff = getattr(session, "reasoning_effort", None)
+        sess_eff: ThinkingLevel | None = (
+            raw_sess_eff  # type: ignore[assignment]
+            if raw_sess_eff in {"low", "medium", "high", "xhigh"}
+            else None
+        )
+        profile, resolved_effort = self.resolve_model_profile(
+            coord_profile_name,
+            sess_eff,
+            user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
+        )
+        active_namespaces = self._reconstruct_turn_active_namespaces(
+            batch.session_id,
+            include_subagent=True,
+        )
+        turn_res = await self._run_turn_loop(
+            session_id=batch.session_id,
+            mode="orchestrator",
+            parent_turn_user_message_id=batch.parent_turn_user_message_id,
+            turn_batches=[(batch, tuple(runs))],
+            profile=profile,
+            profile_name=coord_profile_name,
+            resolved_effort=resolved_effort,
+            session_reasoning_effort=sess_eff,
+            user_profile=user_profile,
+            clean_attachments=[],
+            multimodal_uris=[],
+            active_namespaces=active_namespaces,
+            turn_memory_context="",
+            turn_skills_context="",
+            turn_workspace_context="",
+            turn_connectors_context="",
+            priority_connectors_block="",
+            connector_warnings=[],
+            tool_events=[],
+            tool_trace=[],
+            pending_approvals=[],
+            accumulated_reasoning=[],
+            sanity_retries_by_tool={},
+            active_batch_calls=[],
+            responded_call_ids=set(),
+            on_event=on_event,
+            ephemeral_step0_user_message=(
+                "All delegated subagent tasks in the batch have now completed. "
+                "Synthesize their outcomes into a clear, concise final response."
+            ),
+        )
+        return ApprovalResolutionResult(
+            approval=resolved,
+            assistant_message=turn_res.assistant_message,
+            result_summary=result_summary,
+            error_text=error_text,
+            duration_ms=duration_ms,
+            status=turn_res.status,
+            pending_approvals=turn_res.pending_approvals,
+            tool_trace=turn_res.tool_trace,
+            batch_id=batch.id,
+            batch_status=batch.status,
+            batch_remaining_approvals=0,
+            subagent_batches=turn_res.subagent_batches,
+        )
+
     async def _resolve_subagent_approval(
         self,
         *,
@@ -8790,8 +9041,6 @@ class AgentOrchestrator:
         on_event: EventCallback | None,
     ) -> ApprovalResolutionResult:
         """Surgical partial resolution for one subagent's pending approval inside a batch."""
-        from .subagents import build_batch_combined_output
-
         assert existing.batch_id is not None
         assert existing.subagent_id is not None
         batch_id = existing.batch_id
@@ -8951,98 +9200,11 @@ class AgentOrchestrator:
                 )
 
             # Batch Barrier Check
-            pending_for_batch = self.db.list_pending_approvals_for_batch(batch_id)
-            runs = self.db.list_subagent_runs(batch_id)
-            remaining = len(pending_for_batch)
-            if remaining > 0 or any(
-                r.status in {"awaiting_approval", "running", "queued"} for r in runs
-            ):
-                batch = self.db.update_subagent_batch_status(batch_id, "awaiting_approval")
-                return ApprovalResolutionResult(
-                    approval=resolved,
-                    assistant_message=None,
-                    result_summary=result_summary,
-                    error_text=error_text,
-                    duration_ms=elapsed_ms,
-                    status="awaiting_approval",
-                    pending_approvals=tuple(pending_for_batch),
-                    batch_id=batch.id,
-                    batch_status=batch.status,
-                    batch_remaining_approvals=remaining,
-                    subagent_batches=((batch, tuple(runs)),),
-                )
-
-            batch = self.db.update_subagent_batch_status(batch_id, "completed")
-            await _emit(
-                on_event,
-                "subagent_batch_completed",
-                {
-                    "session_id": batch.session_id,
-                    "batch_id": batch.id,
-                    "status": "completed",
-                },
-            )
-            extra_secrets = self.memory_manager._extra_secrets()
-            combined_json = build_batch_combined_output(batch, runs, extra_secrets=extra_secrets)
-            self.db.update_tool_message_content_by_call_id(
-                batch.session_id,
-                batch.coordinator_tool_call_id,
-                combined_json,
-            )
-
-            session = self._get_session(batch.session_id)
-            user_profile = self.db.get_user_profile()
-            coord_profile_name = batch.coordinator_model_profile or session.model_profile
-            profile, resolved_effort = self.resolve_model_profile(
-                coord_profile_name,
-                user_default_reasoning_effort=user_profile.get("default_reasoning_effort"),
-            )
-            active_namespaces = self._reconstruct_turn_active_namespaces(
-                batch.session_id,
-                include_subagent=True,
-            )
-            turn_res = await self._run_turn_loop(
-                session_id=batch.session_id,
-                mode="orchestrator",
-                parent_turn_user_message_id=batch.parent_turn_user_message_id,
-                turn_batches=[(batch, tuple(runs))],
-                profile=profile,
-                profile_name=coord_profile_name,
-                resolved_effort=resolved_effort,
-                user_profile=user_profile,
-                clean_attachments=[],
-                multimodal_uris=[],
-                active_namespaces=active_namespaces,
-                turn_memory_context="",
-                turn_skills_context="",
-                turn_workspace_context="",
-                turn_connectors_context="",
-                priority_connectors_block="",
-                connector_warnings=[],
-                tool_events=[],
-                tool_trace=[],
-                pending_approvals=[],
-                accumulated_reasoning=[],
-                sanity_retries_by_tool={},
-                active_batch_calls=[],
-                responded_call_ids=set(),
-                on_event=on_event,
-                ephemeral_step0_user_message=(
-                    "All delegated subagent tasks in the batch have now completed. "
-                    "Synthesize their outcomes into a clear, concise final response."
-                ),
-            )
-            return ApprovalResolutionResult(
-                approval=resolved,
-                assistant_message=turn_res.assistant_message,
+            return await self._finish_subagent_batch_after_approval(
+                batch_id=batch_id,
+                resolved=resolved,
                 result_summary=result_summary,
                 error_text=error_text,
                 duration_ms=elapsed_ms,
-                status=turn_res.status,
-                pending_approvals=turn_res.pending_approvals,
-                tool_trace=turn_res.tool_trace,
-                batch_id=batch.id,
-                batch_status=batch.status,
-                batch_remaining_approvals=0,
-                subagent_batches=turn_res.subagent_batches,
+                on_event=on_event,
             )

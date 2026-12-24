@@ -532,7 +532,7 @@ describe("AgentPanelApp Webview bridge & UI", () => {
     expect(activityIds).not.toContain("assistantAgentActivity");
   });
 
-  it("reconciles reasoningEffort on model switch and omits unsupported reasoning_effort on send (BUG-05)", async () => {
+  it("preserves per-session reasoning_effort across model switches (Task 20C; daemon clamps/omits per model)", async () => {
     const user = userEvent.setup();
     const noThinkModel: ModelProfileSummary = {
       ...MOCK_MODELS[0],
@@ -564,7 +564,9 @@ describe("AgentPanelApp Webview bridge & UI", () => {
       expect(sendCall).toBeDefined();
       const body = (sendCall!.params as { body: Record<string, unknown> }).body;
       expect(body.model_profile).toBe("no-think-cloud");
-      expect(body).not.toHaveProperty("reasoning_effort");
+      // Task 20C: session effort stays "high" across model switches for subagent parity;
+      // daemon clamps/omits reasoning_effort per model capability.
+      expect(body.reasoning_effort).toBe("high");
       expect(body).not.toHaveProperty("coding_mode");
     });
   });
@@ -676,9 +678,11 @@ describe("AgentPanelApp Webview bridge & UI", () => {
 
     expect(await screen.findByText(/Hello stream!/)).toBeInTheDocument();
 
-    // Expanding thinking dropdown confirms smooth incremental concatenation (no \n\n split).
-    await user.click(screen.getByRole("button", { name: /Thinking/i }));
+    // Streaming thinking dropdown auto-expands with smooth incremental concatenation (no \n\n split)
+    // and collapses cleanly when toggled.
     expect(await screen.findByText("Thinking smoothly")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Thinking/i }));
+    expect(screen.queryByText("Thinking smoothly")).not.toBeInTheDocument();
 
     // subagent_batch_started & connectors_resolved do not crash and render cleanly.
     act(() => {

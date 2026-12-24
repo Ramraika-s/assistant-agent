@@ -222,6 +222,12 @@ def _to_session_response(rec: SessionRecord, st: AppState | None = None) -> Sess
         workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
         permission_mode=permission_mode,
         auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
+        reasoning_effort=(
+            raw_eff
+            if (raw_eff := getattr(rec, "reasoning_effort", "high"))
+            in {"low", "medium", "high", "xhigh"}
+            else "high"
+        ),  # type: ignore[arg-type]
         pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
         created_at=rec.created_at,
         updated_at=rec.updated_at,
@@ -631,6 +637,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             workspace_trusted=req.workspace_trusted,
             permission_mode=req.permission_mode,
             auto_apply_edits=req.auto_apply_edits,
+            reasoning_effort=req.reasoning_effort,
         )
         resp = _to_session_response(rec, st)
         await _broadcast_global_event("session_created", {"session": resp.model_dump(mode="json")})
@@ -687,6 +694,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             workspace_trusted=req.workspace_trusted,
             permission_mode=req.permission_mode,
             auto_apply_edits=req.auto_apply_edits,
+            reasoning_effort=req.reasoning_effort,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
@@ -804,6 +812,12 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             workspace_trusted=bool(getattr(rec, "workspace_trusted", True)),
             permission_mode=permission_mode,
             auto_apply_edits=bool(getattr(rec, "auto_apply_edits", False)),
+            reasoning_effort=(
+                raw_eff
+                if (raw_eff := getattr(rec, "reasoning_effort", "high"))
+                in {"low", "medium", "high", "xhigh"}
+                else "high"
+            ),  # type: ignore[arg-type]
             pinned_skills=Database.parse_pinned_skills_json(rec.pinned_skills_json),
             created_at=rec.created_at,
             updated_at=rec.updated_at,

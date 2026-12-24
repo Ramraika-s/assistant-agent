@@ -48,6 +48,7 @@ class ModelProfileSummary(BaseModel):
     short_label: str = ""
     supports_reasoning_effort: bool = False
     reasoning_efforts: list[Literal["low", "medium", "high"]] = Field(default_factory=list)
+    supported_reasoning_efforts: list[SessionReasoningEffort] = Field(default_factory=list)
     default_reasoning_effort: Literal["low", "medium", "high"] | None = None
     thinking_mode: Literal["effort", "toggle", "none"] = "none"
     thinking_options: list[str] = Field(default_factory=list)
@@ -81,6 +82,7 @@ class ModelProfileSummary(BaseModel):
 SessionMode = Literal["solo", "orchestrator"]
 CodingMode = Literal["plan", "ask", "code"]
 PermissionMode = Literal["request_review", "auto", "turbo"]
+SessionReasoningEffort = Literal["low", "medium", "high", "xhigh"]
 ExecutionMode = Literal["individual", "orchestrator"]
 SessionClientSource = Literal["web", "ide", "telegram"]
 
@@ -101,6 +103,7 @@ class CreateSessionRequest(BaseModel):
     workspace_trusted: bool = True
     permission_mode: PermissionMode = "request_review"
     auto_apply_edits: bool = False
+    reasoning_effort: SessionReasoningEffort = "high"
 
 
 class RenameSessionRequest(BaseModel):
@@ -117,6 +120,7 @@ class RenameSessionRequest(BaseModel):
     workspace_trusted: bool | None = None
     permission_mode: PermissionMode | None = None
     auto_apply_edits: bool | None = None
+    reasoning_effort: SessionReasoningEffort | None = None
 
     @field_validator("title")
     @classmethod
@@ -142,11 +146,13 @@ class RenameSessionRequest(BaseModel):
             and self.workspace_trusted is None
             and self.permission_mode is None
             and self.auto_apply_edits is None
+            and self.reasoning_effort is None
         ):
             raise ValueError(
                 "At least one of 'title', 'mode', 'execution_mode', 'coding_mode', "
                 "'model_profile', 'model', 'last_model_id', 'workspace_path', "
-                "'workspace_trusted', 'permission_mode', or 'auto_apply_edits' must be provided"
+                "'workspace_trusted', 'permission_mode', 'auto_apply_edits', or "
+                "'reasoning_effort' must be provided"
             )
         return self
 
@@ -170,6 +176,7 @@ class SessionResponse(BaseModel):
     workspace_trusted: bool = True
     permission_mode: PermissionMode = "request_review"
     auto_apply_edits: bool = False
+    reasoning_effort: SessionReasoningEffort = "high"
     pinned_skills: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -246,7 +253,7 @@ class ChatRequest(BaseModel):
 
     content: str = Field(min_length=1)
     model_profile: str | None = None
-    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    reasoning_effort: Literal["low", "medium", "high", "xhigh", "off", "on"] | None = None
     mode: SessionMode | None = None
     attachments: list[str] = Field(default_factory=list, max_length=4)
     active_skills: list[str] = Field(default_factory=list, max_length=6)
@@ -410,7 +417,7 @@ class EditMessageRequest(BaseModel):
     content: str = Field(min_length=1)
     connectors: list[str] = Field(default_factory=list, max_length=8)
     model_profile: str | None = None
-    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    reasoning_effort: Literal["low", "medium", "high", "xhigh", "off", "on"] | None = None
     mode: SessionMode | None = None
 
     @field_validator("content")
@@ -426,7 +433,7 @@ class RegenerateMessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_profile: str | None = None
-    reasoning_effort: Literal["low", "medium", "high", "off", "on"] | None = None
+    reasoning_effort: Literal["low", "medium", "high", "xhigh", "off", "on"] | None = None
     mode: SessionMode | None = None
 
 

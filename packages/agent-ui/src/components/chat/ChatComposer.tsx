@@ -54,6 +54,7 @@ import {
   detectWebLlmMention,
   formatSizeShort,
   getThinkingOptions,
+  normalizeSessionReasoningEffort,
   readBlobAsBase64,
   THINKING_OPTION_LABELS,
   WEB_LLM_AUTOCOMPLETE_CONNECTORS,
@@ -182,6 +183,7 @@ export interface ChatComposerProps {
   pauseHint?: string | null;
   onDismissPauseHint?: () => void;
   liveStatusLabel?: string | null;
+  enableDictation?: boolean;
 }
 
 export function ChatComposer({
@@ -247,6 +249,7 @@ export function ChatComposer({
   pauseHint = null,
   onDismissPauseHint,
   liveStatusLabel = null,
+  enableDictation = true,
 }: ChatComposerProps) {
   const [cursorPos, setCursorPos] = useState(0);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
@@ -281,6 +284,8 @@ export function ChatComposer({
   usePopoverClamp(modePopoverRef, modeMenuOpen);
 
   const stt = useSpeechRecognition({
+    enabled: enableDictation,
+    lang: "en-IN",
     onTranscript: ({ combinedText }) => {
       const base = dictationBaseDraftRef.current;
       const sep = base && combinedText && !/\s$/.test(base) ? " " : "";
@@ -1198,7 +1203,7 @@ export function ChatComposer({
           </div>
         )}
 
-        {stt.packInstallNeeded && (
+        {enableDictation && stt.packInstallNeeded && (
           <div className="stt-notice-banner" role="status">
             <span>On-device speech pack is required for local live transcription.</span>
             <button
@@ -1212,7 +1217,13 @@ export function ChatComposer({
           </div>
         )}
 
-        {stt.error && (
+        {enableDictation && stt.statusNotice && !stt.packInstallNeeded && (
+          <div className="stt-notice-banner" role="status">
+            <span>{stt.statusNotice}</span>
+          </div>
+        )}
+
+        {enableDictation && stt.error && (
           <div className="stt-error-banner" role="status">
             <span>{stt.error}</span>
             <button
@@ -1497,6 +1508,8 @@ export function ChatComposer({
               onSelectProfile={onSelectProfile}
               sessionMode={sessionMode}
               onChangeSessionMode={onChangeSessionMode}
+              reasoningEffort={normalizeSessionReasoningEffort(reasoningEffort)}
+              onChangeReasoningEffort={onChangeReasoningEffort}
               disabled={sending || updatingMode}
               includeWebLlm={Boolean(onSelectWebLlmMain)}
               webLlmActive={webLlmMainActive}
@@ -1518,33 +1531,35 @@ export function ChatComposer({
 
           {/* 5. Voice Mic + Send / Stop Button */}
           <div className="chat-composer-actions">
-            <button
-              id="console-mic-dictation-btn"
-              type="button"
-              className={`chat-tool-icon-btn composer-mic-btn ${stt.isListening ? "is-listening" : ""}`}
-              aria-label={
-                stt.isListening ? "Stop live voice dictation" : "Start live voice dictation"
-              }
-              aria-pressed={stt.isListening}
-              title={
-                !stt.supported
-                  ? "Live dictation is not supported in this browser"
-                  : stt.isListening
-                    ? "Stop live voice dictation"
-                    : "Start live voice dictation"
-              }
-              disabled={!stt.supported || sending || localGpuLocked}
-              onClick={() => {
-                if (stt.isListening) {
-                  stt.stop();
-                } else {
-                  dictationBaseDraftRef.current = draft;
-                  void stt.start();
+            {enableDictation && (
+              <button
+                id="console-mic-dictation-btn"
+                type="button"
+                className={`chat-tool-icon-btn composer-mic-btn ${stt.isListening ? "is-listening" : ""}`}
+                aria-label={
+                  stt.isListening ? "Stop live voice dictation" : "Start live voice dictation"
                 }
-              }}
-            >
-              <Mic size={15} aria-hidden="true" />
-            </button>
+                aria-pressed={stt.isListening}
+                title={
+                  !stt.supported
+                    ? "Live dictation is not supported in this browser"
+                    : stt.isListening
+                      ? "Stop live voice dictation"
+                      : "Start live voice dictation"
+                }
+                disabled={!stt.supported || sending || localGpuLocked}
+                onClick={() => {
+                  if (stt.isListening) {
+                    stt.stop();
+                  } else {
+                    dictationBaseDraftRef.current = draft;
+                    void stt.start();
+                  }
+                }}
+              >
+                <Mic size={15} aria-hidden="true" />
+              </button>
+            )}
 
             {sending ? (
               <button
