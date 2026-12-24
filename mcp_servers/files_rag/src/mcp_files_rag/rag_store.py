@@ -170,6 +170,10 @@ class RagStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
+        page_count = int(conn.execute("PRAGMA page_count;").fetchone()[0])
+        auto_vac = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        if page_count == 0 and auto_vac == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -181,7 +185,8 @@ class RagStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             conn.executescript(
                 f"""
                 CREATE TABLE IF NOT EXISTS indexed_files (
@@ -211,6 +216,71 @@ class RagStore:
                 );
                 """
             )
+            conn.commit()
+            auto_vac = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+            if auto_vac != 2:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.OperationalError:
+                    pass
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+                conn.execute("VACUUM;")
+        finally:
+            conn.close()
+
+    def _incremental_vacuum_safe(self, conn: sqlite3.Connection, pages: int = 200) -> None:
+        if conn.in_transaction:
+            return
+        try:
+            bounded = max(1, int(pages))
+            conn.execute(f"PRAGMA incremental_vacuum({bounded});")
+        except sqlite3.OperationalError:
+            pass
+
+    def prune_missing_files(self, *, vacuum_pages: int = 200) -> dict[str, int]:
+        """Remove indexed rows for files missing on disk and clean orphaned chunk/vector rows."""
+        removed_files = 0
+        orphan_chunks = 0
+        orphan_fts = 0
+        orphan_vectors = 0
+        conn = self._connect()
+        try:
+            with conn:
+                rows = conn.execute("SELECT file_id, path FROM indexed_files").fetchall()
+                for row in rows:
+                    if not Path(str(row["path"])).is_file():
+                        self._delete_file_rows(conn, int(row["file_id"]))
+                        removed_files += 1
+
+                c_cur = conn.execute(
+                    "DELETE FROM chunks WHERE file_id NOT IN (SELECT file_id FROM indexed_files)"
+                )
+                orphan_chunks = max(0, int(c_cur.rowcount))
+
+                f_cur = conn.execute(
+                    "DELETE FROM chunks_fts WHERE chunk_id NOT IN (SELECT chunk_id FROM chunks)"
+                )
+                orphan_fts = max(0, int(f_cur.rowcount))
+
+                v_cur = conn.execute(
+                    "DELETE FROM chunk_vectors WHERE chunk_id NOT IN (SELECT chunk_id FROM chunks)"
+                )
+                orphan_vectors = max(0, int(v_cur.rowcount))
+
+            if (removed_files + orphan_chunks + orphan_fts + orphan_vectors) > 0:
+                self._incremental_vacuum_safe(conn, vacuum_pages)
+            auto_vac = int(conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+            freelist = int(conn.execute("PRAGMA freelist_count;").fetchone()[0])
+        finally:
+            conn.close()
+        return {
+            "removed_files": removed_files,
+            "orphan_chunks": orphan_chunks,
+            "orphan_fts": orphan_fts,
+            "orphan_vectors": orphan_vectors,
+            "auto_vacuum": auto_vac,
+            "freelist_count": freelist,
+        }
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -319,78 +389,86 @@ class RagStore:
         indexed_count = 0
         unchanged_count = 0
         removed_count = 0
+        replaced_count = 0
         chunk_count = 0
 
-        with self._connect() as conn:
-            existing_rows = conn.execute(
-                "SELECT file_id, path, mtime_ns, size_bytes, sha256 FROM indexed_files"
-            ).fetchall()
-            existing_by_path = {row["path"]: row for row in existing_rows}
+        conn = self._connect()
+        try:
+            with conn:
+                existing_rows = conn.execute(
+                    "SELECT file_id, path, mtime_ns, size_bytes, sha256 FROM indexed_files"
+                ).fetchall()
+                existing_by_path = {row["path"]: row for row in existing_rows}
 
-            # Remove files in this root_dir that no longer exist or are no longer eligible.
-            for path_str, row in existing_by_path.items():
-                p = Path(path_str)
-                if (p == root_dir or p.is_relative_to(root_dir)) and path_str not in discovered:
-                    self._delete_file_rows(conn, int(row["file_id"]))
-                    removed_count += 1
+                # Remove files in this root_dir that no longer exist or are no longer eligible.
+                for path_str, row in existing_by_path.items():
+                    p = Path(path_str)
+                    if (p == root_dir or p.is_relative_to(root_dir)) and path_str not in discovered:
+                        self._delete_file_rows(conn, int(row["file_id"]))
+                        removed_count += 1
 
-            for path_str, fpath in discovered.items():
-                stat = fpath.stat()
-                prev = existing_by_path.get(path_str)
-                if (
-                    prev is not None
-                    and int(prev["mtime_ns"]) == stat.st_mtime_ns
-                    and int(prev["size_bytes"]) == stat.st_size
-                ):
-                    unchanged_count += 1
-                    continue
+                for path_str, fpath in discovered.items():
+                    stat = fpath.stat()
+                    prev = existing_by_path.get(path_str)
+                    if (
+                        prev is not None
+                        and int(prev["mtime_ns"]) == stat.st_mtime_ns
+                        and int(prev["size_bytes"]) == stat.st_size
+                    ):
+                        unchanged_count += 1
+                        continue
 
-                sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-                if prev is not None and prev["sha256"] == sha:
-                    conn.execute(
-                        "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ?, "
-                        "updated_at = datetime('now') WHERE file_id = ?",
-                        (stat.st_mtime_ns, stat.st_size, int(prev["file_id"])),
+                    sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                    if prev is not None and prev["sha256"] == sha:
+                        conn.execute(
+                            "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ?, "
+                            "updated_at = datetime('now') WHERE file_id = ?",
+                            (stat.st_mtime_ns, stat.st_size, int(prev["file_id"])),
+                        )
+                        unchanged_count += 1
+                        continue
+
+                    text = _extract_file_text(fpath)
+                    if text is None or not text.strip():
+                        skipped_count += 1
+                        continue
+                    chunks = _chunk_text(text)
+                    if not chunks:
+                        skipped_count += 1
+                        continue
+
+                    vectors = self._embed_texts(chunks)
+
+                    if prev is not None:
+                        self._delete_file_rows(conn, int(prev["file_id"]))
+                        replaced_count += 1
+
+                    cur = conn.execute(
+                        "INSERT INTO indexed_files (path, mtime_ns, size_bytes, sha256) "
+                        "VALUES (?, ?, ?, ?)",
+                        (path_str, stat.st_mtime_ns, stat.st_size, sha),
                     )
-                    unchanged_count += 1
-                    continue
-
-                text = _extract_file_text(fpath)
-                if text is None or not text.strip():
-                    skipped_count += 1
-                    continue
-                chunks = _chunk_text(text)
-                if not chunks:
-                    skipped_count += 1
-                    continue
-
-                vectors = self._embed_texts(chunks)
-
-                if prev is not None:
-                    self._delete_file_rows(conn, int(prev["file_id"]))
-
-                cur = conn.execute(
-                    "INSERT INTO indexed_files (path, mtime_ns, size_bytes, sha256) "
-                    "VALUES (?, ?, ?, ?)",
-                    (path_str, stat.st_mtime_ns, stat.st_size, sha),
-                )
-                file_id = int(cur.lastrowid)
-                for idx, (chunk_text, vec) in enumerate(zip(chunks, vectors, strict=True)):
-                    c_cur = conn.execute(
-                        "INSERT INTO chunks (file_id, chunk_index, content) VALUES (?, ?, ?)",
-                        (file_id, idx, chunk_text),
-                    )
-                    chunk_id = int(c_cur.lastrowid)
-                    conn.execute(
-                        "INSERT INTO chunks_fts (chunk_id, content) VALUES (?, ?)",
-                        (chunk_id, chunk_text),
-                    )
-                    conn.execute(
-                        "INSERT INTO chunk_vectors (chunk_id, embedding) VALUES (?, ?)",
-                        (chunk_id, _serialize_vector(vec)),
-                    )
-                indexed_count += 1
-                chunk_count += len(chunks)
+                    file_id = int(cur.lastrowid)
+                    for idx, (chunk_text, vec) in enumerate(zip(chunks, vectors, strict=True)):
+                        c_cur = conn.execute(
+                            "INSERT INTO chunks (file_id, chunk_index, content) VALUES (?, ?, ?)",
+                            (file_id, idx, chunk_text),
+                        )
+                        chunk_id = int(c_cur.lastrowid)
+                        conn.execute(
+                            "INSERT INTO chunks_fts (chunk_id, content) VALUES (?, ?)",
+                            (chunk_id, chunk_text),
+                        )
+                        conn.execute(
+                            "INSERT INTO chunk_vectors (chunk_id, embedding) VALUES (?, ?)",
+                            (chunk_id, _serialize_vector(vec)),
+                        )
+                    indexed_count += 1
+                    chunk_count += len(chunks)
+            if removed_count > 0 or replaced_count > 0:
+                self._incremental_vacuum_safe(conn, 200)
+        finally:
+            conn.close()
 
         return {
             "ok": True,

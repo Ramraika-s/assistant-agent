@@ -178,6 +178,10 @@ export interface ChatComposerProps {
   onToggleVision?: () => void;
   contextChips?: Array<{ id: string; label: string; title?: string }>;
   onRemoveContextChip?: (id: string) => void;
+  focusNonce?: number;
+  pauseHint?: string | null;
+  onDismissPauseHint?: () => void;
+  liveStatusLabel?: string | null;
 }
 
 export function ChatComposer({
@@ -239,6 +243,10 @@ export function ChatComposer({
   onToggleVision,
   contextChips = [],
   onRemoveContextChip,
+  focusNonce,
+  pauseHint = null,
+  onDismissPauseHint,
+  liveStatusLabel = null,
 }: ChatComposerProps) {
   const [cursorPos, setCursorPos] = useState(0);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
@@ -289,6 +297,13 @@ export function ChatComposer({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
   }, [draft]);
+
+  // Focus empty composer after Soft Stop / pause when requested by parent.
+  useEffect(() => {
+    if (focusNonce && focusNonce > 0 && !sending) {
+      composerInputRef.current?.focus();
+    }
+  }, [focusNonce, sending]);
 
   useEffect(() => {
     if (!plusMenuOpen) {
@@ -1208,6 +1223,29 @@ export function ChatComposer({
             >
               ×
             </button>
+          </div>
+        )}
+
+        {sending && liveStatusLabel && (
+          <div className="composer-live-status" role="status" aria-live="polite">
+            <span className="composer-live-dot" aria-hidden="true" />
+            <span>{liveStatusLabel}</span>
+          </div>
+        )}
+
+        {!sending && pauseHint && (
+          <div className="composer-pause-hint" role="status">
+            <span>{pauseHint}</span>
+            {onDismissPauseHint && (
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                aria-label="Dismiss pause hint"
+                onClick={onDismissPauseHint}
+              >
+                ×
+              </button>
+            )}
           </div>
         )}
 

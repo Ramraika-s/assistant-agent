@@ -303,6 +303,16 @@ class CheckpointStore:
             self._prune_session_unlocked(safe_session)
             return updated
 
+    def delete_session(self, session_id: str) -> bool:
+        """Delete all checkpoint files belonging to session_id."""
+        safe_session = _sanitize_segment(session_id, "session_id")
+        with self._lock:
+            sdir = self.checkpoints_dir / safe_session
+            if sdir.is_dir() and not sdir.is_symlink():
+                shutil.rmtree(sdir, ignore_errors=True)
+                return True
+            return False
+
     def get_checkpoint(self, session_id: str, turn_id: str) -> CheckpointRecord | None:
         """Return a single turn checkpoint record, or None if missing."""
         safe_session = _sanitize_segment(session_id, "session_id")

@@ -341,7 +341,9 @@ class CompactSessionResponse(BaseModel):
 
 class ChatResponse(BaseModel):
     session_id: str
-    status: Literal["completed", "awaiting_approval"]
+    status: Literal["running", "completed", "awaiting_approval", "paused", "stopped"]
+    run_id: str | None = None
+    pause_reason: str | None = None
     assistant_message: MessageResponse | None = None
     tool_events: list[ToolEventResponse]
     pending_approvals: list[ApprovalResponse]
@@ -357,6 +359,9 @@ class ActiveRunResponse(BaseModel):
     resource_pool: str
     status: str
     started_at: str
+    phase: str | None = None
+    phase_detail: str | None = None
+    pause_reason: str | None = None
     partial_content: str = ""
     partial_reasoning: str = ""
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
@@ -370,6 +375,9 @@ class SessionRunResponse(BaseModel):
     status: str = "idle"
     started_at: str | None = None
     finished_at: str | None = None
+    phase: str | None = None
+    phase_detail: str | None = None
+    pause_reason: str | None = None
     partial_content: str = ""
     partial_reasoning: str = ""
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
@@ -476,7 +484,9 @@ class ResolveApprovalResponse(BaseModel):
     result_summary: str | None = None
     error_text: str | None = None
     duration_ms: int | None = None
-    status: Literal["completed", "awaiting_approval"] = "completed"
+    status: Literal["running", "completed", "awaiting_approval", "paused", "stopped"] = "completed"
+    run_id: str | None = None
+    pause_reason: str | None = None
     pending_approvals: list[ApprovalResponse] = Field(default_factory=list)
     tool_trace: list[ToolTraceItem] = Field(default_factory=list)
     batch_id: str | None = None

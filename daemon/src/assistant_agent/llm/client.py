@@ -20,6 +20,25 @@ StreamDeltaCallback = Callable[[StreamDeltaKind, str], Awaitable[None]]
 
 VISION_TIMEOUT_SECONDS = 180.0
 EMBED_TIMEOUT_SECONDS = 60.0
+STREAMING_READ_TIMEOUT_SECONDS = 300.0
+STREAMING_CONNECT_TIMEOUT_SECONDS = 30.0
+STREAMING_WRITE_TIMEOUT_SECONDS = 60.0
+STREAMING_POOL_TIMEOUT_SECONDS = 30.0
+
+
+def build_streaming_llm_timeout(
+    read_timeout: float = STREAMING_READ_TIMEOUT_SECONDS,
+) -> httpx.Timeout:
+    """Build httpx.Timeout with generous idle read window and no total wall-clock cap."""
+    return httpx.Timeout(
+        connect=STREAMING_CONNECT_TIMEOUT_SECONDS,
+        read=max(STREAMING_READ_TIMEOUT_SECONDS, float(read_timeout)),
+        write=STREAMING_WRITE_TIMEOUT_SECONDS,
+        pool=STREAMING_POOL_TIMEOUT_SECONDS,
+    )
+
+
+STREAMING_LLM_TIMEOUT = build_streaming_llm_timeout()
 _ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high"})
 _ALLOWED_TOGGLE_VALUES = frozenset({"off", "on"})
 _ALLOWED_THINKING_VALUES = _ALLOWED_REASONING_EFFORTS | _ALLOWED_TOGGLE_VALUES
@@ -329,7 +348,7 @@ class LocalLLMClient:
         self.health_timeout = health_timeout
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
-            timeout=httpx.Timeout(timeout),
+            timeout=build_streaming_llm_timeout(timeout),
             transport=transport,
         )
 
@@ -468,9 +487,14 @@ class LocalLLMClient:
             reasoning_effort=reasoning_effort,
         )
         req_timeout = (
-            httpx.Timeout(VISION_TIMEOUT_SECONDS)
+            httpx.Timeout(
+                connect=STREAMING_CONNECT_TIMEOUT_SECONDS,
+                read=max(VISION_TIMEOUT_SECONDS, float(self.timeout)),
+                write=STREAMING_WRITE_TIMEOUT_SECONDS,
+                pool=STREAMING_POOL_TIMEOUT_SECONDS,
+            )
             if profile.supports_vision
-            else httpx.Timeout(self.timeout)
+            else build_streaming_llm_timeout(self.timeout)
         )
         if on_delta is not None:
             payload["stream"] = True

@@ -25,8 +25,23 @@ from assistant_agent.llm.client import (
 )
 from assistant_agent.memory.dlp import redact_secrets
 
-DEFAULT_CLOUD_TIMEOUT_SECONDS = 90.0
+DEFAULT_CLOUD_READ_TIMEOUT_SECONDS = 300.0
+DEFAULT_CLOUD_TIMEOUT_SECONDS = DEFAULT_CLOUD_READ_TIMEOUT_SECONDS
 DEFAULT_PROBE_TIMEOUT_SECONDS = 20.0
+
+
+def build_cloud_streaming_timeout(
+    read_timeout: float = DEFAULT_CLOUD_READ_TIMEOUT_SECONDS,
+) -> httpx.Timeout:
+    """Build cloud streaming timeout with 300s+ idle read window and no total wall-clock cap."""
+    return httpx.Timeout(
+        connect=30.0,
+        read=max(DEFAULT_CLOUD_READ_TIMEOUT_SECONDS, float(read_timeout)),
+        write=60.0,
+        pool=30.0,
+    )
+
+
 _HARD_ERROR_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 422})
 _EFFORT_CLOUD_PRESETS = frozenset({"openai", "openrouter", "gemini", "anthropic"})
 _EFFORT_MODEL_MARKERS = ("gpt-5", "gpt-oss", "/o1", "/o3", "/o4", "o1-", "o3-", "o4-", "claude")
@@ -328,7 +343,7 @@ class OpenAICompatibleAdapter:
         )
 
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout),
+            timeout=build_cloud_streaming_timeout(self.timeout),
             transport=self.transport,
         ) as client:
             if on_delta is not None:
@@ -929,7 +944,7 @@ class AnthropicMessagesAdapter:
         )
 
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout),
+            timeout=build_cloud_streaming_timeout(self.timeout),
             transport=self.transport,
         ) as client:
             if on_delta is not None:

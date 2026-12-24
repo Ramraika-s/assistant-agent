@@ -130,6 +130,13 @@ export function useChatSession(client: DaemonApiClient) {
   );
   const [inFlightSessions, setInFlightSessions] = useState<Record<string, string>>({});
   const [stoppingRun, setStoppingRun] = useState(false);
+  const [liveActivity, setLiveActivity] = useState<{
+    phase: string;
+    detail: string;
+    elapsedMs: number;
+  } | null>(null);
+  const [pauseHint, setPauseHint] = useState<string | null>(null);
+  const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [busyConflict, setBusyConflict] = useState<{
     activeSessionId: string;
     activeRunId: string;
@@ -828,12 +835,21 @@ export function useChatSession(client: DaemonApiClient) {
         );
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
+        setPauseHint(null);
+        setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
         setLiveSubagentBatches([]);
         setLiveBrowserRun(null);
         void syncActiveRuns();
+      } else if (event.type === "run_heartbeat") {
+        markSessionInFlight(event.session_id, inFlightSessionsRef.current[event.session_id] || "local_gpu");
+        setLiveActivity({
+          phase: event.phase || "thinking",
+          detail: event.detail || "",
+          elapsedMs: typeof event.elapsed_ms === "number" ? event.elapsed_ms : 0,
+        });
       } else if (event.type === "browser_subagent_step") {
         setLiveBrowserRun((prev) => browserRunStateFromStep(event, prev));
       } else if (event.type === "subagent_batch_started") {
@@ -1025,6 +1041,7 @@ export function useChatSession(client: DaemonApiClient) {
         clearSessionInFlight(event.session_id);
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
+        setLiveActivity(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1053,14 +1070,25 @@ export function useChatSession(client: DaemonApiClient) {
           reasoningEffortRef.current,
         );
         void refreshGlobalsRef.current({ autoDismissWebLlm: consultSucceeded });
-      } else if (event.type === "run_stopped") {
+      } else if (event.type === "run_paused" || event.type === "run_stopped") {
         clearSessionInFlight(event.session_id);
         lastReasoningStepRef.current = null;
         reasoningStepClosedRef.current = false;
+        setLiveActivity(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
         setLiveSubagentBatches([]);
+        const currentSess = useAppStore
+          .getState()
+          .sessions.find((s) => s.id === event.session_id);
+        const stopReason = typeof event.reason === "string" ? event.reason : "user_stop";
+        setPauseHint(
+          stopReason === "doom_loop" || currentSess?.mode === "orchestrator"
+            ? "Paused — send a message to guide the main agent"
+            : "Stopped — send a message to continue",
+        );
+        setComposerFocusNonce((n) => n + 1);
         const cpFromTrace =
           extractCheckpointFromToolTrace(event.session_id, event.tool_trace) ??
           extractCheckpointFromToolTrace(event.session_id, liveToolTraceRef.current);
@@ -1083,7 +1111,9 @@ export function useChatSession(client: DaemonApiClient) {
         );
         void refreshGlobalsRef.current();
       } else if (event.type === "context_compacted") {
-        clearSessionInFlight(event.session_id);
+        if (!event.mid_turn && event.trigger !== "auto") {
+          clearSessionInFlight(event.session_id);
+        }
         setContextUsage(event.context_usage);
         if (event.compaction) {
           const added = event.compaction;
@@ -1151,7 +1181,7 @@ export function useChatSession(client: DaemonApiClient) {
     ],
   );
 
-  const { wsReady, sendJson } = useSessionSocket({
+  const { wsReady, wsState, sendJson } = useSessionSocket({
     client,
     sessionId: activeSessionId,
     onOpen: handleWsOpen,
@@ -1773,6 +1803,7 @@ export function useChatSession(client: DaemonApiClient) {
     (err: unknown, sid: string, optimisticMessageId?: string) => {
       clearSessionInFlight(sid);
       rollbackOptimisticUserMessages(sid, optimisticMessageId);
+      setLiveActivity(null);
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -1822,6 +1853,8 @@ export function useChatSession(client: DaemonApiClient) {
       }
       setDiagnosticError(null);
       setConnectorWarnings([]);
+      setPauseHint(null);
+      setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
       setLiveContent("");
       setLiveReasoning(null);
       setLiveToolTrace([]);
@@ -1996,6 +2029,7 @@ export function useChatSession(client: DaemonApiClient) {
       try {
         await client.stopSessionRun(sid);
         clearSessionInFlight(sid);
+        setLiveActivity(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -2008,6 +2042,13 @@ export function useChatSession(client: DaemonApiClient) {
         setActiveRuns((prev) => prev.filter((r) => r.session_id !== sid));
         setBusyConflict((prev) => (prev?.activeSessionId === sid ? null : prev));
         if (activeSessionIdRef.current === sid) {
+          const stoppedSess = useAppStore.getState().sessions.find((s) => s.id === sid);
+          setPauseHint(
+            stoppedSess?.mode === "orchestrator"
+              ? "Paused — send a message to guide the main agent"
+              : "Stopped — send a message to continue",
+          );
+          setComposerFocusNonce((n) => n + 1);
           await loadSessionMessages(sid);
           await loadSessionSubagents(sid);
           await loadSessionContext(sid, selectedProfile, reasoningEffort);
@@ -2265,6 +2306,25 @@ export function useChatSession(client: DaemonApiClient) {
     return null;
   }, [activeSession, webLlmMainActive]);
 
+  const liveStatusLabel = useMemo(() => {
+    if (!liveActivity) {
+      return null;
+    }
+    const labels: Record<string, string> = {
+      thinking: "Thinking…",
+      reading_file: "Reading file…",
+      editing_file: "Editing file…",
+      running_command: "Running command…",
+      running_tool: "Running tool…",
+      awaiting_approval: "Awaiting approval",
+    };
+    const base = labels[liveActivity.phase] ?? "Working…";
+    const detail = liveActivity.detail ? ` · ${liveActivity.detail}` : "";
+    const secs = Math.floor(liveActivity.elapsedMs / 1000);
+    const elapsed = secs >= 1 ? ` (${secs}s)` : "";
+    return `${base}${detail}${elapsed}`;
+  }, [liveActivity]);
+
   const applyProfileUpdated = useCallback(
     (updated: typeof userProfile) => {
       if (!updated) return;
@@ -2306,6 +2366,11 @@ export function useChatSession(client: DaemonApiClient) {
     updatingPermissionMode,
     isCurrentSessionRunning,
     stoppingRun,
+    wsState,
+    liveStatusLabel,
+    pauseHint,
+    setPauseHint,
+    composerFocusNonce,
     compacting,
     contextUsage,
     compactions,

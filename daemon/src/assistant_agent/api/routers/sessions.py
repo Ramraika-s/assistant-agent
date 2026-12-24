@@ -421,6 +421,7 @@ def _turn_result_to_chat_response(turn: TurnResult) -> ChatResponse:
     return ChatResponse(
         session_id=turn.session_id,
         status=turn.status,
+        pause_reason=turn.pause_reason,
         assistant_message=(
             _to_message_response(turn.assistant_message)
             if turn.assistant_message is not None
@@ -464,6 +465,9 @@ def _run_to_session_run_response(session_id: str, run: ManagedRun | None) -> Ses
         status=run.status,
         started_at=run.started_at,
         finished_at=run.finished_at,
+        phase=run.phase,
+        phase_detail=run.phase_detail,
+        pause_reason=run.pause_reason,
         partial_content=run.partial_content,
         partial_reasoning=run.partial_reasoning,
         tool_trace=[ToolTraceItem(**entry) for entry in run.tool_trace],
@@ -673,6 +677,12 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
         if hasattr(st.browser_service, "clear_session_runs"):
             st.browser_service.clear_session_runs(session_id)
+        if hasattr(st.coding_staging, "discard_session"):
+            with suppress(Exception):
+                st.coding_staging.discard_session(session_id)
+        if hasattr(st.coding_checkpoints, "delete_session"):
+            with suppress(Exception):
+                st.coding_checkpoints.delete_session(session_id)
         await _broadcast_global_event("session_deleted", {"session_id": session_id})
         return DeleteSessionResponse(deleted=True, session_id=session_id)
 
@@ -830,6 +840,9 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 resource_pool=r.resource_pool,
                 status=r.status,
                 started_at=r.started_at,
+                phase=r.phase,
+                phase_detail=r.phase_detail,
+                pause_reason=r.pause_reason,
                 partial_content=r.partial_content,
                 partial_reasoning=r.partial_reasoning,
                 tool_trace=[ToolTraceItem(**entry) for entry in r.tool_trace],
@@ -857,7 +870,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         st = _state()
         if st.db.get_session(session_id) is None:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id!r}")
-        stopped, run = await st.run_manager.stop_run(session_id)
+        stopped, run = await st.run_manager.stop_run(session_id, reason="user_stop")
         return StopRunResponse(
             ok=True,
             session_id=session_id,
@@ -876,7 +889,11 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         response_model=ChatResponse,
         dependencies=[Depends(require_bearer_auth)],
     )
-    async def chat_in_session(session_id: str, req: ChatRequest) -> ChatResponse:
+    async def chat_in_session(
+        session_id: str,
+        req: ChatRequest,
+        wait: bool = Query(default=True),
+    ) -> ChatResponse:
         st = _state()
         resource_pool = _resolve_session_run_pool(st, session_id, req.model_profile)
 
@@ -900,6 +917,16 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 resource_pool=resource_pool,
                 runner=_runner,
             )
+            if not wait:
+                return ChatResponse(
+                    session_id=session_id,
+                    status="running",
+                    run_id=run.run_id,
+                    assistant_message=None,
+                    tool_events=[],
+                    pending_approvals=[],
+                    tool_trace=[],
+                )
             turn = await st.run_manager.await_run(run)
         except ResourcePoolBusyError as exc:
             raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
@@ -947,6 +974,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         session_id: str,
         message_id: str,
         req: EditMessageRequest,
+        wait: bool = Query(default=True),
     ) -> ChatResponse:
         st = _state()
         try:
@@ -981,6 +1009,16 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 resource_pool=resource_pool,
                 runner=_runner,
             )
+            if not wait:
+                return ChatResponse(
+                    session_id=session_id,
+                    status="running",
+                    run_id=run.run_id,
+                    assistant_message=None,
+                    tool_events=[],
+                    pending_approvals=[],
+                    tool_trace=[],
+                )
             turn = await st.run_manager.await_run(run)
         except ResourcePoolBusyError as exc:
             raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
@@ -1013,6 +1051,7 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
         session_id: str,
         message_id: str,
         req: RegenerateMessageRequest | None = None,
+        wait: bool = Query(default=True),
     ) -> ChatResponse:
         st = _state()
         payload = req if req is not None else RegenerateMessageRequest()
@@ -1048,6 +1087,16 @@ def build_sessions_router(ctx: ApiContext) -> APIRouter:
                 resource_pool=resource_pool,
                 runner=_runner,
             )
+            if not wait:
+                return ChatResponse(
+                    session_id=session_id,
+                    status="running",
+                    run_id=run.run_id,
+                    assistant_message=None,
+                    tool_events=[],
+                    pending_approvals=[],
+                    tool_trace=[],
+                )
             turn = await st.run_manager.await_run(run)
         except ResourcePoolBusyError as exc:
             raise HTTPException(status_code=409, detail=exc.to_detail()) from exc

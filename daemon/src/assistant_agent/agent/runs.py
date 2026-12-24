@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,7 +17,79 @@ from assistant_agent.utils import utc_now_iso as _utc_now_iso
 if TYPE_CHECKING:
     from assistant_agent.api.event_bus import EventBus
 
-RunStatus = Literal["running", "completed", "awaiting_approval", "stopped", "error"]
+RunStatus = Literal["running", "completed", "awaiting_approval", "paused", "stopped", "error"]
+RunPhase = Literal[
+    "thinking",
+    "reading_file",
+    "editing_file",
+    "running_command",
+    "running_tool",
+    "awaiting_approval",
+]
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+_READING_TOOLS = frozenset(
+    {
+        "coding.code_read",
+        "coding.code_glob",
+        "coding.code_grep",
+        "coding__code_read",
+        "coding__code_glob",
+        "coding__code_grep",
+    }
+)
+_EDITING_TOOLS = frozenset(
+    {
+        "coding.code_write",
+        "coding.code_edit",
+        "coding.code_mkdir",
+        "coding__code_write",
+        "coding__code_edit",
+        "coding__code_mkdir",
+        "files_rag.write_or_edit_file",
+    }
+)
+_COMMAND_TOOLS = frozenset(
+    {
+        "coding.code_run",
+        "coding.code_bg_start",
+        "coding.code_bg_status",
+        "coding.code_bg_stop",
+        "coding__code_run",
+        "coding__code_bg_start",
+        "coding__code_bg_status",
+        "coding__code_bg_stop",
+    }
+)
+
+
+def classify_tool_phase(tool_name: str) -> RunPhase:
+    """Map a tool name to an activity-aware heartbeat phase label."""
+    norm = (tool_name or "").strip().lower()
+    if norm in _READING_TOOLS or (norm.startswith("files_rag.") and "read" in norm):
+        return "reading_file"
+    if norm in _EDITING_TOOLS or (
+        norm.startswith("files_rag.") and ("write" in norm or "edit" in norm)
+    ):
+        return "editing_file"
+    if norm in _COMMAND_TOOLS:
+        return "running_command"
+    return "running_tool"
+
+
+def _extract_phase_detail(tool_name: str, arguments: Any) -> str:
+    """Extract a concise human-readable detail string for heartbeat status."""
+    clean_name = (tool_name or "").strip()
+    if isinstance(arguments, Mapping):
+        for key in ("path", "file_path", "command", "pattern"):
+            val = arguments.get(key)
+            if isinstance(val, str) and val.strip():
+                snippet = " ".join(val.strip().split())
+                if len(snippet) > 80:
+                    snippet = snippet[:77] + "..."
+                return f"{clean_name}: {snippet}" if clean_name else snippet
+    return clean_name
 
 
 class ResourcePoolBusyError(RuntimeError):
@@ -65,6 +139,13 @@ class ManagedRun:
     events: list[dict[str, Any]] = field(default_factory=list)
     task: asyncio.Task[Any] | None = None
     cancel_requested: bool = False
+    phase: RunPhase = "thinking"
+    phase_detail: str = ""
+    pause_reason: str | None = None
+    stop_reason: str | None = None
+    started_monotonic: float = field(default_factory=time.monotonic)
+    last_activity_monotonic: float = field(default_factory=time.monotonic)
+    _heartbeat_task: asyncio.Task[None] | None = None
     result: Any | None = None
     stopped_message: MessageRecord | None = None
     error_detail: str | None = None
@@ -80,6 +161,10 @@ class ManagedRun:
             "session_id": self.session_id,
             "resource_pool": self.resource_pool,
             "status": self.status,
+            "phase": self.phase,
+            "phase_detail": self.phase_detail,
+            "pause_reason": self.pause_reason,
+            "elapsed_ms": max(0, int((time.monotonic() - self.started_monotonic) * 1000)),
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "partial_content": self.partial_content,
@@ -103,13 +188,31 @@ class ManagedRun:
         if event_id is not None:
             event["event_id"] = event_id
         event.update(payload)
-        self.events.append(event)
+        if event_type != "run_heartbeat":
+            self.events.append(event)
 
-        if event_type == "reasoning_done":
+        if event_type in {
+            "turn_started",
+            "reasoning_chunk",
+            "content_chunk",
+            "tool_call_started",
+            "tool_call_finished",
+            "subagent_status",
+            "browser_subagent_step",
+            "run_activity",
+        }:
+            self.last_activity_monotonic = time.monotonic()
+
+        if event_type == "turn_started":
+            self.phase = "thinking"
+            self.phase_detail = ""
+        elif event_type == "reasoning_done":
             rc = payload.get("reasoning_content")
             if isinstance(rc, str):
                 self.partial_reasoning = rc
         elif event_type == "reasoning_chunk":
+            self.phase = "thinking"
+            self.phase_detail = ""
             txt = payload.get("text")
             if isinstance(txt, str) and txt:
                 raw_step = payload.get("step")
@@ -131,6 +234,8 @@ class ManagedRun:
                 if step is not None:
                     self._last_reasoning_step = step
         elif event_type == "content_chunk":
+            self.phase = "thinking"
+            self.phase_detail = ""
             txt = payload.get("text")
             if isinstance(txt, str):
                 self.partial_content += txt
@@ -146,9 +251,12 @@ class ManagedRun:
                 self.tool_trace = list(tt)
         elif event_type == "tool_call_started":
             call_id = str(payload.get("call_id") or "")
+            tool_name = str(payload.get("tool_name") or "")
+            self.phase = classify_tool_phase(tool_name)
+            self.phase_detail = _extract_phase_detail(tool_name, payload.get("arguments"))
             entry = {
                 "call_id": call_id,
-                "tool_name": str(payload.get("tool_name") or ""),
+                "tool_name": tool_name,
                 "arguments": payload.get("arguments"),
                 "output": None,
                 "tier": "pending",
@@ -158,6 +266,8 @@ class ManagedRun:
             }
             self.tool_trace.append(entry)
         elif event_type == "tool_call_finished":
+            self.phase = "thinking"
+            self.phase_detail = ""
             call_id = str(payload.get("call_id") or "")
             finished_entry = {
                 "call_id": call_id,
@@ -224,6 +334,12 @@ class ManagedRun:
                 if not replaced:
                     runs.append(updated_run)
                 break
+        elif event_type == "approval_required":
+            self.phase = "awaiting_approval"
+            self.phase_detail = str(payload.get("tool_name") or "")
+        elif event_type == "run_paused":
+            raw_reason = payload.get("reason")
+            self.pause_reason = str(raw_reason) if raw_reason else self.pause_reason
         elif event_type == "subagent_batch_completed":
             batch_id = str(payload.get("batch_id") or "")
             for batch in self.subagent_batches:
@@ -243,9 +359,16 @@ class ManagedRun:
 class RunManager:
     """Manages decoupled background chat runs with resource-pool locking and live reattach."""
 
-    def __init__(self, db: Database, *, event_bus: EventBus | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        event_bus: EventBus | None = None,
+        heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    ) -> None:
         self._db = db
         self._event_bus = event_bus
+        self._heartbeat_interval_seconds = max(0.01, float(heartbeat_interval_seconds))
         self._active_by_session: dict[str, ManagedRun] = {}
         self._active_by_pool: dict[str, ManagedRun] = {}
         self._latest_by_session: dict[str, ManagedRun] = {}
@@ -330,22 +453,56 @@ class RunManager:
         if self._event_bus is not None:
             _on_event._publishes_to_event_bus = True  # type: ignore[attr-defined]
 
+        async def _heartbeat_loop() -> None:
+            try:
+                while run.status == "running":
+                    await asyncio.sleep(self._heartbeat_interval_seconds)
+                    if run.status != "running":
+                        break
+                    await _on_event(
+                        "run_heartbeat",
+                        {
+                            "session_id": session_id,
+                            "run_id": run.run_id,
+                            "phase": run.phase,
+                            "detail": run.phase_detail,
+                            "elapsed_ms": max(
+                                0, int((time.monotonic() - run.started_monotonic) * 1000)
+                            ),
+                        },
+                    )
+            except asyncio.CancelledError:
+                return
+
         async def _execute() -> Any:
+            run._heartbeat_task = asyncio.create_task(
+                _heartbeat_loop(),
+                name=f"chat-run-hb-{run.run_id[:8]}",
+            )
             try:
                 result = await runner(_on_event)
                 run.result = result
                 run.status = getattr(result, "status", "completed")
+                pause_reason = getattr(result, "pause_reason", None)
+                if pause_reason:
+                    run.pause_reason = str(pause_reason)
+                if run.status == "paused":
+                    run.stopped_message = getattr(result, "assistant_message", None)
                 run.finished_at = _utc_now_iso()
                 return result
             except asyncio.CancelledError:
                 run.status = "stopped"
                 run.finished_at = _utc_now_iso()
+                stop_reason = run.stop_reason or "user_stop"
+                stop_message = "Stopped by user — send a message to continue."
                 has_partial = bool(
                     run.partial_content.strip() or run.partial_reasoning.strip() or run.tool_trace
                 )
                 if has_partial:
                     persisted_content = (
-                        run.partial_content if run.partial_content.strip() else "[Stopped by user]"
+                        run.partial_content
+                        if run.partial_content.strip()
+                        else ("[Stopped by user]" if run.cancel_requested else "[Paused]")
                     )
                     persisted_reasoning = run.partial_reasoning.strip() or None
                     msg = self._db.add_message(
@@ -366,6 +523,8 @@ class RunManager:
                             "content": msg.content,
                             "reasoning_content": msg.reasoning_content,
                             "tool_trace": list(run.tool_trace),
+                            "reason": stop_reason,
+                            "message": stop_message,
                             "stopped": True,
                         },
                     )
@@ -376,6 +535,8 @@ class RunManager:
                             "session_id": session_id,
                             "run_id": run.run_id,
                             "message_id": None,
+                            "reason": stop_reason,
+                            "message": stop_message,
                             "stopped": True,
                         },
                     )
@@ -413,6 +574,12 @@ class RunManager:
                 await _on_event("error", {"session_id": session_id, "detail": str(exc)})
                 raise
             finally:
+                hb_task = run._heartbeat_task
+                run._heartbeat_task = None
+                if hb_task is not None and not hb_task.done():
+                    hb_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await hb_task
                 if self._active_by_session.get(session_id) is run:
                     del self._active_by_session[session_id]
                 if resource_pool == "local_gpu" and self._active_by_pool.get(resource_pool) is run:
@@ -468,13 +635,16 @@ class RunManager:
                 return None
             raise
 
-    async def stop_run(self, session_id: str) -> tuple[bool, ManagedRun | None]:
+    async def stop_run(
+        self, session_id: str, *, reason: str = "user_stop"
+    ) -> tuple[bool, ManagedRun | None]:
         """Cancel the active run for session_id idempotently and wait for lock release."""
         run = self.get_active_run(session_id)
         if run is None or run.task is None:
             return False, self.get_latest_run(session_id)
 
         run.cancel_requested = True
+        run.stop_reason = reason
         run.task.cancel()
         try:
             await run.task

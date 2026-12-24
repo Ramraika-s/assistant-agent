@@ -447,23 +447,33 @@ export class DaemonIpcClient {
   resolveApproval(
     approvalId: string,
     body: ResolveApprovalParams,
+    opts?: { wait?: boolean },
   ): Promise<ResolveApprovalResponse> {
+    const qs = opts?.wait === false ? "?wait=false" : "";
     return this.requestJson<ResolveApprovalResponse>(
-      `/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      `/approvals/${encodeURIComponent(approvalId)}/resolve${qs}`,
       {
         method: "POST",
         body,
-        timeoutMs: 180_000,
+        timeoutMs: opts?.wait === false ? 30_000 : 180_000,
       },
     );
   }
 
-  sendMessage(sessionId: string, body: SendMessageParams): Promise<ChatResponse> {
-    return this.requestJson<ChatResponse>(`/sessions/${encodeURIComponent(sessionId)}/chat`, {
-      method: "POST",
-      body,
-      timeoutMs: 300_000,
-    });
+  sendMessage(
+    sessionId: string,
+    body: SendMessageParams,
+    opts?: { wait?: boolean },
+  ): Promise<ChatResponse> {
+    const qs = opts?.wait === false ? "?wait=false" : "";
+    return this.requestJson<ChatResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/chat${qs}`,
+      {
+        method: "POST",
+        body,
+        timeoutMs: opts?.wait === false ? 30_000 : 300_000,
+      },
+    );
   }
 
   cancelRun(sessionId: string): Promise<StopRunResponse> {
@@ -520,7 +530,7 @@ export class DaemonIpcClient {
     onEvent: (event: SessionWsEvent | Record<string, unknown>) => void,
     options?: SessionWsOptions,
   ): SessionWsHandle {
-    const maxRetries = options?.maxRetries ?? 5;
+    const maxRetries = options?.maxRetries ?? 12;
     const baseDelayMs = options?.baseDelayMs ?? 300;
     const maxDelayMs = options?.maxDelayMs ?? 5_000;
     const url = `ws+unix://${this.socketPath}:${wsPath}`;

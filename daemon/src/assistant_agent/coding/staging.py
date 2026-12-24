@@ -241,6 +241,14 @@ class CodingStagingManager:
         if rdir.is_dir() and not any(rdir.iterdir()):
             shutil.rmtree(rdir, ignore_errors=True)
 
+    def discard_session(self, session_id: str) -> int:
+        """Delete all ephemeral staged backups and manifests belonging to session_id."""
+        with self._lock:
+            targets = self._iter_records_unlocked(session_id=session_id)
+            for rec in targets:
+                self._cleanup_entry_unlocked(rec)
+            return len(targets)
+
     def accept(self, change_id: str) -> dict[str, Any]:
         """Accept a staged change: delete its backup and record compact SQLite audit metadata."""
         with self._lock:

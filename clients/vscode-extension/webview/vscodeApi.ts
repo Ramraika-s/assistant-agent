@@ -58,6 +58,14 @@ export interface AgentHostBridge {
 
 let seq = 0;
 
+const RPC_DEFAULT_TIMEOUT_MS = 30_000;
+const RPC_METHOD_TIMEOUTS_MS: Partial<Record<RpcMethod, number>> = {
+  compactSession: 120_000,
+  generateCommitMessage: 120_000,
+  sendMessage: 30_000,
+  resolveApproval: 30_000,
+};
+
 export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBridge {
   const api = customApi ?? getVsCodeApi();
   const pending = new Map<
@@ -65,7 +73,7 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
     {
       resolve: (val: unknown) => void;
       reject: (err: RpcClientError) => void;
-      timer: ReturnType<typeof setTimeout>;
+      timer: ReturnType<typeof setTimeout> | null;
     }
   >();
   const listeners = new Set<(message: HostToWebviewMessage) => void>();
@@ -81,7 +89,9 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
         return;
       }
       pending.delete(data.id);
-      clearTimeout(entry.timer);
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
       if (data.ok) {
         entry.resolve(data.result);
       } else {
@@ -107,8 +117,12 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
     rpc<M extends RpcMethod>(
       method: M,
       params: RpcMethodMap[M]["params"],
-      timeoutMs = 120_000,
+      timeoutMs?: number,
     ): Promise<RpcMethodMap[M]["result"]> {
+      const effectiveTimeoutMs =
+        timeoutMs !== undefined
+          ? timeoutMs
+          : (RPC_METHOD_TIMEOUTS_MS[method] ?? RPC_DEFAULT_TIMEOUT_MS);
       seq += 1;
       const id = `rpc_${Date.now()}_${seq}`;
       const message: WebviewToHostMessage = {
@@ -118,10 +132,13 @@ export function createVsCodeHostBridge(customApi?: VsCodeApiLike): AgentHostBrid
         params: params as Record<string, unknown>,
       };
       return new Promise<RpcMethodMap[M]["result"]>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error(`RPC timeout (${method}) after ${timeoutMs}ms`));
-        }, timeoutMs);
+        const timer =
+          effectiveTimeoutMs > 0
+            ? setTimeout(() => {
+              pending.delete(id);
+              reject(new Error(`RPC timeout (${method}) after ${effectiveTimeoutMs}ms`));
+            }, effectiveTimeoutMs)
+            : null;
         pending.set(id, {
           resolve: resolve as (val: unknown) => void,
           reject,

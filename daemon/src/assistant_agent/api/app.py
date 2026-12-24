@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -360,6 +361,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = Database(cfg.db_path)
+        with suppress(Exception):
+            db.run_sqlite_hygiene(ttl_days=30)
         if getattr(resolved_vision, "db", None) is None:
             resolved_vision.db = db
         if getattr(resolved_vision, "prompt_registry", None) is None:
@@ -675,9 +678,24 @@ def create_app(
         if enable_cloud_auto_sync:
             resolved_cloud_discovery.start_auto_sync_loop()
         await resolved_telegram_service.start_if_enabled()
+
+        async def _periodic_sqlite_hygiene() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(6 * 3600)
+                    if not run_manager.get_active_runs():
+                        with suppress(Exception):
+                            db.run_sqlite_hygiene(ttl_days=30)
+            except asyncio.CancelledError:
+                return
+
+        hygiene_task = asyncio.create_task(_periodic_sqlite_hygiene(), name="sqlite-hygiene-loop")
         try:
             yield
         finally:
+            hygiene_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hygiene_task
             await resolved_telegram_service.stop()
             await resolved_cloud_discovery.stop_auto_sync_loop()
             await resolved_cloud_router.aclose()

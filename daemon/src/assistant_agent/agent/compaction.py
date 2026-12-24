@@ -239,6 +239,32 @@ def _format_transcript_for_compaction(
     return "\n".join(lines), pruned_count
 
 
+def _select_mid_turn_compaction_split(
+    active_messages: Sequence[MessageRecord],
+    keep_recent_messages: int = 6,
+) -> tuple[list[MessageRecord], list[MessageRecord]]:
+    """Split a long single-turn tool loop without splitting tool_calls from tool responses."""
+    n = len(active_messages)
+    keep = max(2, min(20, int(keep_recent_messages)))
+    if n <= keep + 2:
+        return [], list(active_messages)
+
+    split_idx = n - keep
+    while split_idx > 0 and active_messages[split_idx].role == "tool":
+        split_idx -= 1
+    if (
+        split_idx > 0
+        and active_messages[split_idx - 1].role == "assistant"
+        and active_messages[split_idx - 1].tool_calls_json
+    ):
+        split_idx -= 1
+
+    if split_idx < 4:
+        return [], list(active_messages)
+
+    return list(active_messages[:split_idx]), list(active_messages[split_idx:])
+
+
 async def compact_session(
     *,
     db: Database,
@@ -249,6 +275,8 @@ async def compact_session(
     trigger: Literal["manual", "auto"] = "manual",
     focus: str | None = None,
     keep_recent_turns: int = 4,
+    keep_recent_messages: int = 6,
+    allow_mid_turn: bool = False,
     reasoning_effort: str | None = None,
     extra_secrets: Sequence[str] = (),
     system_prompt_chars: int = 1600,
@@ -270,6 +298,10 @@ async def compact_session(
     active_messages = slice_messages_after_compaction(all_messages, latest)
     bounded_keep = max(1, min(10, int(keep_recent_turns)))
     older, recent = _select_compaction_split(active_messages, bounded_keep)
+    if len(older) < 2 and allow_mid_turn:
+        older, recent = _select_mid_turn_compaction_split(
+            active_messages, keep_recent_messages=keep_recent_messages
+        )
 
     if len(older) < 2:
         return CompactionOutcome(

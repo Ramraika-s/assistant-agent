@@ -216,6 +216,7 @@ def build_approvals_router(ctx: ApiContext) -> APIRouter:
     async def resolve_approval(
         approval_id: str,
         req: ResolveApprovalRequest,
+        wait: bool = Query(default=True),
     ) -> Response | ResolveApprovalResponse:
         from .sessions import (
             _resolve_session_run_pool,
@@ -287,6 +288,18 @@ def build_approvals_router(ctx: ApiContext) -> APIRouter:
                         resource_pool=resource_pool,
                         runner=_runner,
                     )
+                    if not wait:
+                        return ResolveApprovalResponse(
+                            approval=_to_approval_response(ap),
+                            assistant_message=None,
+                            result_summary=None,
+                            error_text=None,
+                            duration_ms=None,
+                            status="running",
+                            run_id=run.run_id,
+                            pending_approvals=[],
+                            tool_trace=[],
+                        )
                     res = await st.run_manager.await_run(run)
                     if res is None:
                         stopped_run = run

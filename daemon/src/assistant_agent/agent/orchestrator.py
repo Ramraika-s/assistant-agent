@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import inspect
 import json
@@ -124,6 +125,8 @@ from .compaction import (
     ContextUsage,
     compact_session,
     compute_context_usage,
+    estimate_effective_context_tokens,
+    get_auto_compact_threshold,
     prune_bulky_tool_outputs,
     slice_messages_after_compaction,
 )
@@ -803,7 +806,7 @@ class TurnResult:
     """Outcome of a single user turn in a conversation session."""
 
     session_id: str
-    status: Literal["completed", "awaiting_approval"]
+    status: Literal["completed", "awaiting_approval", "paused"]
     assistant_message: MessageRecord | None
     tool_events: tuple[ToolEvent, ...]
     pending_approvals: tuple[ApprovalRecord, ...]
@@ -811,6 +814,7 @@ class TurnResult:
     compaction: CompactionOutcome | None = None
     connector_warnings: tuple[str, ...] = ()
     subagent_batches: tuple[tuple[SubagentBatchRecord, tuple[SubagentRunRecord, ...]], ...] = ()
+    pause_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -835,6 +839,152 @@ def _truncate_summary(text: str, limit: int = 1000) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "... [truncated]"
+
+
+_MUTATING_WORKSPACE_TOOLS = frozenset(
+    {
+        "coding.code_write",
+        "coding.code_edit",
+        "coding.code_mkdir",
+        "files_rag.write_or_edit_file",
+    }
+)
+
+
+def _canonical_args_hash(args: Any) -> str:
+    try:
+        serialized = json.dumps(args, sort_keys=True, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        serialized = repr(args)
+    return hashlib.sha256(serialized.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _normalize_error_signature(raw_error: str) -> str:
+    collapsed = " ".join((raw_error or "").strip().split())
+    return collapsed[:200] if collapsed else "unknown_error"
+
+
+def _inspect_tool_outcome(
+    canonical_name: str,
+    raw_output: str,
+    *,
+    raised_error: str | None = None,
+) -> tuple[bool, str]:
+    """Return (is_failure, error_signature) for a completed or failed tool invocation."""
+    if raised_error is not None:
+        return True, _normalize_error_signature(raised_error)
+    parsed: Any = None
+    if raw_output:
+        try:
+            parsed = json.loads(raw_output)
+        except (TypeError, ValueError):
+            parsed = None
+    if isinstance(parsed, Mapping):
+        if parsed.get("ok") is False:
+            err_msg = str(
+                parsed.get("error")
+                or parsed.get("detail")
+                or parsed.get("message")
+                or parsed.get("reason")
+                or parsed.get("stderr")
+                or raw_output
+            )
+            return True, _normalize_error_signature(err_msg)
+        exit_code = parsed.get("exit_code")
+        if (
+            canonical_name == "coding.code_run"
+            and isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and exit_code != 0
+        ):
+            err_msg = str(
+                parsed.get("stderr")
+                or parsed.get("error")
+                or parsed.get("stdout")
+                or f"exit_code={exit_code}"
+            )
+            return True, _normalize_error_signature(f"exit={exit_code}: {err_msg}")
+    return False, ""
+
+
+class _DoomLoopTracker:
+    """Detects consecutive identical failing loops or A->B->A->B failure oscillations."""
+
+    NUDGE_THRESHOLD = 4
+    SOFT_STOP_THRESHOLD = 6
+
+    def __init__(self) -> None:
+        self.workspace_mutation_counter = 0
+        self._last_output_hash_by_cmd: dict[str, str] = {}
+        self._failure_streak: list[tuple[str, str, str, int]] = []
+        self._nudge_sent_for_loop: tuple[str, str, str, int] | None = None
+
+    def record(
+        self,
+        *,
+        tool_name: str,
+        args: Any,
+        is_failure: bool,
+        error_signature: str = "",
+        output_text: str = "",
+    ) -> Literal["ok", "nudge", "soft_stop"]:
+        args_hash = _canonical_args_hash(args)
+        if not is_failure:
+            if tool_name in _MUTATING_WORKSPACE_TOOLS:
+                self.workspace_mutation_counter += 1
+            elif tool_name == "coding.code_run":
+                cmd_key = args_hash
+                out_hash = hashlib.sha256(
+                    (output_text or "").encode("utf-8", errors="replace")
+                ).hexdigest()[:16]
+                prev_hash = self._last_output_hash_by_cmd.get(cmd_key)
+                self._last_output_hash_by_cmd[cmd_key] = out_hash
+                if prev_hash is None or prev_hash != out_hash:
+                    self.workspace_mutation_counter += 1
+            self._failure_streak.clear()
+            self._nudge_sent_for_loop = None
+            return "ok"
+
+        err_sig = _normalize_error_signature(error_signature)
+        mut = self.workspace_mutation_counter
+        entry = (tool_name, args_hash, err_sig, mut)
+        if self._failure_streak and self._failure_streak[-1][3] != mut:
+            self._failure_streak.clear()
+            self._nudge_sent_for_loop = None
+        self._failure_streak.append(entry)
+        if len(self._failure_streak) > 12:
+            self._failure_streak = self._failure_streak[-12:]
+
+        streak = self._failure_streak
+        n = len(streak)
+
+        # 1. Identical consecutive failures (4 -> nudge, 6 -> soft_stop)
+        if n >= self.SOFT_STOP_THRESHOLD and len(set(streak[-self.SOFT_STOP_THRESHOLD :])) == 1:
+            return "soft_stop"
+        if n >= self.NUDGE_THRESHOLD and len(set(streak[-self.NUDGE_THRESHOLD :])) == 1:
+            if self._nudge_sent_for_loop != entry:
+                self._nudge_sent_for_loop = entry
+                return "nudge"
+            return "ok"
+
+        # 2. A -> B -> A -> B oscillation with identical errors and zero progress
+        if (
+            n >= self.SOFT_STOP_THRESHOLD
+            and streak[-6] == streak[-4] == streak[-2]
+            and streak[-5] == streak[-3] == streak[-1]
+            and streak[-6] != streak[-5]
+        ):
+            return "soft_stop"
+        if (
+            n >= self.NUDGE_THRESHOLD
+            and streak[-4] == streak[-2]
+            and streak[-3] == streak[-1]
+            and streak[-4] != streak[-3]
+            and self._nudge_sent_for_loop != entry
+        ):
+            self._nudge_sent_for_loop = entry
+            return "nudge"
+        return "ok"
 
 
 def _redact_audit_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
@@ -2247,6 +2397,20 @@ class AgentOrchestrator:
             if msg.role == "user":
                 last_user_idx = idx
 
+        prefix_parts = [
+            p
+            for p in (
+                turn_memory_context,
+                turn_skills_context,
+                turn_workspace_context,
+                turn_connectors_context,
+            )
+            if p
+        ]
+        # Preserve workspace/AGENTS.md/skills context if mid-turn compaction folded the user prompt.
+        if last_user_idx == -1 and prefix_parts:
+            messages.append({"role": "system", "content": "\n\n".join(prefix_parts)})
+
         history_entries: list[dict[str, Any]] = []
         for idx, msg in enumerate(db_msgs):
             if msg.role == "assistant":
@@ -2278,19 +2442,8 @@ class AgentOrchestrator:
                 history_entries.append(entry)
             else:
                 content = msg.content
-                if idx == last_user_idx:
-                    prefix_parts = [
-                        p
-                        for p in (
-                            turn_memory_context,
-                            turn_skills_context,
-                            turn_workspace_context,
-                            turn_connectors_context,
-                        )
-                        if p
-                    ]
-                    if prefix_parts:
-                        content = "\n\n".join([*prefix_parts, content])
+                if idx == last_user_idx and prefix_parts:
+                    content = "\n\n".join([*prefix_parts, content])
                 history_entries.append({"role": msg.role, "content": content})
 
         pruned_history, _ = prune_bulky_tool_outputs(
@@ -2349,6 +2502,10 @@ class AgentOrchestrator:
         *,
         focus: str | None = None,
         keep_recent_turns: int = 4,
+        keep_recent_messages: int = 6,
+        allow_mid_turn: bool = False,
+        mid_turn: bool = False,
+        preserve_read_files: bool = True,
         trigger: Literal["manual", "auto"] = "manual",
         model_profile: str | None = None,
         reasoning_effort: str | None = None,
@@ -2401,12 +2558,14 @@ class AgentOrchestrator:
             trigger=trigger,
             focus=focus,
             keep_recent_turns=keep_recent_turns,
+            keep_recent_messages=keep_recent_messages,
+            allow_mid_turn=allow_mid_turn,
             reasoning_effort=resolved_effort,
             extra_secrets=extra_secrets,
             system_prompt_chars=sys_chars,
             prompt_registry=self.prompt_registry,
         )
-        if outcome.compacted:
+        if outcome.compacted and not preserve_read_files:
             self.clear_read_files(session_id)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         tool_name = "session.auto_compact" if trigger == "auto" else "session.manual_compact"
@@ -2444,6 +2603,7 @@ class AgentOrchestrator:
                 "compacted": outcome.compacted,
                 "reason": outcome.reason,
                 "trigger": trigger,
+                "mid_turn": mid_turn,
                 "tokens_before": outcome.tokens_before,
                 "tokens_after": outcome.tokens_after,
                 "messages_compacted": outcome.messages_compacted,
@@ -5566,9 +5726,18 @@ class AgentOrchestrator:
         )
         turn_target = self._resolve_prompt_target_for_model(profile, model_id=profile_name)
         allow_subagent = mode == "orchestrator"
+        effective_coding_mode = self.get_effective_coding_mode(session_id)
+        unlimited_steps = effective_coding_mode == "code"
+        doom_tracker = _DoomLoopTracker()
         xml_recovery_count = 0
         ephemeral_nudge: str | None = None
-        for _step in range(self.max_steps):
+        last_mid_compact_step = -999
+        auto_compact_threshold = get_auto_compact_threshold(resolved_effort)
+        _step = -1
+        while True:
+            _step += 1
+            if not unlimited_steps and _step >= self.max_steps:
+                break
             catalog_by_canonical, catalog_by_namespace = self._discover_catalog_tools(
                 allow_subagent_delegate=allow_subagent
             )
@@ -5739,7 +5908,7 @@ class AgentOrchestrator:
                     if recovered_calls:
                         xml_recovery_count += 1
                         effective_tool_calls = tuple(recovered_calls)
-                    elif _step + 1 < self.max_steps:
+                    elif unlimited_steps or _step + 1 < self.max_steps:
                         xml_recovery_count += 1
                         ephemeral_nudge = (
                             "Your previous `<tool_call>` block could not be parsed. "
@@ -5800,6 +5969,32 @@ class AgentOrchestrator:
             responded_call_ids.clear()
             abort_corrupted_tool: str | None = None
             abort_corrupted_detail: str | None = None
+            doom_stop_info: tuple[str, str] | None = None
+
+            async def _record_doom_outcome(
+                tool_name_rec: str,
+                args_rec: Any,
+                *,
+                is_failure: bool,
+                err_sig: str = "",
+                output_text: str = "",
+            ) -> None:
+                nonlocal ephemeral_nudge, doom_stop_info
+                action = doom_tracker.record(
+                    tool_name=tool_name_rec,
+                    args=args_rec,
+                    is_failure=is_failure,
+                    error_signature=err_sig,
+                    output_text=output_text,
+                )
+                if action == "nudge":
+                    ephemeral_nudge = (
+                        f"Doom-loop warning: you repeated a failing tool call (`{tool_name_rec}`) "
+                        "4 times with identical errors and zero workspace progress. "
+                        "Inspect the error carefully and try a different approach or ask the user."
+                    )
+                elif action == "soft_stop":
+                    doom_stop_info = (tool_name_rec, err_sig)
 
             for tc in effective_tool_calls:
                 try:
@@ -5882,6 +6077,12 @@ class AgentOrchestrator:
                         {"session_id": session_id, **trace_entry},
                     )
                     await _emit(on_event, "tool_event", asdict(event))
+                    await _record_doom_outcome(
+                        canonical_name,
+                        {"raw": tc.arguments_raw},
+                        is_failure=True,
+                        err_sig=parse_error,
+                    )
                     continue
 
                 args = self._normalize_local_tool_args(
@@ -5977,6 +6178,12 @@ class AgentOrchestrator:
                                 {"session_id": session_id, **trace_entry},
                             )
                             await _emit(on_event, "tool_event", asdict(event))
+                            await _record_doom_outcome(
+                                canonical_name,
+                                args,
+                                is_failure=True,
+                                err_sig=schema_err,
+                            )
                             continue
 
                     elif tool_ns != "tools" and tool_ns not in ALWAYS_ON_NAMESPACES:
@@ -6066,6 +6273,12 @@ class AgentOrchestrator:
                             {"session_id": session_id, **trace_entry},
                         )
                         await _emit(on_event, "tool_event", asdict(event))
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=True,
+                            err_sig=err_reason,
+                        )
                         continue
                     if canonical_name == "coding.code_edit" and gate_action in {"allow", "approve"}:
                         rbe_err = self.check_read_before_edit(
@@ -6096,6 +6309,12 @@ class AgentOrchestrator:
                                 on_event,
                                 "tool_call_finished",
                                 {"session_id": session_id, **trace_entry},
+                            )
+                            await _record_doom_outcome(
+                                canonical_name,
+                                args,
+                                is_failure=True,
+                                err_sig=rbe_err["message"],
                             )
                             continue
                     if gate_action == "approve" and gate_payload is not None:
@@ -6298,6 +6517,22 @@ class AgentOrchestrator:
                         {"session_id": session_id, **trace_entry},
                     )
                     await _emit(on_event, "tool_event", asdict(event))
+                    if trace_entry.get("status") == "error":
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=True,
+                            err_sig=str(trace_entry.get("output") or ""),
+                        )
+                    else:
+                        is_fail, fail_sig = _inspect_tool_outcome(canonical_name, tool_output)
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=is_fail,
+                            err_sig=fail_sig,
+                            output_text=tool_output,
+                        )
                     continue
 
                 if evaluation.decision is PolicyDecision.DENY:
@@ -6364,6 +6599,12 @@ class AgentOrchestrator:
                         {"session_id": session_id, **trace_entry},
                     )
                     await _emit(on_event, "tool_event", asdict(event))
+                    await _record_doom_outcome(
+                        canonical_name,
+                        args,
+                        is_failure=True,
+                        err_sig=safe_reason,
+                    )
                     continue
 
                 if evaluation.decision is PolicyDecision.AUTO_ALLOW:
@@ -6638,6 +6879,22 @@ class AgentOrchestrator:
                         {"session_id": session_id, **trace_entry},
                     )
                     await _emit(on_event, "tool_event", asdict(event))
+                    if trace_entry.get("status") == "error":
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=True,
+                            err_sig=str(trace_entry.get("output") or ""),
+                        )
+                    else:
+                        is_fail, fail_sig = _inspect_tool_outcome(canonical_name, tool_output)
+                        await _record_doom_outcome(
+                            canonical_name,
+                            args,
+                            is_failure=is_fail,
+                            err_sig=fail_sig,
+                            output_text=tool_output,
+                        )
                     continue
 
                 # Deterministic write-argument sanity guard BEFORE precheck/approval creation
@@ -6953,6 +7210,97 @@ class AgentOrchestrator:
                     connector_warnings=tuple(connector_warnings),
                     subagent_batches=tuple(batches_acc),
                 )
+
+            if doom_stop_info is not None:
+                doom_tool, doom_err = doom_stop_info
+                combined_reasoning = "\n\n".join(accumulated_reasoning) or None
+                pause_text = (
+                    f"Paused: detected repeated failing tool loop on `{doom_tool}` "
+                    f"({doom_err}) with zero workspace progress. "
+                    "Send a message to guide the next step."
+                )
+                pause_msg = self.db.add_message(
+                    session_id,
+                    "assistant",
+                    pause_text,
+                    reasoning_content=combined_reasoning,
+                    tool_trace=tool_trace or None,
+                    stopped=True,
+                )
+                await _emit(
+                    on_event,
+                    "run_paused",
+                    {
+                        "session_id": session_id,
+                        "reason": "doom_loop",
+                        "tool_name": doom_tool,
+                        "error": doom_err,
+                        "message": pause_text,
+                        "message_id": pause_msg.id,
+                        "content": pause_msg.content,
+                        "reasoning_content": combined_reasoning,
+                        "tool_trace": tool_trace,
+                    },
+                )
+                await _emit(
+                    on_event,
+                    "run_stopped",
+                    {
+                        "session_id": session_id,
+                        "reason": "doom_loop",
+                        "message": pause_text,
+                        "message_id": pause_msg.id,
+                        "content": pause_msg.content,
+                        "reasoning_content": combined_reasoning,
+                        "tool_trace": tool_trace,
+                        "stopped": True,
+                    },
+                )
+                return TurnResult(
+                    session_id=session_id,
+                    status="paused",
+                    pause_reason="doom_loop",
+                    assistant_message=pause_msg,
+                    tool_events=tuple(tool_events),
+                    pending_approvals=(),
+                    tool_trace=tuple(tool_trace),
+                    connector_warnings=tuple(connector_warnings),
+                    subagent_batches=tuple(batches_acc),
+                )
+
+            # Mid-run auto-compaction between steps when context approaches model budget.
+            if (_step - last_mid_compact_step) >= 2:
+                try:
+                    all_msgs_now = self.db.get_messages(session_id)
+                    comps_now = self.db.list_compactions(session_id)
+                    latest_comp_now = comps_now[-1] if comps_now else None
+                    est_tokens_now = estimate_effective_context_tokens(
+                        all_msgs_now,
+                        latest_comp_now,
+                        system_prompt_chars=len(self._compose_system_prompt()),
+                    )
+                    effective_tokens_now = max(raw_prompt_toks, est_tokens_now)
+                    ctx_win = max(1024, int(profile.context_window))
+                    if (effective_tokens_now / ctx_win) >= auto_compact_threshold:
+                        mid_outcome = await self.compact_session_now(
+                            session_id,
+                            trigger="auto",
+                            model_profile=profile_name,
+                            reasoning_effort=resolved_effort,
+                            preserve_read_files=True,
+                            allow_mid_turn=True,
+                            mid_turn=True,
+                            on_event=on_event,
+                        )
+                        if mid_outcome.compacted:
+                            last_mid_compact_step = _step
+                except Exception as exc:  # pragma: no cover - fallback to Stage A pruning
+                    logger.warning(
+                        "Mid-run auto-compaction failed for session %s at step %d: %s",
+                        session_id,
+                        _step,
+                        exc,
+                    )
 
         combined_reasoning = "\n\n".join(accumulated_reasoning) or None
         final_msg = self.db.add_message(

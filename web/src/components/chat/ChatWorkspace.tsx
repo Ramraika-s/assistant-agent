@@ -117,6 +117,11 @@ export interface ChatWorkspaceProps {
   onDismissBrowserRun?: () => void;
   stopping?: boolean;
   onStopRun?: (sessionId?: string) => Promise<void>;
+  wsState?: "connected" | "reconnecting" | "disconnected";
+  liveStatusLabel?: string | null;
+  pauseHint?: string | null;
+  onDismissPauseHint?: () => void;
+  composerFocusNonce?: number;
   localGpuBusyNotice?: {
     activeSessionId: string;
     activeSessionTitle?: string | null;
@@ -234,6 +239,11 @@ export function ChatWorkspace({
   onDismissBrowserRun,
   stopping = false,
   onStopRun,
+  wsState = "connected",
+  liveStatusLabel = null,
+  pauseHint = null,
+  onDismissPauseHint,
+  composerFocusNonce = 0,
   localGpuBusyNotice = null,
   onJumpToSession,
   onFetchEditImpact,
@@ -288,6 +298,12 @@ export function ChatWorkspace({
     setEditingTitle(false);
     setDismissedMissingWsKey(null);
   }, [activeSessionId, workspacePath]);
+
+  useEffect(() => {
+    if (composerFocusNonce > 0) {
+      setDraft("");
+    }
+  }, [composerFocusNonce]);
 
   const activeModel = models.find((m) => m.name === selectedProfile);
   const currentModelPool = activeModel
@@ -737,11 +753,18 @@ export function ChatWorkspace({
         </div>
       )}
 
-      {(showUnavailableBanner ||
+      {(wsState === "reconnecting" ||
+        showUnavailableBanner ||
         (webLlmStatus && onFocusWebLlm && onResumeWebLlm && blockedWebLlmProviders.length > 0) ||
         effectiveLocalGpuBusyNotice) && (
         <div className="chat-banners-stack">
           <div className="chat-banners-inner">
+            {wsState === "reconnecting" && (
+              <div className="ws-reconnecting-banner" role="status" aria-live="polite">
+                <span className="composer-live-dot" aria-hidden="true" />
+                <span>Connection interrupted — Reconnecting…</span>
+              </div>
+            )}
             {showUnavailableBanner && (
               <div className="chat-unavailable-banner" role="alert">
                 <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
@@ -926,6 +949,10 @@ export function ChatWorkspace({
         onOpenBrowser={onOpenBrowser}
         visionOpen={visionOpen}
         onToggleVision={() => setVisionOpen((prev) => !prev)}
+        focusNonce={composerFocusNonce}
+        pauseHint={pauseHint}
+        onDismissPauseHint={onDismissPauseHint}
+        liveStatusLabel={liveStatusLabel}
       />
 
       {onCloneWorkspaceRepo && (

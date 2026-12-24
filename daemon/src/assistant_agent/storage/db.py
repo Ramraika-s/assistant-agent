@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -659,21 +660,186 @@ CREATE INDEX IF NOT EXISTS idx_coding_command_history_created
 """
 
 
+SQLITE_HYGIENE_INTERVAL_SECONDS = 6 * 3600
+DEFAULT_SQLITE_HYGIENE_TTL_DAYS = 30
+_SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 class Database:
     """SQLite WAL database wrapper for assistant-agent daemon state and audit logs."""
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ttl_tables: list[tuple[str, str]] = []
         self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._configure_connection()
         self._migrate()
+        self.ensure_incremental_auto_vacuum()
 
     def _configure_connection(self) -> None:
+        page_count = int(self._conn.execute("PRAGMA page_count;").fetchone()[0])
+        auto_vac = int(self._conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        if page_count == 0 and auto_vac == 0:
+            self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
+
+    def ensure_incremental_auto_vacuum(self) -> bool:
+        """Ensure PRAGMA auto_vacuum is INCREMENTAL (2); migrate legacy DBs once safely."""
+        current = int(self._conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        if current == 2:
+            return False
+        if self._conn.in_transaction:
+            self._conn.commit()
+        with contextlib.suppress(sqlite3.OperationalError):
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        self._conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+        self._conn.execute("VACUUM;")
+        updated = int(self._conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        return updated == 2
+
+    def register_ttl_table(self, table_name: str, expires_column: str = "expires_at") -> None:
+        """Register a table/column pair for automatic TTL pruning during SQLite hygiene."""
+        if not _SAFE_SQL_IDENT_RE.fullmatch(table_name) or not _SAFE_SQL_IDENT_RE.fullmatch(
+            expires_column
+        ):
+            raise ValueError(f"Invalid SQL identifier: {table_name}.{expires_column}")
+        pair = (table_name, expires_column)
+        if pair not in self._ttl_tables:
+            self._ttl_tables.append(pair)
+
+    def _incremental_vacuum_safe(self, pages: int = 200) -> None:
+        if self._conn.in_transaction:
+            return
+        try:
+            bounded = max(1, int(pages))
+            self._conn.execute(f"PRAGMA incremental_vacuum({bounded});")
+        except sqlite3.OperationalError:
+            pass
+
+    def run_sqlite_hygiene(
+        self,
+        *,
+        ttl_days: int = DEFAULT_SQLITE_HYGIENE_TTL_DAYS,
+        force: bool = False,
+        vacuum_pages: int = 200,
+    ) -> dict[str, int]:
+        """Prune expired approvals/subagents/orphans/TTL rows and reclaim freelist pages."""
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        if not force:
+            row = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                ("sqlite_hygiene_last_run_at",),
+            ).fetchone()
+            if row is not None:
+                try:
+                    last_raw = json.loads(row["value_json"])
+                    if isinstance(last_raw, str):
+                        last_dt = datetime.fromisoformat(last_raw)
+                        if last_dt.tzinfo is None:
+                            last_dt = last_dt.replace(tzinfo=UTC)
+                        if (now_dt - last_dt).total_seconds() < SQLITE_HYGIENE_INTERVAL_SECONDS:
+                            freelist = int(
+                                self._conn.execute("PRAGMA freelist_count;").fetchone()[0]
+                            )
+                            auto_vac = int(self._conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+                            return {
+                                "skipped": 1,
+                                "approvals_pruned": 0,
+                                "orphan_approvals_pruned": 0,
+                                "subagent_batches_pruned": 0,
+                                "ttl_rows_pruned": 0,
+                                "freelist_before": freelist,
+                                "freelist_after": freelist,
+                                "auto_vacuum": auto_vac,
+                            }
+                except (ValueError, TypeError):
+                    pass
+
+        cutoff_iso = (now_dt - timedelta(days=max(1, int(ttl_days)))).isoformat()
+        freelist_before = int(self._conn.execute("PRAGMA freelist_count;").fetchone()[0])
+
+        with self._conn:
+            ap_cur = self._conn.execute(
+                """
+                DELETE FROM approvals
+                WHERE status != ?
+                  AND COALESCE(resolved_at, created_at) < ?
+                """,
+                (ApprovalStatus.PENDING.value, cutoff_iso),
+            )
+            approvals_pruned = max(0, int(ap_cur.rowcount))
+
+            orphan_cur = self._conn.execute(
+                """
+                DELETE FROM approvals
+                WHERE (session_id IS NULL AND status != ?)
+                   OR (session_id IS NOT NULL AND session_id NOT IN (SELECT id FROM sessions))
+                """,
+                (ApprovalStatus.PENDING.value,),
+            )
+            orphan_approvals_pruned = max(0, int(orphan_cur.rowcount))
+
+            batch_cur = self._conn.execute(
+                """
+                DELETE FROM subagent_batches
+                WHERE status IN ('completed', 'failed', 'cancelled')
+                  AND updated_at < ?
+                """,
+                (cutoff_iso,),
+            )
+            subagent_batches_pruned = max(0, int(batch_cur.rowcount))
+
+            ttl_rows_pruned = 0
+            existing_tables = {
+                str(r["name"])
+                for r in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            for table_name, expires_col in self._ttl_tables:
+                if table_name not in existing_tables:
+                    continue
+                t_cur = self._conn.execute(
+                    f"DELETE FROM {table_name} "
+                    f"WHERE {expires_col} IS NOT NULL AND {expires_col} < ?",
+                    (now_iso,),
+                )
+                ttl_rows_pruned += max(0, int(t_cur.rowcount))
+
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                ("sqlite_hygiene_last_run_at", json.dumps(now_iso), now_iso),
+            )
+
+        total_deleted = (
+            approvals_pruned + orphan_approvals_pruned + subagent_batches_pruned + ttl_rows_pruned
+        )
+        if total_deleted > 0 or freelist_before > 0:
+            self._incremental_vacuum_safe(vacuum_pages)
+
+        freelist_after = int(self._conn.execute("PRAGMA freelist_count;").fetchone()[0])
+        auto_vac = int(self._conn.execute("PRAGMA auto_vacuum;").fetchone()[0])
+        return {
+            "skipped": 0,
+            "approvals_pruned": approvals_pruned,
+            "orphan_approvals_pruned": orphan_approvals_pruned,
+            "subagent_batches_pruned": subagent_batches_pruned,
+            "ttl_rows_pruned": ttl_rows_pruned,
+            "freelist_before": freelist_before,
+            "freelist_after": freelist_after,
+            "auto_vacuum": auto_vac,
+        }
 
     def _migrate(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
@@ -1337,7 +1503,7 @@ class Database:
         return self._row_to_session(row) if row is not None else None
 
     def delete_session(self, session_id: str) -> bool:
-        """Delete a session, its messages, and pending approvals while keeping audit_log."""
+        """Delete a session and its owned rows (incl. approvals) while keeping audit/memories."""
         with self._conn:
             existing = self._conn.execute(
                 "SELECT 1 FROM sessions WHERE id = ?",
@@ -1346,10 +1512,11 @@ class Database:
             if existing is None:
                 return False
             self._conn.execute(
-                "DELETE FROM approvals WHERE session_id = ? AND status = ?",
-                (session_id, ApprovalStatus.PENDING.value),
+                "DELETE FROM approvals WHERE session_id = ?",
+                (session_id,),
             )
             self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        self._incremental_vacuum_safe(200)
         return True
 
     def add_message(

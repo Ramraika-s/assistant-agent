@@ -110,6 +110,27 @@ function formatSelectionBlock(
   return `${parts.join("\n\n")}\n\n${withContexts}`;
 }
 
+function formatLiveStatusLabel(
+  activity: { phase: string; detail: string; elapsedMs: number } | null,
+): string | null {
+  if (!activity) {
+    return null;
+  }
+  const labels: Record<string, string> = {
+    thinking: "Thinking…",
+    reading_file: "Reading file…",
+    editing_file: "Editing file…",
+    running_command: "Running command…",
+    running_tool: "Running tool…",
+    awaiting_approval: "Awaiting approval",
+  };
+  const base = labels[activity.phase] ?? "Working…";
+  const detail = activity.detail ? ` · ${activity.detail}` : "";
+  const secs = Math.floor(activity.elapsedMs / 1000);
+  const elapsed = secs >= 1 ? ` (${secs}s)` : "";
+  return `${base}${detail}${elapsed}`;
+}
+
 export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const bridge = useMemo(() => propBridge ?? createVsCodeHostBridge(), [propBridge]);
 
@@ -172,6 +193,13 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const [promptContexts, setPromptContexts] = useState<PromptContextPayload[]>([]);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [liveActivity, setLiveActivity] = useState<{
+    phase: string;
+    detail: string;
+    elapsedMs: number;
+  } | null>(null);
+  const [pauseHint, setPauseHint] = useState<string | null>(null);
+  const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [liveContent, setLiveContent] = useState("");
   const [liveReasoning, setLiveReasoning] = useState<string | null>(null);
   const [liveToolTrace, setLiveToolTrace] = useState<ToolTraceItem[]>([]);
@@ -202,6 +230,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
   const locallyDeletedSessionIdsRef = useRef<Set<string>>(new Set());
   const lastReasoningStepRef = useRef<number | null>(null);
   const reasoningStepClosedRef = useRef<boolean>(false);
+  const sessionModeRef = useRef<SessionMode>(sessionMode);
+  sessionModeRef.current = sessionMode;
+  const sendingRef = useRef<boolean>(sending);
+  sendingRef.current = sending;
+  const wsHadConnectedRef = useRef<boolean>(false);
+  const wsWasReconnectingRef = useRef<boolean>(false);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
@@ -298,6 +332,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       setConnectorWarnings([]);
       setBusyConflict(null);
       setSending(false);
+      setLiveActivity(null);
+      setPauseHint(null);
       setActionError(null);
       setEditingMessageId(null);
 
@@ -603,6 +639,50 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       }
       if (msg.type === "ws_status") {
         setWsState(msg.state);
+        if (msg.state === "reconnecting") {
+          wsWasReconnectingRef.current = true;
+          return;
+        }
+        if (msg.state === "connected") {
+          const reconnected = wsWasReconnectingRef.current;
+          wsWasReconnectingRef.current = false;
+          wsHadConnectedRef.current = true;
+          const sid = activeSessionIdRef.current;
+          if (reconnected && sid) {
+            void refreshSessionMessages(sid);
+            void bridge
+              .rpc("getSessionRun", { sessionId: sid })
+              .then((run) => {
+                if (activeSessionIdRef.current !== sid || !run) {
+                  return;
+                }
+                if (run.active || run.status === "running") {
+                  setSending(true);
+                  setLiveContent(typeof run.partial_content === "string" ? run.partial_content : "");
+                  setLiveReasoning(
+                    typeof run.partial_reasoning === "string" && run.partial_reasoning
+                      ? run.partial_reasoning
+                      : null,
+                  );
+                  setLiveToolTrace(Array.isArray(run.tool_trace) ? run.tool_trace : []);
+                  if (run.phase) {
+                    setLiveActivity({
+                      phase: run.phase,
+                      detail: typeof run.phase_detail === "string" ? run.phase_detail : "",
+                      elapsedMs: 0,
+                    });
+                  }
+                } else {
+                  setSending(false);
+                  setStopping(false);
+                  setLiveActivity(null);
+                }
+              })
+              .catch(() => {
+                /* ignore transient re-attach errors */
+              });
+          }
+        }
         return;
       }
       if (msg.type === "ws_event") {
@@ -902,11 +982,25 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             lastReasoningStepRef.current = null;
             reasoningStepClosedRef.current = false;
             setBusyConflict(null);
+            setPauseHint(null);
             setSending(true);
+            setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
             setLiveBrowserRun(null);
+            break;
+          }
+          case "run_heartbeat": {
+            if (msg.sessionId && msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            setSending(true);
+            setLiveActivity({
+              phase: typeof ev.phase === "string" ? ev.phase : "thinking",
+              detail: typeof ev.detail === "string" ? ev.detail : "",
+              elapsedMs: typeof ev.elapsed_ms === "number" ? ev.elapsed_ms : 0,
+            });
             break;
           }
           case "content_chunk": {
@@ -1009,7 +1103,23 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             setToolEvents((prev) => [...prev, ev as unknown as ToolEventResponse]);
             break;
           }
-          case "assistant_message":
+          case "assistant_message": {
+            if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
+              break;
+            }
+            lastReasoningStepRef.current = null;
+            reasoningStepClosedRef.current = false;
+            setSending(false);
+            setStopping(false);
+            setLiveActivity(null);
+            setLiveContent("");
+            setLiveReasoning(null);
+            setLiveToolTrace([]);
+            void refreshSessionMessages(msg.sessionId);
+            void refreshPendingState();
+            break;
+          }
+          case "run_paused":
           case "run_stopped": {
             if (!msg.sessionId || msg.sessionId !== activeSessionIdRef.current) {
               break;
@@ -1018,9 +1128,18 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
             reasoningStepClosedRef.current = false;
             setSending(false);
             setStopping(false);
+            setLiveActivity(null);
             setLiveContent("");
             setLiveReasoning(null);
             setLiveToolTrace([]);
+            setDraft("");
+            setComposerFocusNonce((n) => n + 1);
+            const stopReason = typeof ev.reason === "string" ? ev.reason : "user_stop";
+            setPauseHint(
+              stopReason === "doom_loop" || sessionModeRef.current === "orchestrator"
+                ? "Paused — send a message to guide the main agent"
+                : "Stopped — send a message to continue",
+            );
             void refreshSessionMessages(msg.sessionId);
             void refreshPendingState();
             break;
@@ -1313,6 +1432,8 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     lastReasoningStepRef.current = null;
     reasoningStepClosedRef.current = false;
     setBusyConflict(null);
+    setPauseHint(null);
+    setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
     setSending(true);
     setLiveContent("");
     setLiveReasoning(null);
@@ -1338,6 +1459,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           workspace_trusted: workspaceTrusted,
         },
       });
+      if (res.status === "running") {
+        // Fire-and-stream: keep live session state open; WS events drive completion.
+        return;
+      }
       if (res.pending_approvals?.length) {
         const nextPending = res.pending_approvals;
         setPendingApprovals((prev) => {
@@ -1354,10 +1479,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         activeSessionIdRef.current === targetSessionId &&
         (res.status === "completed" ||
           res.status === "awaiting_approval" ||
-          res.status === "stopped")
+          res.status === "stopped" ||
+          res.status === "paused")
       ) {
         setSending(false);
         setStopping(false);
+        setLiveActivity(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1391,6 +1518,22 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
     setStopping(true);
     try {
       await bridge.rpc("cancelRun", { sessionId: target });
+      if (activeSessionIdRef.current === target) {
+        setSending(false);
+        setStopping(false);
+        setLiveActivity(null);
+        setLiveContent("");
+        setLiveReasoning(null);
+        setLiveToolTrace([]);
+        setDraft("");
+        setComposerFocusNonce((n) => n + 1);
+        setPauseHint(
+          sessionModeRef.current === "orchestrator"
+            ? "Paused — send a message to guide the main agent"
+            : "Stopped — send a message to continue",
+        );
+        void refreshSessionMessages(target);
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
       setStopping(false);
@@ -1418,6 +1561,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
         feedback: options?.feedback,
       });
       setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+      if (res.status === "running") {
+        setSending(true);
+        setPauseHint(null);
+        setLiveActivity({ phase: "thinking", detail: "", elapsedMs: 0 });
+        return;
+      }
       if (res.pending_approvals?.length) {
         const nextPending = res.pending_approvals;
         setPendingApprovals((prev) => {
@@ -1434,10 +1583,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
       if (
         res.status === "completed" ||
         res.status === "awaiting_approval" ||
-        res.status === "stopped"
+        res.status === "stopped" ||
+        res.status === "paused"
       ) {
         setSending(false);
         setStopping(false);
+        setLiveActivity(null);
         setLiveContent("");
         setLiveReasoning(null);
         setLiveToolTrace([]);
@@ -1862,6 +2013,7 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
 
       <main className="chat-workspace">
         {(!workspaceTrusted ||
+          wsState === "reconnecting" ||
           showMissingWorkspaceBanner ||
           workspaceWarning ||
           sessionNotice ||
@@ -1872,6 +2024,12 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
           actionError) && (
             <div className="chat-banners-stack">
               <div className="chat-banners-inner">
+                {wsState === "reconnecting" && (
+                  <div className="ws-reconnecting-banner" role="status" aria-live="polite">
+                    <span className="composer-live-dot" aria-hidden="true" />
+                    <span>Connection interrupted — Reconnecting…</span>
+                  </div>
+                )}
                 {showMissingWorkspaceBanner && missingWorkspacePath && (
                   <div
                     className="ide-missing-ws-banner"
@@ -2141,6 +2299,10 @@ export function AgentPanelApp({ bridge: propBridge }: AgentPanelAppProps) {
               setPromptContexts((prev) => prev.filter((c) => c.id !== rawId));
             }
           }}
+          focusNonce={composerFocusNonce}
+          pauseHint={pauseHint}
+          onDismissPauseHint={() => setPauseHint(null)}
+          liveStatusLabel={formatLiveStatusLabel(liveActivity)}
         />
       </main>
     </div>

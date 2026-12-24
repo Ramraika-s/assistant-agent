@@ -921,7 +921,7 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
             : {}),
           ...(typeof params.feedback === "string" ? { feedback: params.feedback } : {}),
         };
-        return client.resolveApproval(String(params.approvalId ?? ""), body);
+        return client.resolveApproval(String(params.approvalId ?? ""), body, { wait: false });
       }
       case "sendMessage": {
         const sessionId = String(params.sessionId ?? "");
@@ -933,7 +933,8 @@ export class AgentChatViewProvider implements vscode.WebviewViewProvider, vscode
         if (typeof body.model_profile === "string" && body.model_profile.trim()) {
           this.activeModelId = body.model_profile.trim();
         }
-        return client.sendMessage(sessionId, body);
+        this.subscribeSession(sessionId);
+        return client.sendMessage(sessionId, body, { wait: false });
       }
       case "cancelRun":
         return client.cancelRun(String(params.sessionId ?? ""));

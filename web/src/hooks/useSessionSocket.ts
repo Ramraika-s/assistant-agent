@@ -3,9 +3,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DaemonApiClient } from "../lib/api";
 import type { SessionWsEvent } from "../types";
 
-const MAX_RECONNECT_ATTEMPTS = 5;
+const MAX_RECONNECT_ATTEMPTS = 12;
 const BASE_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 16000;
+
+export type SessionWsState = "connected" | "reconnecting" | "disconnected";
 
 export interface UseSessionSocketOptions {
   client: DaemonApiClient;
@@ -16,6 +18,7 @@ export interface UseSessionSocketOptions {
 
 export interface UseSessionSocketResult {
   wsReady: boolean;
+  wsState: SessionWsState;
   sendJson: (payload: Record<string, unknown>) => boolean;
 }
 
@@ -33,6 +36,7 @@ export function useSessionSocket({
 }: UseSessionSocketOptions): UseSessionSocketResult {
   const wsRef = useRef<WebSocket | null>(null);
   const [wsReady, setWsReady] = useState(false);
+  const [wsState, setWsState] = useState<SessionWsState>("disconnected");
 
   const onOpenRef = useRef(onOpen);
   onOpenRef.current = onOpen;
@@ -43,6 +47,7 @@ export function useSessionSocket({
     if (!sessionId) {
       wsRef.current = null;
       setWsReady(false);
+      setWsState("disconnected");
       return;
     }
 
@@ -70,6 +75,7 @@ export function useSessionSocket({
           hadOpened = true;
           reconnectAttempt = 0;
           setWsReady(true);
+          setWsState("connected");
           onOpenRef.current?.(sessionId);
         },
         onClose: () => {
@@ -83,13 +89,19 @@ export function useSessionSocket({
               MAX_RECONNECT_DELAY_MS,
             );
             reconnectAttempt += 1;
+            setWsState("reconnecting");
             clearTimer();
             reconnectTimer = window.setTimeout(connect, delay);
+          } else {
+            setWsState("disconnected");
           }
         },
         onError: () => {
           if (!cleanedUp) {
             setWsReady(false);
+            if (hadOpened) {
+              setWsState("reconnecting");
+            }
           }
         },
         onEvent: (event) => {
@@ -109,6 +121,7 @@ export function useSessionSocket({
       wsRef.current?.close();
       wsRef.current = null;
       setWsReady(false);
+      setWsState("disconnected");
     };
   }, [client, sessionId]);
 
@@ -121,5 +134,5 @@ export function useSessionSocket({
     return true;
   }, []);
 
-  return { wsReady, sendJson };
+  return { wsReady, wsState, sendJson };
 }

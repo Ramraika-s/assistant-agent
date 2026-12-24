@@ -86,6 +86,11 @@ export function App({ client: injectedClient }: AppProps) {
       sending={chat.isCurrentSessionRunning}
       stopping={chat.stoppingRun}
       onStopRun={chat.handleStopRun}
+      wsState={chat.wsState}
+      liveStatusLabel={chat.liveStatusLabel}
+      pauseHint={chat.pauseHint}
+      onDismissPauseHint={() => chat.setPauseHint(null)}
+      composerFocusNonce={chat.composerFocusNonce}
       localGpuBusyNotice={chat.localGpuBusyNotice}
       onJumpToSession={chat.handleJumpToSession}
       onFetchEditImpact={chat.handleFetchEditImpact}

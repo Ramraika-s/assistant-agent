@@ -142,7 +142,7 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                 data = await websocket.receive_json()
                 msg_type = data.get("type")
                 if msg_type == "stop":
-                    await st.run_manager.stop_run(session_id)
+                    await st.run_manager.stop_run(session_id, reason="user_stop")
                     continue
                 if msg_type in {"chat", "user_message"}:
                     content = data.get("content")
@@ -294,6 +294,76 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                         await _send_event("error", {"detail": "feedback must be a string"})
                         continue
                     try:
+                        from assistant_agent.storage import ApprovalStatus
+                        from assistant_agent.utils import is_web_llm_model_id
+
+                        ap = st.db.get_approval(approval_id)
+                        use_run_manager = (
+                            ap is not None
+                            and ap.session_id is not None
+                            and ap.status is ApprovalStatus.PENDING
+                            and ap.consumed_at is None
+                            and not ap.requires_send_pin
+                            and decision
+                            in {
+                                "approved",
+                                "approve",
+                                "allow_once",
+                                "always_allow",
+                                "request_changes",
+                            }
+                        )
+                        if use_run_manager and ap is not None and ap.session_id is not None:
+                            req_model: str | None = None
+                            with suppress(ValueError):
+                                prev_obj = json.loads(ap.payload_preview_json or "{}")
+                                if isinstance(prev_obj, dict) and isinstance(
+                                    prev_obj.get("model_profile"), str
+                                ):
+                                    cand = prev_obj["model_profile"].strip()
+                                    if cand:
+                                        req_model = cand
+                            if req_model is None:
+                                sess = st.db.get_session(ap.session_id)
+                                if sess is not None:
+                                    if sess.last_model_id and not is_web_llm_model_id(
+                                        sess.last_model_id
+                                    ):
+                                        req_model = sess.last_model_id
+                                    else:
+                                        req_model = sess.model_profile
+                            res_pool: str | None = None
+                            with suppress(HTTPException):
+                                res_pool = _resolve_session_run_pool(st, ap.session_id, req_model)
+                            if res_pool is not None:
+
+                                async def _ap_runner(
+                                    on_event: Callable[[str, dict[str, Any]], Awaitable[None]],
+                                    *,
+                                    _aid: str = approval_id,
+                                    _dec: str = decision,
+                                    _by: str = str(approved_by),
+                                    _pin: str | None = raw_send_pin,
+                                    _sha: str | None = raw_payload_sha256,
+                                    _fb: str | None = raw_feedback,
+                                ) -> Any:
+                                    return await st.orchestrator.resolve_approval(
+                                        _aid,
+                                        _dec,
+                                        approved_by=_by,
+                                        send_pin=_pin,
+                                        expected_payload_sha256=_sha,
+                                        feedback=_fb,
+                                        on_event=on_event,
+                                    )
+
+                                st.run_manager.check_available(ap.session_id, res_pool)
+                                st.run_manager.start_run(
+                                    session_id=ap.session_id,
+                                    resource_pool=res_pool,
+                                    runner=_ap_runner,
+                                )
+                                continue
                         await st.orchestrator.resolve_approval(
                             approval_id,
                             decision,
@@ -303,6 +373,8 @@ def build_ws_router(ctx: ApiContext) -> APIRouter:
                             feedback=raw_feedback,
                             on_event=_bus_emit,
                         )
+                    except ResourcePoolBusyError as exc:
+                        await _send_event("error", exc.to_detail() | {"detail": exc.message})
                     except (KeyError, ValueError, LocalLLMUnavailableError) as exc:
                         await _send_event("error", {"detail": str(exc)})
                 else:

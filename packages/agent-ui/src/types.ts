@@ -336,7 +336,9 @@ export interface CompactSessionResponse {
 
 export interface ChatResponse {
   session_id: string;
-  status: "completed" | "awaiting_approval";
+  status: "running" | "completed" | "awaiting_approval" | "paused" | "stopped";
+  run_id?: string | null;
+  pause_reason?: string | null;
   assistant_message: MessageResponse | null;
   tool_events: ToolEventResponse[];
   pending_approvals: ApprovalResponse[];
@@ -352,6 +354,9 @@ export interface ActiveRunResponse {
   resource_pool: string;
   status: string;
   started_at: string;
+  phase?: string | null;
+  phase_detail?: string | null;
+  pause_reason?: string | null;
   partial_content: string;
   partial_reasoning: string;
   tool_trace: ToolTraceItem[];
@@ -365,6 +370,9 @@ export interface SessionRunResponse {
   status: string;
   started_at: string | null;
   finished_at: string | null;
+  phase?: string | null;
+  phase_detail?: string | null;
+  pause_reason?: string | null;
   partial_content: string;
   partial_reasoning: string;
   tool_trace: ToolTraceItem[];
@@ -430,7 +438,9 @@ export interface ResolveApprovalResponse {
   result_summary: string | null;
   error_text: string | null;
   duration_ms: number | null;
-  status?: "completed" | "awaiting_approval";
+  status?: "running" | "completed" | "awaiting_approval" | "paused" | "stopped";
+  run_id?: string | null;
+  pause_reason?: string | null;
   pending_approvals?: ApprovalResponse[];
   tool_trace?: ToolTraceItem[];
   batch_id?: string | null;
@@ -868,13 +878,43 @@ export type SessionWsEvent =
       connector_warnings?: string[];
     }
   | {
-      type: "run_stopped";
+      type: "run_heartbeat";
       session_id: string;
       run_id: string;
+      phase:
+        | "thinking"
+        | "reading_file"
+        | "editing_file"
+        | "running_command"
+        | "running_tool"
+        | "awaiting_approval"
+        | string;
+      detail?: string;
+      elapsed_ms: number;
+    }
+  | {
+      type: "run_paused";
+      session_id: string;
+      run_id?: string;
+      reason: "user_stop" | "doom_loop" | string;
+      message?: string;
+      message_id?: string | null;
+      content?: string;
+      reasoning_content?: string | null;
+      tool_name?: string;
+      error?: string;
+      tool_trace?: ToolTraceItem[];
+    }
+  | {
+      type: "run_stopped";
+      session_id: string;
+      run_id?: string;
       message_id: string | null;
       content?: string;
       reasoning_content?: string | null;
       tool_trace?: ToolTraceItem[];
+      reason?: "user_stop" | "doom_loop" | string;
+      message?: string;
       stopped: boolean;
     }
   | {
@@ -943,6 +983,7 @@ export type SessionWsEvent =
       compacted: boolean;
       reason: string;
       trigger: string;
+      mid_turn?: boolean;
       tokens_before: number;
       tokens_after: number;
       messages_compacted: number;
